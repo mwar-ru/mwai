@@ -102,7 +102,7 @@ function collectWorkspaceFiles(rootDir: string): ReleaseFileEntry[] {
 
 function sanitizeVersion(raw: unknown): string {
   const str = typeof raw === 'string' ? raw.trim() : '';
-  return /^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/.test(str) ? str : '0.1.0';
+  return /^\d+\.\d+\.\d+(-[a-zA-Z0-9.]+)?$/.test(str) ? str : '0.1.1';
 }
 
 async function startServer(): Promise<void> {
@@ -110,7 +110,7 @@ async function startServer(): Promise<void> {
   app.use(express.json({ limit: '2mb' }));
 
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', app: 'mwai', version: '0.1.0' });
+    res.json({ status: 'ok', app: 'mwai', version: '0.1.1' });
   });
 
   app.get('/api/release-files', (_req, res) => {
@@ -120,7 +120,7 @@ async function startServer(): Promise<void> {
       res.json({
         app: 'mwai',
         identifier: 'mwar.ru.mwai',
-        version: '0.1.0',
+        version: '0.1.1',
         fileCount: files.length,
         totalBytes,
         files,

@@ -10,15 +10,15 @@ export interface ReleaseScriptOptions {
 }
 
 export const DEFAULT_RELEASE_SCRIPT_OPTIONS: ReleaseScriptOptions = {
-  version: '0.1.0',
+  version: '0.1.1',
   repoUrl: 'https://github.com/mwar-ru/mwai.git',
   workingDir: 'C:\\Users\\mwarr\\OneDrive\\Documents\\My_Docs\\Code\\Opencode\\mwai',
   separateGitDir: 'C:\\Other\\AI\\Builds\\GitRepos\\mwai.git',
   gitUserName: 'mwar_ru',
   gitUserEmail: 'megawar06ru@gmail.com',
-  commitSubject: 'feat(core): initialize mwai v0.1.0 (Rust + Tauri v2 + React)',
+  commitSubject: 'fix(ci): resolve Android SDK, esbuild peer conflict, Windows shell, and add CI Error Digest',
   commitBody:
-    'Initialize clean mwai architecture with explicit Chat/Agent modes, per-provider parallel concurrency, multi-chat fixed-folder sessions, Desktop Keep-Awake, mwai_godot migration, and GitHub Actions CI/CD.',
+    'Fix npm ERESOLVE (esbuild ^0.28.0), enforce bash shell on Windows runners, configure Android SDK/NDK directly with apksigner, add Send+Sync worker for Desktop Keep-Awake, and emit compact CI Error Digest summaries.',
 };
 
 function toCrLfWithBom(content: string): string {
@@ -185,3 +185,8 @@ Write-Host "origin       : $(git remote get-url origin)"
 `;
   return toCrLfWithBom(script);
 }
+
+export function buildPwshRunCommand(scriptFilename: string): string {
+  return `pwsh -ExecutionPolicy Bypass -File "$env:USERPROFILE\\Downloads\\${scriptFilename}"`;
+}
+

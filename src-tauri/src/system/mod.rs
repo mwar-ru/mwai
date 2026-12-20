@@ -1,20 +1,49 @@
 /// Desktop-only Keep-Awake coordinator.
 /// Prevents the display from dimming and the computer from sleeping while at least
-/// one LLM request is running. Intentionally compiled as a no-op on Android.
+/// one LLM request is running. Uses a dedicated worker thread on desktop so OS
+/// thread-local power locks (e.g. Windows SetThreadExecutionState) stay thread-safe
+/// and `KeepAwakeCoordinator` remains `Send + Sync`. No-op on Android.
 pub struct KeepAwakeCoordinator {
     enabled: bool,
     active: bool,
     #[cfg(not(target_os = "android"))]
-    guard: Option<keepawake::KeepAwake>,
+    tx: std::sync::Mutex<std::sync::mpsc::Sender<bool>>,
 }
 
 impl KeepAwakeCoordinator {
     pub fn new(enabled: bool) -> Self {
+        #[cfg(not(target_os = "android"))]
+        let tx = {
+            let (sender, receiver) = std::sync::mpsc::channel::<bool>();
+            let _ = std::thread::Builder::new()
+                .name("mwai-keepawake".to_string())
+                .spawn(move || {
+                    let mut guard: Option<keepawake::KeepAwake> = None;
+                    while let Ok(should_hold) = receiver.recv() {
+                        if should_hold && guard.is_none() {
+                            if let Ok(handle) = keepawake::Builder::default()
+                                .display(true)
+                                .idle(true)
+                                .sleep(true)
+                                .reason("mwai active LLM generation")
+                                .app_name("mwai")
+                                .create()
+                            {
+                                guard = Some(handle);
+                            }
+                        } else if !should_hold && guard.is_some() {
+                            guard = None;
+                        }
+                    }
+                });
+            std::sync::Mutex::new(sender)
+        };
+
         Self {
             enabled,
             active: false,
             #[cfg(not(target_os = "android"))]
-            guard: None,
+            tx,
         }
     }
 
@@ -38,21 +67,13 @@ impl KeepAwakeCoordinator {
 
     #[cfg(not(target_os = "android"))]
     fn apply_lock(&mut self, should_hold: bool) {
-        if should_hold && self.guard.is_none() {
-            let built = keepawake::Builder::default()
-                .display(true)
-                .idle(true)
-                .sleep(true)
-                .reason("mwai active LLM generation")
-                .app_name("mwai")
-                .create();
-            if let Ok(handle) = built {
-                self.guard = Some(handle);
-                self.active = true;
+        if self.active == should_hold {
+            return;
+        }
+        if let Ok(sender) = self.tx.lock() {
+            if sender.send(should_hold).is_ok() {
+                self.active = should_hold;
             }
-        } else if !should_hold && self.guard.is_some() {
-            self.guard = None;
-            self.active = false;
         }
     }
 

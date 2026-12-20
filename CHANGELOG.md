@@ -2,6 +2,14 @@
 
 Все заметные изменения в проекте `mwai` фиксируются в этом файле.
 
+## [0.1.1] - 2026-12-20
+
+### Исправлено и улучшено
+- Исправлен конфликт зависимостей `npm ERESOLVE` (`esbuild` обновлён до `^0.28.0` для совместимости с Vite 8).
+- В `.github/workflows/release.yml` задан единый `shell: bash` для Windows и Linux, убран устаревший `android-actions/setup-android@v3`, добавлена прямая настройка Android SDK/NDK + подпись APK через `zipalign`/`apksigner` и генерация иконок из `icon.png`.
+- В GitHub Actions добавлен шаг **CI Error Digest (Copy-Paste Summary)** с краткой выжимкой ошибок прямо в Summary запуска.
+- В Rust `KeepAwakeCoordinator` переведён на выделенный фоновый поток (`Send + Sync`), а в окне «Релиз» добавлена строка команды запуска `pwsh` с отдельной кнопкой копирования.
+
 ## [0.1.0] - 2026-12-20
 
 ### Добавлено

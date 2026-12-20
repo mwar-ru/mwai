@@ -15,6 +15,7 @@ import {
   type ReleaseFilesResponse,
 } from '../../api/transport';
 import {
+  buildPwshRunCommand,
   DEFAULT_RELEASE_SCRIPT_OPTIONS,
   generateCheckGitIdentityPs1,
   generateReleasePs1,
@@ -34,6 +35,7 @@ export function ReleaseModal({ open, onClose }: ReleaseModalProps) {
   const [error, setError] = useState<string | null>(null);
   const [activeScript, setActiveScript] = useState<'release' | 'setup' | 'identity'>('release');
   const [copied, setCopied] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const loadFiles = async () => {
     setLoading(true);
@@ -70,10 +72,18 @@ export function ReleaseModal({ open, onClose }: ReleaseModalProps) {
         ? 'mwai-setup-device.ps1'
         : 'mwai-check-git-identity.ps1';
 
+  const runCommand = buildPwshRunCommand(currentScriptFilename);
+
   const handleCopyScript = () => {
     navigator.clipboard?.writeText(currentScriptText).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+  };
+
+  const handleCopyCommand = () => {
+    navigator.clipboard?.writeText(runCommand).catch(() => {});
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 1500);
   };
 
   return (
@@ -233,20 +243,45 @@ export function ReleaseModal({ open, onClose }: ReleaseModalProps) {
                 <button
                   type="button"
                   onClick={handleCopyScript}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900"
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
                 >
                   {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copied ? 'Скопировано' : 'Копировать'}
+                  {copied ? 'Скрипт скопирован' : 'Копировать скрипт'}
                 </button>
                 <button
                   type="button"
                   onClick={() => downloadTextFile(currentScriptFilename, currentScriptText)}
-                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500"
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 whitespace-nowrap"
                 >
                   <Terminal className="h-3.5 w-3.5" />
                   Скачать {currentScriptFilename}
                 </button>
               </div>
+            </div>
+
+            {/* Dedicated single-line launch command + independent Copy button */}
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-100/80 px-3 py-2 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400 shrink-0">
+                  Команда запуска:
+                </span>
+                <code
+                  data-testid="pwsh-run-command"
+                  className="truncate font-mono text-xs text-slate-900 dark:text-sky-300 select-all"
+                  title={runCommand}
+                >
+                  {runCommand}
+                </code>
+              </div>
+              <button
+                type="button"
+                onClick={handleCopyCommand}
+                aria-label="Скопировать команду запуска скрипта"
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 whitespace-nowrap shrink-0"
+              >
+                {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedCmd ? 'Скопировано' : 'Копировать команду'}
+              </button>
             </div>
 
             <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-slate-950 p-3 font-mono text-[11.5px] leading-relaxed text-slate-200 dark:border-slate-800">

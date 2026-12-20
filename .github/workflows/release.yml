@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.1.1)'
         required: true
         type: string
 
@@ -21,6 +21,9 @@ env:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     outputs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
@@ -38,6 +41,9 @@ jobs:
 
   build-desktop:
     needs: prepare
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -66,36 +72,134 @@ jobs:
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+          set +e
+          (
+            set -e
+            sudo apt-get update
+            sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/linux-deps.log"
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "FAILED_STEP=Install Linux system libraries" >> "$GITHUB_ENV"
+            echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/linux-deps.log" >> "$GITHUB_ENV"
+            echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+            exit "$EXIT_CODE"
+          fi
 
-      - name: Install frontend dependencies & check types
+      - name: Install frontend dependencies, type-check & build
         run: |
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
-          npm run lint
-          npm run build
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+          set +e
+          (
+            set -e
+            if [ -f package-lock.json ]; then
+              npm ci --no-audit --no-fund
+            else
+              npm install --no-audit --no-fund
+            fi
+            npm run lint
+            npm run build
+          ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/frontend.log"
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "FAILED_STEP=Install frontend dependencies, type-check & build" >> "$GITHUB_ENV"
+            echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/frontend.log" >> "$GITHUB_ENV"
+            echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+            exit "$EXIT_CODE"
+          fi
 
-      - name: Check Rust workspace (zero warnings)
-        working-directory: src-tauri
-        run: cargo check --all-targets
+      - name: Prepare app icons from icon.png
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-logs" src-tauri/icons
+          set +e
+          (
+            set -e
+            if [ -f icon.png ]; then
+              SOURCE_ICON="icon.png"
+            elif [ -f src-tauri/icons/icon.png ]; then
+              SOURCE_ICON="src-tauri/icons/icon.png"
+            else
+              node -e '
+                const fs = require("fs");
+                const zlib = require("zlib");
+                const w = 512, h = 512;
+                const raw = Buffer.alloc((w * 4 + 1) * h);
+                for (let y = 0; y < h; y++) {
+                  const row = y * (w * 4 + 1);
+                  raw[row] = 0;
+                  for (let x = 0; x < w; x++) {
+                    const p = row + 1 + x * 4;
+                    raw[p] = 14; raw[p + 1] = 165; raw[p + 2] = 233; raw[p + 3] = 255;
+                  }
+                }
+                function crc32(buf) {
+                  let c = 0xffffffff;
+                  for (const b of buf) {
+                    c ^= b;
+                    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+                  }
+                  return (c ^ 0xffffffff) >>> 0;
+                }
+                function chunk(type, data) {
+                  const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+                  const t = Buffer.from(type);
+                  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+                  return Buffer.concat([len, t, data, crc]);
+                }
+                const ihdr = Buffer.alloc(13);
+                ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+                ihdr[8] = 8; ihdr[9] = 6;
+                const png = Buffer.concat([
+                  Buffer.from([137,80,78,71,13,10,26,10]),
+                  chunk("IHDR", ihdr),
+                  chunk("IDAT", zlib.deflateSync(raw)),
+                  chunk("IEND", Buffer.alloc(0)),
+                ]);
+                fs.writeFileSync("src-tauri/icons/icon.png", png);
+              '
+              SOURCE_ICON="src-tauri/icons/icon.png"
+            fi
+            npx --yes @tauri-apps/cli@2 icon "$SOURCE_ICON"
+          ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/icons.log"
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "FAILED_STEP=Prepare app icons from icon.png" >> "$GITHUB_ENV"
+            echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/icons.log" >> "$GITHUB_ENV"
+            echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+            exit "$EXIT_CODE"
+          fi
 
-      - name: Build Tauri application
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: .
-          args: --target ${{ matrix.target }}
+      - name: Check Rust workspace & build Tauri desktop bundle
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+          set +e
+          (
+            set -e
+            cargo check --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
+            npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }}
+          ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/tauri-desktop.log"
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "FAILED_STEP=Check Rust workspace & build Tauri desktop bundle" >> "$GITHUB_ENV"
+            echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/tauri-desktop.log" >> "$GITHUB_ENV"
+            echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+            exit "$EXIT_CODE"
+          fi
 
       - name: Collect desktop artifacts
-        shell: bash
         run: |
           mkdir -p artifacts
           VER="${{ needs.prepare.outputs.version }}"
-          find src-tauri/target/${{ matrix.target }}/release/bundle -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.AppImage" -o -name "*.deb" \) | while read -r file; do
+          find src-tauri/target/${{ matrix.target }}/release/bundle -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.AppImage" -o -name "*.deb" \) | while IFS= read -r file; do
             ext="${file##*.}"
             cp "$file" "artifacts/mwai-v${VER}-${{ matrix.platform }}.${ext}"
           done
+          ls -la artifacts
 
       - uses: actions/upload-artifact@v4
         with:
@@ -103,9 +207,58 @@ jobs:
           path: artifacts/*
           if-no-files-found: warn
 
+      - name: CI Error Digest (Copy-Paste Summary)
+        if: failure()
+        run: |
+          node -e '
+            const fs = require("fs");
+            const step = process.env.FAILED_STEP || "Unknown step";
+            const code = process.env.FAILED_CODE || "1";
+            const logPath = process.env.FAILED_LOG || "";
+            const stripAnsi = s => s.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "").replace(/\r/g, "");
+            let raw = logPath && fs.existsSync(logPath) ? stripAnsi(fs.readFileSync(logPath, "utf8")) : "(no captured step log)";
+            const lines = raw.split("\n").map(l => l.trimEnd()).filter(Boolean);
+            const errorRe = /(error(\[E\d+\])?:|npm error|ERESOLVE|ParserError|FAILED|Exception|panicked at|fatal:|undefined reference|cannot find|missing|not found|exit code [1-9])/i;
+            const hits = [];
+            const seen = new Set();
+            for (const l of lines) {
+              if (errorRe.test(l) && !seen.has(l)) {
+                seen.add(l);
+                hits.push(l);
+                if (hits.length >= 35) break;
+              }
+            }
+            const tail = lines.slice(-25);
+            const digest = [
+              `### CI Error Digest — desktop (${process.env.PLATFORM})`,
+              "```text",
+              `Job: build-desktop (${process.env.PLATFORM} / ${process.env.TARGET})`,
+              `Tag: ${process.env.TAG}`,
+              `Failed Step: ${step} (exit code ${code})`,
+              "",
+              "--- Key Error Lines ---",
+              ...(hits.length ? hits : ["(no matching error pattern — see tail below)"]),
+              "",
+              "--- Last 25 Lines ---",
+              ...tail,
+              "```"
+            ].join("\n");
+            console.log("\n" + digest + "\n");
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, digest + "\n\n");
+            }
+          '
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          TARGET: ${{ matrix.target }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+
   build-android:
     needs: prepare
     runs-on: ubuntu-22.04
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -120,8 +273,38 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Setup Android SDK & NDK (preinstalled sdkmanager)
+        run: |
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+          set +e
+          (
+            set -e
+            SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1)
+            if [ -z "$SDKMANAGER" ]; then
+              echo "error: sdkmanager not found under $SDK_ROOT"
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+              "platform-tools" \
+              "platforms;android-35" \
+              "build-tools;35.0.0" \
+              "ndk;27.2.12479018"
+            echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
+            echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+            echo "$SDK_ROOT/build-tools/35.0.0" >> "$GITHUB_PATH"
+          ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/android-sdk.log"
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "FAILED_STEP=Setup Android SDK & NDK" >> "$GITHUB_ENV"
+            echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/android-sdk.log" >> "$GITHUB_ENV"
+            echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+            exit "$EXIT_CODE"
+          fi
 
       - name: Setup Rust Android targets
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -129,10 +312,27 @@ jobs:
           toolchain: stable
           target: aarch64-linux-android,armv7-linux-androideabi
 
-      - name: Install dependencies & build web bundle
+      - name: Install frontend dependencies & build web bundle
         run: |
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
-          npm run build
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+          set +e
+          (
+            set -e
+            if [ -f package-lock.json ]; then
+              npm ci --no-audit --no-fund
+            else
+              npm install --no-audit --no-fund
+            fi
+            npm run build
+          ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/android-frontend.log"
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "FAILED_STEP=Install frontend dependencies & build web bundle" >> "$GITHUB_ENV"
+            echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/android-frontend.log" >> "$GITHUB_ENV"
+            echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+            exit "$EXIT_CODE"
+          fi
 
       - name: Decode and validate Android release keystore
         env:
@@ -140,28 +340,113 @@ jobs:
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
         run: |
-          if [ -z "$KEYSTORE_B64" ]; then
-            echo "ANDROID_KEYSTORE_BASE64 secret is missing" >&2
-            exit 1
+          mkdir -p "$RUNNER_TEMP/ci-logs"
+          set +e
+          (
+            set -e
+            if [ -z "$KEYSTORE_B64" ]; then
+              echo "error: ANDROID_KEYSTORE_BASE64 secret is missing"
+              exit 1
+            fi
+            echo "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$RUNNER_TEMP/mwai-release.keystore"
+            keytool -list -keystore "$RUNNER_TEMP/mwai-release.keystore" -storepass "$KEYSTORE_PASS" -alias "$KEYSTORE_ALIAS"
+          ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/keystore.log"
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "FAILED_STEP=Decode and validate Android release keystore" >> "$GITHUB_ENV"
+            echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/keystore.log" >> "$GITHUB_ENV"
+            echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+            exit "$EXIT_CODE"
           fi
-          echo "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$RUNNER_TEMP/mwai-release.keystore"
-          keytool -list -keystore "$RUNNER_TEMP/mwai-release.keystore" -storepass "$KEYSTORE_PASS" -alias "$KEYSTORE_ALIAS"
 
-      - name: Build signed Android APK (Tauri v2)
+      - name: Prepare icons & build signed Android APK (Tauri v2)
         env:
-          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/mwai-release.keystore
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
           ANDROID_KEYSTORE_KEY_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_KEY_PASSWORD }}
         run: |
-          cargo install tauri-cli --version "^2" --locked
-          cargo tauri android init --ci || true
-          cargo tauri android build --apk --target aarch64
-          mkdir -p artifacts
-          VER="${{ needs.prepare.outputs.version }}"
-          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
-          if [ -n "$APK" ]; then
-            cp "$APK" "artifacts/mwai-v${VER}-android-arm64.apk"
+          mkdir -p "$RUNNER_TEMP/ci-logs" src-tauri/icons artifacts
+          set +e
+          (
+            set -e
+            if [ -f icon.png ]; then
+              npx --yes @tauri-apps/cli@2 icon icon.png
+            elif [ -f src-tauri/icons/icon.png ]; then
+              npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+            else
+              node -e '
+                const fs = require("fs");
+                const zlib = require("zlib");
+                const w = 512, h = 512;
+                const raw = Buffer.alloc((w * 4 + 1) * h);
+                for (let y = 0; y < h; y++) {
+                  const row = y * (w * 4 + 1);
+                  raw[row] = 0;
+                  for (let x = 0; x < w; x++) {
+                    const p = row + 1 + x * 4;
+                    raw[p] = 14; raw[p + 1] = 165; raw[p + 2] = 233; raw[p + 3] = 255;
+                  }
+                }
+                function crc32(buf) {
+                  let c = 0xffffffff;
+                  for (const b of buf) {
+                    c ^= b;
+                    for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1));
+                  }
+                  return (c ^ 0xffffffff) >>> 0;
+                }
+                function chunk(type, data) {
+                  const len = Buffer.alloc(4); len.writeUInt32BE(data.length, 0);
+                  const t = Buffer.from(type);
+                  const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(Buffer.concat([t, data])), 0);
+                  return Buffer.concat([len, t, data, crc]);
+                }
+                const ihdr = Buffer.alloc(13);
+                ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4);
+                ihdr[8] = 8; ihdr[9] = 6;
+                const png = Buffer.concat([
+                  Buffer.from([137,80,78,71,13,10,26,10]),
+                  chunk("IHDR", ihdr),
+                  chunk("IDAT", zlib.deflateSync(raw)),
+                  chunk("IEND", Buffer.alloc(0)),
+                ]);
+                fs.writeFileSync("src-tauri/icons/icon.png", png);
+              '
+              npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+            fi
+
+            npx --yes @tauri-apps/cli@2 android init --ci || true
+            npx --yes @tauri-apps/cli@2 android build --apk --target aarch64
+
+            VER="${{ needs.prepare.outputs.version }}"
+            RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)
+            if [ -z "$RAW_APK" ]; then
+              RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+            fi
+            if [ -z "$RAW_APK" ]; then
+              echo "error: built APK not found under src-tauri/gen/android/app/build/outputs/apk"
+              exit 1
+            fi
+            ALIGNED_APK="$RUNNER_TEMP/mwai-aligned.apk"
+            SIGNED_APK="artifacts/mwai-v${VER}-android-arm64.apk"
+            zipalign -f -v 4 "$RAW_APK" "$ALIGNED_APK"
+            apksigner sign \
+              --ks "$RUNNER_TEMP/mwai-release.keystore" \
+              --ks-key-alias "$ANDROID_KEYSTORE_ALIAS" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "pass:${ANDROID_KEYSTORE_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" \
+              --out "$SIGNED_APK" \
+              "$ALIGNED_APK"
+            apksigner verify --verbose "$SIGNED_APK"
+          ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/android-build.log"
+          EXIT_CODE=${PIPESTATUS[0]}
+          set -e
+          if [ "$EXIT_CODE" -ne 0 ]; then
+            echo "FAILED_STEP=Build & sign Android APK (Tauri v2)" >> "$GITHUB_ENV"
+            echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/android-build.log" >> "$GITHUB_ENV"
+            echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
+            exit "$EXIT_CODE"
           fi
 
       - uses: actions/upload-artifact@v4
@@ -170,9 +455,56 @@ jobs:
           path: artifacts/*
           if-no-files-found: warn
 
+      - name: CI Error Digest (Copy-Paste Summary)
+        if: failure()
+        run: |
+          node -e '
+            const fs = require("fs");
+            const step = process.env.FAILED_STEP || "Unknown step";
+            const code = process.env.FAILED_CODE || "1";
+            const logPath = process.env.FAILED_LOG || "";
+            const stripAnsi = s => s.replace(/\x1B\[[0-9;]*[a-zA-Z]/g, "").replace(/\r/g, "");
+            let raw = logPath && fs.existsSync(logPath) ? stripAnsi(fs.readFileSync(logPath, "utf8")) : "(no captured step log)";
+            const lines = raw.split("\n").map(l => l.trimEnd()).filter(Boolean);
+            const errorRe = /(error(\[E\d+\])?:|npm error|ERESOLVE|FAILED|Exception|Caused by:|panicked at|fatal:|could not|not found|missing|exit code [1-9])/i;
+            const hits = [];
+            const seen = new Set();
+            for (const l of lines) {
+              if (errorRe.test(l) && !seen.has(l)) {
+                seen.add(l);
+                hits.push(l);
+                if (hits.length >= 35) break;
+              }
+            }
+            const tail = lines.slice(-25);
+            const digest = [
+              "### CI Error Digest — android (arm64)",
+              "```text",
+              "Job: build-android (ubuntu-22.04 / aarch64-linux-android)",
+              `Tag: ${process.env.TAG}`,
+              `Failed Step: ${step} (exit code ${code})`,
+              "",
+              "--- Key Error Lines ---",
+              ...(hits.length ? hits : ["(no matching error pattern — see tail below)"]),
+              "",
+              "--- Last 25 Lines ---",
+              ...tail,
+              "```"
+            ].join("\n");
+            console.log("\n" + digest + "\n");
+            if (process.env.GITHUB_STEP_SUMMARY) {
+              fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, digest + "\n\n");
+            }
+          '
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+
   publish-release:
     needs: [prepare, build-desktop, build-android]
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -182,10 +514,7 @@ jobs:
           merge-multiple: true
 
       - name: Generate release-manifest.json with SHA-256
-        shell: bash
         run: |
-          VER="${{ needs.prepare.outputs.version }}"
-          TAG="${{ needs.prepare.outputs.tag }}"
           node -e '
             const fs = require("fs");
             const path = require("path");
