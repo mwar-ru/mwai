@@ -253,7 +253,7 @@ export function simulatePreviewShellCommand(
   if (lower.startsWith('cargo check')) {
     return {
       lines: [
-        '    Checking mwai v0.1.14',
+        '    Checking mwai v0.1.15',
         '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.84s',
       ],
     };

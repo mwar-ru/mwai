@@ -85,6 +85,30 @@ export function MessageFeed({
       )
     : messages;
 
+  const [canScrollUp, setCanScrollUp] = useState(false);
+  const [canScrollDown, setCanScrollDown] = useState(false);
+
+  const updateScrollArrows = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const threshold = 24;
+    setCanScrollUp(el.scrollTop > threshold);
+    setCanScrollDown(el.scrollHeight - el.clientHeight - el.scrollTop > threshold);
+  };
+
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    updateScrollArrows();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollArrows) : null;
+    ro?.observe(el);
+    window.addEventListener('resize', updateScrollArrows);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', updateScrollArrows);
+    };
+  }, [filteredMessages.length, findOpen]);
+
   const prevCountRef = useRef(messages.length);
   useEffect(() => {
     if (messages.length > prevCountRef.current && scrollRef.current) {
@@ -94,6 +118,7 @@ export function MessageFeed({
       });
     }
     prevCountRef.current = messages.length;
+    requestAnimationFrame(updateScrollArrows);
   }, [messages.length]);
 
   const scrollTo = (pos: 'top' | 'bottom') => {
@@ -113,14 +138,14 @@ export function MessageFeed({
   return (
     <div className="relative flex flex-1 flex-col min-h-0 min-w-0">
       {findOpen && (
-        <div className="flex items-center gap-2 border-b mwai-chrome px-4 py-2 text-xs">
+        <div className="flex items-center gap-2 border-b mwai-chrome px-3.5 py-1.5 text-xs">
           <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
           <input
             type="text"
             value={findQuery}
             onChange={(e) => setFindQuery(e.target.value)}
             placeholder="Поиск по ленте сообщений…"
-            aria-label="Поиск по ленте сообщений"
+            aria-label={getFeedSearchAriaLabel(platform)}
             autoFocus
             className="flex-1 bg-transparent text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
           />
@@ -134,7 +159,7 @@ export function MessageFeed({
               setFindQuery('');
             }}
             aria-label="Закрыть поиск"
-            className="rounded p-1 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="rounded p-1 text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -143,16 +168,17 @@ export function MessageFeed({
 
       <div
         ref={scrollRef}
-        className="flex-1 overflow-y-auto px-4 py-5 sm:px-6 min-w-0"
+        onScroll={updateScrollArrows}
+        className="flex-1 overflow-y-auto px-3 py-3 sm:px-5 min-w-0"
         data-testid="message-feed"
       >
-        <div className="mx-auto max-w-4xl space-y-4">
+        <div className="mx-auto max-w-4xl space-y-2.5">
           {filteredMessages.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-400/50 bg-[#eef3f8]/85 px-6 py-14 text-center dark:border-slate-700 dark:bg-slate-900/60">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-400/50 mwai-glass-card px-5 py-10 text-center dark:border-slate-700/80">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {findQuery ? 'Совпадений не найдено' : emptyTitle}
               </h2>
-              <p className="mt-1.5 max-w-md text-sm text-slate-500 dark:text-slate-400">
+              <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400">
                 {findQuery
                   ? 'Попробуйте изменить запрос или очистите фильтр поиска.'
                   : emptyDescription}
@@ -167,13 +193,13 @@ export function MessageFeed({
               const isTriggerOpen = Boolean(expandedTriggers[msg.id]);
 
               let cardClasses =
-                'rounded-xl border transition-colors p-4 min-w-0';
+                'rounded-xl border transition-colors px-3 py-2.5 sm:px-3.5 sm:py-3 min-w-0';
               if (isTrigger) {
                 cardClasses +=
-                  ' border-amber-400/70 bg-amber-100/70 dark:border-amber-500/35 dark:bg-amber-950/25';
+                  ' border-amber-400/60 bg-amber-100/65 backdrop-blur-sm dark:border-amber-500/35 dark:bg-amber-950/30';
               } else if (hasIssue) {
                 cardClasses +=
-                  ' border-amber-400/80 bg-amber-100/50 dark:border-amber-500/45 dark:bg-slate-900/90';
+                  ' border-amber-400/70 bg-amber-100/50 backdrop-blur-sm dark:border-amber-500/45 dark:bg-slate-900/70';
               } else if (isUser) {
                 cardClasses += ' mwai-msg-user';
               } else {
@@ -187,7 +213,7 @@ export function MessageFeed({
                   className={cardClasses}
                 >
                   {/* Quiet metadata header (zero-pill discipline) */}
-                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-500 dark:text-slate-400">
                     <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <span
                         className={`font-semibold ${
@@ -324,14 +350,14 @@ export function MessageFeed({
                     <>
                       {/* Collapsible <think> block */}
                       {msg.thinking && (
-                        <div className="mb-3 rounded-lg border border-slate-200/80 bg-slate-50/80 dark:border-slate-800 dark:bg-slate-950/60">
+                        <div className="mb-2 rounded-lg border border-slate-300/60 bg-slate-100/45 backdrop-blur-xs dark:border-slate-700/70 dark:bg-slate-950/45">
                           <button
                             type="button"
                             onClick={() =>
                               setExpandedThink((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
                             }
                             aria-expanded={isThinkOpen}
-                            className="flex w-full items-center justify-between px-3 py-2 text-xs font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                            className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
                           >
                             <span>Размышления модели (&lt;think&gt;)</span>
                             {isThinkOpen ? (
@@ -460,33 +486,31 @@ export function MessageFeed({
         </div>
       </div>
 
-      {/* Subtle floating scroll assist */}
-      <div className="pointer-events-none absolute bottom-4 right-4 flex flex-col gap-1.5">
-        <button
-          type="button"
-          onClick={() => setFindOpen((v) => !v)}
-          aria-label={getFeedSearchAriaLabel(platform)}
-          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-90 dark:text-slate-200"
-        >
-          <Search className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => scrollTo('top')}
-          aria-label="Прокрутить вверх"
-          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-90 dark:text-slate-200"
-        >
-          <ArrowUp className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => scrollTo('bottom')}
-          aria-label="Прокрутить вниз"
-          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-90 dark:text-slate-200"
-        >
-          <ArrowDown className="h-3.5 w-3.5" />
-        </button>
-      </div>
+      {/* Conditional floating scroll arrows (hidden when already at top/bottom) */}
+      {(canScrollUp || canScrollDown) && (
+        <div className="pointer-events-none absolute bottom-3 right-3 flex flex-col gap-1.5">
+          {canScrollUp && (
+            <button
+              type="button"
+              onClick={() => scrollTo('top')}
+              aria-label="Прокрутить вверх"
+              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200"
+            >
+              <ArrowUp className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {canScrollDown && (
+            <button
+              type="button"
+              onClick={() => scrollTo('bottom')}
+              aria-label="Прокрутить вниз"
+              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

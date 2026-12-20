@@ -127,7 +127,7 @@ export function Composer({
   };
 
   return (
-    <div className="border-t mwai-chrome px-4 py-3 sm:px-6">
+    <div className="border-t mwai-chrome px-3 py-2 sm:px-5">
       <div className="mx-auto max-w-4xl">
         {/* Provider busy lock banner */}
         {!concurrencyCheck.allowed && (
@@ -164,8 +164,8 @@ export function Composer({
         )}
 
         {/* Controls row: provider/model selector, reasoning effort, context flags */}
-        <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11.5px]">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <label className="sr-only" htmlFor="composer-provider-select">
               Выбор провайдера
             </label>
@@ -178,7 +178,7 @@ export function Composer({
                   onSelectProviderModel(nextProv.id, nextProv.models[0] || '');
                 }
               }}
-              className="max-w-[200px] truncate rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-800 outline-none focus:border-sky-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+              className="max-w-[180px] truncate rounded-md border border-slate-400/35 bg-white/55 px-2 py-1 text-[11.5px] font-medium text-slate-800 outline-none focus:border-sky-500 backdrop-blur-sm dark:border-slate-700/75 dark:bg-slate-900/65 dark:text-slate-100"
             >
               {providers.map((p) => {
                 const busy = countActiveForProvider(p.id, activeSlots);
@@ -205,7 +205,7 @@ export function Composer({
               id="composer-model-select"
               value={selectedModel}
               onChange={(e) => onSelectProviderModel(selectedProviderId, e.target.value)}
-              className="max-w-[220px] truncate rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-800 outline-none focus:border-sky-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100"
+              className="max-w-[195px] truncate rounded-md border border-slate-400/35 bg-white/55 px-2 py-1 font-mono text-[11.5px] text-slate-800 outline-none focus:border-sky-500 backdrop-blur-sm dark:border-slate-700/75 dark:bg-slate-900/65 dark:text-slate-100"
             >
               {(activeProvider?.models || []).map((m) => (
                 <option key={m} value={m}>
@@ -221,7 +221,7 @@ export function Composer({
               id="composer-effort-select"
               value={reasoningEffort}
               onChange={(e) => onSelectEffort(e.target.value as ReasoningEffort)}
-              className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1.5 text-xs text-slate-700 outline-none focus:border-sky-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300"
+              className="rounded-md border border-slate-400/35 bg-white/55 px-2 py-1 text-[11.5px] text-slate-700 outline-none focus:border-sky-500 backdrop-blur-sm dark:border-slate-700/75 dark:bg-slate-900/65 dark:text-slate-300"
             >
               {(activeProvider?.reasoningEfforts || ['none', 'medium', 'high']).map((eff) => (
                 <option key={eff} value={eff}>
@@ -326,10 +326,10 @@ export function Composer({
             setIsDraggingFiles(false);
             void handleFilesSelected(e.dataTransfer.files);
           }}
-          className={`flex items-end gap-2 rounded-xl border p-2 mwai-focus-ring transition-colors ${
+          className={`flex items-end gap-1.5 rounded-xl border p-1.5 mwai-focus-ring transition-colors backdrop-blur-sm ${
             isDraggingFiles
-              ? 'border-sky-500 bg-sky-50/90 dark:border-sky-400 dark:bg-sky-950/35'
-              : 'border-slate-400/40 bg-[#eef3f8] dark:border-slate-700 dark:bg-slate-900'
+              ? 'border-sky-500 bg-sky-50/85 dark:border-sky-400 dark:bg-sky-950/50'
+              : 'border-slate-400/40 bg-[#eef3f9]/68 dark:border-slate-700/75 dark:bg-slate-900/62'
           }`}
         >
           <input
@@ -346,13 +346,13 @@ export function Composer({
             onClick={() => fileInputRef.current?.click()}
             aria-label="Прикрепить файлы"
             title="Прикрепить изображения, код или документы (можно также вставить скриншот Ctrl+V или перетащить файл)"
-            className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"
           >
             <Paperclip className="h-4 w-4" />
           </button>
 
           <textarea
-            rows={2}
+            rows={1}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onPaste={handlePaste}
@@ -364,7 +364,7 @@ export function Composer({
             }}
             placeholder={getComposerPlaceholder(modeLabel, platform)}
             aria-label={`Поле ввода для режима ${modeLabel}`}
-            className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
+            className="max-h-36 min-h-[40px] sm:min-h-[36px] flex-1 resize-none bg-transparent py-1.5 text-[13.5px] leading-snug text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
           />
 
           <div className="flex items-center gap-1.5 shrink-0">

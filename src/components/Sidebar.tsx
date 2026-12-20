@@ -57,26 +57,26 @@ export function Sidebar({
   const sidebarBody = (
     <aside
       aria-label={mode === 'chat' ? 'Список чатов' : 'Список проектов'}
-      className="flex h-full w-[268px] shrink-0 flex-col border-r mwai-sidebar"
+      className="flex h-full w-[248px] shrink-0 flex-col border-r mwai-sidebar"
     >
       {/* Header action */}
-      <div className="flex items-center justify-between gap-2 border-b border-slate-400/20 px-3.5 py-3 dark:border-slate-800">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-400/20 px-2.5 py-2 dark:border-slate-700/50">
         {mode === 'chat' ? (
           <button
             type="button"
             onClick={onCreateChat}
-            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-2 text-xs font-semibold whitespace-nowrap"
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg mwai-accent-btn px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
           >
-            <MessageSquarePlus className="h-4 w-4" />
+            <MessageSquarePlus className="h-3.5 w-3.5" />
             Новый чат
           </button>
         ) : (
           <button
             type="button"
             onClick={onCreateProject}
-            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-2 text-xs font-semibold whitespace-nowrap"
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg mwai-accent-btn px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap"
           >
-            <FolderPlus className="h-4 w-4" />
+            <FolderPlus className="h-3.5 w-3.5" />
             Открыть проект
           </button>
         )}
@@ -84,7 +84,7 @@ export function Sidebar({
           type="button"
           onClick={onCloseMobile}
           aria-label="Закрыть боковую панель"
-          className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-slate-800 lg:hidden"
+          className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70 lg:hidden"
         >
           <X className="h-4 w-4" />
         </button>
@@ -92,7 +92,7 @@ export function Sidebar({
 
       {/* Sub-caption showing fixed chats folder */}
       {mode === 'chat' && (
-        <div className="border-b border-slate-200/80 px-3.5 py-2 text-[11px] text-slate-500 dark:border-slate-800/80 dark:text-slate-400">
+        <div className="border-b border-slate-400/15 px-3 py-1.5 text-[10.5px] text-slate-500 dark:border-slate-700/40 dark:text-slate-400">
           <div className="truncate font-mono" title={chatsFolder}>
             Папка: {chatsFolder}
           </div>
@@ -220,7 +220,7 @@ export function Sidebar({
 
       {/* Live parallel tasks footer (shown ONLY when requests are genuinely active) */}
       {activeSlots.length > 0 && (
-        <div className="border-t border-slate-200 bg-white/80 p-3 text-xs dark:border-slate-800 dark:bg-slate-950/60">
+        <div className="border-t border-slate-400/20 bg-white/45 p-2.5 pb-12 text-xs backdrop-blur-sm dark:border-slate-700/50 dark:bg-slate-950/45 lg:pb-11">
           <div className="mb-1.5 flex items-center justify-between font-semibold text-slate-700 dark:text-slate-200">
             <span className="tabular-nums">Активные запросы ({activeSlots.length})</span>
             {keepAwakeActive && (

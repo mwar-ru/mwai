@@ -53,6 +53,8 @@ import {
 } from '../../core/providerPresets';
 import {
   ACCENT_PRESETS,
+  WALLPAPER_OPTIONS,
+  buildWallpaperCss,
   computeGradientColor,
   normalizeHexColor,
 } from '../../core/themeEngine';
@@ -338,22 +340,22 @@ export function SettingsDrawer({
       aria-label="Настройки mwai"
       className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-[2px]"
     >
-      <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-300/80 bg-[#eef3f8] shadow-2xl dark:border-slate-800 dark:bg-slate-950 safe-area-shell overflow-hidden">
+      <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-400/35 bg-[#e6edf5]/88 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/86 safe-area-shell overflow-hidden">
         {/* Drawer header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-3.5 dark:border-slate-800 sm:px-5 sm:py-4">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-400/25 px-3.5 py-2.5 dark:border-slate-800/80 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
             {section !== 'hub' && (
               <button
                 type="button"
                 onClick={() => setSection('hub')}
                 aria-label="Назад к разделам настроек"
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-900"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-900/70"
               >
                 <ArrowLeft className="h-4 w-4" />
                 Назад
               </button>
             )}
-            <h2 className="truncate text-base font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="truncate text-[15px] font-semibold text-slate-900 dark:text-slate-100">
               {section === 'hub'
                 ? 'Настройки mwai'
                 : hubItems.find((i) => i.id === section)?.title}
@@ -363,31 +365,31 @@ export function SettingsDrawer({
             type="button"
             onClick={onClose}
             aria-label="Закрыть настройки"
-            className="shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="shrink-0 rounded-lg p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Drawer body */}
-        <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-4 space-y-4 sm:p-5">
+        <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 space-y-3 sm:p-4">
           {section === 'hub' && (
-            <div className="space-y-2">
+            <div className="space-y-1.5">
               {hubItems.map((item) => (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setSection(item.id)}
-                  className="flex w-full items-center gap-3.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-left transition-colors hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:hover:bg-slate-900"
+                  className="flex w-full items-center gap-3 rounded-xl border border-slate-400/25 bg-white/50 p-2.5 text-left transition-colors hover:bg-white/75 backdrop-blur-sm dark:border-slate-800/80 dark:bg-slate-900/55 dark:hover:bg-slate-900/80"
                 >
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white ring-1 ring-slate-200 dark:bg-slate-950 dark:ring-slate-800">
+                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/80 ring-1 ring-slate-300/60 dark:bg-slate-950/75 dark:ring-slate-800">
                     {item.icon}
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="text-[13px] font-semibold text-slate-900 dark:text-slate-100 leading-snug">
                       {item.title}
                     </div>
-                    <div className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
+                    <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
                       {item.subtitle}
                     </div>
                   </div>
@@ -1153,18 +1155,11 @@ export function SettingsDrawer({
           {section === 'appearance' && (() => {
             const safeAccent = normalizeHexColor(settings.accentColor);
             const autoGradientEnd = computeGradientColor(safeAccent);
-            const wallpaperOptions: Array<{ id: WallpaperStyle; label: string; cls: string }> = [
-              { id: 'none', label: 'Чистый', cls: 'wallpaper-none' },
-              { id: 'doodles', label: 'Рисунки', cls: 'wallpaper-doodles' },
-              { id: 'grid', label: 'Сетка', cls: 'wallpaper-grid' },
-              { id: 'dots', label: 'Точки', cls: 'wallpaper-dots' },
-              { id: 'topo', label: 'Топо', cls: 'wallpaper-topo' },
-              { id: 'circuit', label: 'Схема', cls: 'wallpaper-circuit' },
-              { id: 'aurora', label: 'Аврора', cls: 'wallpaper-aurora' },
-            ];
+            const isDarkActive =
+              typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
 
             return (
-              <div className="space-y-5 text-xs">
+              <div className="space-y-4 text-xs">
                 <div>
                   <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
                     Тема интерфейса
@@ -1300,69 +1295,99 @@ export function SettingsDrawer({
 
                 {/* Live wallpaper selector */}
                 <div>
-                  <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
-                    Фон рабочей области
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      Фон рабочей области
+                    </span>
+                    <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      {WALLPAPER_OPTIONS.length} вариантов
+                    </span>
                   </div>
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                    {wallpaperOptions.map((w) => {
+                  <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4">
+                    {WALLPAPER_OPTIONS.map((w) => {
                       const active = settings.wallpaper === w.id;
+                      const preview = buildWallpaperCss(
+                        w.id,
+                        Math.max(65, settings.wallpaperIntensity),
+                        safeAccent,
+                        autoGradientEnd,
+                        isDarkActive,
+                      );
                       return (
                         <button
                           key={w.id}
                           type="button"
                           onClick={() => onUpdateSettings({ wallpaper: w.id })}
                           aria-pressed={active}
-                          className={`flex flex-col gap-1.5 rounded-lg border p-1.5 text-center transition-colors ${
+                          className={`flex flex-col gap-1 rounded-lg border p-1 text-center transition-colors ${
                             active
                               ? 'mwai-accent-soft'
-                              : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                              : 'border-slate-300/60 bg-white/35 text-slate-700 hover:bg-white/60 dark:border-slate-800 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-900/75'
                           }`}
                         >
                           <div
-                            className={`h-11 w-full mwai-wallpaper-host mwai-swatch-preview border border-black/10 dark:border-white/10 ${w.cls}`}
+                            className="h-10 w-full mwai-swatch-preview border border-black/10 dark:border-white/10"
+                            style={{
+                              backgroundImage: preview.backgroundImage,
+                              backgroundSize:
+                                w.id === 'none' ||
+                                w.id === 'aurora' ||
+                                w.id === 'topo' ||
+                                w.id === 'grid' ||
+                                w.id === 'dots'
+                                  ? preview.backgroundSize
+                                  : '100% 100%, 100% 100%, 130px 130px',
+                            }}
                           />
-                          <span className="text-[11px] font-medium">{w.label}</span>
+                          <span className="text-[10.5px] font-medium leading-tight">{w.label}</span>
                         </button>
                       );
                     })}
                   </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                  <div>
-                    <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
-                      <span>Масштаб (Ландшафт)</span>
-                      <span>{settings.uiScaleLandscape}%</span>
-                    </label>
-                    <input
-                      type="range"
-                      min={85}
-                      max={120}
-                      step={5}
-                      value={settings.uiScaleLandscape}
-                      onChange={(e) =>
-                        onUpdateSettings({ uiScaleLandscape: Number(e.target.value) })
-                      }
-                      className="w-full mwai-accent-range"
-                    />
+                <div className="space-y-2 rounded-xl border border-slate-300/60 bg-white/45 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                        <span>Масштаб (Ландшафт)</span>
+                        <span>{settings.uiScaleLandscape}%</span>
+                      </label>
+                      <input
+                        type="range"
+                        min={75}
+                        max={135}
+                        step={5}
+                        value={settings.uiScaleLandscape}
+                        onChange={(e) =>
+                          onUpdateSettings({ uiScaleLandscape: Number(e.target.value) })
+                        }
+                        aria-label="Масштаб (Ландшафт)"
+                        className="w-full mwai-accent-range"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                        <span>Масштаб (Портрет)</span>
+                        <span>{settings.uiScalePortrait}%</span>
+                      </label>
+                      <input
+                        type="range"
+                        min={75}
+                        max={135}
+                        step={5}
+                        value={settings.uiScalePortrait}
+                        onChange={(e) =>
+                          onUpdateSettings({ uiScalePortrait: Number(e.target.value) })
+                        }
+                        aria-label="Масштаб (Портрет)"
+                        className="w-full mwai-accent-range"
+                      />
+                    </div>
                   </div>
-                  <div>
-                    <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
-                      <span>Масштаб (Портрет)</span>
-                      <span>{settings.uiScalePortrait}%</span>
-                    </label>
-                    <input
-                      type="range"
-                      min={85}
-                      max={120}
-                      step={5}
-                      value={settings.uiScalePortrait}
-                      onChange={(e) =>
-                        onUpdateSettings({ uiScalePortrait: Number(e.target.value) })
-                      }
-                      className="w-full mwai-accent-range"
-                    />
-                  </div>
+                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                    Масштаб применяется мгновенно ко всему интерфейсу через базовый размер шрифта (rem) для текущей ориентации экрана.
+                  </p>
                 </div>
               </div>
             );

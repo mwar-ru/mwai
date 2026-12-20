@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Search } from 'lucide-react';
 import {
   autoGenerateChatTitle,
   canAcquireProviderSlot,
@@ -107,7 +108,11 @@ import {
 } from './components/modals/SettingsDrawer';
 import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
-import { buildThemeCssVars } from './core/themeEngine';
+import {
+  buildThemeCssVars,
+  computeRootFontSizePx,
+  resolveUiScale,
+} from './core/themeEngine';
 import { assessShellCommand, simulatePreviewShellCommand } from './core/shellGuard';
 import {
   buildMcpPromptSection,
@@ -339,6 +344,7 @@ export default function App() {
         accentColor: settings.accentColor,
         accentIntensity: settings.accentIntensity,
         wallpaperIntensity: settings.wallpaperIntensity,
+        wallpaper: settings.wallpaper,
         gradientEnabled: settings.gradientEnabled,
         isDark,
       });
@@ -358,8 +364,35 @@ export default function App() {
     settings.accentColor,
     settings.accentIntensity,
     settings.wallpaperIntensity,
+    settings.wallpaper,
     settings.gradientEnabled,
   ]);
+
+  // Apply real proportional UI scaling via root html font-size (rem) for Landscape & Portrait
+  useEffect(() => {
+    const root = document.documentElement;
+    const orientationQuery = window.matchMedia?.('(orientation: portrait)');
+
+    const applyScale = () => {
+      const isPortrait = orientationQuery
+        ? orientationQuery.matches
+        : window.innerHeight > window.innerWidth;
+      const scalePercent = resolveUiScale(
+        settings.uiScaleLandscape,
+        settings.uiScalePortrait,
+        isPortrait,
+      );
+      root.style.fontSize = `${computeRootFontSizePx(scalePercent)}px`;
+    };
+
+    applyScale();
+    window.addEventListener('resize', applyScale);
+    orientationQuery?.addEventListener?.('change', applyScale);
+    return () => {
+      window.removeEventListener('resize', applyScale);
+      orientationQuery?.removeEventListener?.('change', applyScale);
+    };
+  }, [settings.uiScaleLandscape, settings.uiScalePortrait]);
 
   // Cleanup active timers on unmount
   useEffect(() => {
@@ -770,20 +803,7 @@ export default function App() {
     activeSlots,
   );
 
-  const wallpaperClass =
-    settings.wallpaper === 'doodles'
-      ? 'wallpaper-doodles'
-      : settings.wallpaper === 'circuit'
-        ? 'wallpaper-circuit'
-        : settings.wallpaper === 'aurora'
-          ? 'wallpaper-aurora'
-          : settings.wallpaper === 'grid'
-            ? 'wallpaper-grid'
-            : settings.wallpaper === 'dots'
-              ? 'wallpaper-dots'
-              : settings.wallpaper === 'topo'
-                ? 'wallpaper-topo'
-                : '';
+  // Wallpaper is rendered dynamically on the root app shell via --mwai-wp-image CSS vars.
 
   // Poll live Tauri PTY output while terminal panel is visible and session is active
   const activePtyState = ptySessions[activeProject.id];
@@ -2794,7 +2814,7 @@ export default function App() {
   const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
 
   return (
-    <div className="mwai-app-shell flex h-dvh w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
+    <div className="mwai-app-shell mwai-wallpaper-host flex h-dvh w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
       <TopBar
         mode={mode}
         activeRequestCount={activeSlots.length}
@@ -2838,11 +2858,11 @@ export default function App() {
           onStopRequest={stopRequest}
         />
 
-        <main className={`mwai-wallpaper-host flex flex-1 flex-col min-w-0 min-h-0 ${wallpaperClass}`}>
+        <main className="flex flex-1 flex-col min-w-0 min-h-0">
           {mode === 'chat' ? (
-            <div className="mwai-chrome flex items-center justify-between gap-3 border-b px-4 py-2.5 text-xs sm:px-6">
+            <div className="mwai-chrome flex items-center justify-between gap-2 border-b px-3 py-1.5 text-xs sm:px-5">
               <div className="flex items-center gap-2 min-w-0">
-                <h1 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                <h1 className="truncate text-[13.5px] font-semibold text-slate-900 dark:text-slate-100">
                   {activeChat.title}
                 </h1>
                 {activeChat.systemPrompt && (
@@ -2850,19 +2870,36 @@ export default function App() {
                     <span aria-hidden="true" className="text-slate-400">
                       ·
                     </span>
-                    <span className="hidden sm:inline truncate max-w-[260px] text-slate-600 dark:text-slate-400">
+                    <span className="hidden sm:inline truncate max-w-[220px] text-[11px] text-slate-600 dark:text-slate-400">
                       Промпт задан
                     </span>
                   </>
                 )}
               </div>
-              <button
-                type="button"
-                onClick={() => setEditingChat(activeChat)}
-                className="rounded-md border border-slate-300/80 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap shrink-0"
-              >
-                Название и промпт
-              </button>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setFindOpen((v) => !v)}
+                  aria-pressed={findOpen}
+                  aria-label="Поиск по ленте сообщений"
+                  title={isDesktopPlatform(settings.platform) ? 'Поиск по ленте (Ctrl+F)' : 'Поиск по ленте'}
+                  className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    findOpen
+                      ? 'mwai-accent-soft'
+                      : 'border-slate-400/35 bg-white/30 text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70'
+                  }`}
+                >
+                  <Search className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Поиск</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setEditingChat(activeChat)}
+                  className="h-7 rounded-md border border-slate-400/35 bg-white/30 px-2.5 text-[11.5px] font-medium text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70 whitespace-nowrap shrink-0"
+                >
+                  Название и промпт
+                </button>
+              </div>
             </div>
           ) : (
             <AgentWorkspaceBar
