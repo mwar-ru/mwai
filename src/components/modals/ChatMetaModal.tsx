@@ -38,6 +38,9 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="Настройки чата"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

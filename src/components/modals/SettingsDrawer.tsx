@@ -27,10 +27,12 @@ import {
 } from 'lucide-react';
 import {
   normalizeSlashCommandName,
+  resolveCustomSlashCommand,
   validateMcpServerDraft,
   validateSlashCommandDraft,
   type McpProbeResult,
 } from '../../core/mcpSlash';
+import { clampAgentMaxSteps } from '../../core/agentLoop';
 import { formatError } from '../../api/transport';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import {
@@ -242,11 +244,19 @@ export function SettingsDrawer({
   const [probingMcpId, setProbingMcpId] = useState<string | null>(null);
 
   // Custom slash command form state
+  const [newSlashKind, setNewSlashKind] = useState<'shell' | 'prompt'>('shell');
   const [newSlashName, setNewSlashName] = useState('');
   const [newSlashDesc, setNewSlashDesc] = useState('');
   const [newSlashScript, setNewSlashScript] = useState('');
   const [newSlashStartup, setNewSlashStartup] = useState(false);
   const [newSlashError, setNewSlashError] = useState<string | null>(null);
+
+  // Quick shell command form state in agent_git
+  const [agentCmdAlias, setAgentCmdAlias] = useState('');
+  const [agentCmdShell, setAgentCmdShell] = useState('');
+  const [agentCmdDesc, setAgentCmdDesc] = useState('');
+  const [agentCmdStartup, setAgentCmdStartup] = useState(false);
+  const [agentCmdError, setAgentCmdError] = useState<string | null>(null);
 
   // Remote host / client state
   const [remoteTarget, setRemoteTarget] = useState(settings.remoteConnectedHost || '192.168.1.42:18480');
@@ -342,32 +352,50 @@ export function SettingsDrawer({
     },
   ];
 
+  const customShellCommands = slashCommands
+    .map((cmd) => {
+      if (cmd.category !== 'custom' || !cmd.script) return null;
+      const resolved = resolveCustomSlashCommand(cmd.command, slashCommands);
+      if (resolved?.kind !== 'shell') return null;
+      return {
+        command: cmd.command,
+        description: cmd.description,
+        runOnStartup: Boolean(cmd.runOnStartup),
+        shellScript: resolved.script,
+      };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Настройки mwai"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className={`fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-[2px] ${
+      className={`fixed inset-0 z-50 flex items-start justify-end sm:p-3 lg:items-center lg:justify-center lg:p-6 bg-slate-950/60 backdrop-blur-[2px] ${
         open ? 'mwai-anim-backdrop-in' : 'mwai-anim-backdrop-out pointer-events-none'
       }`}
     >
       <div
-        className={`flex h-full w-full max-w-xl flex-col border-l border-slate-400/35 bg-[#e6edf5]/88 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/86 safe-area-shell overflow-hidden ${
-          open ? 'mwai-anim-drawer-in' : 'mwai-anim-drawer-out'
+        data-testid="settings-drawer-panel"
+        className={`flex max-h-[92dvh] sm:max-h-[calc(100dvh-1.5rem)] lg:max-h-[min(88dvh,860px)] w-full max-w-xl lg:max-w-[min(94vw,1380px)] flex-col rounded-b-2xl sm:rounded-2xl border border-slate-400/35 bg-[#e6edf5]/92 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/90 safe-area-shell overflow-hidden ${
+          open ? 'mwai-anim-sheet-down-in' : 'mwai-anim-sheet-down-out pointer-events-none'
         }`}
       >
         {/* Drawer header */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-400/25 px-3.5 py-2.5 dark:border-slate-800/80 sm:px-4">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-400/25 px-3.5 py-2.5 dark:border-slate-800/80 sm:px-5">
           <div className="flex min-w-0 items-center gap-2">
             {section !== 'hub' && (
               <button
                 type="button"
                 onClick={() => setSection('hub')}
                 aria-label="Назад к разделам настроек"
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-900/70"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-900/70 lg:hidden"
               >
                 <ArrowLeft className="h-4 w-4" />
                 Назад
@@ -389,54 +417,121 @@ export function SettingsDrawer({
           </button>
         </div>
 
-        {/* Drawer body */}
-        <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 space-y-3 sm:p-4">
-          {section === 'hub' && (
-            <div className="space-y-1.5">
-              {hubItems.map((item) => (
+        {/* Drawer body: vertical mobile Hub/Back vs persistent multi-column desktop rail */}
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <nav
+            aria-label="Разделы настроек"
+            data-testid="settings-desktop-nav"
+            className="hidden lg:flex lg:w-64 xl:w-72 shrink-0 flex-col border-r border-slate-400/20 bg-white/30 p-3 space-y-1 overflow-y-auto dark:border-slate-800/80 dark:bg-slate-950/35"
+          >
+            <button
+              type="button"
+              onClick={() => setSection('hub')}
+              className={`flex w-full items-center justify-between rounded-xl border px-3 py-2 text-left text-xs font-semibold transition-colors ${
+                section === 'hub'
+                  ? 'mwai-accent-soft'
+                  : 'border-transparent text-slate-700 hover:bg-white/65 dark:text-slate-300 dark:hover:bg-slate-900/65'
+              }`}
+            >
+              <span>Обзор разделов</span>
+              <span className="font-mono text-[10px] opacity-70">{hubItems.length}</span>
+            </button>
+            <div className="my-1 border-t border-slate-300/40 dark:border-slate-800/70" />
+            {hubItems.map((item) => {
+              const active = section === item.id;
+              return (
                 <button
                   key={item.id}
                   type="button"
                   onClick={() => setSection(item.id)}
-                  className="flex w-full items-center gap-3 rounded-xl border border-slate-400/25 bg-white/50 p-2.5 text-left transition-colors hover:bg-white/75 backdrop-blur-sm dark:border-slate-800/80 dark:bg-slate-900/55 dark:hover:bg-slate-900/80"
+                  aria-current={active ? 'page' : undefined}
+                  className={`flex w-full items-center gap-2.5 rounded-xl border px-2.5 py-2 text-left transition-colors ${
+                    active
+                      ? 'mwai-accent-soft'
+                      : 'border-transparent text-slate-700 hover:bg-white/65 dark:text-slate-300 dark:hover:bg-slate-900/65'
+                  }`}
                 >
-                  <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-white/80 ring-1 ring-slate-300/60 dark:bg-slate-950/75 dark:ring-slate-800">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-white/85 ring-1 ring-slate-300/60 dark:bg-slate-950/80 dark:ring-slate-800">
                     {item.icon}
-                  </div>
-                  <div className="min-w-0 flex-1">
-                    <div className="text-[13px] font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-[12px] font-semibold leading-tight">
                       {item.title}
-                    </div>
-                    <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                    </span>
+                    <span className="mt-0.5 block truncate text-[10.5px] opacity-75">
                       {item.subtitle}
-                    </div>
-                  </div>
+                    </span>
+                  </span>
                 </button>
-              ))}
+              );
+            })}
+            <div className="pt-2 mt-auto">
               <button
                 type="button"
                 onClick={() => {
                   onClose();
                   onOpenMigration();
                 }}
-                className="flex w-full items-center justify-between rounded-xl border border-dashed border-sky-400/60 bg-sky-50/50 p-3.5 text-left text-xs font-semibold text-sky-800 hover:bg-sky-50 dark:border-sky-500/40 dark:bg-sky-950/30 dark:text-sky-200 dark:hover:bg-sky-950/50"
+                className="flex w-full items-center justify-between rounded-xl border border-dashed border-sky-400/60 bg-sky-50/60 px-3 py-2.5 text-left text-[11.5px] font-semibold text-sky-800 hover:bg-sky-50 dark:border-sky-500/40 dark:bg-sky-950/30 dark:text-sky-200 dark:hover:bg-sky-950/50"
               >
-                <span>Импорт настроек и проектов из mwai_godot…</span>
-                <span>Открыть</span>
+                <span>Импорт из mwai_godot…</span>
+                <span>→</span>
               </button>
             </div>
-          )}
+          </nav>
 
-          {section === 'providers' && (
-            <div className="space-y-4">
-              <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                По умолчанию локальным провайдерам разрешены параллельные запросы между чатами и
-                проектами. Если снять опцию параллельности (1 слот), на время ответа блокируются
-                только модели этого провайдера.
-              </p>
-
+          <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 space-y-4 sm:p-5">
+            {section === 'hub' && (
               <div className="space-y-3">
-                {providers.map((prov) => {
+                <div
+                  data-testid="settings-hub-grid"
+                  className="grid grid-cols-1 gap-2 lg:grid-cols-2 xl:grid-cols-3 lg:gap-3"
+                >
+                  {hubItems.map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setSection(item.id)}
+                      className="flex w-full items-center gap-3 rounded-xl border border-slate-400/25 bg-white/55 p-3 text-left transition-colors hover:bg-white/80 backdrop-blur-sm dark:border-slate-800/80 dark:bg-slate-900/55 dark:hover:bg-slate-900/80"
+                    >
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white/85 ring-1 ring-slate-300/60 dark:bg-slate-950/75 dark:ring-slate-800">
+                        {item.icon}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[13px] font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                          {item.title}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                          {item.subtitle}
+                        </div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onOpenMigration();
+                  }}
+                  className="flex w-full items-center justify-between rounded-xl border border-dashed border-sky-400/60 bg-sky-50/50 p-3.5 text-left text-xs font-semibold text-sky-800 hover:bg-sky-50 dark:border-sky-500/40 dark:bg-sky-950/30 dark:text-sky-200 dark:hover:bg-sky-950/50"
+                >
+                  <span>Импорт настроек и проектов из mwai_godot…</span>
+                  <span>Открыть</span>
+                </button>
+              </div>
+            )}
+
+            {section === 'providers' && (
+              <div className="space-y-4">
+                <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                  По умолчанию локальным провайдерам разрешены параллельные запросы между чатами и
+                  проектами. Если снять опцию параллельности (1 слот), на время ответа блокируются
+                  только модели этого провайдера.
+                </p>
+
+                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                  {providers.map((prov) => {
                   const urlValue = urlDrafts[prov.id] ?? prov.baseUrl;
                   const keyValue = keyDrafts[prov.id] ?? '';
                   const isRefreshing = refreshingProvId === prov.id;
@@ -780,7 +875,7 @@ export function SettingsDrawer({
           )}
 
           {section === 'search_mcp' && (
-            <div className="space-y-5 text-xs">
+            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 items-start text-xs">
               {/* MCP Servers */}
               <div className="space-y-2.5">
                 <div className="flex items-center justify-between">
@@ -1043,11 +1138,18 @@ export function SettingsDrawer({
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
+                    const rawScript = newSlashScript.trim();
+                    const resolvedScript =
+                      newSlashKind === 'shell'
+                        ? rawScript
+                          ? `sh:${rawScript.replace(/^(?:sh|shell|cmd):/i, '').trim()}`
+                          : ''
+                        : rawScript;
                     const err = validateSlashCommandDraft(
                       {
                         command: newSlashName,
                         description: newSlashDesc,
-                        script: newSlashScript,
+                        script: resolvedScript,
                       },
                       slashCommands,
                     );
@@ -1059,10 +1161,12 @@ export function SettingsDrawer({
                     const normalized = normalizeSlashCommandName(newSlashName);
                     onAddSlashCommand({
                       command: normalized,
-                      description: newSlashDesc.trim() || 'Пользовательская команда',
+                      description:
+                        newSlashDesc.trim() ||
+                        (newSlashKind === 'shell' ? 'Shell-команда' : 'Пользовательская команда'),
                       category: 'custom',
                       runOnStartup: newSlashStartup,
-                      script: newSlashScript.trim(),
+                      script: resolvedScript,
                     });
                     setNewSlashName('');
                     setNewSlashDesc('');
@@ -1071,15 +1175,41 @@ export function SettingsDrawer({
                   }}
                   className="space-y-2 rounded-xl border border-dashed border-slate-300 p-3 dark:border-slate-700"
                 >
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">
-                    Новая пользовательская /-команда
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      Новая пользовательская /-команда
+                    </div>
+                    <div className="flex items-center gap-0.5 rounded-lg bg-slate-200/80 p-0.5 dark:bg-slate-900">
+                      <button
+                        type="button"
+                        onClick={() => setNewSlashKind('shell')}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                          newSlashKind === 'shell'
+                            ? 'mwai-accent-soft shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Shell-команда
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNewSlashKind('prompt')}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                          newSlashKind === 'prompt'
+                            ? 'mwai-accent-soft shadow-xs'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Шаблон промпта
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <input
                       type="text"
                       value={newSlashName}
                       onChange={(e) => setNewSlashName(e.target.value)}
-                      placeholder="/buildinfo"
+                      placeholder={newSlashKind === 'shell' ? '/tests' : '/review'}
                       aria-label="Имя новой слэш-команды"
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
@@ -1096,7 +1226,11 @@ export function SettingsDrawer({
                     type="text"
                     value={newSlashScript}
                     onChange={(e) => setNewSlashScript(e.target.value)}
-                    placeholder="sh:git status  или  Шаблон промпта ({{args}})"
+                    placeholder={
+                      newSlashKind === 'shell'
+                        ? 'cargo test  или  npm run build'
+                        : 'Проверь код по теме: {{args}}'
+                    }
                     aria-label="Действие или шаблон слэш-команды"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
@@ -1127,46 +1261,234 @@ export function SettingsDrawer({
           )}
 
           {section === 'agent_git' && (
-            <div className="space-y-4 text-xs">
-              <div>
-                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  Фиксированная папка хранения отдельных чатов
-                </label>
-                <input
-                  type="text"
-                  value={settings.chatsFolder}
-                  onChange={(e) => onUpdateSettings({ chatsFolder: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                  Общая папка контекстов проектов
-                </label>
-                <input
-                  type="text"
-                  value={settings.projectsContextFolder}
-                  onChange={(e) => onUpdateSettings({ projectsContextFolder: e.target.value })}
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                />
-              </div>
-              <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                <input
-                  type="checkbox"
-                  checked={settings.allowLocalShellTool}
-                  onChange={(e) => onUpdateSettings({ allowLocalShellTool: e.target.checked })}
-                  className="mt-0.5 h-4 w-4 accent-sky-600"
-                />
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
+              <div className="space-y-4">
                 <div>
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">
-                    Разрешить локальный инструмент project_run_command (opt-in)
-                  </div>
-                  <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                    По умолчанию выключено в пользу GitHub Actions CI. Встроенный PTY-терминал
-                    всегда доступен пользователю вручную.
+                  <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                    Фиксированная папка хранения отдельных чатов
+                  </label>
+                  <input
+                    type="text"
+                    value={settings.chatsFolder}
+                    onChange={(e) => onUpdateSettings({ chatsFolder: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                    Общая папка контекстов проектов
+                  </label>
+                  <input
+                    type="text"
+                    value={settings.projectsContextFolder}
+                    onChange={(e) => onUpdateSettings({ projectsContextFolder: e.target.value })}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </div>
+
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        Лимит шагов автономного агента
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                        Сколько вызовов инструментов подряд агент может выполнить без остановки.
+                      </div>
+                    </div>
+                    <AnimatedSelect<string>
+                      value={String(clampAgentMaxSteps(settings.maxAgentSteps))}
+                      onChange={(val) =>
+                        onUpdateSettings({ maxAgentSteps: clampAgentMaxSteps(Number(val)) })
+                      }
+                      ariaLabel="Лимит шагов агента"
+                      size="sm"
+                      className="w-32 shrink-0"
+                      options={[
+                        { value: '15', label: '15 шагов' },
+                        { value: '25', label: '25 шагов' },
+                        { value: '40', label: '40 шагов' },
+                        { value: '60', label: '60 шагов' },
+                        { value: '80', label: '80 шагов' },
+                        { value: '120', label: '120 шагов' },
+                      ]}
+                    />
                   </div>
                 </div>
-              </label>
+
+                <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                  <input
+                    type="checkbox"
+                    checked={settings.allowLocalShellTool}
+                    onChange={(e) => onUpdateSettings({ allowLocalShellTool: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 accent-sky-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Разрешить локальный инструмент project_run_command (opt-in)
+                    </div>
+                    <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                      По умолчанию выключено в пользу GitHub Actions CI. Встроенный PTY-терминал
+                      всегда доступен пользователю вручную.
+                    </div>
+                  </div>
+                </label>
+              </div>
+
+              {/* User custom shell commands section ("как в Godot версии") */}
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-white/65 p-3.5 dark:border-slate-800 dark:bg-slate-900/55">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-semibold text-slate-900 dark:text-slate-100">
+                      Пользовательские shell-команды ({customShellCommands.length})
+                    </h3>
+                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Доступны для быстрого запуска в панели PTY проекта и через /команду в ленте.
+                    </p>
+                  </div>
+                </div>
+
+                {customShellCommands.length > 0 && (
+                  <div className="divide-y divide-slate-200/80 rounded-lg border border-slate-200 bg-white/80 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/60">
+                    {customShellCommands.map((cmd) => (
+                      <div
+                        key={cmd.command}
+                        className="flex items-center justify-between gap-2 px-3 py-2"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+                              {cmd.command}
+                            </span>
+                            {cmd.runOnStartup && (
+                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                автостарт
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                            $ {cmd.shellScript}
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onRunSlashCommand(cmd.command)}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <Play className="h-3 w-3" />
+                            Запуск
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Удалить shell-команду ${cmd.command}`}
+                            onClick={() => onDeleteSlashCommand(cmd.command)}
+                            className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const cleanShell = agentCmdShell
+                      .trim()
+                      .replace(/^(?:sh|shell|cmd):/i, '')
+                      .trim();
+                    const alias =
+                      agentCmdAlias.trim() ||
+                      `/${cleanShell
+                        .toLowerCase()
+                        .replace(/[^a-z0-9]+/g, '-')
+                        .replace(/^-+|-+$/g, '')
+                        .slice(0, 20)}`;
+                    const scriptValue = cleanShell ? `sh:${cleanShell}` : '';
+                    const err = validateSlashCommandDraft(
+                      {
+                        command: alias,
+                        description: agentCmdDesc.trim() || cleanShell,
+                        script: scriptValue,
+                      },
+                      slashCommands,
+                    );
+                    if (err) {
+                      setAgentCmdError(err);
+                      return;
+                    }
+                    onAddSlashCommand({
+                      command: normalizeSlashCommandName(alias),
+                      description: agentCmdDesc.trim() || cleanShell,
+                      category: 'custom',
+                      runOnStartup: agentCmdStartup,
+                      script: scriptValue,
+                    });
+                    setAgentCmdAlias('');
+                    setAgentCmdShell('');
+                    setAgentCmdDesc('');
+                    setAgentCmdStartup(false);
+                    setAgentCmdError(null);
+                  }}
+                  className="space-y-2 rounded-lg border border-dashed border-slate-300 p-2.5 dark:border-slate-700"
+                >
+                  <div className="font-semibold text-slate-800 dark:text-slate-200">
+                    + Добавить shell-команду
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={agentCmdAlias}
+                      onChange={(e) => setAgentCmdAlias(e.target.value)}
+                      placeholder="/build (алиас)"
+                      aria-label="Алиас shell-команды в разделе Агент"
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                    <input
+                      type="text"
+                      value={agentCmdDesc}
+                      onChange={(e) => setAgentCmdDesc(e.target.value)}
+                      placeholder="Краткое описание"
+                      aria-label="Описание shell-команды в разделе Агент"
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={agentCmdShell}
+                    onChange={(e) => setAgentCmdShell(e.target.value)}
+                    placeholder="cargo check --workspace  или  npm run test"
+                    aria-label="Текст shell-команды"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={agentCmdStartup}
+                        onChange={(e) => setAgentCmdStartup(e.target.checked)}
+                        className="h-4 w-4 mwai-accent-checkbox"
+                      />
+                      Выполнять при запуске
+                    </label>
+                    <button
+                      type="submit"
+                      className="inline-flex items-center gap-1 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Сохранить команду
+                    </button>
+                  </div>
+                  {agentCmdError && (
+                    <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                      {agentCmdError}
+                    </div>
+                  )}
+                </form>
+              </div>
             </div>
           )}
 
@@ -1177,11 +1499,12 @@ export function SettingsDrawer({
               typeof document !== 'undefined' && document.documentElement.classList.contains('dark');
 
             return (
-              <div className="space-y-4 text-xs">
-                <div>
-                  <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
-                    Тема интерфейса
-                  </div>
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
+                <div className="space-y-4">
+                  <div>
+                    <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
+                      Тема интерфейса
+                    </div>
                   <div className="grid grid-cols-3 gap-2">
                     {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
                       <button
@@ -1401,8 +1724,10 @@ export function SettingsDrawer({
                     </div>
                   </div>
                 </div>
+                </div>
 
-                {/* Live wallpaper selector */}
+                {/* Live wallpaper selector & UI scales */}
+                <div className="space-y-4">
                 <div>
                   <div className="mb-2 flex items-center justify-between">
                     <span className="font-semibold text-slate-800 dark:text-slate-200">
@@ -1498,12 +1823,14 @@ export function SettingsDrawer({
                     Масштаб применяется мгновенно ко всему интерфейсу через базовый размер шрифта (rem) для текущей ориентации экрана.
                   </p>
                 </div>
+                </div>
               </div>
             );
           })()}
 
           {section === 'sounds_power' && (
-            <div className="space-y-3 text-xs">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
+              <div className="space-y-3">
               {isDesktop && (
                 <div className="rounded-xl border border-amber-300/70 bg-amber-50/70 p-3.5 dark:border-amber-500/35 dark:bg-amber-950/25">
                   <label className="flex items-start gap-2.5">
@@ -1560,121 +1887,124 @@ export function SettingsDrawer({
                 />
               </label>
 
-              {isDesktop ? (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
-                  <label className="flex items-start justify-between gap-3">
-                    <div>
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">
-                        {powerCopy.autostartTitle}
-                      </div>
-                      <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                        {powerCopy.autostartDescription}
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={settings.autostartEnabled}
-                      onChange={(e) => onUpdateSettings({ autostartEnabled: e.target.checked })}
-                      aria-label={powerCopy.autostartTitle}
-                      className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
-                    />
-                  </label>
-
-                  <label className="flex items-start justify-between gap-3 border-t border-slate-200 pt-2.5 dark:border-slate-800">
-                    <div>
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">
-                        Сворачивать в системный трей при закрытии окна
-                      </div>
-                      <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                        Кнопка закрытия скрывает окно в трей вместо остановки активных запросов.
-                        Вернуть окно можно кликом по иконке в трее, полностью выйти — через меню трея
-                        или <code className="font-mono">Ctrl+Q</code>.
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={settings.minimizeToTray}
-                      onChange={(e) => onUpdateSettings({ minimizeToTray: e.target.checked })}
-                      className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
-                    />
-                  </label>
-
-                  <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800">
-                    <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
-                      Горячие клавиши
-                    </div>
-                    <div className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
-                      Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
-                    </div>
-                    <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
-                      {[
-                        ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
-                        ['Ctrl+N / Т', 'Создать новый чат'],
-                        ['Ctrl+, / Б', 'Открыть / закрыть настройки'],
-                        ['Ctrl+Shift+M / Ь', 'Переключить Чат / Агент'],
-                        ['Ctrl+F / А', 'Поиск по текущей ленте'],
-                        ['Esc', 'Назад на уровень выше'],
-                      ].map(([combo, desc]) => (
-                        <div
-                          key={combo}
-                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
-                        >
-                          <span className="text-slate-600 dark:text-slate-400">{desc}</span>
-                          <kbd className="shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
-                            {combo}
-                          </kbd>
+              </div>
+              <div className="space-y-3">
+                {isDesktop ? (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
+                    <label className="flex items-start justify-between gap-3">
+                      <div>
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          {powerCopy.autostartTitle}
                         </div>
-                      ))}
+                        <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                          {powerCopy.autostartDescription}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.autostartEnabled}
+                        onChange={(e) => onUpdateSettings({ autostartEnabled: e.target.checked })}
+                        aria-label={powerCopy.autostartTitle}
+                        className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
+                      />
+                    </label>
+
+                    <label className="flex items-start justify-between gap-3 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                      <div>
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          Сворачивать в системный трей при закрытии окна
+                        </div>
+                        <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                          Кнопка закрытия скрывает окно в трей вместо остановки активных запросов.
+                          Вернуть окно можно кликом по иконке в трее, полностью выйти — через меню трея
+                          или <code className="font-mono">Ctrl+Q</code>.
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={settings.minimizeToTray}
+                        onChange={(e) => onUpdateSettings({ minimizeToTray: e.target.checked })}
+                        className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
+                      />
+                    </label>
+
+                    <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                      <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
+                        Горячие клавиши
+                      </div>
+                      <div className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                        Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
+                        {[
+                          ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
+                          ['Ctrl+N / Т', 'Создать новый чат'],
+                          ['Ctrl+, / Б', 'Открыть / закрыть настройки'],
+                          ['Ctrl+Shift+M / Ь', 'Переключить Чат / Агент'],
+                          ['Ctrl+F / А', 'Поиск по текущей ленте'],
+                          ['Esc', 'Назад на уровень выше'],
+                        ].map(([combo, desc]) => (
+                          <div
+                            key={combo}
+                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
+                          >
+                            <span className="text-slate-600 dark:text-slate-400">{desc}</span>
+                            <kbd className="shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                              {combo}
+                            </kbd>
+                          </div>
+                        ))}
+                      </div>
                     </div>
+
+                    <button
+                      type="button"
+                      onClick={onQuitApp}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-500/40 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/50"
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      {powerCopy.quitButtonLabel}
+                    </button>
                   </div>
-
-                  <button
-                    type="button"
-                    onClick={onQuitApp}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-500/40 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/50"
-                  >
-                    <Power className="h-3.5 w-3.5" />
-                    {powerCopy.quitButtonLabel}
-                  </button>
-                </div>
-              ) : (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
-                  Системный жест «Назад» закрывает открытые окна и подразделы по одному уровню.
-                  Выход из приложения выполняется только с корневого экрана «Чат».
-                </div>
-              )}
-
-              <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2.5 dark:border-slate-800">
-                <span className="text-slate-600 dark:text-slate-400">
-                  {isTauri ? 'Платформа устройства:' : 'Предпросмотр платформы:'}
-                </span>
-                {isTauri ? (
-                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                    {getPlatformDisplayLabel(settings.platform)}
-                  </span>
                 ) : (
-                  <AnimatedSelect<PlatformKind>
-                    value={settings.platform}
-                    onChange={(next) => onUpdateSettings({ platform: next })}
-                    ariaLabel="Платформа устройства"
-                    placement="top"
-                    align="right"
-                    size="sm"
-                    className="w-36"
-                    options={[
-                      { value: 'windows', label: 'Windows' },
-                      { value: 'linux', label: 'Linux' },
-                      { value: 'macos', label: 'macOS' },
-                      { value: 'android', label: 'Android' },
-                    ]}
-                  />
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+                    Системный жест «Назад» закрывает открытые окна и подразделы по одному уровню.
+                    Выход из приложения выполняется только с корневого экрана «Чат».
+                  </div>
                 )}
+
+                <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2.5 dark:border-slate-800">
+                  <span className="text-slate-600 dark:text-slate-400">
+                    {isTauri ? 'Платформа устройства:' : 'Предпросмотр платформы:'}
+                  </span>
+                  {isTauri ? (
+                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {getPlatformDisplayLabel(settings.platform)}
+                    </span>
+                  ) : (
+                    <AnimatedSelect<PlatformKind>
+                      value={settings.platform}
+                      onChange={(next) => onUpdateSettings({ platform: next })}
+                      ariaLabel="Платформа устройства"
+                      placement="top"
+                      align="right"
+                      size="sm"
+                      className="w-36"
+                      options={[
+                        { value: 'windows', label: 'Windows' },
+                        { value: 'linux', label: 'Linux' },
+                        { value: 'macos', label: 'macOS' },
+                        { value: 'android', label: 'Android' },
+                      ]}
+                    />
+                  )}
+                </div>
               </div>
             </div>
           )}
 
           {section === 'remote' && (
-            <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
               <div className="space-y-3 rounded-xl border border-slate-200 bg-white/75 p-3.5 dark:border-slate-800 dark:bg-slate-900/60">
                 <label className="flex items-start justify-between gap-3">
                   <div>
@@ -1860,7 +2190,8 @@ export function SettingsDrawer({
           )}
 
           {section === 'updates_logs' && (
-            <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 items-start text-xs">
+              <div className="space-y-4">
               <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-4 dark:border-slate-800 dark:bg-slate-900/50">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -2148,11 +2479,13 @@ export function SettingsDrawer({
                 );
               })()}
 
+              </div>
+
               <div className="min-w-0">
                 <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
                   Системный журнал (SystemLogView)
                 </div>
-                <div className="w-full max-w-full space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] text-slate-200 dark:border-slate-800">
+                <div className="w-full max-w-full max-h-[60vh] overflow-y-auto space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] text-slate-200 dark:border-slate-800">
                   {logs.map((log) => (
                     <div
                       key={log.id}
@@ -2182,6 +2515,7 @@ export function SettingsDrawer({
               </div>
             </div>
           )}
+          </div>
         </div>
       </div>
     </div>

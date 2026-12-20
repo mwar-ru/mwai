@@ -30,6 +30,13 @@ test('parseAssistantPayload extracts <think>, XML/BBCode tool calls, and strips 
   assert.equal(parsed.toolCalls[0].name, 'project_read_file');
   assert.equal(parsed.toolCalls[1].name, 'git_status');
   assert.equal(parsed.visibleText, 'Готово!');
+
+  const multiArgs = `<tool_call>{"name":"project_read_file","args":{"path":"a.dart"}}</tool_call>
+<tool_call>{"name":"project_read_file","args":{"path":"b.dart"}}</tool_call>`;
+  const multiParsed = parseAssistantPayload(multiArgs);
+  assert.equal(multiParsed.toolCalls.length, 2);
+  assert.deepEqual(multiParsed.toolCalls[0].arguments, { path: 'a.dart' });
+  assert.deepEqual(multiParsed.toolCalls[1].arguments, { path: 'b.dart' });
 });
 
 test('parseMarkdownBlocks parses GFM tables and diff code blocks safely', () => {

@@ -8,6 +8,7 @@ export interface BackStackSnapshot {
   settingsOpen: boolean;
   settingsSection: string;
   sidebarMobileOpen: boolean;
+  agentOverlayOpen?: boolean;
   findOpen: boolean;
   mode: 'chat' | 'agent';
 }
@@ -20,6 +21,7 @@ export type BackAction =
   | 'settings_to_hub'
   | 'close_settings'
   | 'close_mobile_sidebar'
+  | 'close_agent_panel'
   | 'close_find'
   | 'switch_to_chat'
   | 'none';
@@ -41,6 +43,7 @@ export function resolveBackAction(
     return state.settingsSection !== 'hub' ? 'settings_to_hub' : 'close_settings';
   }
   if (state.sidebarMobileOpen) return 'close_mobile_sidebar';
+  if (state.agentOverlayOpen) return 'close_agent_panel';
   if (state.findOpen) return 'close_find';
 
   // On Android hardware/gesture Back, step back from Агент to Чат before allowing OS exit.

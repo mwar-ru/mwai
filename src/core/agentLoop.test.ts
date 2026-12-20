@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAgentSystemPrompt,
+  clampAgentMaxSteps,
+  DEFAULT_MAX_AGENT_STEPS,
   detectTruncatedToolCall,
   extractAgentToolCalls,
   formatToolResultMessage,
@@ -33,7 +35,7 @@ test('extractAgentToolCalls supports arguments key and detects truncated calls',
   assert.equal(extractAgentToolCalls(broken).hasTruncatedToolCall, true);
 });
 
-test('buildAgentSystemPrompt reflects Plan vs Build policy and lists files', () => {
+test('buildAgentSystemPrompt reflects Plan vs Build policy and multi-tool rules', () => {
   const plan = buildAgentSystemPrompt({
     projectName: 'mwai',
     rootPath: 'C:\\Projects\\mwai',
@@ -42,6 +44,7 @@ test('buildAgentSystemPrompt reflects Plan vs Build policy and lists files', () 
   });
   assert.ok(plan.includes('PLAN'));
   assert.ok(plan.includes('src/App.tsx'));
+  assert.ok(plan.includes('несколько <tool_call>'));
 
   const build = buildAgentSystemPrompt({
     projectName: 'mwai',
@@ -51,6 +54,14 @@ test('buildAgentSystemPrompt reflects Plan vs Build policy and lists files', () 
   });
   assert.ok(build.includes('BUILD'));
   assert.ok(build.includes('project_list_files'));
+});
+
+test('clampAgentMaxSteps validates bounds cleanly', () => {
+  assert.equal(DEFAULT_MAX_AGENT_STEPS, 40);
+  assert.equal(clampAgentMaxSteps(undefined), 40);
+  assert.equal(clampAgentMaxSteps(2), 10);
+  assert.equal(clampAgentMaxSteps(500), 120);
+  assert.equal(clampAgentMaxSteps(65), 65);
 });
 
 test('formatToolResultMessage truncates long output and hasMutatingFileTool detects writes', () => {

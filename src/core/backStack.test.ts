@@ -50,6 +50,8 @@ test('SettingsDrawer steps back from subsection to hub before closing', () => {
 
 test('Android Back exits only from root chat; desktop Escape never flips top-level mode', () => {
   assert.equal(resolveBackAction({ ...ROOT, sidebarMobileOpen: true }, 'android_back'), 'close_mobile_sidebar');
+  assert.equal(resolveBackAction({ ...ROOT, mode: 'agent', agentOverlayOpen: true }, 'android_back'), 'close_agent_panel');
+  assert.equal(resolveBackAction({ ...ROOT, mode: 'agent', agentOverlayOpen: true }, 'escape'), 'close_agent_panel');
   assert.equal(resolveBackAction({ ...ROOT, findOpen: true }, 'escape'), 'close_find');
   assert.equal(resolveBackAction({ ...ROOT, mode: 'agent' }, 'android_back'), 'switch_to_chat');
   assert.equal(resolveBackAction({ ...ROOT, mode: 'agent' }, 'escape'), 'none');

@@ -176,7 +176,7 @@ html:not(.dark) .mwai-app-shell {
   transition: opacity 160ms ease;
 }
 
-.mwai-wallpaper-host > * {
+.mwai-wallpaper-host > :where(:not(.fixed)) {
   position: relative;
   z-index: 1;
 }
@@ -211,7 +211,7 @@ html:not(.dark) .mwai-app-shell {
 @keyframes mwaiPopUpIn {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.975);
+    transform: translateY(10px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -226,14 +226,14 @@ html:not(.dark) .mwai-app-shell {
   }
   to {
     opacity: 0;
-    transform: translateY(5px) scale(0.975);
+    transform: translateY(8px) scale(0.98);
   }
 }
 
 @keyframes mwaiPopDownIn {
   from {
     opacity: 0;
-    transform: translateY(-6px) scale(0.975);
+    transform: translateY(-10px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -248,14 +248,14 @@ html:not(.dark) .mwai-app-shell {
   }
   to {
     opacity: 0;
-    transform: translateY(-5px) scale(0.975);
+    transform: translateY(-8px) scale(0.98);
   }
 }
 
 @keyframes mwaiModalIn {
   from {
     opacity: 0;
-    transform: translateY(8px) scale(0.97);
+    transform: translateY(16px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -270,29 +270,73 @@ html:not(.dark) .mwai-app-shell {
   }
   to {
     opacity: 0;
-    transform: translateY(6px) scale(0.97);
+    transform: translateY(14px) scale(0.98);
   }
 }
 
-@keyframes mwaiDrawerRightIn {
+@keyframes mwaiSheetDownIn {
   from {
-    opacity: 0.2;
-    transform: translateX(28px);
+    opacity: 0;
+    transform: translateY(-24px);
   }
   to {
     opacity: 1;
-    transform: translateX(0);
+    transform: translateY(0);
   }
 }
 
-@keyframes mwaiDrawerRightOut {
+@keyframes mwaiSheetDownOut {
   from {
     opacity: 1;
-    transform: translateX(0);
+    transform: translateY(0);
   }
   to {
     opacity: 0;
-    transform: translateX(24px);
+    transform: translateY(-20px);
+  }
+}
+
+@keyframes mwaiSheetUpIn {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes mwaiSheetUpOut {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(20px);
+  }
+}
+
+@keyframes mwaiDrawerLeftIn {
+  from {
+    opacity: 0.35;
+    transform: translateX(-100%);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes mwaiDrawerLeftOut {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0.2;
+    transform: translateX(-100%);
   }
 }
 
@@ -312,43 +356,63 @@ html:not(.dark) .mwai-app-shell {
 }
 
 .mwai-anim-backdrop-out {
-  animation: mwaiFadeOut 140ms ease forwards;
+  animation: mwaiFadeOut 150ms ease forwards;
 }
 
 .mwai-anim-pop-up-in {
-  animation: mwaiPopUpIn 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: mwaiPopUpIn 170ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
   transform-origin: bottom center;
 }
 
 .mwai-anim-pop-up-out {
-  animation: mwaiPopUpOut 130ms ease forwards;
+  animation: mwaiPopUpOut 140ms ease forwards;
   transform-origin: bottom center;
 }
 
 .mwai-anim-pop-down-in {
-  animation: mwaiPopDownIn 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: mwaiPopDownIn 170ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
   transform-origin: top center;
 }
 
 .mwai-anim-pop-down-out {
-  animation: mwaiPopDownOut 130ms ease forwards;
+  animation: mwaiPopDownOut 140ms ease forwards;
   transform-origin: top center;
 }
 
 .mwai-anim-modal-in {
-  animation: mwaiModalIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: mwaiModalIn 185ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .mwai-anim-modal-out {
-  animation: mwaiModalOut 140ms ease forwards;
+  animation: mwaiModalOut 150ms ease forwards;
 }
 
-.mwai-anim-drawer-in {
-  animation: mwaiDrawerRightIn 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+.mwai-anim-sheet-down-in {
+  animation: mwaiSheetDownIn 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: top center;
 }
 
-.mwai-anim-drawer-out {
-  animation: mwaiDrawerRightOut 150ms ease forwards;
+.mwai-anim-sheet-down-out {
+  animation: mwaiSheetDownOut 155ms ease forwards;
+  transform-origin: top center;
+}
+
+.mwai-anim-sheet-up-in {
+  animation: mwaiSheetUpIn 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: bottom center;
+}
+
+.mwai-anim-sheet-up-out {
+  animation: mwaiSheetUpOut 155ms ease forwards;
+  transform-origin: bottom center;
+}
+
+.mwai-anim-drawer-left-in {
+  animation: mwaiDrawerLeftIn 210ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.mwai-anim-drawer-left-out {
+  animation: mwaiDrawerLeftOut 165ms ease forwards;
 }
 
 .mwai-anim-msg-enter {

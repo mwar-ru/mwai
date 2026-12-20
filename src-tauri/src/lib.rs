@@ -349,6 +349,26 @@ async fn remove_project(state: State<'_, SharedState>, project_id: String) -> Re
 }
 
 #[tauri::command]
+async fn save_project_messages(
+    state: State<'_, SharedState>,
+    project_id: String,
+    messages: Vec<app_state::ChatMessage>,
+) -> Result<usize, String> {
+    let mut guard = state.write().await;
+    guard.save_project_messages(&project_id, messages)
+}
+
+#[tauri::command]
+async fn set_project_policy(
+    state: State<'_, SharedState>,
+    project_id: String,
+    policy: AgentPolicy,
+) -> Result<(), String> {
+    let mut guard = state.write().await;
+    guard.set_project_policy(&project_id, policy)
+}
+
+#[tauri::command]
 async fn list_project_files(
     state: State<'_, SharedState>,
     project_id: String,
@@ -786,6 +806,8 @@ pub fn run() {
             save_chat_session,
             add_project,
             remove_project,
+            save_project_messages,
+            set_project_policy,
             list_project_files,
             read_project_file,
             write_project_file,

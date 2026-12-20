@@ -327,6 +327,9 @@ export const SEED_PROJECTS: ProjectSession[] = [
             status: 'error',
             summary: 'Неполный JSON в вызове инструмента (сработала защита #1)',
             argsPreview: '{"path": "src-tauri/tauri.conf.j',
+            argsText: '{"path": "src-tauri/tauri.conf.j',
+            outputText: 'Unexpected end of JSON input while closing <tool_call> tag.',
+            durationMs: 14,
           },
         ],
       },
@@ -373,6 +376,9 @@ export const SEED_PROJECTS: ProjectSession[] = [
             status: 'ok',
             summary: 'Прочитан src-tauri/tauri.conf.json (identifier: mwar.ru.mwai)',
             argsPreview: '{"path": "src-tauri/tauri.conf.json"}',
+            argsText: '{\n  "path": "src-tauri/tauri.conf.json"\n}',
+            outputText: '{\n  "productName": "mwai",\n  "version": "0.1.17",\n  "identifier": "mwar.ru.mwai"\n}',
+            durationMs: 11,
           },
           {
             id: 'tc-3',
@@ -381,6 +387,9 @@ export const SEED_PROJECTS: ProjectSession[] = [
             status: 'ok',
             summary: 'Найдено правило .mwai_preview/ в .gitignore',
             argsPreview: '{"query": ".mwai_preview/"}',
+            argsText: '{\n  "query": ".mwai_preview/",\n  "max_results": 30\n}',
+            outputText: '.gitignore:18: .mwai_preview/\n.gitignore:19: .mwai_project_*/',
+            durationMs: 19,
           },
         ],
         content:
@@ -469,6 +478,13 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
     runOnStartup: true,
     script: 'llama-swap --config config.yaml --listen 127.0.0.1:8080',
   },
+  {
+    command: '/git-check',
+    description: 'Быстрый статус ветки и изменений',
+    category: 'custom',
+    runOnStartup: false,
+    script: 'sh:git status -sb',
+  },
 ];
 
 export const SEED_SETTINGS: SettingsState = {
@@ -488,6 +504,7 @@ export const SEED_SETTINGS: SettingsState = {
   minimizeToTray: true,
   autostartEnabled: false,
   allowLocalShellTool: false,
+  maxAgentSteps: 40,
   webSearchEnabled: true,
   soundsEnabled: true,
   notificationsEnabled: true,

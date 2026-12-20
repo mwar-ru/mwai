@@ -10,6 +10,7 @@ import {
   Globe,
   Pin,
   Play,
+  Plus,
   RotateCcw,
   ShieldAlert,
   Square,
@@ -22,19 +23,29 @@ import type {
   ProjectFileNode,
   ProjectSession,
   SettingsState,
+  SlashCommandConfig,
 } from '../../types/mwai';
+import {
+  normalizeSlashCommandName,
+  resolveCustomSlashCommand,
+  validateSlashCommandDraft,
+} from '../../core/mcpSlash';
 import { isDesktopPlatform } from '../../core/platformCopy';
 import { tokenizeCodeLines } from '../../core/syntaxHighlight';
 import { HighlightedTokenList } from '../chat/MarkdownRenderer';
 
-export type AgentSidePanelTab = 'none' | 'files' | 'terminal' | 'preview';
+import type { AgentDesktopPanels, AgentSidePanelTab } from '../../core/uiLayout';
+export type { AgentSidePanelTab };
 
 interface AgentWorkspaceBarProps {
   project: ProjectSession;
   sideTab: AgentSidePanelTab;
+  isWideMultiColumn?: boolean;
+  desktopPanels?: AgentDesktopPanels;
   pinnedFiles: boolean;
   onChangePolicy: (policy: AgentPolicy) => void;
   onChangeSideTab: (tab: AgentSidePanelTab) => void;
+  onToggleDesktopPanel?: (panel: keyof AgentDesktopPanels) => void;
   onTogglePinFiles: () => void;
   onResolveApproval: (approvalId: string, decision: 'approved' | 'rejected') => void;
   onSwitchProjectPrompt: () => void;
@@ -43,14 +54,22 @@ interface AgentWorkspaceBarProps {
 export function AgentWorkspaceBar({
   project,
   sideTab,
+  isWideMultiColumn = false,
+  desktopPanels,
   pinnedFiles,
   onChangePolicy,
   onChangeSideTab,
+  onToggleDesktopPanel,
   onTogglePinFiles,
   onResolveApproval,
   onSwitchProjectPrompt,
 }: AgentWorkspaceBarProps) {
   const pendingApprovals = project.approvals.filter((a) => a.status === 'pending');
+  const filesActive = isWideMultiColumn ? Boolean(desktopPanels?.files) : sideTab === 'files';
+  const terminalActive = isWideMultiColumn
+    ? Boolean(desktopPanels?.terminal)
+    : sideTab === 'terminal';
+  const previewActive = isWideMultiColumn ? Boolean(desktopPanels?.preview) : sideTab === 'preview';
 
   return (
     <div className="mwai-chrome shrink-0 border-b">
@@ -116,10 +135,17 @@ export function AgentWorkspaceBar({
 
           <button
             type="button"
-            onClick={() => onChangeSideTab(sideTab === 'files' ? 'none' : 'files')}
-            aria-pressed={sideTab === 'files'}
+            onClick={() => {
+              if (isWideMultiColumn && onToggleDesktopPanel) {
+                onToggleDesktopPanel('files');
+              } else {
+                onChangeSideTab(sideTab === 'files' ? 'none' : 'files');
+              }
+            }}
+            aria-pressed={filesActive}
+            data-testid="agent-toggle-files"
             className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-              sideTab === 'files'
+              filesActive
                 ? 'mwai-accent-soft'
                 : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
             }`}
@@ -130,10 +156,17 @@ export function AgentWorkspaceBar({
 
           <button
             type="button"
-            onClick={() => onChangeSideTab(sideTab === 'terminal' ? 'none' : 'terminal')}
-            aria-pressed={sideTab === 'terminal'}
+            onClick={() => {
+              if (isWideMultiColumn && onToggleDesktopPanel) {
+                onToggleDesktopPanel('terminal');
+              } else {
+                onChangeSideTab(sideTab === 'terminal' ? 'none' : 'terminal');
+              }
+            }}
+            aria-pressed={terminalActive}
+            data-testid="agent-toggle-terminal"
             className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-              sideTab === 'terminal'
+              terminalActive
                 ? 'mwai-accent-soft'
                 : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
             }`}
@@ -144,10 +177,17 @@ export function AgentWorkspaceBar({
 
           <button
             type="button"
-            onClick={() => onChangeSideTab(sideTab === 'preview' ? 'none' : 'preview')}
-            aria-pressed={sideTab === 'preview'}
+            onClick={() => {
+              if (isWideMultiColumn && onToggleDesktopPanel) {
+                onToggleDesktopPanel('preview');
+              } else {
+                onChangeSideTab(sideTab === 'preview' ? 'none' : 'preview');
+              }
+            }}
+            aria-pressed={previewActive}
+            data-testid="agent-toggle-preview"
             className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-              sideTab === 'preview'
+              previewActive
                 ? 'mwai-accent-soft'
                 : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
             }`}
@@ -156,7 +196,7 @@ export function AgentWorkspaceBar({
             Демо
           </button>
 
-          {sideTab === 'files' && (
+          {filesActive && (
             <button
               type="button"
               onClick={onTogglePinFiles}
@@ -245,10 +285,15 @@ export function AgentWorkspaceBar({
 interface AgentSidePanelProps {
   project: ProjectSession;
   tab: AgentSidePanelTab;
+  isOverlay?: boolean;
+  widthPx?: number;
   platform: SettingsState['platform'];
   isTauri: boolean;
   ptyRunning: boolean;
   ptyShellName: string;
+  slashCommands?: SlashCommandConfig[];
+  onAddSlashCommand?: (cmd: SlashCommandConfig) => void;
+  onDeleteSlashCommand?: (commandName: string) => void;
   onClose: () => void;
   onRunPtyCommand: (command: string) => void;
   onStartPty: () => void;
@@ -317,10 +362,15 @@ function FileTreeItem({
 export function AgentSidePanel({
   project,
   tab,
+  isOverlay = false,
+  widthPx,
   platform,
   isTauri,
   ptyRunning,
   ptyShellName,
+  slashCommands = [],
+  onAddSlashCommand,
+  onDeleteSlashCommand,
   onClose,
   onRunPtyCommand,
   onStartPty,
@@ -329,10 +379,24 @@ export function AgentSidePanel({
   onClearPty,
   onReadProjectFile,
 }: AgentSidePanelProps) {
+  const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
   const [selectedFile, setSelectedFile] = useState<ProjectFileNode | null>(null);
   const [loadedContent, setLoadedContent] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (tab !== 'none') {
+      setRenderedTab(tab);
+      return;
+    }
+    if (!isOverlay) {
+      setRenderedTab('none');
+      return;
+    }
+    const timer = window.setTimeout(() => setRenderedTab('none'), 160);
+    return () => window.clearTimeout(timer);
+  }, [tab, isOverlay]);
   const fileText = loadedContent ?? selectedFile?.content ?? '// Пустой файл';
   const highlightedFileLines = useMemo(() => {
     if (!selectedFile) return [];
@@ -341,7 +405,29 @@ export function AgentSidePanel({
   const [ptyInput, setPtyInput] = useState('');
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
+  const [showAddShellCmd, setShowAddShellCmd] = useState(false);
+  const [newCmdAlias, setNewCmdAlias] = useState('');
+  const [newCmdShell, setNewCmdShell] = useState('');
+  const [newCmdDesc, setNewCmdDesc] = useState('');
+  const [newCmdStartup, setNewCmdStartup] = useState(false);
+  const [newCmdError, setNewCmdError] = useState<string | null>(null);
   const terminalEndRef = useRef<HTMLDivElement | null>(null);
+
+  const customShellCommands = useMemo(() => {
+    return slashCommands
+      .map((cmd) => {
+        if (cmd.category !== 'custom' || !cmd.script) return null;
+        const resolved = resolveCustomSlashCommand(cmd.command, slashCommands);
+        if (resolved?.kind !== 'shell') return null;
+        return {
+          command: cmd.command,
+          description: cmd.description,
+          runOnStartup: Boolean(cmd.runOnStartup),
+          shellScript: resolved.script,
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null);
+  }, [slashCommands]);
 
   const desktop = isDesktopPlatform(platform);
 
@@ -399,18 +485,30 @@ export function AgentSidePanel({
     }
   };
 
-  if (tab === 'none') return null;
+  const activeTab = isOverlay ? (tab !== 'none' ? tab : renderedTab) : tab;
+  if (activeTab === 'none') return null;
 
-  return (
+  const isClosingOverlay = isOverlay && tab === 'none';
+
+  const panelContent = (
     <section
       aria-label="Инструментальная панель агента"
-      className="mwai-sidebar flex flex-1 min-h-0 w-full flex-col border-t xl:flex-none xl:h-full xl:w-[390px] xl:shrink-0 xl:border-l xl:border-t-0"
+      data-testid={isOverlay ? 'agent-side-panel-overlay' : `agent-side-panel-${activeTab}`}
+      data-overlay={isOverlay ? 'true' : 'false'}
+      style={!isOverlay && widthPx ? { width: `${widthPx}px` } : undefined}
+      className={
+        isOverlay
+          ? `relative z-10 flex max-h-[76dvh] w-full flex-col rounded-b-2xl border-b border-slate-400/35 mwai-sidebar backdrop-blur-md shadow-2xl overflow-hidden dark:border-slate-700/75 ${
+              isClosingOverlay ? 'mwai-anim-sheet-down-out pointer-events-none' : 'mwai-anim-sheet-down-in'
+            }`
+          : `mwai-sidebar flex h-full shrink-0 flex-col border-l ${widthPx ? '' : 'w-[390px]'}`
+      }
     >
-      <div className="flex items-center justify-between border-b border-slate-300/70 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
+      <div className="flex shrink-0 items-center justify-between border-b border-slate-300/70 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
         <span>
-          {tab === 'files'
+          {activeTab === 'files'
             ? 'Дерево файлов проекта'
-            : tab === 'terminal'
+            : activeTab === 'terminal'
               ? 'Интерактивный терминал (PTY)'
               : 'HTML-демо (.mwai_preview/)'}
         </span>
@@ -424,7 +522,7 @@ export function AgentSidePanel({
         </button>
       </div>
 
-      {tab === 'files' && (
+      {activeTab === 'files' && (
         <div className="flex flex-1 flex-col min-h-0">
           <div className="max-h-56 overflow-y-auto border-b border-slate-300/70 p-2 dark:border-slate-800">
             {project.files.length === 0 ? (
@@ -479,7 +577,7 @@ export function AgentSidePanel({
         </div>
       )}
 
-      {tab === 'terminal' && (
+      {activeTab === 'terminal' && (
         <div className="flex flex-1 flex-col min-h-0 bg-slate-950 font-mono text-xs text-slate-200">
           {/* PTY controls toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2 font-sans text-[11px]">
@@ -554,6 +652,154 @@ export function AgentSidePanel({
             )}
           </div>
 
+          {/* Custom quick shell commands bar ("как в Godot версии") */}
+          {desktop && (customShellCommands.length > 0 || onAddSlashCommand) && (
+            <div className="border-b border-slate-800 bg-slate-900/60 px-3 py-2 font-sans">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">
+                  Мои shell-команды ({customShellCommands.length})
+                </span>
+                {onAddSlashCommand && (
+                  <button
+                    type="button"
+                    data-testid="pty-toggle-add-command"
+                    onClick={() => {
+                      setShowAddShellCmd((v) => !v);
+                      setNewCmdError(null);
+                    }}
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10.5px] font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    <Plus className="h-3 w-3" />
+                    {showAddShellCmd ? 'Скрыть' : 'Команда'}
+                  </button>
+                )}
+              </div>
+
+              {customShellCommands.length > 0 && (
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  {customShellCommands.map((cmd) => (
+                    <div
+                      key={cmd.command}
+                      className="inline-flex items-center overflow-hidden rounded-md border border-slate-700 bg-slate-800/90 text-[11px]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onRunPtyCommand(cmd.shellScript)}
+                        title={`${cmd.description} ($ ${cmd.shellScript})`}
+                        className="inline-flex items-center gap-1 px-2 py-1 text-slate-100 hover:bg-slate-700"
+                      >
+                        <Play className="h-2.5 w-2.5 text-emerald-400 shrink-0" />
+                        <span className="font-mono font-semibold text-sky-300">{cmd.command}</span>
+                      </button>
+                      {onDeleteSlashCommand && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteSlashCommand(cmd.command)}
+                          aria-label={`Удалить команду ${cmd.command}`}
+                          title={`Удалить ${cmd.command}`}
+                          className="border-l border-slate-700 px-1.5 py-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                        >
+                          <X className="h-2.5 w-2.5" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {showAddShellCmd && onAddSlashCommand && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const cleanShell = newCmdShell.trim().replace(/^(?:sh|shell|cmd):/i, '').trim();
+                    const draftAlias =
+                      newCmdAlias.trim() ||
+                      `/${cleanShell
+                        .toLowerCase()
+                        .replace(/[^a-z0-9]+/g, '-')
+                        .replace(/^-+|-+$/g, '')
+                        .slice(0, 20)}`;
+                    const scriptValue = cleanShell ? `sh:${cleanShell}` : '';
+                    const err = validateSlashCommandDraft(
+                      {
+                        command: draftAlias,
+                        description: newCmdDesc.trim() || cleanShell,
+                        script: scriptValue,
+                      },
+                      slashCommands,
+                    );
+                    if (err) {
+                      setNewCmdError(err);
+                      return;
+                    }
+                    const normalized = normalizeSlashCommandName(draftAlias);
+                    onAddSlashCommand({
+                      command: normalized,
+                      description: newCmdDesc.trim() || cleanShell,
+                      category: 'custom',
+                      runOnStartup: newCmdStartup,
+                      script: scriptValue,
+                    });
+                    setNewCmdAlias('');
+                    setNewCmdShell('');
+                    setNewCmdDesc('');
+                    setNewCmdStartup(false);
+                    setNewCmdError(null);
+                    setShowAddShellCmd(false);
+                  }}
+                  className="mt-2 space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/80 p-2 text-[11px]"
+                >
+                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={newCmdAlias}
+                      onChange={(e) => setNewCmdAlias(e.target.value)}
+                      placeholder="/test (алиас команды)"
+                      aria-label="Алиас новой shell-команды"
+                      className="rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-100 outline-none focus:border-sky-500"
+                    />
+                    <input
+                      type="text"
+                      value={newCmdDesc}
+                      onChange={(e) => setNewCmdDesc(e.target.value)}
+                      placeholder="Описание (опционально)"
+                      aria-label="Описание новой shell-команды"
+                      className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-100 outline-none focus:border-sky-500"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={newCmdShell}
+                    onChange={(e) => setNewCmdShell(e.target.value)}
+                    placeholder="cargo test  или  npm run build"
+                    aria-label="Shell-команда для выполнения"
+                    className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-100 outline-none focus:border-sky-500"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="flex items-center gap-1.5 text-[10.5px] text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={newCmdStartup}
+                        onChange={(e) => setNewCmdStartup(e.target.checked)}
+                        className="h-3.5 w-3.5 mwai-accent-checkbox"
+                      />
+                      Автозапуск при старте
+                    </label>
+                    <button
+                      type="submit"
+                      className="rounded mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold"
+                    >
+                      Сохранить команду
+                    </button>
+                  </div>
+                  {newCmdError && (
+                    <div className="text-[10.5px] text-rose-400">{newCmdError}</div>
+                  )}
+                </form>
+              )}
+            </div>
+          )}
+
           {!desktop ? (
             <div className="flex flex-1 flex-col items-center justify-center p-5 text-center font-sans text-xs text-slate-400">
               <Terminal className="mb-2 h-6 w-6 text-slate-500" />
@@ -622,7 +868,7 @@ export function AgentSidePanel({
         </div>
       )}
 
-      {tab === 'preview' && (
+      {activeTab === 'preview' && (
         <div className="flex flex-1 flex-col min-h-0">
           <div className="border-b border-slate-300/70 px-3 py-1.5 font-mono text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
             http://127.0.0.1:4173/.mwai_preview/index.html
@@ -636,5 +882,24 @@ export function AgentSidePanel({
         </div>
       )}
     </section>
+  );
+
+  if (!isOverlay) return panelContent;
+
+  return (
+    <div
+      data-testid="agent-overlay-backdrop"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className={`absolute inset-0 z-30 flex flex-col justify-start bg-slate-950/45 backdrop-blur-[1.5px] ${
+        isClosingOverlay ? 'mwai-anim-backdrop-out pointer-events-none' : 'mwai-anim-backdrop-in'
+      }`}
+    >
+      {panelContent}
+    </div>
   );
 }

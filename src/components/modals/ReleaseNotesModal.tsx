@@ -109,7 +109,7 @@ export function ReleaseNotesModal({
 
       {/* Scrollable full-screen content */}
       <div className="flex-1 overflow-y-auto overflow-x-hidden px-4 py-5 sm:px-8">
-        <div className="mx-auto max-w-4xl space-y-4 min-w-0">
+        <div className="mx-auto max-w-6xl space-y-4 min-w-0">
           {error && (
             <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200 break-words">
               Не удалось загрузить свежие заметки с GitHub ({error}). Показана встроенная история из CHANGELOG.md.
@@ -121,7 +121,8 @@ export function ReleaseNotesModal({
               {loading ? 'Загрузка списка релизов…' : 'Заметки об обновлениях не найдены.'}
             </div>
           ) : (
-            releases.map((rel) => {
+            <div className={isWhatsNew ? 'space-y-4' : 'grid grid-cols-1 gap-4 lg:grid-cols-2'}>
+              {releases.map((rel) => {
               const isNewUpdate = compareSemver(rel.version, currentVersion) === 1;
               const isCurrent = rel.version === currentVersion;
               const isSincePrev =
@@ -189,7 +190,8 @@ export function ReleaseNotesModal({
                   </div>
                 </article>
               );
-            })
+            })}
+            </div>
           )}
         </div>
       </div>

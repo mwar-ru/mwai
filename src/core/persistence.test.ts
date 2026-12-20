@@ -6,6 +6,8 @@ import {
   mapRustChatToUi,
   mapRustProjectToUi,
   mapUiChatToRust,
+  mapUiMessagesToRust,
+  mergeProjectsOnHydration,
 } from './persistence';
 
 test('mapUiChatToRust strips placeholder <AppData> storage paths and guarantees valid ISO timestamps', () => {
@@ -98,3 +100,91 @@ test('mapRustProjectToUi escapes HTML in preview and preserves git override', ()
   assert.ok(proj.previewHtml.includes('mwai &lt;demo&gt;'));
   assert.ok(!Number.isNaN(Date.parse(ensureIsoTimestamp('invalid'))));
 });
+
+test('mapUiMessagesToRust and mapRustProjectToUi round-trip tool calls and project history', () => {
+  const rustMessages = mapUiMessagesToRust([
+    {
+      id: 'm-agent-1',
+      role: 'assistant',
+      model: 'qwen3-coder',
+      providerId: 'llama-swap',
+      tokensUsed: 512,
+      tokPerSec: 84.5,
+      content: 'Проверено',
+      createdAt: '12:00',
+      inContext: true,
+      temporaryContext: false,
+      stepNumber: 3,
+      toolCalls: [
+        {
+          id: 'tc-99',
+          toolName: 'project_read_file',
+          timestamp: '12:00:01',
+          status: 'ok',
+          summary: 'Прочитан файл main.dart',
+          argsPreview: '{"path": "lib/main.dart"}',
+          argsText: '{\n  "path": "lib/main.dart"\n}',
+          outputText: 'void main() {}',
+          durationMs: 28,
+        },
+      ],
+    },
+  ]);
+
+  const proj = mapRustProjectToUi({
+    id: 'p-save',
+    name: 'mwttt',
+    root_path: '/work/mwttt',
+    git_dir_override: null,
+    policy: 'auto',
+    has_agents_md: true,
+    preview_running: false,
+    messages: rustMessages,
+  });
+
+  assert.equal(proj.messages.length, 1);
+  assert.equal(proj.messages[0].model, 'qwen3-coder');
+  assert.equal(proj.messages[0].tokensUsed, 512);
+  assert.equal(proj.messages[0].toolCalls?.[0].argsText, '{\n  "path": "lib/main.dart"\n}');
+  assert.equal(proj.messages[0].toolCalls?.[0].outputText, 'void main() {}');
+  assert.equal(proj.messages[0].toolCalls?.[0].durationMs, 28);
+});
+
+test('mergeProjectsOnHydration preserves local project history when backend project has empty messages', () => {
+  const localProj = mapRustProjectToUi({
+    id: 'local-p',
+    name: 'mwttt',
+    root_path: '/work/mwttt',
+    git_dir_override: null,
+    policy: 'auto',
+    has_agents_md: false,
+    preview_running: false,
+    messages: [],
+  });
+  localProj.messages = [
+    {
+      id: 'saved-1',
+      role: 'user',
+      content: 'Сохранённый запрос',
+      createdAt: '10:00',
+      inContext: true,
+      temporaryContext: false,
+    },
+  ];
+  const remoteEmpty = mapRustProjectToUi({
+    id: 'remote-p',
+    name: 'mwttt',
+    root_path: '/work/mwttt',
+    git_dir_override: null,
+    policy: 'build',
+    has_agents_md: true,
+    preview_running: false,
+    messages: [],
+  });
+
+  const merged = mergeProjectsOnHydration([remoteEmpty], [localProj]);
+  assert.equal(merged[0].id, 'remote-p');
+  assert.equal(merged[0].messages.length, 1);
+  assert.equal(merged[0].messages[0].content, 'Сохранённый запрос');
+});
+

@@ -20,8 +20,14 @@ export interface AgentToolExecutionResult {
   output: string;
 }
 
-export const MAX_AGENT_LOOP_STEPS = 8;
+export const DEFAULT_MAX_AGENT_STEPS = 40;
+export const MAX_AGENT_LOOP_STEPS = DEFAULT_MAX_AGENT_STEPS;
 export const MAX_TRUNCATED_RETRIES = 2;
+
+export function clampAgentMaxSteps(raw?: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_MAX_AGENT_STEPS;
+  return Math.max(10, Math.min(120, Math.round(raw)));
+}
 
 const MUTATING_FILE_TOOLS = new Set([
   'project_write_file',
@@ -80,7 +86,7 @@ export function buildAgentSystemPrompt(params: {
     `Файлы верхнего уровня: ${fileList}`,
     ``,
     `### Доступные инструменты`,
-    `Чтобы вызвать инструмент, выведи блок строго в формате:`,
+    `Чтобы вызвать один или сразу несколько инструментов за шаг, выведи блоки строго в формате:`,
     `<tool_call>{"name": "tool_name", "args": {...}}</tool_call>`,
     `- project_list_files: {} — получить список файлов и папок проекта`,
     `- project_read_file: {"path": "относительный/путь"} — прочитать файл`,
@@ -95,8 +101,10 @@ export function buildAgentSystemPrompt(params: {
     ``,
     `Правила:`,
     `1. Всегда опирайся на реальные данные из инструментов, не выдумывай содержимое файлов.`,
-    `2. Отвечай лаконично и структурно на русском языке.`,
-    `3. Когда задача выполнена и дополнительные вызовы инструментов не нужны, дай итоговый ответ БЕЗ тега <tool_call>.`,
+    `2. При необходимости прочитать или проверить несколько файлов сразу выводи несколько <tool_call>...</tool_call> блоков в одном ответе — все они выполнятся и вернутся вместе.`,
+    `3. Доводи задачу до полного завершения (изучение → правки → проверка тестами/сборкой), не останавливаясь на полпути без причины.`,
+    `4. Отвечай лаконично и структурно на русском языке.`,
+    `5. Когда задача полностью выполнена и дополнительные вызовы инструментов не нужны, дай итоговый ответ БЕЗ тега <tool_call>.`,
   ].join('\n');
 }
 

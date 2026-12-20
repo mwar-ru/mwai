@@ -59,6 +59,9 @@ export interface ToolCallTrace {
   status: 'running' | 'ok' | 'blocked' | 'error';
   summary: string;
   argsPreview: string;
+  argsText?: string;
+  outputText?: string;
+  durationMs?: number;
 }
 
 export interface MessageUsageDetails {
@@ -210,6 +213,7 @@ export interface SettingsState {
   minimizeToTray: boolean;
   autostartEnabled: boolean;
   allowLocalShellTool: boolean;
+  maxAgentSteps: number;
   webSearchEnabled: boolean;
   soundsEnabled: boolean;
   notificationsEnabled: boolean;

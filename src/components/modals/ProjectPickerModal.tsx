@@ -39,6 +39,9 @@ export function ProjectPickerModal({
       role="dialog"
       aria-modal="true"
       aria-label="Открыть папку проекта"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

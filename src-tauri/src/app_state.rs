@@ -49,6 +49,22 @@ pub struct ProviderConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedToolCall {
+    pub id: String,
+    pub tool_name: String,
+    pub timestamp: String,
+    pub status: String,
+    pub summary: String,
+    pub args_preview: String,
+    #[serde(default)]
+    pub args_text: Option<String>,
+    #[serde(default)]
+    pub output_text: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: String,
@@ -60,6 +76,18 @@ pub struct ChatMessage {
     pub step_number: Option<u32>,
     pub step_issue_label: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub tokens_used: Option<u64>,
+    #[serde(default)]
+    pub tok_per_sec: Option<f64>,
+    #[serde(default)]
+    pub system_trigger_summary: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<PersistedToolCall>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +111,8 @@ pub struct ProjectEntry {
     pub policy: AgentPolicy,
     pub has_agents_md: bool,
     pub preview_running: bool,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,11 +217,31 @@ impl AppState {
             });
         }
 
+        let project_chats_dir = base_dir.join("project_chats");
+        let _ = fs::create_dir_all(&project_chats_dir);
+
         let projects_path = base_dir.join("projects.json");
-        let projects: Vec<ProjectEntry> = fs::read_to_string(&projects_path)
+        let mut projects: Vec<ProjectEntry> = fs::read_to_string(&projects_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+
+        for proj in &mut projects {
+            let safe_id: String = proj
+                .id
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                .collect();
+            if safe_id.is_empty() {
+                continue;
+            }
+            let chat_path = project_chats_dir.join(format!("{safe_id}.json"));
+            if let Ok(raw) = fs::read_to_string(&chat_path) {
+                if let Ok(msgs) = serde_json::from_str::<Vec<ChatMessage>>(&raw) {
+                    proj.messages = msgs;
+                }
+            }
+        }
 
         let mcp_path = base_dir.join("mcp_servers.json");
         let mcp_servers: Vec<McpServerConfig> = fs::read_to_string(&mcp_path)
@@ -372,14 +422,51 @@ impl AppState {
             policy: AgentPolicy::Auto,
             has_agents_md,
             preview_running: false,
+            messages: Vec::new(),
         };
         self.projects.insert(0, entry.clone());
         self.save_projects()?;
         Ok(entry)
     }
 
+    fn project_chat_file(&self, project_id: &str) -> PathBuf {
+        let safe_id: String = project_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let dir = self.data_dir.join("project_chats");
+        let _ = fs::create_dir_all(&dir);
+        dir.join(format!("{}.json", if safe_id.is_empty() { "default" } else { &safe_id }))
+    }
+
+    pub fn save_project_messages(
+        &mut self,
+        project_id: &str,
+        messages: Vec<ChatMessage>,
+    ) -> Result<usize, String> {
+        let count = messages.len();
+        if let Some(proj) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            proj.messages = messages.clone();
+        }
+        let path = self.project_chat_file(project_id);
+        let serialized = serde_json::to_string_pretty(&messages).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())?;
+        Ok(count)
+    }
+
+    pub fn set_project_policy(&mut self, project_id: &str, policy: AgentPolicy) -> Result<(), String> {
+        if let Some(proj) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            proj.policy = policy;
+        }
+        self.save_projects()
+    }
+
     pub fn remove_project(&mut self, project_id: &str) -> Result<(), String> {
         self.projects.retain(|p| p.id != project_id);
+        let chat_path = self.project_chat_file(project_id);
+        if chat_path.exists() {
+            let _ = fs::remove_file(chat_path);
+        }
         self.save_projects()
     }
 

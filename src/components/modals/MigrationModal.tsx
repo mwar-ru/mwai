@@ -120,6 +120,9 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
       role="dialog"
       aria-modal="true"
       aria-label="Миграция из mwai_godot"
+      onPointerDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -128,7 +131,7 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
       }`}
     >
       <div
-        className={`flex max-h-[90vh] w-full max-w-2xl flex-col rounded-xl border border-slate-200 bg-[#eef3f8] shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
+        className={`flex max-h-[90vh] w-full max-w-2xl lg:max-w-4xl flex-col rounded-xl border border-slate-200 bg-[#eef3f8] shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
           closing ? 'mwai-anim-modal-out' : 'mwai-anim-modal-in'
         }`}
       >
@@ -151,114 +154,118 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
           </button>
         </div>
 
-        <div className="flex-1 space-y-4 overflow-y-auto p-5">
-          {/* Auto-detected Godot config candidates on desktop */}
-          {isTauriRuntime() && (scanning || candidates.length > 0) && (
-            <div className="space-y-2 rounded-xl border border-sky-500/35 bg-sky-50/70 p-3 text-xs dark:bg-sky-950/25">
-              <div className="flex items-center gap-1.5 font-semibold text-sky-900 dark:text-sky-200">
-                <FolderSearch className="h-3.5 w-3.5" />
-                {scanning
-                  ? 'Поиск конфигураций mwai_godot в системе…'
-                  : `Найдены локальные конфиги mwai_godot (${candidates.length})`}
-              </div>
-              {candidates.map((cand) => (
-                <div
-                  key={cand.path}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-white/80 px-2.5 py-2 dark:bg-slate-900/70"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium text-slate-800 dark:text-slate-100">
-                      {cand.source_label} · ~{cand.detected_items} эл.
-                    </div>
-                    <div className="truncate font-mono text-[10.5px] text-slate-500">
-                      {cand.path}
-                    </div>
+        <div className="flex-1 overflow-y-auto p-5">
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start">
+            <div className="space-y-4">
+              {/* Auto-detected Godot config candidates on desktop */}
+              {isTauriRuntime() && (scanning || candidates.length > 0) && (
+                <div className="space-y-2 rounded-xl border border-sky-500/35 bg-sky-50/70 p-3 text-xs dark:bg-sky-950/25">
+                  <div className="flex items-center gap-1.5 font-semibold text-sky-900 dark:text-sky-200">
+                    <FolderSearch className="h-3.5 w-3.5" />
+                    {scanning
+                      ? 'Поиск конфигураций mwai_godot в системе…'
+                      : `Найдены локальные конфиги mwai_godot (${candidates.length})`}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleLoadCandidate(cand.path)}
-                    className="rounded-md mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
-                  >
-                    Загрузить
-                  </button>
+                  {candidates.map((cand) => (
+                    <div
+                      key={cand.path}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-white/80 px-2.5 py-2 dark:bg-slate-900/70"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-medium text-slate-800 dark:text-slate-100">
+                          {cand.source_label} · ~{cand.detected_items} эл.
+                        </div>
+                        <div className="truncate font-mono text-[10.5px] text-slate-500">
+                          {cand.path}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleLoadCandidate(cand.path)}
+                        className="rounded-md mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+                      >
+                        Загрузить
+                      </button>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
+              )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              ref={fileRef}
-              type="file"
-              accept=".json,application/json"
-              className="hidden"
-              onChange={(e) => handleFileChange(e.target.files)}
-            />
-            <button
-              type="button"
-              onClick={() => fileRef.current?.click()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              Загрузить settings.json
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setRawJson(SAMPLE_MWAI_GODOT_CONFIG);
-                setError(null);
-                setReport(null);
-              }}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-            >
-              <FileJson className="h-3.5 w-3.5" />
-              Подставить пример конфига v0.8.11
-            </button>
-          </div>
-
-          <div>
-            <label
-              htmlFor="godot-migration-json"
-              className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
-            >
-              Содержимое конфигурации mwai_godot (JSON)
-            </label>
-            <textarea
-              id="godot-migration-json"
-              rows={9}
-              value={rawJson}
-              onChange={(e) => setRawJson(e.target.value)}
-              placeholder='{"vendors": [...], "recent_projects": [...], "mcp_servers": [...]}'
-              className="w-full rounded-lg border border-slate-300 bg-white p-3 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            />
-          </div>
-
-          {error && (
-            <div className="flex items-center gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-200">
-              <AlertTriangle className="h-4 w-4 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {report && (
-            <div className="space-y-2 rounded-lg border border-emerald-300 bg-emerald-50/80 p-3.5 text-xs text-emerald-950 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-100">
-              <div className="flex items-center gap-2 font-semibold">
-                <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                Миграция завершена
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={fileRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={(e) => handleFileChange(e.target.files)}
+                />
+                <button
+                  type="button"
+                  onClick={() => fileRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Загрузить settings.json
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRawJson(SAMPLE_MWAI_GODOT_CONFIG);
+                    setError(null);
+                    setReport(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <FileJson className="h-3.5 w-3.5" />
+                  Подставить пример конфига v0.8.11
+                </button>
               </div>
-              <div className="grid grid-cols-2 gap-2 pt-1 tabular-nums sm:grid-cols-4">
-                <div>Провайдеры: +{report.providersImported}</div>
-                <div>Проекты: +{report.projectsImported}</div>
-                <div>MCP: +{report.mcpImported}</div>
-                <div>Команды: +{report.slashImported}</div>
-              </div>
-              {report.warnings.map((w, idx) => (
-                <div key={idx} className="text-[11.5px] text-amber-800 dark:text-amber-300">
-                  Примечание: {w}
+
+              {error && (
+                <div className="flex items-center gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800 dark:border-rose-500/40 dark:bg-rose-950/40 dark:text-rose-200">
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  <span>{error}</span>
                 </div>
-              ))}
+              )}
+
+              {report && (
+                <div className="space-y-2 rounded-lg border border-emerald-300 bg-emerald-50/80 p-3.5 text-xs text-emerald-950 dark:border-emerald-500/40 dark:bg-emerald-950/30 dark:text-emerald-100">
+                  <div className="flex items-center gap-2 font-semibold">
+                    <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                    Миграция завершена
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 pt-1 tabular-nums sm:grid-cols-4">
+                    <div>Провайдеры: +{report.providersImported}</div>
+                    <div>Проекты: +{report.projectsImported}</div>
+                    <div>MCP: +{report.mcpImported}</div>
+                    <div>Команды: +{report.slashImported}</div>
+                  </div>
+                  {report.warnings.map((w, idx) => (
+                    <div key={idx} className="text-[11.5px] text-amber-800 dark:text-amber-300">
+                      Примечание: {w}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
-          )}
+
+            <div>
+              <label
+                htmlFor="godot-migration-json"
+                className="mb-1.5 block text-xs font-medium text-slate-700 dark:text-slate-300"
+              >
+                Содержимое конфигурации mwai_godot (JSON)
+              </label>
+              <textarea
+                id="godot-migration-json"
+                rows={12}
+                value={rawJson}
+                onChange={(e) => setRawJson(e.target.value)}
+                placeholder='{"vendors": [...], "recent_projects": [...], "mcp_servers": [...]}'
+                className="w-full rounded-lg border border-slate-300 bg-white p-3 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              />
+            </div>
+          </div>
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3.5 dark:border-slate-800">

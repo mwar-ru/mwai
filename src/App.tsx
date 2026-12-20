@@ -8,6 +8,21 @@ import {
 } from './core/concurrency';
 import { resolveBackAction, type BackNavigationSource } from './core/backStack';
 import { matchGlobalHotkey } from './core/hotkeys';
+import {
+  DEFAULT_DESKTOP_COLUMN_WIDTHS,
+  UI_COLUMNS_STORAGE_KEY,
+  UI_NAV_STATE_STORAGE_KEY,
+  clampDesktopColumnWidths,
+  getActiveDesktopPanelTabs,
+  isVerticalLayoutViewport,
+  isWideMultiColumnViewport,
+  parsePersistedDesktopColumnWidths,
+  parsePersistedUiNavState,
+  resolveInitialAgentSideTab,
+  resolveInitialDesktopPanels,
+  type AgentDesktopPanels,
+  type DesktopColumnWidths,
+} from './core/uiLayout';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
   SEED_CHATS,
@@ -53,10 +68,10 @@ import {
 } from './api/transport';
 import {
   buildAgentSystemPrompt,
+  clampAgentMaxSteps,
   extractAgentToolCalls,
   formatToolResultMessage,
   hasMutatingFileTool,
-  MAX_AGENT_LOOP_STEPS,
   MAX_TRUNCATED_RETRIES,
   type AgentToolExecutionResult,
 } from './core/agentLoop';
@@ -90,6 +105,8 @@ import {
   mapRustChatToUi,
   mapRustProjectToUi,
   mapUiChatToRust,
+  mapUiMessagesToRust,
+  mergeProjectsOnHydration,
   type RustChatSession,
   type RustGitStatusSummary,
   type RustProjectEntry,
@@ -196,6 +213,8 @@ interface PersistedWorkspace {
   activeChatId: string;
   projects: ProjectSession[];
   activeProjectId: string;
+  agentSideTabDesktop?: AgentSidePanelTab;
+  agentDesktopPanels?: AgentDesktopPanels;
   providers: ProviderConfig[];
   selectedProviderId: string;
   selectedModel: string;
@@ -206,17 +225,44 @@ interface PersistedWorkspace {
 }
 
 function loadWorkspace(): PersistedWorkspace {
+  let nav: ReturnType<typeof parsePersistedUiNavState> = {};
+  try {
+    nav = parsePersistedUiNavState(localStorage.getItem(UI_NAV_STATE_STORAGE_KEY));
+  } catch {
+    nav = {};
+  }
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedWorkspace>;
       if (Array.isArray(parsed.chats) && parsed.chats.length > 0 && Array.isArray(parsed.providers)) {
+        const chatsList = parsed.chats;
+        const projectsList =
+          Array.isArray(parsed.projects) && parsed.projects.length > 0 ? parsed.projects : SEED_PROJECTS;
+        const resolvedChatId =
+          nav.activeChatId && chatsList.some((c) => c.id === nav.activeChatId)
+            ? nav.activeChatId
+            : parsed.activeChatId && chatsList.some((c) => c.id === parsed.activeChatId)
+              ? parsed.activeChatId
+              : chatsList[0].id;
+        const resolvedProjectId =
+          nav.activeProjectId && projectsList.some((p) => p.id === nav.activeProjectId)
+            ? nav.activeProjectId
+            : parsed.activeProjectId && projectsList.some((p) => p.id === parsed.activeProjectId)
+              ? parsed.activeProjectId
+              : projectsList[0].id;
+        const resolvedDesktopTab = nav.agentSideTabDesktop ?? parsed.agentSideTabDesktop;
         return {
-          mode: parsed.mode === 'agent' ? 'agent' : 'chat',
-          chats: parsed.chats,
-          activeChatId: parsed.activeChatId || parsed.chats[0].id,
-          projects: Array.isArray(parsed.projects) && parsed.projects.length > 0 ? parsed.projects : SEED_PROJECTS,
-          activeProjectId: parsed.activeProjectId || (parsed.projects?.[0]?.id ?? SEED_PROJECTS[0].id),
+          mode: nav.mode ?? (parsed.mode === 'agent' ? 'agent' : 'chat'),
+          chats: chatsList,
+          activeChatId: resolvedChatId,
+          projects: projectsList,
+          activeProjectId: resolvedProjectId,
+          agentSideTabDesktop: resolvedDesktopTab,
+          agentDesktopPanels:
+            nav.agentDesktopPanels ??
+            parsed.agentDesktopPanels ??
+            resolveInitialDesktopPanels(undefined, resolvedDesktopTab),
           providers: parsed.providers.length > 0 ? parsed.providers : SEED_PROVIDERS,
           selectedProviderId: parsed.selectedProviderId || SEED_PROVIDERS[0].id,
           selectedModel: parsed.selectedModel || SEED_PROVIDERS[0].models[0],
@@ -231,11 +277,20 @@ function loadWorkspace(): PersistedWorkspace {
     // Fallback to clean seed workspace
   }
   return {
-    mode: 'chat',
+    mode: nav.mode ?? 'chat',
     chats: SEED_CHATS,
-    activeChatId: SEED_CHATS[0].id,
+    activeChatId:
+      nav.activeChatId && SEED_CHATS.some((c) => c.id === nav.activeChatId)
+        ? nav.activeChatId
+        : SEED_CHATS[0].id,
     projects: SEED_PROJECTS,
-    activeProjectId: SEED_PROJECTS[0].id,
+    activeProjectId:
+      nav.activeProjectId && SEED_PROJECTS.some((p) => p.id === nav.activeProjectId)
+        ? nav.activeProjectId
+        : SEED_PROJECTS[0].id,
+    agentSideTabDesktop: nav.agentSideTabDesktop ?? 'files',
+    agentDesktopPanels:
+      nav.agentDesktopPanels ?? resolveInitialDesktopPanels(undefined, nav.agentSideTabDesktop),
     providers: SEED_PROVIDERS,
     selectedProviderId: SEED_PROVIDERS[0].id,
     selectedModel: SEED_PROVIDERS[0].models[0],
@@ -257,7 +312,23 @@ function formatFullTime(): string {
 
 export default function App() {
   const initial = useMemo(() => loadWorkspace(), []);
+  const initialVertical = useMemo(
+    () =>
+      typeof window !== 'undefined'
+        ? isVerticalLayoutViewport(window.innerWidth, window.innerHeight)
+        : false,
+    [],
+  );
+  const initialWideMultiCol = useMemo(
+    () =>
+      typeof window !== 'undefined'
+        ? isWideMultiColumnViewport(window.innerWidth, window.innerHeight)
+        : false,
+    [],
+  );
 
+  const [isVerticalLayout, setIsVerticalLayout] = useState<boolean>(initialVertical);
+  const [isWideMultiColumn, setIsWideMultiColumn] = useState<boolean>(initialWideMultiCol);
   const [mode, setMode] = useState<AppMode>(initial.mode);
   const [chats, setChats] = useState<ChatSession[]>(initial.chats);
   const [activeChatId, setActiveChatId] = useState<string>(initial.activeChatId);
@@ -274,7 +345,25 @@ export default function App() {
 
   const [activeSlots, setActiveSlots] = useState<ActiveRequestSlot[]>([]);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
-  const [agentSideTab, setAgentSideTab] = useState<AgentSidePanelTab>('files');
+  const [agentSideTabDesktop, setAgentSideTabDesktop] = useState<AgentSidePanelTab>(() =>
+    resolveInitialAgentSideTab(initial.agentSideTabDesktop, false),
+  );
+  const [agentDesktopPanels, setAgentDesktopPanels] = useState<AgentDesktopPanels>(() =>
+    resolveInitialDesktopPanels(initial.agentDesktopPanels, initial.agentSideTabDesktop),
+  );
+  const [agentSideTab, setAgentSideTab] = useState<AgentSidePanelTab>(() =>
+    resolveInitialAgentSideTab(initial.agentSideTabDesktop, initialVertical),
+  );
+  const [columnWidths, setColumnWidths] = useState<DesktopColumnWidths>(() => {
+    try {
+      return parsePersistedDesktopColumnWidths(localStorage.getItem(UI_COLUMNS_STORAGE_KEY));
+    } catch {
+      return DEFAULT_DESKTOP_COLUMN_WIDTHS;
+    }
+  });
+  const [agentLimitReachedByProject, setAgentLimitReachedByProject] = useState<
+    Record<string, boolean>
+  >({});
   const [pinnedFiles, setPinnedFiles] = useState(true);
   const [editingChat, setEditingChat] = useState<ChatSession | null>(null);
   const [migrationOpen, setMigrationOpen] = useState(false);
@@ -334,7 +423,81 @@ export default function App() {
     saveRecentModels(recentModels);
   }, [recentModels]);
 
-  // Persist workspace to localStorage
+  // Track vertical vs desktop & wide multi-column layout reactively
+  useEffect(() => {
+    const handleResize = () => {
+      const nextVertical = isVerticalLayoutViewport(window.innerWidth, window.innerHeight);
+      const nextWide = isWideMultiColumnViewport(window.innerWidth, window.innerHeight);
+      setIsWideMultiColumn(nextWide);
+      setIsVerticalLayout((prevVertical) => {
+        if (prevVertical !== nextVertical) {
+          setAgentSideTab(nextVertical ? 'none' : agentSideTabDesktop);
+        }
+        return nextVertical;
+      });
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, [agentSideTabDesktop]);
+
+  // Persist resizable desktop column widths
+  useEffect(() => {
+    try {
+      localStorage.setItem(UI_COLUMNS_STORAGE_KEY, JSON.stringify(columnWidths));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [columnWidths]);
+
+  const startColumnResize = (
+    which: keyof DesktopColumnWidths,
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startWidth = columnWidths[which];
+    const isRightSidePanel = which === 'primaryPanel' || which === 'secondaryPanel';
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const deltaX = moveEvent.clientX - startX;
+      const nextVal = isRightSidePanel ? startWidth - deltaX : startWidth + deltaX;
+      setColumnWidths((prev) =>
+        clampDesktopColumnWidths({ ...prev, [which]: nextVal }, window.innerWidth),
+      );
+    };
+    const onUp = () => {
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const latestWorkspaceJsonRef = useRef<string | null>(null);
+  const latestUiNavJsonRef = useRef<string | null>(null);
+
+  // Persist compact UI navigation state in its own key so mode/chat/project always restore cleanly
+  useEffect(() => {
+    try {
+      const uiNavJson = JSON.stringify({
+        mode,
+        activeChatId,
+        activeProjectId,
+        agentSideTabDesktop,
+        agentDesktopPanels,
+      });
+      latestUiNavJsonRef.current = uiNavJson;
+      localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, uiNavJson);
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [mode, activeChatId, activeProjectId, agentSideTabDesktop, agentDesktopPanels]);
+
+  // Persist full workspace to localStorage (+ synchronous pagehide flush)
   useEffect(() => {
     try {
       const payload: PersistedWorkspace = {
@@ -343,6 +506,8 @@ export default function App() {
         activeChatId,
         projects,
         activeProjectId,
+        agentSideTabDesktop,
+        agentDesktopPanels,
         providers,
         selectedProviderId,
         selectedModel,
@@ -351,7 +516,9 @@ export default function App() {
         slashCommands,
         settings,
       };
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      const serialized = JSON.stringify(payload);
+      latestWorkspaceJsonRef.current = serialized;
+      localStorage.setItem(STORAGE_KEY, serialized);
     } catch {
       // Ignore storage quota issues
     }
@@ -361,6 +528,8 @@ export default function App() {
     activeChatId,
     projects,
     activeProjectId,
+    agentSideTabDesktop,
+    agentDesktopPanels,
     providers,
     selectedProviderId,
     selectedModel,
@@ -369,6 +538,27 @@ export default function App() {
     slashCommands,
     settings,
   ]);
+
+  useEffect(() => {
+    const flushWorkspace = () => {
+      try {
+        if (latestUiNavJsonRef.current) {
+          localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, latestUiNavJsonRef.current);
+        }
+        if (latestWorkspaceJsonRef.current) {
+          localStorage.setItem(STORAGE_KEY, latestWorkspaceJsonRef.current);
+        }
+      } catch {
+        // Ignore storage quota issues
+      }
+    };
+    window.addEventListener('pagehide', flushWorkspace);
+    window.addEventListener('beforeunload', flushWorkspace);
+    return () => {
+      window.removeEventListener('pagehide', flushWorkspace);
+      window.removeEventListener('beforeunload', flushWorkspace);
+    };
+  }, []);
 
   // Apply Dark/Light/System theme, dynamic accent/gradient CSS variables, and Android native system bars
   useEffect(() => {
@@ -472,6 +662,31 @@ export default function App() {
       chat: mapUiChatToRust(chat),
     }).catch((err) => {
       appendLog('warn', 'chats::disk', `Не удалось сохранить чат на диск: ${formatError(err, 'error')}`);
+    });
+  };
+
+  const persistProjectMessagesToDisk = (projectId: string, messages: MessageItem[]) => {
+    if (!isTauriRuntime()) return;
+    void invokeBackend('save_project_messages', {
+      projectId,
+      messages: mapUiMessagesToRust(messages),
+    }).catch((err) => {
+      appendLog(
+        'warn',
+        'project::disk',
+        `Не удалось сохранить историю проекта на диск: ${formatError(err, 'error')}`,
+      );
+    });
+  };
+
+  const persistProjectPolicyToDisk = (projectId: string, policy: AgentPolicy) => {
+    if (!isTauriRuntime()) return;
+    void invokeBackend('set_project_policy', { projectId, policy }).catch((err) => {
+      appendLog(
+        'warn',
+        'project::disk',
+        `Не удалось сохранить политику проекта: ${formatError(err, 'error')}`,
+      );
     });
   };
 
@@ -630,11 +845,14 @@ export default function App() {
           }
           if (!cancelled && Array.isArray(snap?.projects) && snap.projects.length > 0) {
             const mappedProjects = snap.projects.map(mapRustProjectToUi);
-            setProjects(mappedProjects);
+            setProjects((prev) => mergeProjectsOnHydration(mappedProjects, prev));
+            const targetProjectId = mappedProjects.some((p) => p.id === initial.activeProjectId)
+              ? initial.activeProjectId
+              : mappedProjects[0].id;
             setActiveProjectId((prev) =>
-              mappedProjects.some((p) => p.id === prev) ? prev : mappedProjects[0].id,
+              mappedProjects.some((p) => p.id === prev) ? prev : targetProjectId,
             );
-            void hydrateProjectDetails(mappedProjects[0].id);
+            void hydrateProjectDetails(targetProjectId);
           }
           if (!cancelled && Array.isArray(snap?.mcp_servers) && snap.mcp_servers.length > 0) {
             setMcpServers(
@@ -857,12 +1075,15 @@ export default function App() {
 
   // Poll live Tauri PTY output while terminal panel is visible and session is active
   const activePtyState = ptySessions[activeProject.id];
+  const isTerminalVisibleInDesktop = isWideMultiColumn
+    ? agentDesktopPanels.terminal
+    : agentSideTab === 'terminal';
   useEffect(() => {
     if (
       !isTauriRuntime() ||
       !isDesktopPlatform(settings.platform) ||
       mode !== 'agent' ||
-      agentSideTab !== 'terminal' ||
+      !isTerminalVisibleInDesktop ||
       !activePtyState?.running
     ) {
       return;
@@ -899,7 +1120,25 @@ export default function App() {
     }, 200);
 
     return () => clearInterval(timer);
-  }, [activeProject.id, activePtyState?.running, agentSideTab, mode, settings.platform]);
+  }, [activeProject.id, activePtyState?.running, isTerminalVisibleInDesktop, mode, settings.platform]);
+
+  const lastSavedProjectMessagesSigRef = useRef<Map<string, string>>(new Map());
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const hasStreamingAgent = activeSlots.some((s) => s.scopeType === 'agent');
+    if (hasStreamingAgent) return;
+    const timer = setTimeout(() => {
+      for (const proj of projects) {
+        const last = proj.messages[proj.messages.length - 1];
+        const sig = `${proj.messages.length}:${last?.id || ''}:${last?.content.length || 0}:${last?.toolCalls?.map((t) => `${t.id}:${t.status}`).join(',') || ''}`;
+        if (lastSavedProjectMessagesSigRef.current.get(proj.id) !== sig) {
+          lastSavedProjectMessagesSigRef.current.set(proj.id, sig);
+          persistProjectMessagesToDisk(proj.id, proj.messages);
+        }
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [projects, activeSlots]);
 
   const updateMessagesForScope = (
     scopeType: AppMode,
@@ -1167,6 +1406,37 @@ export default function App() {
     }
   };
 
+  const handleChangeAgentSideTab = (nextTab: AgentSidePanelTab) => {
+    setAgentSideTab(nextTab);
+    if (!isVerticalLayout) {
+      setAgentSideTabDesktop(nextTab);
+      if (isWideMultiColumn) {
+        if (nextTab === 'none') {
+          setAgentDesktopPanels({ files: false, terminal: false, preview: false });
+        } else {
+          setAgentDesktopPanels((prev) => ({ ...prev, [nextTab]: true }));
+        }
+      } else {
+        setAgentDesktopPanels({
+          files: nextTab === 'files',
+          terminal: nextTab === 'terminal',
+          preview: nextTab === 'preview',
+        });
+      }
+    }
+  };
+
+  const handleToggleDesktopPanel = (panel: keyof AgentDesktopPanels) => {
+    setAgentDesktopPanels((prev) => {
+      const next = { ...prev, [panel]: !prev[panel] };
+      const activeList = getActiveDesktopPanelTabs(next, true);
+      const nextPrimary = activeList[0] ?? 'none';
+      setAgentSideTab(nextPrimary);
+      setAgentSideTabDesktop(nextPrimary);
+      return next;
+    });
+  };
+
   const handleBackNavigation = (source: BackNavigationSource): boolean => {
     const action = resolveBackAction(
       {
@@ -1177,6 +1447,7 @@ export default function App() {
         settingsOpen,
         settingsSection,
         sidebarMobileOpen,
+        agentOverlayOpen: mode === 'agent' && isVerticalLayout && agentSideTab !== 'none',
         findOpen,
         mode,
       },
@@ -1203,6 +1474,9 @@ export default function App() {
         return true;
       case 'close_mobile_sidebar':
         setSidebarMobileOpen(false);
+        return true;
+      case 'close_agent_panel':
+        setAgentSideTab('none');
         return true;
       case 'close_find':
         setFindOpen(false);
@@ -1627,6 +1901,7 @@ export default function App() {
       setProjects((prev) =>
         prev.map((p) => (p.id === activeProject.id ? { ...p, policy: nextPol } : p)),
       );
+      persistProjectPolicyToDisk(activeProject.id, nextPol);
       setMode('agent');
       showToast(`Политика агента переключена на ${nextPol.toUpperCase()}`);
       return { handled: true };
@@ -1728,6 +2003,10 @@ export default function App() {
       if (customAction.kind === 'shell') {
         setMode('agent');
         setAgentSideTab('terminal');
+        if (!isVerticalLayout) {
+          setAgentSideTabDesktop('terminal');
+          setAgentDesktopPanels((prev) => ({ ...prev, terminal: true }));
+        }
         handleRunPtyCommand(customAction.script);
         postSystemAssistantMessage(
           `Выполнена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` (результат в терминале проекта **${activeProject.name}**).`,
@@ -1738,6 +2017,554 @@ export default function App() {
     }
 
     return { handled: false };
+  };
+
+  const runNativeAgentLoop = async (opts: {
+    targetProject: ProjectSession;
+    baseStep: number;
+    conversation: ReturnType<typeof buildOpenAiMessages>;
+    provider: ProviderConfig;
+    modelId: string;
+    effort: ReasoningEffort;
+    noContext: boolean;
+    tempContext: boolean;
+  }) => {
+    const {
+      targetProject,
+      baseStep,
+      conversation,
+      provider,
+      modelId,
+      effort,
+      noContext,
+      tempContext,
+    } = opts;
+    const scopeType: AppMode = 'agent';
+    const scopeId = targetProject.id;
+    const scopeTitle = targetProject.name;
+    const maxSteps = clampAgentMaxSteps(settings.maxAgentSteps);
+
+    setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: false }));
+
+    let truncatedRetries = 0;
+    let stoppedByUser = false;
+    let hadFatalError = false;
+    let completedCleanly = false;
+
+    for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
+      if (stoppedByUser) break;
+      const stepMsgId = `a-${Date.now()}-${stepIdx}`;
+      const stepNumber = baseStep + stepIdx + 1;
+
+      const stepMsg: MessageItem = {
+        id: stepMsgId,
+        role: 'assistant',
+        model: modelId,
+        providerId: provider.id,
+        createdAt: formatTime(),
+        inContext: !noContext,
+        temporaryContext: tempContext,
+        stepNumber,
+        content: '',
+      };
+      updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, stepMsg]);
+
+      let snap: StreamSnapshot | null = null;
+      let nativeReqId = '';
+      try {
+        const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
+          providerId: provider.id,
+          model: modelId,
+          messages: conversation,
+          reasoningEffort: effort,
+          scopeId,
+        });
+        if (!started) throw new Error('Не удалось запустить поток LLM для агента');
+
+        nativeReqId = started.request_id;
+        setActiveSlots((prev) => [
+          ...prev,
+          {
+            requestId: nativeReqId,
+            providerId: provider.id,
+            model: modelId,
+            scopeType,
+            scopeId,
+            scopeTitle,
+            startedAt: Date.now(),
+          },
+        ]);
+        appendLog(
+          'info',
+          'agent::loop',
+          `Шаг ${stepNumber}/${baseStep + maxSteps}: ${modelId} (${targetProject.name}, policy=${targetProject.policy})`,
+        );
+
+        snap = await new Promise<StreamSnapshot | null>((resolve) => {
+          let settled = false;
+          const applyAgentSnap = (cur: StreamSnapshot) => {
+            if (cur.request_id !== nativeReqId) return;
+            const mappedUsage = mapRustUsageToUi(cur.usage, {
+              tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
+              tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
+              providerName: provider.name,
+              modelId,
+            });
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              prev.map((m) =>
+                m.id === stepMsgId
+                  ? {
+                      ...m,
+                      content:
+                        cur.status === 'error'
+                          ? `${cur.content}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
+                          : cur.content,
+                      thinking: cur.reasoning || m.thinking,
+                      interrupted: cur.status === 'stopped',
+                      tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
+                      tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
+                      usage: mappedUsage ?? m.usage,
+                    }
+                  : m,
+              ),
+            );
+            if (cur.status !== 'streaming' && !settled) {
+              settled = true;
+              clearInterval(pollTimer);
+              streamTimersRef.current.delete(nativeReqId);
+              const unlisten = streamUnlistenRef.current.get(nativeReqId);
+              if (unlisten) {
+                unlisten();
+                streamUnlistenRef.current.delete(nativeReqId);
+              }
+              setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+              const finalStatus = cur.status;
+              setCapabilityCache((prev) =>
+                learnCapabilityFromResponse(prev, {
+                  providerId: provider.id,
+                  modelId,
+                  requestedEffort: effort,
+                  observedThinkingText: cur.reasoning,
+                  observedReasoningTokens: cur.usage?.reasoning_tokens ?? undefined,
+                  status: finalStatus,
+                }),
+              );
+              resolve(cur);
+            }
+          };
+
+          void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyAgentSnap).then(
+            (unlisten) => {
+              if (settled) unlisten();
+              else streamUnlistenRef.current.set(nativeReqId, unlisten);
+            },
+          );
+
+          const pollTimer = setInterval(async () => {
+            if (settled) return;
+            try {
+              const cur = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+                requestId: nativeReqId,
+              });
+              if (cur) applyAgentSnap(cur);
+            } catch {
+              // Ignore transient poll error
+            }
+          }, 110);
+          streamTimersRef.current.set(nativeReqId, pollTimer);
+        });
+      } catch (err) {
+        const msg = formatError(err, 'Ошибка запуска шага агента');
+        if (nativeReqId) {
+          setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+        }
+        updateMessagesForScope(scopeType, scopeId, (prev) =>
+          prev.map((m) =>
+            m.id === stepMsgId
+              ? { ...m, content: `**Ошибка запуска агента:** ${msg}` }
+              : m,
+          ),
+        );
+        appendLog('error', 'agent::loop', msg);
+        playUiSound('error', settings.soundsEnabled);
+        showToast(msg);
+        hadFatalError = true;
+        break;
+      }
+
+      if (!snap || snap.status === 'stopped') {
+        stoppedByUser = true;
+        break;
+      }
+      if (snap.status === 'error') {
+        appendLog('error', 'agent::loop', snap.error || 'Ошибка LLM');
+        playUiSound('error', settings.soundsEnabled);
+        hadFatalError = true;
+        break;
+      }
+
+      const parsed = extractAgentToolCalls(snap.content);
+      const cleanVisible = parsed.visibleText.trim() || (parsed.toolCalls.length > 0 ? '' : snap.content);
+
+      // Guardrail #1: truncated tool call detection & retry
+      if (parsed.hasTruncatedToolCall && parsed.toolCalls.length === 0) {
+        truncatedRetries += 1;
+        updateMessagesForScope(scopeType, scopeId, (prev) =>
+          prev.map((m) =>
+            m.id === stepMsgId
+              ? {
+                  ...m,
+                  inContext: false,
+                  stepIssueLabel: 'truncated tool call — сохранено для прозрачности',
+                  thinking: parsed.thinking || m.thinking,
+                  content: cleanVisible || 'Вызов инструмента оборвался до закрытия тега </tool_call>.',
+                }
+              : m,
+          ),
+        );
+        appendLog(
+          'warn',
+          'agent::guard',
+          `Сработала защита #${truncatedRetries} (truncated tool call) на шаге ${stepNumber}`,
+        );
+        if (truncatedRetries <= MAX_TRUNCATED_RETRIES) {
+          const triggerText = `Системный триггер #${truncatedRetries} (truncated tool call): предыдущий вызов инструмента был оборван. Повтори корректный <tool_call>{"name": "...", "args": {...}}</tool_call> полностью.`;
+          updateMessagesForScope(scopeType, scopeId, (prev) => [
+            ...prev,
+            {
+              id: `sys-tr-${Date.now()}-${stepIdx}`,
+              role: 'user',
+              isSystemTrigger: true,
+              systemTriggerSummary: '⚙️ Система: Обнаружен оборванный вызов инструмента — запрошен повторный валидный вызов',
+              content: triggerText,
+              createdAt: formatTime(),
+              inContext: false,
+              temporaryContext: false,
+            },
+          ]);
+          conversation.push({ role: 'user', content: triggerText });
+          continue;
+        }
+        break;
+      }
+
+      truncatedRetries = 0;
+
+      if (parsed.toolCalls.length === 0) {
+        updateMessagesForScope(scopeType, scopeId, (prev) =>
+          prev.map((m) =>
+            m.id === stepMsgId
+              ? { ...m, thinking: parsed.thinking || m.thinking, content: cleanVisible }
+              : m,
+          ),
+        );
+        completedCleanly = true;
+        playUiSound('response_done', settings.soundsEnabled);
+        dispatchDesktopNotification(
+          `mwai · ${targetProject.name}`,
+          'Агент завершил задачу',
+          settings.notificationsEnabled,
+        );
+        break;
+      }
+
+      // Display pending tool cards immediately with full formatted parameters
+      const toolCards = parsed.toolCalls.map((tc, tIdx) => ({
+        id: `tc-${Date.now()}-${stepIdx}-${tIdx}`,
+        toolName: tc.name,
+        timestamp: formatFullTime(),
+        status: 'running' as const,
+        summary: `Выполняется ${tc.name}…`,
+        argsPreview: JSON.stringify(tc.args).slice(0, 260),
+        argsText: JSON.stringify(tc.args, null, 2),
+      }));
+
+      updateMessagesForScope(scopeType, scopeId, (prev) =>
+        prev.map((m) =>
+          m.id === stepMsgId
+            ? {
+                ...m,
+                thinking: parsed.thinking || m.thinking,
+                content: cleanVisible,
+                toolCalls: toolCards,
+              }
+            : m,
+        ),
+      );
+
+      const observations: string[] = [];
+      const completedCards: Array<{ toolName: string; status: string }> = [];
+
+      for (let tIdx = 0; tIdx < parsed.toolCalls.length; tIdx++) {
+        const tc = parsed.toolCalls[tIdx];
+        const cardId = toolCards[tIdx].id;
+        const tcStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
+        let execResult: AgentToolExecutionResult;
+
+        if (tc.name === 'project_run_command') {
+          const rawCmd = String(tc.args.command ?? tc.args.cmd ?? tc.args.script ?? '');
+          const assessment = assessShellCommand(rawCmd, {
+            policy: targetProject.policy,
+            allowLocalShellTool: settings.allowLocalShellTool,
+            source: 'agent',
+          });
+          if (assessment.decision === 'block') {
+            execResult = {
+              status: 'blocked',
+              tool_name: tc.name,
+              summary: assessment.title,
+              output: assessment.reason,
+            };
+          } else if (assessment.decision === 'approval') {
+            const apprId = `appr-${Date.now()}-${tIdx}`;
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === targetProject.id
+                  ? {
+                      ...p,
+                      approvals: [
+                        ...p.approvals,
+                        {
+                          id: apprId,
+                          title: assessment.title,
+                          command: assessment.normalizedCommand,
+                          reason: assessment.reason,
+                          severity: assessment.severity,
+                          status: 'pending',
+                        },
+                      ],
+                    }
+                  : p,
+              ),
+            );
+            execResult = {
+              status: 'blocked',
+              tool_name: tc.name,
+              summary: `Ожидается подтверждение пользователя (${assessment.title})`,
+              output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения RepoBoundaryLock. Дождитесь одобрения пользователя.`,
+            };
+            playUiSound('approval_needed', settings.soundsEnabled);
+            dispatchDesktopNotification(
+              `mwai · Требуется подтверждение`,
+              assessment.normalizedCommand,
+              settings.notificationsEnabled,
+            );
+          } else {
+            try {
+              const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                projectId: targetProject.id,
+                policy: targetProject.policy,
+                toolName: tc.name,
+                args: tc.args,
+                allowLocalShell: settings.allowLocalShellTool,
+                shellApproved: false,
+              });
+              execResult = res || {
+                status: 'error',
+                tool_name: tc.name,
+                summary: 'Пустой ответ от диспетчера инструментов',
+                output: '',
+              };
+            } catch (err) {
+              execResult = {
+                status: 'error',
+                tool_name: tc.name,
+                summary: `Ошибка выполнения ${tc.name}`,
+                output: formatError(err, 'unknown error'),
+              };
+            }
+          }
+        } else {
+          const mcpParsed = parseMcpAgentToolName(tc.name);
+          if (mcpParsed) {
+            try {
+              const mcpRes = await invokeBackend<McpCallResult>('call_mcp_tool', {
+                serverId: mcpParsed.serverId,
+                toolName: mcpParsed.mcpToolName,
+                arguments: tc.args,
+              });
+              execResult = mcpRes
+                ? {
+                    status: mcpRes.ok && !mcpRes.is_error ? 'ok' : 'error',
+                    tool_name: tc.name,
+                    summary: mcpRes.ok
+                      ? `MCP ${mcpParsed.mcpToolName} выполнен`
+                      : `Ошибка MCP ${mcpParsed.mcpToolName}`,
+                    output: mcpRes.output,
+                  }
+                : {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: 'Пустой ответ MCP-сервера',
+                    output: '',
+                  };
+            } catch (err) {
+              execResult = {
+                status: 'error',
+                tool_name: tc.name,
+                summary: `Ошибка MCP ${mcpParsed.mcpToolName}`,
+                output: formatError(err, 'unknown MCP error'),
+              };
+            }
+          } else {
+            try {
+              const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                projectId: targetProject.id,
+                policy: targetProject.policy,
+                toolName: tc.name,
+                args: tc.args,
+                allowLocalShell: settings.allowLocalShellTool,
+                shellApproved: false,
+              });
+              execResult = res || {
+                status: 'error',
+                tool_name: tc.name,
+                summary: 'Пустой ответ от диспетчера инструментов',
+                output: '',
+              };
+            } catch (err) {
+              execResult = {
+                status: 'error',
+                tool_name: tc.name,
+                summary: `Ошибка выполнения ${tc.name}`,
+                output: formatError(err, 'unknown error'),
+              };
+            }
+          }
+        }
+
+        const tcElapsedMs = Math.max(
+          1,
+          Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tcStart),
+        );
+        completedCards.push({ toolName: tc.name, status: execResult.status });
+        observations.push(formatToolResultMessage(execResult));
+        appendLog(
+          execResult.status === 'ok' ? 'info' : 'warn',
+          'agent::tool',
+          `${tc.name} → ${execResult.status} (${tcElapsedMs} мс): ${execResult.summary}`,
+        );
+
+        const formattedArgs = JSON.stringify(tc.args, null, 2);
+        const fullOutput = execResult.output ? execResult.output.slice(0, 16000) : '';
+
+        updateMessagesForScope(scopeType, scopeId, (prev) =>
+          prev.map((m) =>
+            m.id === stepMsgId
+              ? {
+                  ...m,
+                  toolCalls: (m.toolCalls || []).map((c) =>
+                    c.id === cardId
+                      ? {
+                          ...c,
+                          status: execResult.status,
+                          summary: execResult.summary,
+                          argsPreview: `${JSON.stringify(tc.args).slice(0, 160)}\n→ ${execResult.output.slice(0, 220)}`,
+                          argsText: formattedArgs,
+                          outputText: fullOutput,
+                          durationMs: tcElapsedMs,
+                        }
+                      : c,
+                  ),
+                }
+              : m,
+          ),
+        );
+      }
+
+      if (hasMutatingFileTool(completedCards)) {
+        void hydrateProjectDetails(targetProject.id);
+      }
+
+      conversation.push({ role: 'assistant', content: snap.content });
+      conversation.push({ role: 'user', content: observations.join('\n\n') });
+    }
+
+    if (!stoppedByUser && !hadFatalError && !completedCleanly) {
+      setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: true }));
+      appendLog(
+        'warn',
+        'agent::loop',
+        `Достигнут лимит шагов (${maxSteps}) в проекте ${targetProject.name} — можно продолжить вручную`,
+      );
+      showToast(`Достигнут лимит ${maxSteps} шагов — нажмите «Продолжить выполнение»`);
+    }
+  };
+
+  const handleContinueAgentTask = () => {
+    if (mode !== 'agent') return;
+    if (currentScopeSlot) {
+      showToast('Агент уже выполняет задачу');
+      return;
+    }
+    const targetProject = activeProject;
+    const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
+    const check = canAcquireProviderSlot(provider, activeSlots);
+    if (!check.allowed) {
+      showToast(check.reason || 'Провайдер занят');
+      return;
+    }
+
+    const continuePrompt =
+      'Продолжай выполнение поставленной задачи с места остановки. Учитывай уже прочитанные файлы и выполненные шаги из истории выше и доведи задачу до полного завершения.';
+
+    setAgentLimitReachedByProject((prev) => ({ ...prev, [targetProject.id]: false }));
+
+    if (isTauriRuntime()) {
+      const filesSummary = targetProject.files.map((f) => f.path);
+      const toolsByServer: Record<string, McpToolInfo[]> = {};
+      for (const [sid, probe] of Object.entries(mcpProbes)) {
+        if (probe.ok) toolsByServer[sid] = probe.tools;
+      }
+      const agentSystemPrompt = buildAgentSystemPrompt({
+        projectName: targetProject.name,
+        rootPath: targetProject.rootPath,
+        policy: targetProject.policy,
+        filesSummary,
+        allowLocalShellTool: settings.allowLocalShellTool,
+        webSearchEnabled: settings.webSearchEnabled,
+        mcpPromptSection: buildMcpPromptSection(mcpServers, toolsByServer),
+      });
+      const conversation = buildOpenAiMessages(
+        targetProject.messages,
+        continuePrompt,
+        agentSystemPrompt,
+        { noContext: false, tempContext: false, attachments: [] },
+      );
+
+      updateMessagesForScope('agent', targetProject.id, (prev) => [
+        ...prev,
+        {
+          id: `sys-cont-${Date.now()}`,
+          role: 'user',
+          isSystemTrigger: true,
+          systemTriggerSummary: '▶ Продолжение выполнения задачи (новый пакет шагов агента)',
+          content: continuePrompt,
+          createdAt: formatTime(),
+          inContext: true,
+          temporaryContext: false,
+        },
+      ]);
+
+      void runNativeAgentLoop({
+        targetProject,
+        baseStep: targetProject.messages.length,
+        conversation,
+        provider,
+        modelId: selectedModel,
+        effort: reasoningEffort,
+        noContext: false,
+        tempContext: false,
+      });
+      return;
+    }
+
+    handleSendMessage({
+      text: continuePrompt,
+      noContext: false,
+      tempContext: false,
+      attachments: [],
+    });
   };
 
   const handleSendMessage = (payload: {
@@ -1856,423 +2683,16 @@ export default function App() {
 
       updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, userMsg]);
 
-      void (async () => {
-        let truncatedRetries = 0;
-        let stoppedByUser = false;
-
-        for (let stepIdx = 0; stepIdx < MAX_AGENT_LOOP_STEPS; stepIdx++) {
-          if (stoppedByUser) break;
-          const stepMsgId = `a-${Date.now()}-${stepIdx}`;
-          const stepNumber = baseStep + stepIdx + 1;
-
-          const stepMsg: MessageItem = {
-            id: stepMsgId,
-            role: 'assistant',
-            model: selectedModel,
-            providerId: provider.id,
-            createdAt: formatTime(),
-            inContext: !payload.noContext,
-            temporaryContext: payload.tempContext,
-            stepNumber,
-            content: '',
-          };
-          updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, stepMsg]);
-
-          let snap: StreamSnapshot | null = null;
-          let nativeReqId = '';
-          try {
-            const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
-              providerId: provider.id,
-              model: selectedModel,
-              messages: conversation,
-              reasoningEffort,
-              scopeId,
-            });
-            if (!started) throw new Error('Не удалось запустить поток LLM для агента');
-
-            nativeReqId = started.request_id;
-            setActiveSlots((prev) => [
-              ...prev,
-              {
-                requestId: nativeReqId,
-                providerId: provider.id,
-                model: selectedModel,
-                scopeType,
-                scopeId,
-                scopeTitle,
-                startedAt: Date.now(),
-              },
-            ]);
-            appendLog(
-              'info',
-              'agent::loop',
-              `Шаг ${stepNumber}: ${selectedModel} (${targetProject.name}, policy=${targetProject.policy})`,
-            );
-
-            snap = await new Promise<StreamSnapshot | null>((resolve) => {
-              let settled = false;
-              const applyAgentSnap = (cur: StreamSnapshot) => {
-                if (cur.request_id !== nativeReqId) return;
-                const mappedUsage = mapRustUsageToUi(cur.usage, {
-                  tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
-                  tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
-                  providerName: provider.name,
-                  modelId: selectedModel,
-                });
-                updateMessagesForScope(scopeType, scopeId, (prev) =>
-                  prev.map((m) =>
-                    m.id === stepMsgId
-                      ? {
-                          ...m,
-                          content:
-                            cur.status === 'error'
-                              ? `${cur.content}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
-                              : cur.content,
-                          thinking: cur.reasoning || m.thinking,
-                          interrupted: cur.status === 'stopped',
-                          tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
-                          tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
-                          usage: mappedUsage ?? m.usage,
-                        }
-                      : m,
-                  ),
-                );
-                if (cur.status !== 'streaming' && !settled) {
-                  settled = true;
-                  clearInterval(pollTimer);
-                  streamTimersRef.current.delete(nativeReqId);
-                  const unlisten = streamUnlistenRef.current.get(nativeReqId);
-                  if (unlisten) {
-                    unlisten();
-                    streamUnlistenRef.current.delete(nativeReqId);
-                  }
-                  setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
-                  const finalStatus = cur.status;
-                  setCapabilityCache((prev) =>
-                    learnCapabilityFromResponse(prev, {
-                      providerId: provider.id,
-                      modelId: selectedModel,
-                      requestedEffort: reasoningEffort,
-                      observedThinkingText: cur.reasoning,
-                      observedReasoningTokens: cur.usage?.reasoning_tokens ?? undefined,
-                      status: finalStatus,
-                    }),
-                  );
-                  resolve(cur);
-                }
-              };
-
-              void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyAgentSnap).then(
-                (unlisten) => {
-                  if (settled) unlisten();
-                  else streamUnlistenRef.current.set(nativeReqId, unlisten);
-                },
-              );
-
-              const pollTimer = setInterval(async () => {
-                if (settled) return;
-                try {
-                  const cur = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
-                    requestId: nativeReqId,
-                  });
-                  if (cur) applyAgentSnap(cur);
-                } catch {
-                  // Ignore transient poll error
-                }
-              }, 110);
-              streamTimersRef.current.set(nativeReqId, pollTimer);
-            });
-          } catch (err) {
-            const msg = formatError(err, 'Ошибка запуска шага агента');
-            if (nativeReqId) {
-              setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
-            }
-            updateMessagesForScope(scopeType, scopeId, (prev) =>
-              prev.map((m) =>
-                m.id === stepMsgId
-                  ? { ...m, content: `**Ошибка запуска агента:** ${msg}` }
-                  : m,
-              ),
-            );
-            appendLog('error', 'agent::loop', msg);
-            playUiSound('error', settings.soundsEnabled);
-            showToast(msg);
-            break;
-          }
-
-          if (!snap || snap.status === 'stopped') {
-            stoppedByUser = true;
-            break;
-          }
-          if (snap.status === 'error') {
-            appendLog('error', 'agent::loop', snap.error || 'Ошибка LLM');
-            playUiSound('error', settings.soundsEnabled);
-            break;
-          }
-
-          const parsed = extractAgentToolCalls(snap.content);
-          const cleanVisible = parsed.visibleText.trim() || (parsed.toolCalls.length > 0 ? '' : snap.content);
-
-          // Guardrail #1: truncated tool call detection & retry
-          if (parsed.hasTruncatedToolCall && parsed.toolCalls.length === 0) {
-            truncatedRetries += 1;
-            updateMessagesForScope(scopeType, scopeId, (prev) =>
-              prev.map((m) =>
-                m.id === stepMsgId
-                  ? {
-                      ...m,
-                      inContext: false,
-                      stepIssueLabel: 'truncated tool call — сохранено для прозрачности',
-                      thinking: parsed.thinking || m.thinking,
-                      content: cleanVisible || 'Вызов инструмента оборвался до закрытия тега </tool_call>.',
-                    }
-                  : m,
-              ),
-            );
-            appendLog(
-              'warn',
-              'agent::guard',
-              `Сработала защита #${truncatedRetries} (truncated tool call) на шаге ${stepNumber}`,
-            );
-            if (truncatedRetries <= MAX_TRUNCATED_RETRIES) {
-              const triggerText = `Системный триггер #${truncatedRetries} (truncated tool call): предыдущий вызов инструмента был оборван. Повтори корректный <tool_call>{"name": "...", "args": {...}}</tool_call> полностью.`;
-              updateMessagesForScope(scopeType, scopeId, (prev) => [
-                ...prev,
-                {
-                  id: `sys-tr-${Date.now()}-${stepIdx}`,
-                  role: 'user',
-                  isSystemTrigger: true,
-                  systemTriggerSummary: '⚙️ Система: Обнаружен оборванный вызов инструмента — запрошен повторный валидный вызов',
-                  content: triggerText,
-                  createdAt: formatTime(),
-                  inContext: false,
-                  temporaryContext: false,
-                },
-              ]);
-              conversation.push({ role: 'user', content: triggerText });
-              continue;
-            }
-            break;
-          }
-
-          truncatedRetries = 0;
-
-          if (parsed.toolCalls.length === 0) {
-            updateMessagesForScope(scopeType, scopeId, (prev) =>
-              prev.map((m) =>
-                m.id === stepMsgId
-                  ? { ...m, thinking: parsed.thinking || m.thinking, content: cleanVisible }
-                  : m,
-              ),
-            );
-            playUiSound('response_done', settings.soundsEnabled);
-            dispatchDesktopNotification(
-              `mwai · ${targetProject.name}`,
-              'Агент завершил задачу',
-              settings.notificationsEnabled,
-            );
-            break;
-          }
-
-          // Display pending tool cards immediately
-          const toolCards = parsed.toolCalls.map((tc, tIdx) => ({
-            id: `tc-${Date.now()}-${stepIdx}-${tIdx}`,
-            toolName: tc.name,
-            timestamp: formatFullTime(),
-            status: 'running' as const,
-            summary: `Выполняется ${tc.name}…`,
-            argsPreview: JSON.stringify(tc.args).slice(0, 260),
-          }));
-
-          updateMessagesForScope(scopeType, scopeId, (prev) =>
-            prev.map((m) =>
-              m.id === stepMsgId
-                ? {
-                    ...m,
-                    thinking: parsed.thinking || m.thinking,
-                    content: cleanVisible,
-                    toolCalls: toolCards,
-                  }
-                : m,
-            ),
-          );
-
-          const observations: string[] = [];
-          const completedCards: Array<{ toolName: string; status: string }> = [];
-
-          for (let tIdx = 0; tIdx < parsed.toolCalls.length; tIdx++) {
-            const tc = parsed.toolCalls[tIdx];
-            const cardId = toolCards[tIdx].id;
-            let execResult: AgentToolExecutionResult;
-            if (tc.name === 'project_run_command') {
-              const rawCmd = String(tc.args.command ?? tc.args.cmd ?? tc.args.script ?? '');
-              const assessment = assessShellCommand(rawCmd, {
-                policy: targetProject.policy,
-                allowLocalShellTool: settings.allowLocalShellTool,
-                source: 'agent',
-              });
-              if (assessment.decision === 'block') {
-                execResult = {
-                  status: 'blocked',
-                  tool_name: tc.name,
-                  summary: assessment.title,
-                  output: assessment.reason,
-                };
-              } else if (assessment.decision === 'approval') {
-                const apprId = `appr-${Date.now()}-${tIdx}`;
-                setProjects((prev) =>
-                  prev.map((p) =>
-                    p.id === targetProject.id
-                      ? {
-                          ...p,
-                          approvals: [
-                            ...p.approvals,
-                            {
-                              id: apprId,
-                              title: assessment.title,
-                              command: assessment.normalizedCommand,
-                              reason: assessment.reason,
-                              severity: assessment.severity,
-                              status: 'pending',
-                            },
-                          ],
-                        }
-                      : p,
-                  ),
-                );
-                execResult = {
-                  status: 'blocked',
-                  tool_name: tc.name,
-                  summary: `Ожидается подтверждение пользователя (${assessment.title})`,
-                  output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения RepoBoundaryLock. Дождитесь одобрения пользователя.`,
-                };
-                playUiSound('approval_needed', settings.soundsEnabled);
-                dispatchDesktopNotification(
-                  `mwai · Требуется подтверждение`,
-                  assessment.normalizedCommand,
-                  settings.notificationsEnabled,
-                );
-              } else {
-                try {
-                  const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                    projectId: targetProject.id,
-                    policy: targetProject.policy,
-                    toolName: tc.name,
-                    args: tc.args,
-                    allowLocalShell: settings.allowLocalShellTool,
-                    shellApproved: false,
-                  });
-                  execResult = res || {
-                    status: 'error',
-                    tool_name: tc.name,
-                    summary: 'Пустой ответ от диспетчера инструментов',
-                    output: '',
-                  };
-                } catch (err) {
-                  execResult = {
-                    status: 'error',
-                    tool_name: tc.name,
-                    summary: `Ошибка выполнения ${tc.name}`,
-                    output: formatError(err, 'unknown error'),
-                  };
-                }
-              }
-            } else {
-              const mcpParsed = parseMcpAgentToolName(tc.name);
-              if (mcpParsed) {
-                try {
-                  const mcpRes = await invokeBackend<McpCallResult>('call_mcp_tool', {
-                    serverId: mcpParsed.serverId,
-                    toolName: mcpParsed.mcpToolName,
-                    arguments: tc.args,
-                  });
-                  execResult = mcpRes
-                    ? {
-                        status: mcpRes.ok && !mcpRes.is_error ? 'ok' : 'error',
-                        tool_name: tc.name,
-                        summary: mcpRes.ok
-                          ? `MCP ${mcpParsed.mcpToolName} выполнен`
-                          : `Ошибка MCP ${mcpParsed.mcpToolName}`,
-                        output: mcpRes.output,
-                      }
-                    : {
-                        status: 'error',
-                        tool_name: tc.name,
-                        summary: 'Пустой ответ MCP-сервера',
-                        output: '',
-                      };
-                } catch (err) {
-                  execResult = {
-                    status: 'error',
-                    tool_name: tc.name,
-                    summary: `Ошибка MCP ${mcpParsed.mcpToolName}`,
-                    output: formatError(err, 'unknown MCP error'),
-                  };
-                }
-              } else {
-                try {
-                  const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                    projectId: targetProject.id,
-                    policy: targetProject.policy,
-                    toolName: tc.name,
-                    args: tc.args,
-                    allowLocalShell: settings.allowLocalShellTool,
-                    shellApproved: false,
-                  });
-                  execResult = res || {
-                    status: 'error',
-                    tool_name: tc.name,
-                    summary: 'Пустой ответ от диспетчера инструментов',
-                    output: '',
-                  };
-                } catch (err) {
-                  execResult = {
-                    status: 'error',
-                    tool_name: tc.name,
-                    summary: `Ошибка выполнения ${tc.name}`,
-                    output: formatError(err, 'unknown error'),
-                  };
-                }
-              }
-            }
-
-            completedCards.push({ toolName: tc.name, status: execResult.status });
-            observations.push(formatToolResultMessage(execResult));
-            appendLog(
-              execResult.status === 'ok' ? 'info' : 'warn',
-              'agent::tool',
-              `${tc.name} → ${execResult.status}: ${execResult.summary}`,
-            );
-
-            updateMessagesForScope(scopeType, scopeId, (prev) =>
-              prev.map((m) =>
-                m.id === stepMsgId
-                  ? {
-                      ...m,
-                      toolCalls: (m.toolCalls || []).map((c) =>
-                        c.id === cardId
-                          ? {
-                              ...c,
-                              status: execResult.status,
-                              summary: execResult.summary,
-                              argsPreview: `${JSON.stringify(tc.args).slice(0, 160)}\n→ ${execResult.output.slice(0, 220)}`,
-                            }
-                          : c,
-                      ),
-                    }
-                  : m,
-              ),
-            );
-          }
-
-          if (hasMutatingFileTool(completedCards)) {
-            void hydrateProjectDetails(targetProject.id);
-          }
-
-          conversation.push({ role: 'assistant', content: snap.content });
-          conversation.push({ role: 'user', content: observations.join('\n\n') });
-        }
-      })();
+      void runNativeAgentLoop({
+        targetProject,
+        baseStep,
+        conversation,
+        provider,
+        modelId: selectedModel,
+        effort: reasoningEffort,
+        noContext: payload.noContext,
+        tempContext: payload.tempContext,
+      });
       return;
     }
 
@@ -2304,6 +2724,15 @@ export default function App() {
                   ? `Чтение контекста проекта ${activeProject.name}`
                   : 'Отклонено политикой Plan (только чтение)',
                 argsPreview: `{"project": "${activeProject.name}"}`,
+                argsText: JSON.stringify(
+                  {
+                    project: activeProject.name,
+                    policy: activeProject.policy,
+                    path: plannedTool === 'project_read_file' ? 'src-tauri/src/app_state.rs' : 'src/App.tsx',
+                  },
+                  null,
+                  2,
+                ),
               },
             ]
           : undefined,
@@ -2547,7 +2976,20 @@ export default function App() {
                 toolCalls:
                   done && m.toolCalls
                     ? m.toolCalls.map((tc) =>
-                        tc.status === 'running' ? { ...tc, status: 'ok' } : tc,
+                        tc.status === 'running'
+                          ? {
+                              ...tc,
+                              status: 'ok',
+                              summary: `Прочитан файл контекста (${activeProject.name})`,
+                              outputText: `Файл проверен и проанализирован в рамках политики ${activeProject.policy}.\nСинтаксических и структурных конфликтов не выявлено.`,
+                              durationMs: genMs,
+                            }
+                          : {
+                              ...tc,
+                              outputText:
+                                tc.outputText || 'Мутирующий инструмент заблокирован политикой Plan.',
+                              durationMs: tc.durationMs ?? genMs,
+                            },
                       )
                     : m.toolCalls,
               }
@@ -3036,6 +3478,7 @@ export default function App() {
           activeProjectId={activeProject.id}
           activeSlots={activeSlots}
           keepAwakeActive={keepAwakeActive}
+          widthPx={isVerticalLayout ? undefined : columnWidths.sidebar}
           onCloseMobile={() => setSidebarMobileOpen(false)}
           onSelectChat={setActiveChatId}
           onCreateChat={handleCreateChat}
@@ -3044,6 +3487,24 @@ export default function App() {
           onSelectProject={setActiveProjectId}
           onCreateProject={() => setProjectPickerOpen(true)}
           onStopRequest={stopRequest}
+        />
+
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Изменить ширину боковой панели"
+          data-testid="resize-handle-sidebar"
+          onPointerDown={(e) => startColumnResize('sidebar', e)}
+          onDoubleClick={() =>
+            setColumnWidths((prev) =>
+              clampDesktopColumnWidths(
+                { ...prev, sidebar: DEFAULT_DESKTOP_COLUMN_WIDTHS.sidebar },
+                window.innerWidth,
+              ),
+            )
+          }
+          title="Потяните для изменения ширины (двойной клик — сброс)"
+          className="hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-sky-500/35 active:bg-sky-500/60 transition-colors"
         />
 
         <main className="flex flex-1 flex-col min-w-0 min-h-0">
@@ -3093,25 +3554,25 @@ export default function App() {
             <AgentWorkspaceBar
               project={activeProject}
               sideTab={agentSideTab}
+              isWideMultiColumn={isWideMultiColumn}
+              desktopPanels={agentDesktopPanels}
               pinnedFiles={pinnedFiles}
-              onChangePolicy={(pol) =>
+              onChangePolicy={(pol) => {
                 setProjects((prev) =>
                   prev.map((p) => (p.id === activeProject.id ? { ...p, policy: pol } : p)),
-                )
-              }
-              onChangeSideTab={setAgentSideTab}
+                );
+                persistProjectPolicyToDisk(activeProject.id, pol);
+              }}
+              onChangeSideTab={handleChangeAgentSideTab}
+              onToggleDesktopPanel={handleToggleDesktopPanel}
               onTogglePinFiles={() => setPinnedFiles((v) => !v)}
               onResolveApproval={handleResolveApproval}
               onSwitchProjectPrompt={() => setProjectPickerOpen(true)}
             />
           )}
 
-          <div className="flex flex-1 flex-col xl:flex-row min-h-0 min-w-0 overflow-hidden">
-            <div
-              className={`flex-1 flex-col min-h-0 min-w-0 ${
-                mode === 'agent' && agentSideTab !== 'none' ? 'hidden xl:flex' : 'flex'
-              }`}
-            >
+          <div className="relative flex flex-1 flex-col xl:flex-row min-h-0 min-w-0 overflow-hidden">
+            <div className="flex flex-1 flex-col min-h-0 min-w-0">
               <MessageFeed
                 messages={currentMessages}
                 isChatMode={mode === 'chat'}
@@ -3129,6 +3590,10 @@ export default function App() {
                 onToggleContext={handleToggleContext}
                 onDeleteMessage={handleDeleteMessage}
                 onContinueFromInterrupt={handleContinueFromInterrupt}
+                canContinueAgentTask={
+                  mode === 'agent' && Boolean(agentLimitReachedByProject[activeProject.id])
+                }
+                onContinueAgentTask={handleContinueAgentTask}
                 findOpen={findOpen}
                 onFindOpenChange={setFindOpen}
                 platform={settings.platform}
@@ -3196,16 +3661,20 @@ export default function App() {
               />
             </div>
 
-            {mode === 'agent' && agentSideTab !== 'none' && (
+            {mode === 'agent' && isVerticalLayout && (
               <AgentSidePanel
-                key={activeProject.id}
+                key={`${activeProject.id}-overlay`}
                 project={activeProject}
                 tab={agentSideTab}
+                isOverlay
                 platform={settings.platform}
                 isTauri={isTauriRuntime()}
                 ptyRunning={Boolean(activePtyState?.running)}
                 ptyShellName={activePtyState?.shellName || ''}
-                onClose={() => setAgentSideTab('none')}
+                slashCommands={slashCommands}
+                onAddSlashCommand={handleAddSlashCommand}
+                onDeleteSlashCommand={handleDeleteSlashCommand}
+                onClose={() => handleChangeAgentSideTab('none')}
                 onRunPtyCommand={handleRunPtyCommand}
                 onStartPty={handleStartPtySession}
                 onStopPty={handleStopPtySession}
@@ -3214,6 +3683,69 @@ export default function App() {
                 onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
               />
             )}
+
+            {mode === 'agent' &&
+              !isVerticalLayout &&
+              (isWideMultiColumn
+                ? getActiveDesktopPanelTabs(agentDesktopPanels, true)
+                : agentSideTab !== 'none'
+                  ? [agentSideTab]
+                  : []
+              ).map((panelTab, idx) => {
+                const widthKey = idx === 0 ? 'primaryPanel' : 'secondaryPanel';
+                const panelWidth = columnWidths[widthKey];
+                return (
+                  <React.Fragment key={`${activeProject.id}-${panelTab}`}>
+                    <div
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label={`Изменить ширину панели ${panelTab}`}
+                      data-testid={
+                        idx === 0
+                          ? 'resize-handle-agent-primary'
+                          : idx === 1
+                            ? 'resize-handle-agent-secondary'
+                            : 'resize-handle-agent-tertiary'
+                      }
+                      onPointerDown={(e) => startColumnResize(widthKey, e)}
+                      onDoubleClick={() =>
+                        setColumnWidths((prev) =>
+                          clampDesktopColumnWidths(
+                            { ...prev, [widthKey]: DEFAULT_DESKTOP_COLUMN_WIDTHS[widthKey] },
+                            window.innerWidth,
+                          ),
+                        )
+                      }
+                      title="Потяните для изменения ширины (двойной клик — сброс)"
+                      className="hidden xl:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-sky-500/35 active:bg-sky-500/60 transition-colors"
+                    />
+                    <AgentSidePanel
+                      project={activeProject}
+                      tab={panelTab}
+                      isOverlay={false}
+                      widthPx={panelWidth}
+                      platform={settings.platform}
+                      isTauri={isTauriRuntime()}
+                      ptyRunning={Boolean(activePtyState?.running)}
+                      ptyShellName={activePtyState?.shellName || ''}
+                      slashCommands={slashCommands}
+                      onAddSlashCommand={handleAddSlashCommand}
+                      onDeleteSlashCommand={handleDeleteSlashCommand}
+                      onClose={() =>
+                        isWideMultiColumn
+                          ? handleToggleDesktopPanel(panelTab)
+                          : handleChangeAgentSideTab('none')
+                      }
+                      onRunPtyCommand={handleRunPtyCommand}
+                      onStartPty={handleStartPtySession}
+                      onStopPty={handleStopPtySession}
+                      onSendCtrlC={handleSendPtyCtrlC}
+                      onClearPty={handleClearPty}
+                      onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                    />
+                  </React.Fragment>
+                );
+              })}
           </div>
         </main>
       </div>

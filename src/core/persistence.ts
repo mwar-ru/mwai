@@ -4,7 +4,20 @@ import type {
   MessageItem,
   ProjectFileNode,
   ProjectSession,
+  ToolCallTrace,
 } from '../types/mwai';
+
+export interface RustToolCallTrace {
+  id: string;
+  tool_name: string;
+  timestamp: string;
+  status: string;
+  summary: string;
+  args_preview: string;
+  args_text?: string | null;
+  output_text?: string | null;
+  duration_ms?: number | null;
+}
 
 export interface RustChatMessage {
   id: string;
@@ -17,6 +30,12 @@ export interface RustChatMessage {
   step_number: number | null;
   step_issue_label: string | null;
   created_at: string;
+  model?: string | null;
+  provider_id?: string | null;
+  tokens_used?: number | null;
+  tok_per_sec?: number | null;
+  system_trigger_summary?: string | null;
+  tool_calls?: RustToolCallTrace[] | null;
 }
 
 export interface RustChatSession {
@@ -38,6 +57,7 @@ export interface RustProjectEntry {
   policy: AgentPolicy;
   has_agents_md: boolean;
   preview_running: boolean;
+  messages?: RustChatMessage[];
 }
 
 export interface RustProjectFileEntry {
@@ -68,20 +88,81 @@ export function ensureIsoTimestamp(raw?: string): string {
   return new Date().toISOString();
 }
 
-export function mapRustChatToUi(rust: RustChatSession): ChatSession {
-  const messages: MessageItem[] = (rust.messages ?? []).map((m) => ({
+function normalizeToolStatus(raw: string): ToolCallTrace['status'] {
+  if (raw === 'ok' || raw === 'blocked' || raw === 'error' || raw === 'running') {
+    return raw;
+  }
+  return 'ok';
+}
+
+export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): MessageItem[] {
+  return (messages ?? []).map((m) => ({
     id: m.id,
     role: m.role === 'user' ? 'user' : 'assistant',
     content: m.content,
     thinking: m.thinking ?? undefined,
     createdAt: formatDisplayTime(m.created_at),
+    model: m.model ?? undefined,
+    providerId: m.provider_id ?? undefined,
+    tokensUsed: typeof m.tokens_used === 'number' ? m.tokens_used : undefined,
+    tokPerSec: typeof m.tok_per_sec === 'number' ? m.tok_per_sec : undefined,
     inContext: Boolean(m.in_context),
     temporaryContext: Boolean(m.temporary_context),
     isSystemTrigger: m.is_system_trigger || undefined,
+    systemTriggerSummary: m.system_trigger_summary ?? undefined,
     stepNumber: m.step_number ?? undefined,
     stepIssueLabel: m.step_issue_label ?? undefined,
+    toolCalls: Array.isArray(m.tool_calls)
+      ? m.tool_calls.map((tc) => ({
+          id: tc.id,
+          toolName: tc.tool_name,
+          timestamp: tc.timestamp,
+          status: normalizeToolStatus(tc.status),
+          summary: tc.summary,
+          argsPreview: tc.args_preview,
+          argsText: tc.args_text ?? undefined,
+          outputText: tc.output_text ?? undefined,
+          durationMs: typeof tc.duration_ms === 'number' ? tc.duration_ms : undefined,
+        }))
+      : undefined,
   }));
+}
 
+export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] {
+  const nowIso = new Date().toISOString();
+  return messages.map((m) => ({
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    thinking: m.thinking ?? null,
+    in_context: Boolean(m.inContext),
+    temporary_context: Boolean(m.temporaryContext),
+    is_system_trigger: Boolean(m.isSystemTrigger),
+    step_number: typeof m.stepNumber === 'number' ? m.stepNumber : null,
+    step_issue_label: m.stepIssueLabel ?? null,
+    created_at: ensureIsoTimestamp(m.createdAt || nowIso),
+    model: m.model ?? null,
+    provider_id: m.providerId ?? null,
+    tokens_used: typeof m.tokensUsed === 'number' ? Math.round(m.tokensUsed) : null,
+    tok_per_sec: typeof m.tokPerSec === 'number' ? m.tokPerSec : null,
+    system_trigger_summary: m.systemTriggerSummary ?? null,
+    tool_calls: m.toolCalls
+      ? m.toolCalls.map((tc) => ({
+          id: tc.id,
+          tool_name: tc.toolName,
+          timestamp: tc.timestamp,
+          status: tc.status,
+          summary: tc.summary,
+          args_preview: tc.argsPreview,
+          args_text: tc.argsText ?? null,
+          output_text: tc.outputText ?? null,
+          duration_ms: typeof tc.durationMs === 'number' ? tc.durationMs : null,
+        }))
+      : null,
+  }));
+}
+
+export function mapRustChatToUi(rust: RustChatSession): ChatSession {
   return {
     id: rust.id,
     title: rust.title,
@@ -89,7 +170,7 @@ export function mapRustChatToUi(rust: RustChatSession): ChatSession {
     systemPrompt: rust.system_prompt ?? '',
     storageFile: rust.storage_file ?? '',
     updatedAt: formatDisplayTime(rust.updated_at),
-    messages,
+    messages: mapRustMessagesToUi(rust.messages),
   };
 }
 
@@ -106,18 +187,7 @@ export function mapUiChatToRust(chat: ChatSession): RustChatSession {
     storage_file: safeStorage,
     created_at: ensureIsoTimestamp(undefined),
     updated_at: ensureIsoTimestamp(chat.updatedAt || nowIso),
-    messages: chat.messages.map((m) => ({
-      id: m.id,
-      role: m.role,
-      content: m.content,
-      thinking: m.thinking ?? null,
-      in_context: Boolean(m.inContext),
-      temporary_context: Boolean(m.temporaryContext),
-      is_system_trigger: Boolean(m.isSystemTrigger),
-      step_number: typeof m.stepNumber === 'number' ? m.stepNumber : null,
-      step_issue_label: m.stepIssueLabel ?? null,
-      created_at: ensureIsoTimestamp(m.createdAt || nowIso),
-    })),
+    messages: mapUiMessagesToRust(chat.messages),
   };
 }
 
@@ -148,10 +218,37 @@ export function mapRustProjectToUi(rust: RustProjectEntry): ProjectSession {
     previewRunning: Boolean(rust.preview_running),
     previewHtml: `<!doctype html><html><body style="font-family:sans-serif;padding:24px;background:#0f172a;color:#e2e8f0;"><h2>${escapeHtml(rust.name)}</h2><p>HTML-демо (.mwai_preview/) готово к запуску.</p></body></html>`,
     files: [],
-    messages: [],
+    messages: mapRustMessagesToUi(rust.messages),
     approvals: [],
     ptyLines: [`$ cd "${rust.root_path}"`, 'Подключена реальная папка проекта (Tauri)'],
   };
+}
+
+/**
+ * Merges project list received from the Tauri snapshot with locally cached project state
+ * so existing local project feeds, files, or PTY output are never overwritten with empty arrays.
+ */
+export function mergeProjectsOnHydration(
+  remoteProjects: ProjectSession[],
+  localProjects: ProjectSession[],
+): ProjectSession[] {
+  return remoteProjects.map((remote) => {
+    const localMatch = localProjects.find(
+      (lp) => lp.id === remote.id || (lp.rootPath && lp.rootPath === remote.rootPath),
+    );
+    if (!localMatch) return remote;
+    return {
+      ...remote,
+      messages: remote.messages.length > 0 ? remote.messages : localMatch.messages,
+      files: remote.files.length > 0 ? remote.files : localMatch.files,
+      approvals: localMatch.approvals.length > 0 ? localMatch.approvals : remote.approvals,
+      ptyLines: localMatch.ptyLines.length > 2 ? localMatch.ptyLines : remote.ptyLines,
+      gitBranch:
+        remote.gitBranch !== 'main'
+          ? remote.gitBranch
+          : localMatch.gitBranch || remote.gitBranch,
+    };
+  });
 }
 
 function escapeHtml(raw: string): string {

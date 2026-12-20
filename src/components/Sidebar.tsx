@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   FolderGit2,
   FolderPlus,
@@ -33,6 +33,7 @@ interface SidebarProps {
   onSelectProject: (projectId: string) => void;
   onCreateProject: () => void;
   onStopRequest: (requestId: string) => void;
+  widthPx?: number;
 }
 
 export function Sidebar({
@@ -53,11 +54,27 @@ export function Sidebar({
   onSelectProject,
   onCreateProject,
   onStopRequest,
+  widthPx,
 }: SidebarProps) {
-  const sidebarBody = (
+  const [renderedMobile, setRenderedMobile] = useState(openMobile);
+
+  useEffect(() => {
+    if (openMobile) {
+      setRenderedMobile(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setRenderedMobile(false), 175);
+    return () => window.clearTimeout(timer);
+  }, [openMobile]);
+
+  const renderSidebarBody = (isDesktopColumn: boolean) => (
     <aside
       aria-label={mode === 'chat' ? 'Список чатов' : 'Список проектов'}
-      className="flex h-full w-[248px] shrink-0 flex-col border-r mwai-sidebar"
+      data-testid={isDesktopColumn ? 'desktop-sidebar' : undefined}
+      style={isDesktopColumn && widthPx ? { width: `${widthPx}px` } : undefined}
+      className={`flex h-full shrink-0 flex-col border-r mwai-sidebar ${
+        isDesktopColumn && widthPx ? '' : 'w-[248px]'
+      }`}
     >
       {/* Header action */}
       <div className="flex items-center justify-between gap-2 border-b border-slate-400/20 px-2.5 py-2 dark:border-slate-700/50">
@@ -259,15 +276,27 @@ export function Sidebar({
 
   return (
     <>
-      <div className="hidden lg:flex h-full">{sidebarBody}</div>
-      {openMobile && (
-        <div className="fixed inset-0 z-40 flex lg:hidden">
+      <div className="hidden lg:flex h-full">{renderSidebarBody(true)}</div>
+      {renderedMobile && (
+        <div
+          data-testid="mobile-sidebar-drawer"
+          className="fixed inset-0 z-40 flex lg:hidden"
+        >
           <div
-            className="fixed inset-0 bg-slate-950/50 backdrop-blur-[1px]"
+            className={`fixed inset-0 bg-slate-950/50 backdrop-blur-[1px] ${
+              openMobile ? 'mwai-anim-backdrop-in' : 'mwai-anim-backdrop-out pointer-events-none'
+            }`}
+            onPointerDown={onCloseMobile}
             onClick={onCloseMobile}
             aria-hidden="true"
           />
-          <div className="relative z-10 h-full">{sidebarBody}</div>
+          <div
+            className={`relative z-10 h-full ${
+              openMobile ? 'mwai-anim-drawer-left-in' : 'mwai-anim-drawer-left-out pointer-events-none'
+            }`}
+          >
+            {renderSidebarBody(false)}
+          </div>
         </div>
       )}
     </>

@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Brain,
@@ -112,11 +112,35 @@ export function Composer({
 
   const thinkingUnsupported = activeCapability?.supportsThinking === false;
 
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const slashPopupRef = useRef<HTMLDivElement>(null);
+
   const slashPrefix = text.startsWith('/') ? text.split(/\s/)[0].toLowerCase() : '';
   const matchingSlash =
-    slashPrefix && !text.includes(' ')
+    !slashDismissed && slashPrefix && !text.includes(' ')
       ? slashCommands.filter((c) => c.command.toLowerCase().startsWith(slashPrefix))
       : [];
+
+  useEffect(() => {
+    if (matchingSlash.length === 0) return;
+    const onOutside = (e: PointerEvent) => {
+      if (slashPopupRef.current && !slashPopupRef.current.contains(e.target as Node)) {
+        setSlashDismissed(true);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        setSlashDismissed(true);
+      }
+    };
+    document.addEventListener('pointerdown', onOutside);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onOutside);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [matchingSlash.length]);
 
   const handleSubmit = (interrupt = false) => {
     const trimmed = text.trim();
@@ -181,7 +205,11 @@ export function Composer({
 
         {/* Slash command autocomplete popup */}
         {matchingSlash.length > 0 && (
-          <div className="mb-2 max-h-48 overflow-y-auto rounded-xl border border-slate-300/80 bg-white/95 shadow-lg backdrop-blur-xl dark:border-slate-700/80 dark:bg-[#0d1424]/95 mwai-anim-pop-up-in">
+          <div
+            ref={slashPopupRef}
+            data-testid="composer-slash-popup"
+            className="mb-2 max-h-48 overflow-y-auto rounded-xl border border-slate-300/80 bg-white/95 shadow-lg backdrop-blur-xl dark:border-slate-700/80 dark:bg-[#0d1424]/95 mwai-anim-pop-up-in"
+          >
             {matchingSlash.map((cmd) => (
               <button
                 key={cmd.command}
@@ -374,7 +402,10 @@ export function Composer({
           <textarea
             rows={1}
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setText(e.target.value);
+              setSlashDismissed(false);
+            }}
             onPaste={handlePaste}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {

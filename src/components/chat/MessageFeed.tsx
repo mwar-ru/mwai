@@ -3,6 +3,7 @@ import {
   Activity,
   AlertTriangle,
   ArrowDown,
+  ArrowDownToLine,
   ArrowUp,
   Check,
   ChevronDown,
@@ -17,6 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import type { MessageItem, MessageUsageDetails, PlatformKind } from '../../types/mwai';
+import {
+  computeFeedNavState,
+  type FeedMessageBounds,
+  type FeedNavState,
+} from '../../core/feedNavigation';
 import { matchGlobalHotkey } from '../../core/hotkeys';
 import { getFeedSearchAriaLabel } from '../../core/platformCopy';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -30,6 +36,8 @@ interface MessageFeedProps {
   onToggleContext: (msgId: string, kind: 'permanent' | 'temporary') => void;
   onDeleteMessage: (msgId: string) => void;
   onContinueFromInterrupt: (msgId: string) => void;
+  canContinueAgentTask?: boolean;
+  onContinueAgentTask?: () => void;
   onReplaceSource?: (filename: string, code: string) => void;
   findOpen?: boolean;
   onFindOpenChange?: (open: boolean) => void;
@@ -103,6 +111,8 @@ export function MessageFeed({
   onToggleContext,
   onDeleteMessage,
   onContinueFromInterrupt,
+  canContinueAgentTask = false,
+  onContinueAgentTask,
   onReplaceSource,
   findOpen: controlledFindOpen,
   onFindOpenChange,
@@ -118,7 +128,9 @@ export function MessageFeed({
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
   const [expandedTriggers, setExpandedTriggers] = useState<Record<string, boolean>>({});
   const [expandedUsage, setExpandedUsage] = useState<Record<string, boolean>>({});
+  const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedToolPart, setCopiedToolPart] = useState<string | null>(null);
   const [internalFindOpen, setInternalFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
 
@@ -151,8 +163,32 @@ export function MessageFeed({
       )
     : messages;
 
-  const [canScrollUp, setCanScrollUp] = useState(false);
-  const [canScrollDown, setCanScrollDown] = useState(false);
+  const [navState, setNavState] = useState<FeedNavState>({
+    prevIndex: null,
+    nextIndex: null,
+    canStepPrev: false,
+    canStepNext: false,
+    canJumpBottom: false,
+  });
+
+  const collectMessageBounds = useCallback((): FeedMessageBounds[] => {
+    const el = scrollRef.current;
+    if (!el) return [];
+    const scrollRect = el.getBoundingClientRect();
+    const nodes = el.querySelectorAll<HTMLElement>('[data-feed-msg-index]');
+    const items: FeedMessageBounds[] = [];
+    nodes.forEach((node) => {
+      const idx = Number(node.dataset.feedMsgIndex);
+      if (!Number.isFinite(idx)) return;
+      const r = node.getBoundingClientRect();
+      items.push({
+        index: idx,
+        top: r.top - scrollRect.top + el.scrollTop,
+        bottom: r.bottom - scrollRect.top + el.scrollTop,
+      });
+    });
+    return items;
+  }, []);
 
   const updateScrollState = useCallback(() => {
     const el = scrollRef.current;
@@ -164,9 +200,16 @@ export function MessageFeed({
     } else if (distanceFromBottom <= 8) {
       isPinnedToBottomRef.current = true;
     }
-    setCanScrollUp(el.scrollTop > 24);
-    setCanScrollDown(distanceFromBottom > 24);
-  }, []);
+    const items = collectMessageBounds();
+    setNavState(
+      computeFeedNavState({
+        scrollTop: el.scrollTop,
+        viewportHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+        items,
+      }),
+    );
+  }, [collectMessageBounds]);
 
   const stickToBottomIfPinned = useCallback(
     (smooth = false, force = false) => {
@@ -229,13 +272,11 @@ export function MessageFeed({
     lastUserMsgIdRef.current = lastUserMsgId;
 
     if (newUserMessageSent) {
-      // User just sent a new prompt (often appended together with the streaming assistant bubble)
       isPinnedToBottomRef.current = true;
       stickToBottomIfPinned(false, true);
     } else if (added && isPinnedToBottomRef.current) {
       stickToBottomIfPinned(false, false);
     } else if (isPinnedToBottomRef.current) {
-      // Content grew during live streaming or updated metadata while pinned to bottom
       stickToBottomIfPinned(false, false);
     }
   }, [
@@ -248,17 +289,25 @@ export function MessageFeed({
     stickToBottomIfPinned,
   ]);
 
-  const scrollTo = (pos: 'top' | 'bottom') => {
+  const scrollToMessageIndex = (targetIdx: number) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const targetNode = el.querySelector<HTMLElement>(`[data-feed-msg-index="${targetIdx}"]`);
+    if (!targetNode) return;
+    isPinnedToBottomRef.current = false;
+    programmaticScrollUntilRef.current = Date.now() + 450;
+    const scrollRect = el.getBoundingClientRect();
+    const nodeRect = targetNode.getBoundingClientRect();
+    const targetTop = Math.max(0, nodeRect.top - scrollRect.top + el.scrollTop - 10);
+    el.scrollTo({ top: targetTop, behavior: 'smooth' });
+  };
+
+  const scrollToBottom = () => {
     if (!scrollRef.current) return;
-    if (pos === 'bottom') {
-      isPinnedToBottomRef.current = true;
-      programmaticScrollUntilRef.current = Date.now() + 550;
-    } else {
-      isPinnedToBottomRef.current = false;
-      programmaticScrollUntilRef.current = 0;
-    }
+    isPinnedToBottomRef.current = true;
+    programmaticScrollUntilRef.current = Date.now() + 550;
     scrollRef.current.scrollTo({
-      top: pos === 'top' ? 0 : scrollRef.current.scrollHeight,
+      top: scrollRef.current.scrollHeight,
       behavior: 'smooth',
     });
   };
@@ -267,6 +316,12 @@ export function MessageFeed({
     navigator.clipboard?.writeText(msg.content).catch(() => {});
     setCopiedId(msg.id);
     setTimeout(() => setCopiedId(null), 1500);
+  };
+
+  const handleCopyToolText = (key: string, text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedToolPart(key);
+    setTimeout(() => setCopiedToolPart((prev) => (prev === key ? null : prev)), 1500);
   };
 
   return (
@@ -300,6 +355,39 @@ export function MessageFeed({
         </div>
       )}
 
+      {/* Top-right step-by-message navigation buttons (↑ previous, ↓ next) */}
+      {(navState.canStepPrev || navState.canStepNext) && (
+        <div
+          data-testid="feed-top-nav"
+          className="pointer-events-none absolute top-3 right-3 z-10 flex flex-col gap-1.5"
+        >
+          {navState.canStepPrev && navState.prevIndex !== null && (
+            <button
+              type="button"
+              data-testid="feed-nav-prev"
+              onClick={() => scrollToMessageIndex(navState.prevIndex!)}
+              aria-label="Предыдущее сообщение"
+              title="На 1 сообщение вверх"
+              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200 mwai-anim-pop-down-in"
+            >
+              <ArrowUp className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {navState.canStepNext && navState.nextIndex !== null && (
+            <button
+              type="button"
+              data-testid="feed-nav-next"
+              onClick={() => scrollToMessageIndex(navState.nextIndex!)}
+              aria-label="Следующее сообщение"
+              title="На 1 сообщение вниз"
+              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200 mwai-anim-pop-down-in"
+            >
+              <ArrowDown className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
+      )}
+
       <div
         ref={scrollRef}
         onScroll={updateScrollState}
@@ -319,7 +407,7 @@ export function MessageFeed({
               </p>
             </div>
           ) : (
-            filteredMessages.map((msg) => {
+            filteredMessages.map((msg, idx) => {
               const isUser = msg.role === 'user';
               const hasIssue = Boolean(msg.stepIssueLabel);
               const isTrigger = Boolean(msg.isSystemTrigger);
@@ -348,6 +436,7 @@ export function MessageFeed({
               return (
                 <article
                   key={msg.id}
+                  data-feed-msg-index={idx}
                   data-role={isTrigger ? 'trigger' : isUser ? 'user' : 'assistant'}
                   className={cardClasses}
                 >
@@ -568,47 +657,134 @@ export function MessageFeed({
                         </div>
                       )}
 
-                      {/* Tool call traces */}
+                      {/* Expandable tool call traces with full arguments & output inspector */}
                       {msg.toolCalls && msg.toolCalls.length > 0 && (
                         <div className="mb-3 space-y-1.5">
-                          {msg.toolCalls.map((tc) => (
-                            <div
-                              key={tc.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950/70"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <Wrench className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                                <span className="font-mono text-slate-500 tabular-nums shrink-0">
-                                  {tc.timestamp}
-                                </span>
-                                <span className="font-mono font-medium text-slate-800 dark:text-slate-100 truncate">
-                                  {tc.toolName}
-                                </span>
-                                <span className="text-slate-500 dark:text-slate-400 truncate">
-                                  {tc.summary}
-                                </span>
-                              </div>
-                              <span
-                                className={`text-[11px] font-medium shrink-0 ${
-                                  tc.status === 'ok'
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : tc.status === 'blocked'
-                                      ? 'text-amber-600 dark:text-amber-400'
-                                      : tc.status === 'error'
-                                        ? 'text-rose-600 dark:text-rose-400'
-                                        : 'text-sky-600 dark:text-sky-400'
-                                }`}
+                          {msg.toolCalls.map((tc) => {
+                            const isToolOpen = Boolean(expandedTools[tc.id]);
+                            const argsDisplay = tc.argsText?.trim() || tc.argsPreview || '{}';
+                            const outputDisplay = tc.outputText?.trim() || tc.summary;
+                            return (
+                              <div
+                                key={tc.id}
+                                data-testid={`tool-call-${tc.id}`}
+                                className="rounded-lg border border-slate-300/60 bg-slate-100/55 text-xs dark:border-slate-800 dark:bg-slate-950/70 overflow-hidden"
                               >
-                                {tc.status === 'ok'
-                                  ? 'Выполнено'
-                                  : tc.status === 'blocked'
-                                    ? 'Заблокировано (Plan)'
-                                    : tc.status === 'error'
-                                      ? 'Ошибка'
-                                      : 'Выполняется…'}
-                              </span>
-                            </div>
-                          ))}
+                                <button
+                                  type="button"
+                                  data-testid={`tool-call-toggle-${tc.id}`}
+                                  aria-expanded={isToolOpen}
+                                  onClick={() =>
+                                    setExpandedTools((prev) => ({
+                                      ...prev,
+                                      [tc.id]: !prev[tc.id],
+                                    }))
+                                  }
+                                  className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-slate-200/55 dark:hover:bg-slate-900/60"
+                                >
+                                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                                    <Wrench className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                    <span className="font-mono text-slate-500 tabular-nums shrink-0">
+                                      {tc.timestamp}
+                                    </span>
+                                    <span className="font-mono font-medium text-slate-800 dark:text-slate-100 shrink-0">
+                                      {tc.toolName}
+                                    </span>
+                                    <span className="text-slate-500 dark:text-slate-400 truncate">
+                                      {tc.summary}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    {typeof tc.durationMs === 'number' && (
+                                      <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                        {formatDurationMs(tc.durationMs)}
+                                      </span>
+                                    )}
+                                    <span
+                                      className={`text-[11px] font-medium ${
+                                        tc.status === 'ok'
+                                          ? 'text-emerald-600 dark:text-emerald-400'
+                                          : tc.status === 'blocked'
+                                            ? 'text-amber-600 dark:text-amber-400'
+                                            : tc.status === 'error'
+                                              ? 'text-rose-600 dark:text-rose-400'
+                                              : 'text-sky-600 dark:text-sky-400'
+                                      }`}
+                                    >
+                                      {tc.status === 'ok'
+                                        ? 'Выполнено'
+                                        : tc.status === 'blocked'
+                                          ? 'Заблокировано (Plan)'
+                                          : tc.status === 'error'
+                                            ? 'Ошибка'
+                                            : 'Выполняется…'}
+                                    </span>
+                                    <ChevronRight
+                                      className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 ${
+                                        isToolOpen ? 'rotate-90' : ''
+                                      }`}
+                                    />
+                                  </div>
+                                </button>
+
+                                <div
+                                  className="mwai-collapse"
+                                  data-open={isToolOpen ? 'true' : 'false'}
+                                  data-testid={`tool-call-panel-${tc.id}`}
+                                >
+                                  <div>
+                                    <div className="space-y-2 border-t border-slate-200/80 px-3 py-2.5 dark:border-slate-800/80">
+                                      <div>
+                                        <div className="mb-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                          <span>Параметры вызова</span>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleCopyToolText(`${tc.id}-args`, argsDisplay)
+                                            }
+                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                          >
+                                            {copiedToolPart === `${tc.id}-args` ? (
+                                              <Check className="h-3 w-3 text-emerald-500" />
+                                            ) : (
+                                              <Copy className="h-3 w-3" />
+                                            )}
+                                            Копировать
+                                          </button>
+                                        </div>
+                                        <pre className="max-h-40 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[11px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
+                                          {argsDisplay}
+                                        </pre>
+                                      </div>
+
+                                      <div>
+                                        <div className="mb-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                          <span>Вывод / результат</span>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleCopyToolText(`${tc.id}-out`, outputDisplay)
+                                            }
+                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                          >
+                                            {copiedToolPart === `${tc.id}-out` ? (
+                                              <Check className="h-3 w-3 text-emerald-500" />
+                                            ) : (
+                                              <Copy className="h-3 w-3" />
+                                            )}
+                                            Копировать
+                                          </button>
+                                        </div>
+                                        <pre className="max-h-64 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[11px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
+                                          {outputDisplay}
+                                        </pre>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
 
@@ -668,6 +844,23 @@ export function MessageFeed({
             })
           )}
 
+          {!isStreaming && canContinueAgentTask && onContinueAgentTask && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/60 bg-amber-100/60 px-4 py-2.5 text-xs dark:border-amber-500/40 dark:bg-amber-950/35 mwai-anim-msg-enter">
+              <span className="text-amber-900 dark:text-amber-200">
+                Агент приостановился на лимите шагов. Можно продолжить выполнение с текущего контекста.
+              </span>
+              <button
+                type="button"
+                data-testid="agent-continue-task"
+                onClick={onContinueAgentTask}
+                className="inline-flex items-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-1.5 font-semibold whitespace-nowrap"
+              >
+                <Play className="h-3.5 w-3.5" />
+                Продолжить выполнение
+              </button>
+            </div>
+          )}
+
           {isStreaming && (
             <div className="flex items-center gap-2.5 rounded-xl border mwai-accent-soft px-4 py-2.5 text-xs mwai-anim-msg-enter">
               <span className="h-2 w-2 rounded-full mwai-accent-dot animate-pulse shrink-0" />
@@ -679,32 +872,21 @@ export function MessageFeed({
         </div>
       </div>
 
-      {/* Conditional floating scroll arrows (hidden when already at top/bottom) */}
-      {(canScrollUp || canScrollDown) && (
-        <div className="pointer-events-none absolute bottom-3 right-3 flex flex-col gap-1.5">
-          {canScrollUp && (
-            <button
-              type="button"
-              onClick={() => scrollTo('top')}
-              aria-label="Прокрутить вверх"
-              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200 mwai-anim-pop-up-in"
-            >
-              <ArrowUp className="h-3.5 w-3.5" />
-            </button>
-          )}
-          {canScrollDown && (
-            <button
-              type="button"
-              onClick={() => scrollTo('bottom')}
-              aria-label="Прокрутить вниз"
-              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200 mwai-anim-pop-up-in"
-            >
-              <ArrowDown className="h-3.5 w-3.5" />
-            </button>
-          )}
+      {/* Bottom-right jump-to-end button (shown only when not at bottom) */}
+      {navState.canJumpBottom && (
+        <div className="pointer-events-none absolute bottom-3 right-3 z-10">
+          <button
+            type="button"
+            data-testid="feed-jump-bottom"
+            onClick={scrollToBottom}
+            aria-label="В конец ленты"
+            title="Прокрутить в самый низ"
+            className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200 mwai-anim-pop-up-in"
+          >
+            <ArrowDownToLine className="h-3.5 w-3.5" />
+          </button>
         </div>
       )}
     </div>
   );
 }
-

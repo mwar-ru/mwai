@@ -103,9 +103,10 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
   const extractCall = (body: string, rawFormat: ExtractedToolCall['rawFormat']): string => {
     const parsed = recoverJsonObject(body);
     if (parsed && typeof parsed.name === 'string') {
+      const rawArgs = parsed.arguments ?? parsed.args;
       const args =
-        parsed.arguments && typeof parsed.arguments === 'object' && !Array.isArray(parsed.arguments)
-          ? (parsed.arguments as Record<string, unknown>)
+        rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+          ? (rawArgs as Record<string, unknown>)
           : {};
       toolCalls.push({ name: parsed.name, arguments: args, rawFormat });
       return '';

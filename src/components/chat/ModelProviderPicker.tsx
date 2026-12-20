@@ -74,7 +74,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
 
   useEffect(() => {
     if (!open) return;
-    const onOutside = (e: MouseEvent) => {
+    const onOutside = (e: PointerEvent) => {
       if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
         setOpen(false);
       }
@@ -85,10 +85,10 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
         setOpen(false);
       }
     };
-    document.addEventListener('mousedown', onOutside);
+    document.addEventListener('pointerdown', onOutside);
     document.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onOutside);
+      document.removeEventListener('pointerdown', onOutside);
       document.removeEventListener('keydown', onKey);
     };
   }, [open]);
