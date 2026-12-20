@@ -1,0 +1,291 @@
+import type { AgentPolicy, ProjectSession } from '../types/mwai';
+
+export type ShellDecision = 'allow' | 'approval' | 'block';
+
+export interface ShellCommandAssessment {
+  decision: ShellDecision;
+  severity: 'amber' | 'danger';
+  title: string;
+  reason: string;
+  normalizedCommand: string;
+}
+
+const DANGER_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  {
+    re: /\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|\brm\s+--recursive\s+--force/i,
+    reason: 'Рекурсивное принудительное удаление файлов (rm -rf)',
+  },
+  {
+    re: /\b(rmdir|rd)\s+\/s|\bdel\s+\/[sfq]/i,
+    reason: 'Принудительное удаление каталогов или файлов Windows',
+  },
+  {
+    re: /\bgit\s+push\b[^\n]*(--force|-f\b|--force-with-lease)/i,
+    reason: 'Перезапись истории в удалённом Git-репозитории (--force)',
+  },
+  {
+    re: /\bgit\s+reset\s+--hard\b/i,
+    reason: 'Необратимый сброс рабочих изменений (git reset --hard)',
+  },
+  {
+    re: /\bgit\s+clean\s+-[a-z]*f[a-z]*d|\bgit\s+clean\s+-[a-z]*d[a-z]*f/i,
+    reason: 'Удаление всех неотслеживаемых файлов и папок (git clean -fd)',
+  },
+  {
+    re: /\bgit\s+remote\s+set-url\b/i,
+    reason: 'Изменение URL удалённого репозитория (RepoBoundaryLock)',
+  },
+  {
+    re: /\bgit\s+branch\s+-D\b/,
+    reason: 'Принудительное удаление ветки Git (-D)',
+  },
+  {
+    re: /\b(mkfs|format\s+[a-z]:|dd\s+if=|shutdown\b|reboot\b|sudo\s+|chmod\s+777\b)/i,
+    reason: 'Системная или привилегированная команда вне безопасной песочницы',
+  },
+  {
+    re: /\b(curl|wget)\b[^|\n]+\|\s*(sh|bash|zsh|pwsh|powershell)\b/i,
+    reason: 'Загрузка и немедленное выполнение удалённого скрипта',
+  },
+];
+
+const BOUNDARY_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  {
+    re: /\bgit\s+push\b/i,
+    reason: 'Публикация коммитов в удалённый репозиторий (RepoBoundaryLock)',
+  },
+  {
+    re: /\b(npm|pnpm|yarn|cargo)\s+publish\b/i,
+    reason: 'Публикация пакета во внешний реестр',
+  },
+];
+
+const AGENT_MUTATING_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  {
+    re: /\bgit\s+(commit|merge|rebase|checkout|switch|restore|cherry-pick|tag)\b/i,
+    reason: 'Изменение состояния Git-репозитория',
+  },
+  {
+    re: /\b(rm|mv|cp|mkdir|touch|rmdir|del|move|copy|ren)\s+/i,
+    reason: 'Файловая операция через shell',
+  },
+  {
+    re: /(?:^|[^2])>>?\s*\S/,
+    reason: 'Перенаправление вывода в файл',
+  },
+  {
+    re: /\b(npm|pnpm|yarn)\s+(install|i|add|remove|uninstall)\b|\bcargo\s+(add|remove)\b|\bpip\s+install\b/i,
+    reason: 'Изменение зависимостей проекта',
+  },
+];
+
+/**
+ * Strips ANSI CSI/OSC escape sequences and normalizes carriage returns for clean PTY output.
+ */
+export function stripAnsiCodes(input: string): string {
+  if (!input) return '';
+  return input
+    // OSC sequences: ESC ] ... BEL or ESC \
+    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, '')
+    // CSI sequences: ESC [ ... final byte
+    .replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, '')
+    // Single-char escapes
+    .replace(/\u001b[@-Z\\-_]/g, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '');
+}
+
+/**
+ * Evaluates whether a shell command should run directly, require explicit user approval
+ * (RepoBoundaryLock), or be blocked by the active AgentPolicy / opt-in settings.
+ */
+export function assessShellCommand(
+  rawCommand: string,
+  options: {
+    policy: AgentPolicy;
+    allowLocalShellTool: boolean;
+    source: 'pty' | 'agent';
+  },
+): ShellCommandAssessment {
+  const normalizedCommand = rawCommand.trim();
+  if (!normalizedCommand) {
+    return {
+      decision: 'block',
+      severity: 'amber',
+      title: 'Пустая команда',
+      reason: 'Введите непустую команду для выполнения.',
+      normalizedCommand: '',
+    };
+  }
+
+  // Agent calls obey Plan mode and explicit Local Shell opt-in first
+  if (options.source === 'agent') {
+    if (options.policy === 'plan') {
+      return {
+        decision: 'block',
+        severity: 'amber',
+        title: 'Заблокировано политикой Plan',
+        reason: 'Режим Plan (только чтение) запрещает выполнение shell-команд агентом.',
+        normalizedCommand,
+      };
+    }
+    if (!options.allowLocalShellTool) {
+      return {
+        decision: 'block',
+        severity: 'amber',
+        title: 'Локальный shell отключён',
+        reason:
+          'Включите «Локальный shell (opt-in)» в Настройках → Инструменты, чтобы разрешить агенту запуск команд.',
+        normalizedCommand,
+      };
+    }
+  }
+
+  // Dangerous RepoBoundaryLock patterns always require explicit confirmation
+  for (const rule of DANGER_PATTERNS) {
+    if (rule.re.test(normalizedCommand)) {
+      return {
+        decision: 'approval',
+        severity: 'danger',
+        title: 'RepoBoundaryLock: опасная команда',
+        reason: rule.reason,
+        normalizedCommand,
+      };
+    }
+  }
+
+  // External boundary actions (git push / publish) always ask approval
+  for (const rule of BOUNDARY_PATTERNS) {
+    if (rule.re.test(normalizedCommand)) {
+      return {
+        decision: 'approval',
+        severity: 'amber',
+        title: 'RepoBoundaryLock: внешний выход за пределы проекта',
+        reason: rule.reason,
+        normalizedCommand,
+      };
+    }
+  }
+
+  // In Agent Auto mode, mutating shell commands ask for approval; Build mode runs them inside project root
+  if (options.source === 'agent' && options.policy === 'auto') {
+    for (const rule of AGENT_MUTATING_PATTERNS) {
+      if (rule.re.test(normalizedCommand)) {
+        return {
+          decision: 'approval',
+          severity: 'amber',
+          title: 'Подтверждение shell-команды агента',
+          reason: rule.reason,
+          normalizedCommand,
+        };
+      }
+    }
+  }
+
+  return {
+    decision: 'allow',
+    severity: 'amber',
+    title: 'Команда разрешена',
+    reason: 'Выполнение в песочнице корня проекта.',
+    normalizedCommand,
+  };
+}
+
+/**
+ * Deterministic preview-mode shell responder so PTY terminal testing in web preview
+ * produces realistic project-aware output without a native Rust PTY process.
+ */
+export function simulatePreviewShellCommand(
+  rawCommand: string,
+  project: ProjectSession,
+): { lines: string[]; clear?: boolean } {
+  const cmd = rawCommand.trim();
+  const lower = cmd.toLowerCase();
+
+  if (lower === 'clear' || lower === 'cls') {
+    return { lines: [], clear: true };
+  }
+  if (lower === 'pwd') {
+    return { lines: [project.rootPath] };
+  }
+  if (lower === 'whoami') {
+    return { lines: ['mwai-preview-user'] };
+  }
+  if (lower === 'help') {
+    return {
+      lines: [
+        'Доступные команды в веб-превью PTY: git status, git branch, git log, ls, pwd, cat <файл>, cargo check, npm test, echo <текст>, clear.',
+        'Опасные команды (например, git push или git reset --hard) открывают баннер подтверждения RepoBoundaryLock.',
+      ],
+    };
+  }
+  if (lower === 'ls' || lower === 'dir' || lower.startsWith('ls ')) {
+    const names = project.files.map((f) => (f.kind === 'dir' ? `${f.name}/` : f.name));
+    return { lines: [names.length > 0 ? names.join('   ') : '(пустая папка)'] };
+  }
+  if (lower.startsWith('git status')) {
+    return {
+      lines: [
+        `## ${project.gitBranch}...origin/${project.gitBranch}`,
+        'working tree clean (превью)',
+      ],
+    };
+  }
+  if (lower.startsWith('git branch')) {
+    return { lines: [`* ${project.gitBranch}`] };
+  }
+  if (lower.startsWith('git log')) {
+    return {
+      lines: [
+        `a1b2c3d (HEAD -> ${project.gitBranch}) feat: live PTY terminal & shell approvals`,
+        '9f8e7d6 fix: Gemini models discovery & theme engine',
+      ],
+    };
+  }
+  if (lower.startsWith('git push')) {
+    return {
+      lines: [
+        `To origin/${project.gitBranch}`,
+        `✓ Одобренная отправка ${project.gitBranch} завершена (превью).`,
+      ],
+    };
+  }
+  if (lower.startsWith('cargo check')) {
+    return {
+      lines: [
+        '    Checking mwai v0.1.13',
+        '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.84s',
+      ],
+    };
+  }
+  if (lower.startsWith('npm test') || lower.startsWith('cargo test')) {
+    return {
+      lines: ['✓ Все проверки прошли успешно (0 ошибок)'],
+    };
+  }
+  if (lower.startsWith('echo ')) {
+    return { lines: [cmd.slice(5).replace(/^["']|["']$/g, '')] };
+  }
+  if (lower.startsWith('cat ')) {
+    const targetName = cmd.slice(4).trim();
+    const flatFind = (nodes: ProjectSession['files']): string | null => {
+      for (const node of nodes) {
+        if (node.kind === 'file' && (node.path === targetName || node.name === targetName)) {
+          return node.content ?? '// содержимое файла не загружено';
+        }
+        if (node.children) {
+          const nested = flatFind(node.children);
+          if (nested !== null) return nested;
+        }
+      }
+      return null;
+    };
+    const found = flatFind(project.files);
+    if (found !== null) {
+      return { lines: found.split('\n').slice(0, 24) };
+    }
+    return { lines: [`cat: ${targetName}: файл не найден в дереве проекта`] };
+  }
+
+  return { lines: [`✓ Выполнено в ${project.rootPath}: ${cmd}`] };
+}

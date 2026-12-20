@@ -3,7 +3,7 @@ export type AgentPolicy = 'auto' | 'plan' | 'build';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 export type ProviderStatus = 'ok' | 'limit' | 'unavailable';
 export type ThemeMode = 'dark' | 'light' | 'system';
-export type WallpaperStyle = 'none' | 'grid' | 'dots' | 'topo';
+export type WallpaperStyle = 'none' | 'doodles' | 'grid' | 'dots' | 'topo' | 'circuit' | 'aurora';
 export type PlatformKind = 'windows' | 'linux' | 'macos' | 'android' | 'web';
 
 export interface ProviderConfig {
@@ -145,6 +145,10 @@ export interface SystemLogEntry {
 export interface SettingsState {
   theme: ThemeMode;
   wallpaper: WallpaperStyle;
+  accentColor: string;
+  accentIntensity: number;
+  wallpaperIntensity: number;
+  gradientEnabled: boolean;
   uiScaleLandscape: number;
   uiScalePortrait: number;
   chatsFolder: string;

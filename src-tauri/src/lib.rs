@@ -17,6 +17,7 @@ use app_state::{
 use llm::client::{LlmHttpClient, LlmMessageInput};
 use llm::stream_registry::{StreamRegistry, StreamSnapshot};
 use migration::{GodotImportReport, GodotMigrationCandidate};
+use project::pty::{PtyRegistry, PtySessionSnapshot, ShellCommandOutput};
 use project::{GitStatusSummary, ProjectFileEntry, ProjectSearchHit};
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +33,7 @@ use uuid::Uuid;
 pub type SharedState = Arc<RwLock<AppState>>;
 pub type SharedUpdater = Arc<UpdateProgressTracker>;
 pub type SharedStreams = Arc<StreamRegistry>;
+pub type SharedPty = Arc<PtyRegistry>;
 pub type SharedMinimizeToTray = Arc<AtomicBool>;
 
 #[derive(Debug, Clone, Serialize)]
@@ -117,6 +119,7 @@ async fn refresh_provider_models(
     state: State<'_, SharedState>,
     provider_id: String,
     base_url_override: Option<String>,
+    api_key_override: Option<String>,
 ) -> Result<ProviderConfig, String> {
     let (base_url, api_key) = {
         let guard = state.read().await;
@@ -128,7 +131,10 @@ async fn refresh_provider_models(
         let url = base_url_override
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| prov.base_url.clone());
-        let key = guard.get_provider_api_key(&provider_id);
+        let key = api_key_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| guard.get_provider_api_key(&provider_id));
         (url, key)
     };
 
@@ -415,6 +421,8 @@ async fn execute_agent_tool(
     policy: AgentPolicy,
     tool_name: String,
     args: serde_json::Value,
+    allow_local_shell: Option<bool>,
+    shell_approved: Option<bool>,
 ) -> Result<AgentToolExecutionResult, String> {
     let (root_path, git_dir_override) = {
         let guard = state.read().await;
@@ -425,13 +433,76 @@ async fn execute_agent_tool(
             .map(|p| (p.root_path.clone(), p.git_dir_override.clone()))
             .ok_or_else(|| format!("Project not found: {project_id}"))?
     };
-    Ok(agent::execute_project_tool(
+    Ok(agent::execute_project_tool_async(
         &root_path,
         git_dir_override.as_deref(),
         policy,
         &tool_name,
         &args,
-    ))
+        allow_local_shell.unwrap_or(false),
+        shell_approved.unwrap_or(false),
+    )
+    .await)
+}
+
+#[tauri::command]
+async fn pty_start_session(
+    state: State<'_, SharedState>,
+    pty: State<'_, SharedPty>,
+    project_id: String,
+) -> Result<PtySessionSnapshot, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    pty.start_session(&project_id, &root_path)
+}
+
+#[tauri::command]
+fn pty_write_input(
+    pty: State<'_, SharedPty>,
+    project_id: String,
+    data: String,
+) -> Result<(), String> {
+    pty.write_input(&project_id, &data)
+}
+
+#[tauri::command]
+fn pty_poll_output(
+    pty: State<'_, SharedPty>,
+    project_id: String,
+    cursor: usize,
+) -> Result<PtySessionSnapshot, String> {
+    pty.poll_output(&project_id, cursor)
+}
+
+#[tauri::command]
+fn pty_stop_session(pty: State<'_, SharedPty>, project_id: String) -> Result<bool, String> {
+    pty.stop_session(&project_id)
+}
+
+#[tauri::command]
+async fn run_project_shell_command(
+    state: State<'_, SharedState>,
+    project_id: String,
+    command: String,
+    timeout_secs: Option<u64>,
+) -> Result<ShellCommandOutput, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::pty::run_oneshot_shell_command(&root_path, &command, timeout_secs.unwrap_or(60)).await
 }
 
 #[tauri::command]
@@ -501,6 +572,7 @@ pub fn run() {
     let app_state = Arc::new(RwLock::new(initial_state));
     let updater_state: SharedUpdater = Arc::new(UpdateProgressTracker::default());
     let stream_state: SharedStreams = Arc::new(StreamRegistry::new());
+    let pty_state: SharedPty = Arc::new(PtyRegistry::new());
     let tray_state: SharedMinimizeToTray = Arc::new(AtomicBool::new(initial_tray));
 
     let builder = tauri::Builder::default()
@@ -510,6 +582,7 @@ pub fn run() {
         .manage(app_state)
         .manage(updater_state)
         .manage(stream_state)
+        .manage(pty_state)
         .manage(tray_state)
         .setup(|app| {
             #[cfg(not(target_os = "android"))]
@@ -586,6 +659,11 @@ pub fn run() {
             write_project_file,
             search_project_text,
             execute_agent_tool,
+            pty_start_session,
+            pty_write_input,
+            pty_poll_output,
+            pty_stop_session,
+            run_project_shell_command,
             get_project_git_status,
             upsert_provider,
             set_provider_api_key,

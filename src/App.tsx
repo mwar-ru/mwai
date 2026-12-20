@@ -102,6 +102,25 @@ import { MigrationModal } from './components/modals/MigrationModal';
 import { SettingsDrawer, type SettingsSection } from './components/modals/SettingsDrawer';
 import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
+import { buildThemeCssVars } from './core/themeEngine';
+import { assessShellCommand, simulatePreviewShellCommand } from './core/shellGuard';
+
+interface PtySessionSnapshot {
+  project_id: string;
+  running: boolean;
+  shell_name: string;
+  lines: string[];
+  next_cursor: number;
+  exit_note?: string | null;
+}
+
+interface RustShellCommandOutput {
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  combined: string;
+  timed_out: boolean;
+}
 
 const STORAGE_KEY = 'mwai_workspace_v1';
 const LAST_SEEN_VERSION_KEY = 'mwai_last_seen_version';
@@ -220,7 +239,11 @@ export default function App() {
 
   const streamTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
   const previewKeysRef = useRef<Map<string, string>>(new Map());
+  const ptyCursorRef = useRef<Map<string, number>>(new Map());
   const autoCheckRanRef = useRef(false);
+  const [ptySessions, setPtySessions] = useState<
+    Record<string, { running: boolean; shellName: string }>
+  >({});
 
   // Persist workspace to localStorage
   useEffect(() => {
@@ -258,15 +281,43 @@ export default function App() {
     settings,
   ]);
 
-  // Apply Dark/Light/System theme to <html> and Android native system bars
+  // Apply Dark/Light/System theme, dynamic accent/gradient CSS variables, and Android native system bars
   useEffect(() => {
     const root = document.documentElement;
-    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
-    const isDark =
-      settings.theme === 'dark' || (settings.theme === 'system' && prefersDark);
-    root.classList.toggle('dark', isDark);
-    setNativeSystemBarTheme(isDark);
-  }, [settings.theme]);
+    const media = window.matchMedia?.('(prefers-color-scheme: dark)');
+
+    const applyTheme = () => {
+      const prefersDark = Boolean(media?.matches);
+      const isDark =
+        settings.theme === 'dark' || (settings.theme === 'system' && prefersDark);
+      root.classList.toggle('dark', isDark);
+      setNativeSystemBarTheme(isDark);
+
+      const vars = buildThemeCssVars({
+        accentColor: settings.accentColor,
+        accentIntensity: settings.accentIntensity,
+        wallpaperIntensity: settings.wallpaperIntensity,
+        gradientEnabled: settings.gradientEnabled,
+        isDark,
+      });
+      for (const [key, value] of Object.entries(vars)) {
+        root.style.setProperty(key, value);
+      }
+    };
+
+    applyTheme();
+    if (settings.theme === 'system' && media?.addEventListener) {
+      media.addEventListener('change', applyTheme);
+      return () => media.removeEventListener('change', applyTheme);
+    }
+    return undefined;
+  }, [
+    settings.theme,
+    settings.accentColor,
+    settings.accentIntensity,
+    settings.wallpaperIntensity,
+    settings.gradientEnabled,
+  ]);
 
   // Cleanup active timers on unmount
   useEffect(() => {
@@ -642,13 +693,65 @@ export default function App() {
   );
 
   const wallpaperClass =
-    settings.wallpaper === 'grid'
-      ? 'wallpaper-grid'
-      : settings.wallpaper === 'dots'
-        ? 'wallpaper-dots'
-        : settings.wallpaper === 'topo'
-          ? 'wallpaper-topo'
-          : '';
+    settings.wallpaper === 'doodles'
+      ? 'wallpaper-doodles'
+      : settings.wallpaper === 'circuit'
+        ? 'wallpaper-circuit'
+        : settings.wallpaper === 'aurora'
+          ? 'wallpaper-aurora'
+          : settings.wallpaper === 'grid'
+            ? 'wallpaper-grid'
+            : settings.wallpaper === 'dots'
+              ? 'wallpaper-dots'
+              : settings.wallpaper === 'topo'
+                ? 'wallpaper-topo'
+                : '';
+
+  // Poll live Tauri PTY output while terminal panel is visible and session is active
+  const activePtyState = ptySessions[activeProject.id];
+  useEffect(() => {
+    if (
+      !isTauriRuntime() ||
+      !isDesktopPlatform(settings.platform) ||
+      mode !== 'agent' ||
+      agentSideTab !== 'terminal' ||
+      !activePtyState?.running
+    ) {
+      return;
+    }
+
+    const projId = activeProject.id;
+    const timer = setInterval(async () => {
+      try {
+        const cursor = ptyCursorRef.current.get(projId) ?? 0;
+        const snap = await invokeBackend<PtySessionSnapshot>('pty_poll_output', {
+          projectId: projId,
+          cursor,
+        });
+        if (!snap) return;
+        ptyCursorRef.current.set(projId, snap.next_cursor);
+        if (snap.lines.length > 0) {
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projId
+                ? { ...p, ptyLines: [...p.ptyLines, ...snap.lines].slice(-400) }
+                : p,
+            ),
+          );
+        }
+        if (!snap.running) {
+          setPtySessions((prev) => ({
+            ...prev,
+            [projId]: { running: false, shellName: snap.shell_name || prev[projId]?.shellName || '' },
+          }));
+        }
+      } catch {
+        // Ignore transient poll failure
+      }
+    }, 200);
+
+    return () => clearInterval(timer);
+  }, [activeProject.id, activePtyState?.running, agentSideTab, mode, settings.platform]);
 
   const updateMessagesForScope = (
     scopeType: AppMode,
@@ -769,15 +872,18 @@ export default function App() {
   const handleRefreshProviderModels = async (
     providerId: string,
     baseUrlOverride?: string,
+    apiKeyOverride?: string,
   ): Promise<string> => {
     const target = providers.find((p) => p.id === providerId);
     if (!target) throw new Error('Провайдер не найден');
     const urlToUse = baseUrlOverride?.trim() || target.baseUrl;
+    const trimmedKey = apiKeyOverride?.trim() || '';
 
     if (isTauriRuntime()) {
       const updatedRust = await invokeBackend<RustProviderConfig>('refresh_provider_models', {
         providerId,
         baseUrlOverride: urlToUse,
+        apiKeyOverride: trimmedKey || null,
       });
       if (!updatedRust) throw new Error('Backend не вернул список моделей');
       const mapped = mapRustProviderToUi(updatedRust);
@@ -793,14 +899,15 @@ export default function App() {
       return `Загружено моделей: ${mapped.models.length} (n_ctx ${mapped.contextLength.toLocaleString('ru-RU')})`;
     }
 
-    const sessionKey = previewKeysRef.current.get(providerId);
+    const sessionKey = trimmedKey || previewKeysRef.current.get(providerId);
     const result = await fetchProviderModelsWeb(urlToUse, sessionKey);
+    const savedUrl = result.resolvedUrl || urlToUse;
     setProviders((prev) =>
       prev.map((p) =>
         p.id === providerId
           ? {
               ...p,
-              baseUrl: urlToUse,
+              baseUrl: savedUrl,
               models: result.models,
               contextLength: result.contextLength ?? p.contextLength,
             }
@@ -1138,6 +1245,7 @@ export default function App() {
         rootPath: targetProject.rootPath,
         policy: targetProject.policy,
         filesSummary,
+        allowLocalShellTool: settings.allowLocalShellTool,
       });
       const conversation = buildOpenAiMessages(
         targetProject.messages,
@@ -1351,26 +1459,97 @@ export default function App() {
             const tc = parsed.toolCalls[tIdx];
             const cardId = toolCards[tIdx].id;
             let execResult: AgentToolExecutionResult;
-            try {
-              const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                projectId: targetProject.id,
+            if (tc.name === 'project_run_command') {
+              const rawCmd = String(tc.args.command ?? tc.args.cmd ?? tc.args.script ?? '');
+              const assessment = assessShellCommand(rawCmd, {
                 policy: targetProject.policy,
-                toolName: tc.name,
-                args: tc.args,
+                allowLocalShellTool: settings.allowLocalShellTool,
+                source: 'agent',
               });
-              execResult = res || {
-                status: 'error',
-                tool_name: tc.name,
-                summary: 'Пустой ответ от диспетчера инструментов',
-                output: '',
-              };
-            } catch (err) {
-              execResult = {
-                status: 'error',
-                tool_name: tc.name,
-                summary: `Ошибка выполнения ${tc.name}`,
-                output: formatError(err, 'unknown error'),
-              };
+              if (assessment.decision === 'block') {
+                execResult = {
+                  status: 'blocked',
+                  tool_name: tc.name,
+                  summary: assessment.title,
+                  output: assessment.reason,
+                };
+              } else if (assessment.decision === 'approval') {
+                const apprId = `appr-${Date.now()}-${tIdx}`;
+                setProjects((prev) =>
+                  prev.map((p) =>
+                    p.id === targetProject.id
+                      ? {
+                          ...p,
+                          approvals: [
+                            ...p.approvals,
+                            {
+                              id: apprId,
+                              title: assessment.title,
+                              command: assessment.normalizedCommand,
+                              reason: assessment.reason,
+                              severity: assessment.severity,
+                              status: 'pending',
+                            },
+                          ],
+                        }
+                      : p,
+                  ),
+                );
+                execResult = {
+                  status: 'blocked',
+                  tool_name: tc.name,
+                  summary: `Ожидается подтверждение пользователя (${assessment.title})`,
+                  output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения RepoBoundaryLock. Дождитесь одобрения пользователя.`,
+                };
+              } else {
+                try {
+                  const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                    projectId: targetProject.id,
+                    policy: targetProject.policy,
+                    toolName: tc.name,
+                    args: tc.args,
+                    allowLocalShell: settings.allowLocalShellTool,
+                    shellApproved: false,
+                  });
+                  execResult = res || {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: 'Пустой ответ от диспетчера инструментов',
+                    output: '',
+                  };
+                } catch (err) {
+                  execResult = {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: `Ошибка выполнения ${tc.name}`,
+                    output: formatError(err, 'unknown error'),
+                  };
+                }
+              }
+            } else {
+              try {
+                const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                  projectId: targetProject.id,
+                  policy: targetProject.policy,
+                  toolName: tc.name,
+                  args: tc.args,
+                  allowLocalShell: settings.allowLocalShellTool,
+                  shellApproved: false,
+                });
+                execResult = res || {
+                  status: 'error',
+                  tool_name: tc.name,
+                  summary: 'Пустой ответ от диспетчера инструментов',
+                  output: '',
+                };
+              } catch (err) {
+                execResult = {
+                  status: 'error',
+                  tool_name: tc.name,
+                  summary: `Ошибка выполнения ${tc.name}`,
+                  output: formatError(err, 'unknown error'),
+                };
+              }
             }
 
             completedCards.push({ toolName: tc.name, status: execResult.status });
@@ -1647,16 +1826,100 @@ export default function App() {
     showToast('Ответ догенерирован с места обрыва');
   };
 
+  const executeShellCommandForProject = (projectId: string, command: string) => {
+    const trimmed = command.trim();
+    if (!trimmed) return;
+
+    if (trimmed.toLowerCase() === 'clear' || trimmed.toLowerCase() === 'cls') {
+      setProjects((prev) =>
+        prev.map((p) => (p.id === projectId ? { ...p, ptyLines: [] } : p)),
+      );
+      return;
+    }
+
+    if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
+      const ptyLive = Boolean(ptySessions[projectId]?.running);
+      if (ptyLive) {
+        void invokeBackend('pty_write_input', {
+          projectId,
+          data: `${trimmed}\r\n`,
+        }).catch((err) => {
+          const msg = formatError(err, 'Ошибка записи в PTY');
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projectId ? { ...p, ptyLines: [...p.ptyLines, `Ошибка: ${msg}`] } : p,
+            ),
+          );
+        });
+        return;
+      }
+
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId ? { ...p, ptyLines: [...p.ptyLines, `$ ${trimmed}`] } : p,
+        ),
+      );
+      void (async () => {
+        try {
+          const out = await invokeBackend<RustShellCommandOutput>('run_project_shell_command', {
+            projectId,
+            command: trimmed,
+            timeoutSecs: 60,
+          });
+          const lines = out?.combined?.trim()
+            ? out.combined.split('\n').slice(0, 120)
+            : [`✓ Команда завершена (код ${out?.exit_code ?? 0})`];
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projectId
+                ? { ...p, ptyLines: [...p.ptyLines, ...lines].slice(-400) }
+                : p,
+            ),
+          );
+          if (trimmed.startsWith('git ')) {
+            void hydrateProjectDetails(projectId);
+          }
+        } catch (err) {
+          const msg = formatError(err, 'Ошибка выполнения команды');
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projectId ? { ...p, ptyLines: [...p.ptyLines, `Ошибка: ${msg}`] } : p,
+            ),
+          );
+        }
+      })();
+      return;
+    }
+
+    // Web preview interactive shell simulation
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== projectId) return p;
+        const sim = simulatePreviewShellCommand(trimmed, p);
+        if (sim.clear) return { ...p, ptyLines: [] };
+        return {
+          ...p,
+          ptyLines: [...p.ptyLines, `$ ${trimmed}`, ...sim.lines].slice(-400),
+        };
+      }),
+    );
+  };
+
   const handleResolveApproval = (approvalId: string, decision: 'approved' | 'rejected') => {
     const target = activeProject.approvals.find((a) => a.id === approvalId);
+    const projId = activeProject.id;
     setProjects((prev) =>
       prev.map((p) =>
-        p.id === activeProject.id
+        p.id === projId
           ? {
               ...p,
               approvals: p.approvals.map((a) =>
                 a.id === approvalId ? { ...a, status: decision } : a,
               ),
+              ptyLines:
+                decision === 'rejected' && target?.command
+                  ? [...p.ptyLines, `⚠ Отклонено пользователем: ${target.command}`]
+                  : p.ptyLines,
               messages: [
                 ...p.messages,
                 {
@@ -1679,60 +1942,155 @@ export default function App() {
       'git::boundary',
       `Approval ${decision}: ${target?.command || approvalId}`,
     );
+    if (decision === 'approved' && target?.command) {
+      executeShellCommandForProject(projId, target.command);
+      showToast(`Одобрено и запущено: ${target.command}`);
+    } else if (decision === 'rejected') {
+      showToast('Команда отклонена');
+    }
   };
 
-  const handleRunPtyCommand = (command: string) => {
-    if (isTauriRuntime() && command.startsWith('git status')) {
-      const projId = activeProject.id;
+  const handleStartPtySession = () => {
+    const projId = activeProject.id;
+    if (!isDesktopPlatform(settings.platform)) {
+      showToast('Интерактивный PTY доступен только на ПК');
+      return;
+    }
+    if (isTauriRuntime()) {
       void (async () => {
         try {
-          const summary = await invokeBackend<RustGitStatusSummary>('get_project_git_status', {
+          const snap = await invokeBackend<PtySessionSnapshot>('pty_start_session', {
             projectId: projId,
           });
-          const out = summary?.raw || `## ${summary?.branch || 'main'}`;
-          setProjects((prev) =>
-            prev.map((p) =>
-              p.id === projId
-                ? {
-                    ...p,
-                    gitBranch: summary?.branch || p.gitBranch,
-                    ptyLines: [...p.ptyLines, `$ ${command}`, out],
-                  }
-                : p,
-            ),
-          );
+          if (!snap) return;
+          ptyCursorRef.current.set(projId, snap.next_cursor);
+          setPtySessions((prev) => ({
+            ...prev,
+            [projId]: { running: snap.running, shellName: snap.shell_name },
+          }));
+          if (snap.lines.length > 0) {
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === projId
+                  ? { ...p, ptyLines: [...p.ptyLines, ...snap.lines].slice(-400) }
+                  : p,
+              ),
+            );
+          }
+          appendLog('info', 'pty', `Запущен PTY (${snap.shell_name}) для ${activeProject.name}`);
         } catch (err) {
-          const msg = formatError(err, 'Ошибка git status');
-          setProjects((prev) =>
-            prev.map((p) =>
-              p.id === projId ? { ...p, ptyLines: [...p.ptyLines, `$ ${command}`, msg] } : p,
-            ),
-          );
+          const msg = formatError(err, 'Не удалось запустить PTY');
+          appendLog('error', 'pty', msg);
+          showToast(msg);
         }
       })();
       return;
     }
 
+    setPtySessions((prev) => ({
+      ...prev,
+      [projId]: { running: true, shellName: 'Превью PTY' },
+    }));
     setProjects((prev) =>
-      prev.map((p) => {
-        if (p.id !== activeProject.id) return p;
-        if (command === 'clear') {
-          return { ...p, ptyLines: [] };
-        }
-        let output = `Выполнено в ${p.rootPath}`;
-        if (command.startsWith('git status')) {
-          output = `## ${p.gitBranch}...origin/${p.gitBranch} (working tree clean)`;
-        } else if (command.startsWith('cargo check')) {
-          output = '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.84s (0 warnings)';
-        } else if (command === 'ls' || command === 'dir') {
-          output = p.files.map((f) => f.name).join('   ');
-        }
-        return {
-          ...p,
-          ptyLines: [...p.ptyLines, `$ ${command}`, output],
-        };
-      }),
+      prev.map((p) =>
+        p.id === projId
+          ? {
+              ...p,
+              ptyLines: [
+                ...p.ptyLines,
+                `✓ Запущена превью-сессия PTY в ${p.rootPath} (введите help для списка команд)`,
+              ].slice(-400),
+            }
+          : p,
+      ),
     );
+  };
+
+  const handleStopPtySession = () => {
+    const projId = activeProject.id;
+    if (isTauriRuntime()) {
+      void invokeBackend('pty_stop_session', { projectId: projId }).catch(() => {});
+    }
+    setPtySessions((prev) => ({
+      ...prev,
+      [projId]: { running: false, shellName: prev[projId]?.shellName || '' },
+    }));
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === projId
+          ? { ...p, ptyLines: [...p.ptyLines, '[PTY] Сессия остановлена вручную.'].slice(-400) }
+          : p,
+      ),
+    );
+  };
+
+  const handleSendPtyCtrlC = () => {
+    const projId = activeProject.id;
+    if (isTauriRuntime() && ptySessions[projId]?.running) {
+      void invokeBackend('pty_write_input', { projectId: projId, data: '\x03' }).catch(() => {});
+    }
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === projId ? { ...p, ptyLines: [...p.ptyLines, '^C'].slice(-400) } : p,
+      ),
+    );
+  };
+
+  const handleClearPty = () => {
+    setProjects((prev) =>
+      prev.map((p) => (p.id === activeProject.id ? { ...p, ptyLines: [] } : p)),
+    );
+  };
+
+  const handleRunPtyCommand = (command: string) => {
+    const assessment = assessShellCommand(command, {
+      policy: activeProject.policy,
+      allowLocalShellTool: settings.allowLocalShellTool,
+      source: 'pty',
+    });
+
+    if (assessment.decision === 'block') {
+      showToast(assessment.reason);
+      return;
+    }
+
+    if (assessment.decision === 'approval') {
+      const apprId = `appr-${Date.now()}`;
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === activeProject.id
+            ? {
+                ...p,
+                approvals: [
+                  ...p.approvals,
+                  {
+                    id: apprId,
+                    title: assessment.title,
+                    command: assessment.normalizedCommand,
+                    reason: assessment.reason,
+                    severity: assessment.severity,
+                    status: 'pending',
+                  },
+                ],
+                ptyLines: [
+                  ...p.ptyLines,
+                  `$ ${assessment.normalizedCommand}`,
+                  `⚠ ${assessment.title}: требуется подтверждение в верхней панели проекта.`,
+                ].slice(-400),
+              }
+            : p,
+        ),
+      );
+      appendLog(
+        'warn',
+        'git::boundary',
+        `Ожидает подтверждения (${assessment.title}): ${assessment.normalizedCommand}`,
+      );
+      showToast(`${assessment.title} — подтвердите в панели проекта`);
+      return;
+    }
+
+    executeShellCommandForProject(activeProject.id, assessment.normalizedCommand);
   };
 
   const handleReadProjectFile = async (relativePath: string): Promise<string | null> => {
@@ -1837,7 +2195,7 @@ export default function App() {
   const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
 
   return (
-    <div className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 safe-area-shell">
+    <div className="mwai-app-shell flex h-dvh w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
       <TopBar
         mode={mode}
         activeRequestCount={activeSlots.length}
@@ -1881,9 +2239,9 @@ export default function App() {
           onStopRequest={stopRequest}
         />
 
-        <main className={`flex flex-1 flex-col min-w-0 min-h-0 ${wallpaperClass}`}>
+        <main className={`mwai-wallpaper-host flex flex-1 flex-col min-w-0 min-h-0 ${wallpaperClass}`}>
           {mode === 'chat' ? (
-            <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white/90 px-4 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-950/90 sm:px-6">
+            <div className="mwai-chrome flex items-center justify-between gap-3 border-b px-4 py-2.5 text-xs sm:px-6">
               <div className="flex items-center gap-2 min-w-0">
                 <h1 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {activeChat.title}
@@ -1893,7 +2251,7 @@ export default function App() {
                     <span aria-hidden="true" className="text-slate-400">
                       ·
                     </span>
-                    <span className="hidden sm:inline truncate max-w-[260px] text-slate-500 dark:text-slate-400">
+                    <span className="hidden sm:inline truncate max-w-[260px] text-slate-600 dark:text-slate-400">
                       Промпт задан
                     </span>
                   </>
@@ -1902,7 +2260,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setEditingChat(activeChat)}
-                className="rounded-md border border-slate-200 px-2.5 py-1 font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap shrink-0"
+                className="rounded-md border border-slate-300/80 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap shrink-0"
               >
                 Название и промпт
               </button>
@@ -2010,8 +2368,16 @@ export default function App() {
                 key={activeProject.id}
                 project={activeProject}
                 tab={agentSideTab}
+                platform={settings.platform}
+                isTauri={isTauriRuntime()}
+                ptyRunning={Boolean(activePtyState?.running)}
+                ptyShellName={activePtyState?.shellName || ''}
                 onClose={() => setAgentSideTab('none')}
                 onRunPtyCommand={handleRunPtyCommand}
+                onStartPty={handleStartPtySession}
+                onStopPty={handleStopPtySession}
+                onSendCtrlC={handleSendPtyCtrlC}
+                onClearPty={handleClearPty}
                 onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
               />
             )}

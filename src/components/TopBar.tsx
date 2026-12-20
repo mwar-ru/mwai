@@ -58,7 +58,7 @@ export function TopBar({
         </div>
       )}
 
-      <header className="flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white px-3 sm:px-5 dark:border-slate-800 dark:bg-slate-950">
+      <header className="flex h-14 items-center justify-between gap-4 border-b mwai-chrome px-3 sm:px-5">
         {/* Zone 1: Menu + single wordmark */}
         <div className="flex items-center gap-2.5 shrink-0">
           <button
@@ -77,16 +77,16 @@ export function TopBar({
         {/* Zone 2: Explicit top-level mode switcher [Чат | Агент] */}
         <nav
           aria-label="Режим работы"
-          className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-900 shrink-0"
+          className="flex items-center gap-1 rounded-lg bg-slate-300/45 p-1 dark:bg-slate-900/90 shrink-0"
         >
           <button
             type="button"
             onClick={() => onChangeMode('chat')}
             aria-pressed={mode === 'chat'}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               mode === 'chat'
-                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-slate-50'
-                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                ? 'mwai-accent-soft shadow-xs'
+                : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
             }`}
           >
             <MessageSquare className="h-3.5 w-3.5" />
@@ -96,10 +96,10 @@ export function TopBar({
             type="button"
             onClick={() => onChangeMode('agent')}
             aria-pressed={mode === 'agent'}
-            className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+            className={`inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
               mode === 'agent'
-                ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-800 dark:text-slate-50'
-                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                ? 'mwai-accent-soft shadow-xs'
+                : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
             }`}
           >
             <Bot className="h-3.5 w-3.5" />
@@ -120,10 +120,10 @@ export function TopBar({
           )}
           {activeRequestCount > 0 && (
             <span
-              className="hidden sm:inline-flex items-center gap-1.5 text-xs font-mono tabular-nums text-sky-600 dark:text-sky-400 whitespace-nowrap"
+              className="hidden sm:inline-flex items-center gap-1.5 text-xs font-mono tabular-nums mwai-accent-text whitespace-nowrap"
               title="Активные параллельные запросы"
             >
-              <span className="h-2 w-2 rounded-full bg-sky-500 animate-pulse" />
+              <span className="h-2 w-2 rounded-full mwai-accent-dot animate-pulse" />
               {activeRequestCount} акт.
             </span>
           )}
@@ -152,7 +152,7 @@ export function TopBar({
             type="button"
             onClick={onOpenSettings}
             aria-label="Открыть настройки"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-sky-600 dark:hover:bg-sky-500 whitespace-nowrap shrink-0"
+            className="inline-flex h-9 items-center gap-1.5 rounded-lg mwai-accent-btn px-3 text-xs font-semibold whitespace-nowrap shrink-0"
           >
             <Settings className="h-3.5 w-3.5" />
             <span className="hidden md:inline">Настройки</span>

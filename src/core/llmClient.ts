@@ -1,4 +1,10 @@
 import type { MessageItem, ProviderConfig } from '../types/mwai';
+import {
+  buildModelsRequestCandidates,
+  formatProviderConnectionError,
+  normalizeProviderEndpoint,
+  stripModelPrefix,
+} from './providerPresets';
 
 export interface LlmMessageInput {
   role: 'system' | 'user' | 'assistant';
@@ -36,7 +42,7 @@ export interface RustProviderConfig {
 }
 
 export function normalizeBaseUrl(raw: string): string {
-  return raw.trim().replace(/\/+$/, '');
+  return normalizeProviderEndpoint(raw);
 }
 
 export function maskApiKey(key: string): string | undefined {
@@ -54,7 +60,7 @@ export function parseModelsPayload(payload: unknown): string[] {
   if (Array.isArray(obj.data)) {
     for (const item of obj.data) {
       if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).id === 'string') {
-        const id = ((item as Record<string, unknown>).id as string).trim();
+        const id = stripModelPrefix((item as Record<string, unknown>).id as string);
         if (id && !out.includes(id)) out.push(id);
       }
     }
@@ -65,7 +71,7 @@ export function parseModelsPayload(payload: unknown): string[] {
       if (item && typeof item === 'object') {
         const rec = item as Record<string, unknown>;
         const raw = typeof rec.name === 'string' ? rec.name : typeof rec.id === 'string' ? rec.id : '';
-        const clean = raw.trim();
+        const clean = stripModelPrefix(raw);
         if (clean && !out.includes(clean)) out.push(clean);
       }
     }
@@ -142,23 +148,38 @@ export function mapUiProviderToRust(p: ProviderConfig): RustProviderConfig {
 export async function fetchProviderModelsWeb(
   baseUrl: string,
   apiKey?: string,
-): Promise<{ models: string[]; contextLength?: number }> {
-  const normalized = normalizeBaseUrl(baseUrl);
+): Promise<{ models: string[]; contextLength?: number; resolvedUrl?: string }> {
+  const normalized = normalizeProviderEndpoint(baseUrl);
   if (!/^https?:\/\//i.test(normalized)) {
     throw new Error('Некорректный Base URL (ожидается http:// или https://)');
   }
-  const headers: Record<string, string> = { Accept: 'application/json' };
-  if (apiKey?.trim()) {
-    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  const hasKey = Boolean(apiKey?.trim());
+  const candidates = buildModelsRequestCandidates(normalized, apiKey);
+  let lastError = 'Не удалось загрузить список моделей';
+
+  for (const candidate of candidates) {
+    try {
+      const res = await fetch(candidate.url, { headers: candidate.headers });
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        const snippet = errBody.replace(/\s+/g, ' ').trim().slice(0, 140);
+        lastError = snippet ? `HTTP ${res.status}: ${snippet}` : `HTTP ${res.status}`;
+        continue;
+      }
+      const data = await res.json();
+      const models = parseModelsPayload(data);
+      if (models.length === 0) {
+        lastError = 'Сервер ответил успешно, но список моделей пуст';
+        continue;
+      }
+      const resolvedUrl = candidate.url
+        .replace(/\/api\/tags$/i, '/v1')
+        .replace(/\/models$/i, '');
+      return { models, resolvedUrl };
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+    }
   }
-  const res = await fetch(`${normalized}/models`, { headers });
-  if (!res.ok) {
-    throw new Error(`HTTP ${res.status} при запросе /models`);
-  }
-  const data = await res.json();
-  const models = parseModelsPayload(data);
-  if (models.length === 0) {
-    throw new Error('Список моделей пуст');
-  }
-  return { models };
+
+  throw new Error(formatProviderConnectionError(lastError, normalized, hasKey, true));
 }

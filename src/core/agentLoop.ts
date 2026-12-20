@@ -38,11 +38,12 @@ export function buildAgentSystemPrompt(params: {
   rootPath: string;
   policy: AgentPolicy;
   filesSummary: string[];
+  allowLocalShellTool?: boolean;
 }): string {
-  const { projectName, rootPath, policy, filesSummary } = params;
+  const { projectName, rootPath, policy, filesSummary, allowLocalShellTool } = params;
   const policyDesc =
     policy === 'plan'
-      ? 'PLAN (строго только чтение: НЕ вызывай project_write_file, project_edit_file, project_delete_file — описывай план действий словами).'
+      ? 'PLAN (строго только чтение: НЕ вызывай project_write_file, project_edit_file, project_delete_file, project_run_command — описывай план действий словами).'
       : policy === 'build'
         ? 'BUILD (полные права на чтение, поиск, создание, редактирование и удаление файлов внутри песочницы проекта).'
         : 'AUTO (разрешены чтение, поиск и аккуратные правки файлов внутри песочницы проекта).';
@@ -51,6 +52,11 @@ export function buildAgentSystemPrompt(params: {
     filesSummary.length > 0
       ? filesSummary.slice(0, 60).join(', ')
       : '(список файлов пока пуст — вызови project_list_files)';
+
+  const shellLine =
+    allowLocalShellTool && policy !== 'plan'
+      ? `- project_run_command: {"command": "команда", "timeout_secs": 60} — выполнить shell-команду в корне проекта (опасные команды требуют подтверждения RepoBoundaryLock)`
+      : `- project_run_command: отключён (либо активен режим Plan, либо не включён opt-in «Локальный shell» в настройках)`;
 
   return [
     `Ты — автономный инженер-разработчик в рабочей станции mwai.`,
@@ -69,6 +75,7 @@ export function buildAgentSystemPrompt(params: {
     `- project_edit_file: {"path": "относительный/путь", "old_text": "точный старый фрагмент", "new_text": "новый фрагмент"} — точечная замена (1 совпадение)`,
     `- project_delete_file: {"path": "относительный/путь"} — удалить файл`,
     `- git_status: {} — проверить ветку и изменённые файлы`,
+    shellLine,
     ``,
     `Правила:`,
     `1. Всегда опирайся на реальные данные из инструментов, не выдумывай содержимое файлов.`,

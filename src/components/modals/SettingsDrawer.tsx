@@ -37,6 +37,16 @@ import {
   type UpdateCheckResult,
   type UpdateProgress,
 } from '../../core/updater';
+import {
+  findPresetsForProvider,
+  PROVIDER_PRESETS,
+  type ProviderPreset,
+} from '../../core/providerPresets';
+import {
+  ACCENT_PRESETS,
+  computeGradientColor,
+  normalizeHexColor,
+} from '../../core/themeEngine';
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
 import type {
   McpServerConfig,
@@ -86,7 +96,11 @@ interface SettingsDrawerProps {
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
   onAddCustomProvider: (provider: ProviderConfig, apiKey?: string) => void;
   onSaveProviderApiKey: (providerId: string, apiKey: string) => Promise<void>;
-  onRefreshProviderModels: (providerId: string, baseUrlOverride?: string) => Promise<string>;
+  onRefreshProviderModels: (
+    providerId: string,
+    baseUrlOverride?: string,
+    apiKeyOverride?: string,
+  ) => Promise<string>;
   onDeleteProvider: (providerId: string) => void;
   onToggleMcp: (mcpId: string) => void;
   onCheckUpdates: () => void;
@@ -148,11 +162,30 @@ export function SettingsDrawer({
   const [newProvUrl, setNewProvUrl] = useState('http://127.0.0.1:8081/v1');
   const [newProvModel, setNewProvModel] = useState('qwen3-coder');
   const [newProvKey, setNewProvKey] = useState('');
+  const [newProvCtx, setNewProvCtx] = useState(32768);
+  const [newProvModelsList, setNewProvModelsList] = useState<string[]>([]);
+  const [newProvEfforts, setNewProvEfforts] = useState<ProviderConfig['reasoningEfforts']>([
+    'none',
+    'medium',
+    'high',
+  ]);
+  const [newProvKeyHint, setNewProvKeyHint] = useState('API-ключ (необязательно для локальных серверов)');
+  const [selectedPresetGroup, setSelectedPresetGroup] = useState<'online' | 'local'>('online');
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
   const [refreshingProvId, setRefreshingProvId] = useState<string | null>(null);
   const [provStatus, setProvStatus] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [remoteTarget, setRemoteTarget] = useState('192.168.1.42:18480');
+
+  const applyPresetToNewForm = (preset: ProviderPreset) => {
+    setNewProvName(preset.name);
+    setNewProvUrl(preset.baseUrl);
+    setNewProvModel(preset.models[0] || 'default-model');
+    setNewProvModelsList(preset.models);
+    setNewProvCtx(preset.contextLength);
+    setNewProvEfforts(preset.reasoningEfforts);
+    setNewProvKeyHint(preset.keyPlaceholder);
+  };
 
   useEffect(() => {
     if (open && !activeSection) {
@@ -195,8 +228,8 @@ export function SettingsDrawer({
     },
     {
       id: 'appearance',
-      title: 'Оформление, тема и обои',
-      subtitle: `Тема: ${settings.theme} · Обои: ${settings.wallpaper}`,
+      title: 'Оформление, тема, цвета и обои',
+      subtitle: `Тема: ${settings.theme === 'dark' ? 'Тёмная' : settings.theme === 'light' ? 'Светлая' : 'Системная'} · Акцент: ${normalizeHexColor(settings.accentColor)} · Узор: ${settings.wallpaperIntensity}%`,
       icon: <Palette className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />,
     },
     {
@@ -228,7 +261,7 @@ export function SettingsDrawer({
       aria-label="Настройки mwai"
       className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-[2px]"
     >
-      <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 safe-area-shell overflow-hidden">
+      <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-300/80 bg-[#eef3f8] shadow-2xl dark:border-slate-800 dark:bg-slate-950 safe-area-shell overflow-hidden">
         {/* Drawer header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-3.5 dark:border-slate-800 sm:px-5 sm:py-4">
           <div className="flex min-w-0 items-center gap-2">
@@ -339,7 +372,11 @@ export function SettingsDrawer({
                                 return next;
                               });
                               try {
-                                const msg = await onRefreshProviderModels(prov.id, urlValue);
+                                const msg = await onRefreshProviderModels(
+                                  prov.id,
+                                  urlValue,
+                                  keyValue.trim() || undefined,
+                                );
                                 setProvStatus((prev) => ({
                                   ...prev,
                                   [prov.id]: { ok: true, text: msg },
@@ -391,6 +428,35 @@ export function SettingsDrawer({
                           placeholder="http://127.0.0.1:8080/v1"
                           className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
                         />
+
+                        {(() => {
+                          const quickAlts = findPresetsForProvider(prov.id, urlValue);
+                          if (quickAlts.length < 2) return null;
+                          return (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                                Быстрый адрес:
+                              </span>
+                              {quickAlts.map((alt) => (
+                                <button
+                                  key={alt.id}
+                                  type="button"
+                                  onClick={() => {
+                                    setUrlDrafts((prev) => ({ ...prev, [prov.id]: alt.baseUrl }));
+                                    onUpdateProvider(prov.id, { baseUrl: alt.baseUrl });
+                                  }}
+                                  className={`rounded border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                                    urlValue.replace(/\/+$/, '') === alt.baseUrl
+                                      ? 'mwai-accent-soft'
+                                      : 'border-slate-300 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-900'
+                                  }`}
+                                >
+                                  {alt.label}
+                                </button>
+                              ))}
+                            </div>
+                          );
+                        })()}
 
                         <div className="flex items-center gap-2">
                           <div className="relative flex-1">
@@ -491,19 +557,22 @@ export function SettingsDrawer({
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (!newProvName.trim() || !newProvUrl.trim()) return;
-                  const isOnline = !/127\.0\.0\.1|localhost|192\.168\.|10\./i.test(newProvUrl);
+                  const cleanUrl = newProvUrl.trim().replace(/\/+$/, '');
+                  const isOnline = !/127\.0\.0\.1|localhost|192\.168\.|10\.|\.local/i.test(cleanUrl);
+                  const primaryModel = newProvModel.trim() || 'default-model';
+                  const models = Array.from(new Set([primaryModel, ...newProvModelsList]));
                   onAddCustomProvider(
                     {
                       id: `custom-${Date.now()}`,
                       name: newProvName.trim(),
-                      baseUrl: newProvUrl.trim().replace(/\/+$/, ''),
+                      baseUrl: cleanUrl,
                       isOnline,
-                      allowParallel: !isOnline,
-                      maxConcurrent: isOnline ? 1 : 4,
-                      models: [newProvModel.trim() || 'default-model'],
+                      allowParallel: true,
+                      maxConcurrent: isOnline ? 3 : 4,
+                      models,
                       favoriteModels: [],
-                      contextLength: 32768,
-                      reasoningEfforts: ['none', 'medium', 'high'],
+                      contextLength: newProvCtx || 32768,
+                      reasoningEfforts: newProvEfforts,
                       status: 'ok',
                       timeoutSec: 300,
                     },
@@ -511,18 +580,70 @@ export function SettingsDrawer({
                   );
                   setNewProvName('');
                   setNewProvKey('');
+                  setNewProvModelsList([]);
                 }}
-                className="space-y-2.5 rounded-xl border border-dashed border-slate-300 p-3.5 dark:border-slate-700"
+                className="space-y-3 rounded-xl border border-dashed border-slate-300 p-3.5 dark:border-slate-700"
               >
-                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Добавить OpenAI-compatible провайдера
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    Добавить провайдера (быстрые адреса)
+                  </div>
+                  <div className="flex items-center gap-1 rounded-md bg-slate-200/70 p-0.5 dark:bg-slate-900">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPresetGroup('online')}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                        selectedPresetGroup === 'online'
+                          ? 'mwai-accent-soft border'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Онлайн
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPresetGroup('local')}
+                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                        selectedPresetGroup === 'local'
+                          ? 'mwai-accent-soft border'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Локальные
+                    </button>
+                  </div>
                 </div>
+
+                <div
+                  data-testid="provider-presets-grid"
+                  className="flex flex-wrap gap-1.5"
+                >
+                  {PROVIDER_PRESETS.filter((p) =>
+                    selectedPresetGroup === 'online' ? p.isOnline : !p.isOnline,
+                  ).map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyPresetToNewForm(preset)}
+                      title={preset.baseUrl}
+                      className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                        newProvUrl === preset.baseUrl && newProvName === preset.name
+                          ? 'mwai-accent-soft'
+                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <input
                     type="text"
                     value={newProvName}
                     onChange={(e) => setNewProvName(e.target.value)}
-                    placeholder="Название (напр. LM Studio)"
+                    placeholder="Название (напр. Google Gemini)"
+                    aria-label="Название нового провайдера"
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                   <input
@@ -530,6 +651,7 @@ export function SettingsDrawer({
                     value={newProvModel}
                     onChange={(e) => setNewProvModel(e.target.value)}
                     placeholder="ID модели"
+                    aria-label="ID модели нового провайдера"
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                 </div>
@@ -537,19 +659,21 @@ export function SettingsDrawer({
                   type="text"
                   value={newProvUrl}
                   onChange={(e) => setNewProvUrl(e.target.value)}
-                  placeholder="http://127.0.0.1:1234/v1"
+                  placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
+                  aria-label="Base URL нового провайдера"
                   className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                 />
                 <input
                   type="password"
                   value={newProvKey}
                   onChange={(e) => setNewProvKey(e.target.value)}
-                  placeholder="API-ключ (необязательно для локальных серверов)"
+                  placeholder={newProvKeyHint}
+                  aria-label="API-ключ нового провайдера"
                   className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                 />
                 <button
                   type="submit"
-                  className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                  className="inline-flex items-center gap-1 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   Добавить провайдера
@@ -653,91 +777,223 @@ export function SettingsDrawer({
             </div>
           )}
 
-          {section === 'appearance' && (
-            <div className="space-y-5 text-xs">
-              <div>
-                <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
-                  Тема интерфейса
-                </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => onUpdateSettings({ theme: t })}
-                      aria-pressed={settings.theme === t}
-                      className={`rounded-lg border px-3 py-2 font-medium transition-colors ${
-                        settings.theme === t
-                          ? 'border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                          : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
-                      }`}
-                    >
-                      {t === 'dark' ? 'Тёмная' : t === 'light' ? 'Светлая' : 'Системная'}
-                    </button>
-                  ))}
-                </div>
-              </div>
+          {section === 'appearance' && (() => {
+            const safeAccent = normalizeHexColor(settings.accentColor);
+            const autoGradientEnd = computeGradientColor(safeAccent);
+            const wallpaperOptions: Array<{ id: WallpaperStyle; label: string; cls: string }> = [
+              { id: 'none', label: 'Чистый', cls: 'wallpaper-none' },
+              { id: 'doodles', label: 'Рисунки', cls: 'wallpaper-doodles' },
+              { id: 'grid', label: 'Сетка', cls: 'wallpaper-grid' },
+              { id: 'dots', label: 'Точки', cls: 'wallpaper-dots' },
+              { id: 'topo', label: 'Топо', cls: 'wallpaper-topo' },
+              { id: 'circuit', label: 'Схема', cls: 'wallpaper-circuit' },
+              { id: 'aurora', label: 'Аврора', cls: 'wallpaper-aurora' },
+            ];
 
-              <div>
-                <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
-                  Векторный фон рабочей области
+            return (
+              <div className="space-y-5 text-xs">
+                <div>
+                  <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
+                    Тема интерфейса
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => onUpdateSettings({ theme: t })}
+                        aria-pressed={settings.theme === t}
+                        className={`rounded-lg border px-3 py-2 font-medium transition-colors ${
+                          settings.theme === t
+                            ? 'mwai-accent-soft'
+                            : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                        }`}
+                      >
+                        {t === 'dark' ? 'Тёмная' : t === 'light' ? 'Светлая' : 'Системная'}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Светлая тема использует мягкий дневной серо-голубой фон без ослепляющего белого.
+                  </p>
                 </div>
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
-                  {(['none', 'grid', 'dots', 'topo'] as WallpaperStyle[]).map((w) => (
-                    <button
-                      key={w}
-                      type="button"
-                      onClick={() => onUpdateSettings({ wallpaper: w })}
-                      className={`rounded-lg border px-3 py-2 font-medium capitalize ${
-                        settings.wallpaper === w
-                          ? 'border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                          : 'border-slate-200 text-slate-600 dark:border-slate-800 dark:text-slate-400'
-                      }`}
-                    >
-                      {w === 'none' ? 'Чистый' : w}
-                    </button>
-                  ))}
-                </div>
-              </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div>
-                  <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
-                    <span>Масштаб (Ландшафт)</span>
-                    <span>{settings.uiScaleLandscape}%</span>
-                  </label>
-                  <input
-                    type="range"
-                    min={85}
-                    max={120}
-                    step={5}
-                    value={settings.uiScaleLandscape}
-                    onChange={(e) =>
-                      onUpdateSettings({ uiScaleLandscape: Number(e.target.value) })
-                    }
-                    className="w-full accent-sky-600"
+                {/* Accent color + auto gradient */}
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      Акцентный цвет и авто-градиент
+                    </div>
+                    <div className="flex items-center gap-2 font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                      <span>{safeAccent}</span>
+                      <span>→</span>
+                      <span data-testid="auto-gradient-hex">{autoGradientEnd}</span>
+                    </div>
+                  </div>
+
+                  {/* Gradient live preview bar */}
+                  <div
+                    className="h-6 w-full rounded-lg border border-black/10 dark:border-white/10"
+                    style={{
+                      background: settings.gradientEnabled
+                        ? `linear-gradient(135deg, ${safeAccent} 0%, ${autoGradientEnd} 100%)`
+                        : safeAccent,
+                    }}
+                    aria-label="Предпросмотр градиента"
                   />
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    {ACCENT_PRESETS.map((preset) => {
+                      const active = safeAccent === preset.hex.toLowerCase();
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => onUpdateSettings({ accentColor: preset.hex })}
+                          aria-label={`Акцент: ${preset.label}`}
+                          aria-pressed={active}
+                          title={preset.label}
+                          className={`h-7 w-7 rounded-full border-2 transition-transform ${
+                            active
+                              ? 'scale-110 border-slate-900 dark:border-white'
+                              : 'border-transparent hover:scale-105'
+                          }`}
+                          style={{ backgroundColor: preset.hex }}
+                        />
+                      );
+                    })}
+
+                    <label className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 cursor-pointer dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200">
+                      <input
+                        type="color"
+                        value={safeAccent}
+                        onChange={(e) => onUpdateSettings({ accentColor: e.target.value })}
+                        aria-label="Свой акцентный цвет"
+                        className="h-4 w-5 cursor-pointer border-0 bg-transparent p-0"
+                      />
+                      Свой
+                    </label>
+                  </div>
+
+                  <label className="flex items-center justify-between gap-2 pt-1 text-[11.5px] text-slate-700 dark:text-slate-300">
+                    <span>Эффекты градиента (второй цвет подбирается автоматически)</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.gradientEnabled}
+                      onChange={(e) => onUpdateSettings({ gradientEnabled: e.target.checked })}
+                      className="h-4 w-4 mwai-accent-checkbox"
+                    />
+                  </label>
+
+                  <div className="grid grid-cols-1 gap-3 pt-1 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                        <span>Интенсивность акцента</span>
+                        <span>{settings.accentIntensity}%</span>
+                      </label>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={settings.accentIntensity}
+                        onChange={(e) =>
+                          onUpdateSettings({ accentIntensity: Number(e.target.value) })
+                        }
+                        aria-label="Интенсивность акцента"
+                        className="w-full mwai-accent-range"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                        <span>Интенсивность узора фона</span>
+                        <span>{settings.wallpaperIntensity}%</span>
+                      </label>
+                      <input
+                        type="range"
+                        min={0}
+                        max={100}
+                        step={5}
+                        value={settings.wallpaperIntensity}
+                        onChange={(e) =>
+                          onUpdateSettings({ wallpaperIntensity: Number(e.target.value) })
+                        }
+                        aria-label="Интенсивность узора фона"
+                        className="w-full mwai-accent-range"
+                      />
+                    </div>
+                  </div>
                 </div>
+
+                {/* Live wallpaper selector */}
                 <div>
-                  <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
-                    <span>Масштаб (Портрет)</span>
-                    <span>{settings.uiScalePortrait}%</span>
-                  </label>
-                  <input
-                    type="range"
-                    min={85}
-                    max={120}
-                    step={5}
-                    value={settings.uiScalePortrait}
-                    onChange={(e) =>
-                      onUpdateSettings({ uiScalePortrait: Number(e.target.value) })
-                    }
-                    className="w-full accent-sky-600"
-                  />
+                  <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
+                    Фон рабочей области
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                    {wallpaperOptions.map((w) => {
+                      const active = settings.wallpaper === w.id;
+                      return (
+                        <button
+                          key={w.id}
+                          type="button"
+                          onClick={() => onUpdateSettings({ wallpaper: w.id })}
+                          aria-pressed={active}
+                          className={`flex flex-col gap-1.5 rounded-lg border p-1.5 text-center transition-colors ${
+                            active
+                              ? 'mwai-accent-soft'
+                              : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                          }`}
+                        >
+                          <div
+                            className={`h-11 w-full mwai-wallpaper-host mwai-swatch-preview border border-black/10 dark:border-white/10 ${w.cls}`}
+                          />
+                          <span className="text-[11px] font-medium">{w.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                      <span>Масштаб (Ландшафт)</span>
+                      <span>{settings.uiScaleLandscape}%</span>
+                    </label>
+                    <input
+                      type="range"
+                      min={85}
+                      max={120}
+                      step={5}
+                      value={settings.uiScaleLandscape}
+                      onChange={(e) =>
+                        onUpdateSettings({ uiScaleLandscape: Number(e.target.value) })
+                      }
+                      className="w-full mwai-accent-range"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                      <span>Масштаб (Портрет)</span>
+                      <span>{settings.uiScalePortrait}%</span>
+                    </label>
+                    <input
+                      type="range"
+                      min={85}
+                      max={120}
+                      step={5}
+                      value={settings.uiScalePortrait}
+                      onChange={(e) =>
+                        onUpdateSettings({ uiScalePortrait: Number(e.target.value) })
+                      }
+                      className="w-full mwai-accent-range"
+                    />
+                  </div>
                 </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {section === 'sounds_power' && (
             <div className="space-y-3 text-xs">

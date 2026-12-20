@@ -31,8 +31,72 @@ pub struct StreamDelta {
     pub usage_tokens: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderProtocol {
+    GeminiOpenAi,
+    GeminiNative,
+    Anthropic,
+    Ollama,
+    OpenAiCompat,
+}
+
 pub fn normalize_base_url(base_url: &str) -> String {
-    base_url.trim().trim_end_matches('/').to_string()
+    let mut url = base_url.trim().trim_end_matches('/').to_string();
+    for suffix in ["/chat/completions", "/messages", "/models", "/api/tags"] {
+        if url.len() >= suffix.len() && url[url.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            url.truncate(url.len() - suffix.len());
+            url = url.trim_end_matches('/').to_string();
+        }
+    }
+    if url.to_ascii_lowercase().ends_with("/v1/v1") {
+        let new_len = url.len() - 3;
+        url.truncate(new_len);
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower == "https://generativelanguage.googleapis.com"
+        || lower == "http://generativelanguage.googleapis.com"
+    {
+        url.push_str("/v1beta/openai");
+    }
+    url
+}
+
+pub fn detect_protocol(base_url: &str) -> ProviderProtocol {
+    let lower = normalize_base_url(base_url).to_ascii_lowercase();
+    if lower.contains("generativelanguage.googleapis.com") {
+        if lower.contains("/openai") {
+            ProviderProtocol::GeminiOpenAi
+        } else {
+            ProviderProtocol::GeminiNative
+        }
+    } else if lower.contains("api.anthropic.com") {
+        ProviderProtocol::Anthropic
+    } else if lower.contains(":11434") || lower.contains("/api/tags") {
+        ProviderProtocol::Ollama
+    } else {
+        ProviderProtocol::OpenAiCompat
+    }
+}
+
+pub fn strip_model_prefix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("models/") {
+        trimmed[7..].to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+pub fn should_retry_without_reasoning_effort(status: reqwest::StatusCode, body: &str) -> bool {
+    if status != reqwest::StatusCode::BAD_REQUEST && status != reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("reasoning_effort")
+        || lower.contains("unknown name")
+        || lower.contains("unknown field")
+        || lower.contains("unrecognized")
+        || lower.contains("extra inputs are not permitted")
 }
 
 pub fn parse_models_json(body: &serde_json::Value) -> Vec<String> {
@@ -40,9 +104,9 @@ pub fn parse_models_json(body: &serde_json::Value) -> Vec<String> {
     if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
         for item in arr {
             if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                let clean = id.trim();
-                if !clean.is_empty() && !out.iter().any(|x| x == clean) {
-                    out.push(clean.to_string());
+                let clean = strip_model_prefix(id);
+                if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
+                    out.push(clean);
                 }
             }
         }
@@ -55,9 +119,9 @@ pub fn parse_models_json(body: &serde_json::Value) -> Vec<String> {
                     .or_else(|| item.get("id"))
                     .and_then(|v| v.as_str());
                 if let Some(n) = name {
-                    let clean = n.trim();
-                    if !clean.is_empty() && !out.iter().any(|x| x == clean) {
-                        out.push(clean.to_string());
+                    let clean = strip_model_prefix(n);
+                    if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
+                        out.push(clean);
                     }
                 }
             }
@@ -76,6 +140,7 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
 
     if let Some(total) = json
         .pointer("/usage/total_tokens")
+        .or_else(|| json.pointer("/usageMetadata/totalTokenCount"))
         .and_then(|v| v.as_u64())
     {
         delta.usage_tokens = Some(total as usize);
@@ -114,6 +179,57 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         }
     }
 
+    // Native Gemini streamGenerateContent SSE shape
+    if let Some(cand) = json
+        .get("candidates")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    {
+        if let Some(fr) = cand.get("finishReason").and_then(|v| v.as_str()) {
+            delta.finish_reason = Some(fr.to_string());
+        }
+        if let Some(parts) = cand.pointer("/content/parts").and_then(|v| v.as_array()) {
+            for part in parts {
+                if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+                    let is_thought = part.get("thought").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if is_thought {
+                        delta.reasoning.push_str(txt);
+                    } else {
+                        delta.content.push_str(txt);
+                    }
+                }
+            }
+        }
+    }
+
+    // Anthropic /v1/messages SSE shape
+    if let Some(ev_type) = json.get("type").and_then(|v| v.as_str()) {
+        if ev_type == "content_block_delta" {
+            if let Some(d) = json.get("delta") {
+                match d.get("type").and_then(|v| v.as_str()) {
+                    Some("text_delta") => {
+                        if let Some(t) = d.get("text").and_then(|v| v.as_str()) {
+                            delta.content.push_str(t);
+                        }
+                    }
+                    Some("thinking_delta") => {
+                        if let Some(t) = d.get("thinking").and_then(|v| v.as_str()) {
+                            delta.reasoning.push_str(t);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if ev_type == "message_delta" {
+            if let Some(stop) = json.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
+                delta.finish_reason = Some(stop.to_string());
+            }
+            if let Some(out_tok) = json.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
+                delta.usage_tokens = Some(out_tok as usize);
+            }
+        }
+    }
+
     if delta.content.is_empty()
         && delta.reasoning.is_empty()
         && delta.finish_reason.is_none()
@@ -122,6 +238,73 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         return None;
     }
     Some(delta)
+}
+
+fn build_gemini_native_payload(
+    messages: &[LlmMessageInput],
+    reasoning_effort: Option<&str>,
+) -> serde_json::Value {
+    let mut system_parts = Vec::new();
+    let mut contents = Vec::new();
+
+    for m in messages {
+        if m.role == "system" {
+            if !m.content.trim().is_empty() {
+                system_parts.push(serde_json::json!({ "text": m.content }));
+            }
+        } else {
+            let role = if m.role == "assistant" { "model" } else { "user" };
+            contents.push(serde_json::json!({
+                "role": role,
+                "parts": [{ "text": m.content }]
+            }));
+        }
+    }
+
+    let mut payload = serde_json::json!({ "contents": contents });
+    if !system_parts.is_empty() {
+        payload["systemInstruction"] = serde_json::json!({ "parts": system_parts });
+    }
+    if let Some(eff) = reasoning_effort.map(str::trim) {
+        let budget = match eff {
+            "minimal" | "low" => Some(1024),
+            "medium" => Some(4096),
+            "high" => Some(8192),
+            "xhigh" => Some(16384),
+            _ => None,
+        };
+        if let Some(b) = budget {
+            payload["generationConfig"] = serde_json::json!({
+                "thinkingConfig": { "thinkingBudget": b }
+            });
+        }
+    }
+    payload
+}
+
+fn build_anthropic_payload(model: &str, messages: &[LlmMessageInput]) -> serde_json::Value {
+    let mut system_texts = Vec::new();
+    let mut chat_msgs = Vec::new();
+    for m in messages {
+        if m.role == "system" {
+            if !m.content.trim().is_empty() {
+                system_texts.push(m.content.clone());
+            }
+        } else {
+            let role = if m.role == "assistant" { "assistant" } else { "user" };
+            chat_msgs.push(serde_json::json!({ "role": role, "content": m.content }));
+        }
+    }
+    let mut payload = serde_json::json!({
+        "model": model,
+        "max_tokens": 8192,
+        "stream": true,
+        "messages": chat_msgs
+    });
+    if !system_texts.is_empty() {
+        payload["system"] = serde_json::Value::String(system_texts.join("\n\n"));
+    }
+    payload
 }
 
 pub struct LlmHttpClient {
@@ -145,8 +328,6 @@ impl LlmHttpClient {
         })
     }
 
-    /// Reads `/props` metadata from local llama.cpp / llama-swap endpoints
-    /// to auto-discover `n_ctx` and supported reasoning effort levels.
     pub async fn fetch_llama_props(&self, base_url: &str) -> Option<LlamaSwapProps> {
         let normalized = normalize_base_url(base_url);
         let root = normalized.trim_end_matches("/v1").trim_end_matches('/');
@@ -185,20 +366,34 @@ impl LlmHttpClient {
         })
     }
 
-    pub async fn fetch_models(
+    async fn try_fetch_models_once(
         &self,
-        base_url: &str,
+        url: &str,
+        protocol: ProviderProtocol,
         api_key: Option<&str>,
     ) -> Result<Vec<String>, String> {
-        let normalized = normalize_base_url(base_url);
-        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
-            return Err("Некорректный Base URL (ожидается http:// или https://)".to_string());
-        }
+        let mut req = self
+            .http
+            .get(url)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_secs(15));
 
-        let url = format!("{normalized}/models");
-        let mut req = self.http.get(&url).timeout(Duration::from_secs(15));
         if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
+            match protocol {
+                ProviderProtocol::GeminiNative => {
+                    req = req.header("x-goog-api-key", key);
+                }
+                ProviderProtocol::Anthropic => {
+                    req = req
+                        .header("x-api-key", key)
+                        .header("anthropic-version", "2023-06-01");
+                }
+                _ => {
+                    req = req.bearer_auth(key);
+                }
+            }
+        } else if protocol == ProviderProtocol::Anthropic {
+            req = req.header("anthropic-version", "2023-06-01");
         }
 
         let resp = req
@@ -210,18 +405,69 @@ impl LlmHttpClient {
             let status = resp.status();
             let body_txt = resp.text().await.unwrap_or_default();
             let snippet: String = body_txt.chars().take(180).collect();
-            return Err(format!("HTTP {status} при запросе /models: {snippet}"));
+            return Err(format!("HTTP {status} при запросе {url}: {snippet}"));
         }
 
         let body: serde_json::Value = resp
             .json()
             .await
-            .map_err(|e| format!("Ошибка разбора JSON от /models: {e}"))?;
+            .map_err(|e| format!("Ошибка разбора JSON от {url}: {e}"))?;
         let models = parse_models_json(&body);
         if models.is_empty() {
             return Err("Сервер ответил успешно, но список моделей пуст".to_string());
         }
         Ok(models)
+    }
+
+    pub async fn fetch_models(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let normalized = normalize_base_url(base_url);
+        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+            return Err("Некорректный Base URL (ожидается http:// или https://)".to_string());
+        }
+
+        let protocol = detect_protocol(&normalized);
+        let mut candidates = vec![(format!("{normalized}/models"), protocol)];
+
+        match protocol {
+            ProviderProtocol::GeminiOpenAi => {
+                let native_base = normalized.trim_end_matches("/openai").trim_end_matches('/');
+                candidates.push((
+                    format!("{native_base}/models"),
+                    ProviderProtocol::GeminiNative,
+                ));
+            }
+            ProviderProtocol::Ollama => {
+                let root = normalized.trim_end_matches("/v1").trim_end_matches('/');
+                candidates.push((format!("{root}/api/tags"), ProviderProtocol::Ollama));
+            }
+            ProviderProtocol::OpenAiCompat => {
+                let lower = normalized.to_ascii_lowercase();
+                if !lower.contains("/v1")
+                    && !lower.contains("/v2")
+                    && !lower.contains("/v4")
+                    && !lower.contains("perplexity.ai")
+                {
+                    candidates.push((
+                        format!("{normalized}/v1/models"),
+                        ProviderProtocol::OpenAiCompat,
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        let mut last_err = String::from("Не удалось получить список моделей");
+        for (url, proto) in candidates {
+            match self.try_fetch_models_once(&url, proto, api_key).await {
+                Ok(models) => return Ok(models),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(last_err)
     }
 
     pub async fn discover_provider(
@@ -246,6 +492,7 @@ impl LlmHttpClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat_completion<F>(
         &self,
         base_url: &str,
@@ -260,50 +507,105 @@ impl LlmHttpClient {
         F: FnMut(&StreamDelta),
     {
         let normalized = normalize_base_url(base_url);
-        let url = format!("{normalized}/chat/completions");
+        let protocol = detect_protocol(&normalized);
+        let clean_model = strip_model_prefix(model);
 
-        let mut payload = serde_json::json!({
-            "model": model,
-            "messages": messages,
-            "stream": true,
-        });
-        if let Some(effort) = reasoning_effort.map(str::trim) {
-            if !effort.is_empty() && effort != "none" {
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert(
-                        "reasoning_effort".to_string(),
-                        serde_json::Value::String(effort.to_string()),
-                    );
+        let (url, initial_payload) = match protocol {
+            ProviderProtocol::GeminiNative => (
+                format!("{normalized}/models/{clean_model}:streamGenerateContent?alt=sse"),
+                build_gemini_native_payload(messages, reasoning_effort),
+            ),
+            ProviderProtocol::Anthropic => (
+                format!("{normalized}/messages"),
+                build_anthropic_payload(&clean_model, messages),
+            ),
+            _ => {
+                let mut payload = serde_json::json!({
+                    "model": clean_model,
+                    "messages": messages,
+                    "stream": true,
+                });
+                if let Some(effort) = reasoning_effort.map(str::trim) {
+                    if !effort.is_empty() && effort != "none" {
+                        if let Some(obj) = payload.as_object_mut() {
+                            obj.insert(
+                                "reasoning_effort".to_string(),
+                                serde_json::Value::String(effort.to_string()),
+                            );
+                        }
+                    }
+                }
+                (format!("{normalized}/chat/completions"), payload)
+            }
+        };
+
+        let send_request = |body: &serde_json::Value| {
+            let mut req = self
+                .http
+                .post(&url)
+                .header("Accept", "text/event-stream")
+                .header("Content-Type", "application/json")
+                .json(body);
+
+            if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+                match protocol {
+                    ProviderProtocol::GeminiNative => {
+                        req = req.header("x-goog-api-key", key);
+                    }
+                    ProviderProtocol::Anthropic => {
+                        req = req
+                            .header("x-api-key", key)
+                            .header("anthropic-version", "2023-06-01");
+                    }
+                    _ => {
+                        req = req.bearer_auth(key);
+                    }
                 }
             }
-        }
+            req.send()
+        };
 
-        let mut req = self
-            .http
-            .post(&url)
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json")
-            .json(&payload);
-
-        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
-        }
-
-        let resp = tokio::select! {
+        let mut resp = tokio::select! {
             _ = cancel_rx.changed() => {
                 if *cancel_rx.borrow() {
                     return Ok((true, None));
                 }
                 return Err("Отменено".to_string());
             }
-            res = req.send() => res.map_err(|e| format!("Ошибка соединения с LLM ({url}): {e}"))?,
+            res = send_request(&initial_payload) => res.map_err(|e| format!("Ошибка соединения с LLM ({url}): {e}"))?,
         };
 
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
-            let snippet: String = text.chars().take(320).collect();
-            return Err(format!("Ошибка LLM HTTP {status}: {snippet}"));
+
+            // Retry once without reasoning_effort if provider rejects the optional field
+            if initial_payload.get("reasoning_effort").is_some()
+                && should_retry_without_reasoning_effort(status, &text)
+            {
+                let mut fallback_payload = initial_payload.clone();
+                if let Some(obj) = fallback_payload.as_object_mut() {
+                    obj.remove("reasoning_effort");
+                }
+                resp = tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            return Ok((true, None));
+                        }
+                        return Err("Отменено".to_string());
+                    }
+                    res = send_request(&fallback_payload) => res.map_err(|e| format!("Ошибка соединения с LLM ({url}): {e}"))?,
+                };
+                if !resp.status().is_success() {
+                    let retry_status = resp.status();
+                    let retry_text = resp.text().await.unwrap_or_default();
+                    let snippet: String = retry_text.chars().take(320).collect();
+                    return Err(format!("Ошибка LLM HTTP {retry_status}: {snippet}"));
+                }
+            } else {
+                let snippet: String = text.chars().take(320).collect();
+                return Err(format!("Ошибка LLM HTTP {status}: {snippet}"));
+            }
         }
 
         let content_type = resp
@@ -313,7 +615,6 @@ impl LlmHttpClient {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        // Fallback if server ignores stream:true and returns plain JSON
         if content_type.contains("application/json") {
             let text = resp
                 .text()
@@ -370,7 +671,6 @@ impl LlmHttpClient {
             }
         }
 
-        // Process any remaining buffered line
         if let Some(data) = line_buf.trim().strip_prefix("data:") {
             if let Some(delta) = parse_sse_chunk(data) {
                 if delta.usage_tokens.is_some() {
@@ -389,24 +689,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_models_json_openai_and_ollama() {
-        let openai = serde_json::json!({
-            "data": [{ "id": "qwen3-coder-30b" }, { "id": "deepseek-r1" }]
-        });
-        assert_eq!(parse_models_json(&openai), vec!["qwen3-coder-30b", "deepseek-r1"]);
-
-        let ollama = serde_json::json!({
-            "models": [{ "name": "qwen2.5-coder:14b" }]
-        });
-        assert_eq!(parse_models_json(&ollama), vec!["qwen2.5-coder:14b"]);
+    fn test_normalize_and_detect_protocol() {
+        assert_eq!(
+            normalize_base_url("https://generativelanguage.googleapis.com/"),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(
+            detect_protocol("https://generativelanguage.googleapis.com/v1beta/openai"),
+            ProviderProtocol::GeminiOpenAi
+        );
+        assert_eq!(
+            detect_protocol("https://generativelanguage.googleapis.com/v1beta"),
+            ProviderProtocol::GeminiNative
+        );
+        assert_eq!(
+            detect_protocol("https://api.anthropic.com/v1/messages"),
+            ProviderProtocol::Anthropic
+        );
+        assert_eq!(
+            detect_protocol("http://127.0.0.1:11434/v1"),
+            ProviderProtocol::Ollama
+        );
     }
 
     #[test]
-    fn test_parse_sse_chunk_content_and_reasoning() {
-        let raw = r#"{"choices":[{"delta":{"reasoning_content":"step 1","content":"Hello"}}]}"#;
-        let delta = parse_sse_chunk(raw).expect("delta");
+    fn test_parse_models_json_openai_ollama_and_gemini() {
+        let openai = serde_json::json!({
+            "data": [{ "id": "qwen3-coder-30b" }, { "id": "models/gemini-2.5-flash" }]
+        });
+        assert_eq!(
+            parse_models_json(&openai),
+            vec!["qwen3-coder-30b", "gemini-2.5-flash"]
+        );
+
+        let gemini_native = serde_json::json!({
+            "models": [{ "name": "models/gemini-2.5-pro" }]
+        });
+        assert_eq!(parse_models_json(&gemini_native), vec!["gemini-2.5-pro"]);
+    }
+
+    #[test]
+    fn test_parse_sse_chunk_openai_gemini_and_anthropic() {
+        let openai_raw = r#"{"choices":[{"delta":{"reasoning_content":"step 1","content":"Hello"}}]}"#;
+        let delta = parse_sse_chunk(openai_raw).expect("delta");
         assert_eq!(delta.reasoning, "step 1");
         assert_eq!(delta.content, "Hello");
+
+        let gemini_raw = r#"{"candidates":[{"content":{"parts":[{"text":"Think","thought":true},{"text":"Answer"}]}}],"usageMetadata":{"totalTokenCount":42}}"#;
+        let g = parse_sse_chunk(gemini_raw).expect("gemini");
+        assert_eq!(g.reasoning, "Think");
+        assert_eq!(g.content, "Answer");
+        assert_eq!(g.usage_tokens, Some(42));
+
+        let anthropic_raw = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi Claude"}}"#;
+        let a = parse_sse_chunk(anthropic_raw).expect("anthropic");
+        assert_eq!(a.content, "Hi Claude");
+
         assert!(parse_sse_chunk("[DONE]").is_none());
     }
 }

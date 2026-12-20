@@ -111,7 +111,7 @@ export function Composer({
   };
 
   return (
-    <div className="border-t border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-950 sm:px-6">
+    <div className="border-t mwai-chrome px-4 py-3 sm:px-6">
       <div className="mx-auto max-w-4xl">
         {/* Provider busy lock banner */}
         {!concurrencyCheck.allowed && (
@@ -222,8 +222,8 @@ export function Composer({
               aria-pressed={webSearchEnabled}
               className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors whitespace-nowrap ${
                 webSearchEnabled
-                  ? 'border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                  : 'border-slate-200 text-slate-500 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                  ? 'mwai-accent-soft font-medium'
+                  : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
               <Globe className="h-3.5 w-3.5" />
@@ -238,8 +238,8 @@ export function Composer({
               aria-pressed={noContext}
               className={`rounded-md border px-2 py-1 text-xs transition-colors whitespace-nowrap ${
                 noContext
-                  ? 'border-amber-500/50 bg-amber-500/10 text-amber-700 dark:text-amber-300'
-                  : 'border-slate-200 text-slate-500 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                  : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
               Без контекста
@@ -253,8 +253,8 @@ export function Composer({
               aria-pressed={tempContext}
               className={`rounded-md border px-2 py-1 text-xs transition-colors whitespace-nowrap ${
                 tempContext
-                  ? 'border-sky-500/50 bg-sky-500/10 text-sky-700 dark:text-sky-300'
-                  : 'border-slate-200 text-slate-500 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                  ? 'mwai-accent-soft font-medium'
+                  : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
               Временный
@@ -285,7 +285,7 @@ export function Composer({
         )}
 
         {/* Input box */}
-        <div className="flex items-end gap-2 rounded-xl border border-slate-300 bg-slate-50/70 p-2 focus-within:border-sky-500 dark:border-slate-700 dark:bg-slate-900">
+        <div className="flex items-end gap-2 rounded-xl border border-slate-400/40 bg-[#eef3f8] p-2 mwai-focus-ring dark:border-slate-700 dark:bg-slate-900">
           <input
             ref={fileInputRef}
             type="file"
@@ -346,7 +346,7 @@ export function Composer({
                 onClick={() => handleSubmit(false)}
                 disabled={!concurrencyCheck.allowed || (!text.trim() && attachments.length === 0)}
                 aria-label="Отправить сообщение"
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-sky-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-sky-500 disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg mwai-accent-btn px-4 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
               >
                 <Send className="h-3.5 w-3.5" />
                 Отправить

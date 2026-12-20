@@ -6,6 +6,40 @@
     --font-display: 'Plus Jakarta Sans', system-ui, sans-serif;
     --font-sans: 'Manrope', system-ui, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    /* Default light theme semantic tokens (soft daylight slate, easy on the eyes) */
+    --mwai-accent: #0ea5e9;
+    --mwai-accent-2: #6366f1;
+    --mwai-accent-rgb: 14, 165, 233;
+    --mwai-accent-2-rgb: 99, 102, 241;
+    --mwai-accent-intensity: 0.7;
+    --mwai-pattern-opacity: 0.6;
+    --mwai-accent-btn: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
+    --mwai-accent-soft: rgba(14, 165, 233, 0.18);
+    --mwai-accent-border: rgba(14, 165, 233, 0.34);
+    --mwai-accent-text: #0369a1;
+    --mwai-canvas-bg: #d8e1ec;
+    --mwai-chrome-bg: #e4ebf3;
+    --mwai-sidebar-bg: #dce5ef;
+    --mwai-ai-msg-bg: #eef3f8;
+    --mwai-ai-msg-border: rgba(15, 23, 42, 0.14);
+    --mwai-user-msg-bg: linear-gradient(135deg, rgba(14, 165, 233, 0.2), rgba(99, 102, 241, 0.14));
+    --mwai-user-msg-border: rgba(14, 165, 233, 0.45);
+    --mwai-aura-1: rgba(14, 165, 233, 0.24);
+    --mwai-aura-2: rgba(99, 102, 241, 0.2);
+  }
+
+  .dark {
+    --mwai-accent-text: #38bdf8;
+    --mwai-canvas-bg: #070b14;
+    --mwai-chrome-bg: #0b1120;
+    --mwai-sidebar-bg: #0d1424;
+    --mwai-ai-msg-bg: #11192a;
+    --mwai-ai-msg-border: rgba(148, 163, 184, 0.2);
+    --mwai-user-msg-bg: linear-gradient(135deg, rgba(14, 165, 233, 0.22), rgba(99, 102, 241, 0.16));
+    --mwai-user-msg-border: rgba(14, 165, 233, 0.48);
+    --mwai-aura-1: rgba(14, 165, 233, 0.2);
+    --mwai-aura-2: rgba(99, 102, 241, 0.16);
   }
 
   html, body {
@@ -13,6 +47,7 @@
     scroll-behavior: smooth;
     overflow-x: hidden;
     max-width: 100%;
+    background-color: var(--mwai-canvas-bg);
   }
 
   h1, h2, h3, h4, .font-display {
@@ -35,50 +70,181 @@
   padding-right: env(safe-area-inset-right, 0px);
 }
 
-/* Light theme wallpapers — crisp subtle slate ink on clean light surface */
-.wallpaper-grid {
-  background-color: #f8fafc;
+/* Accent-aware chrome, controls, and distinct message cards */
+.mwai-chrome {
+  background-color: var(--mwai-chrome-bg);
+  border-color: var(--mwai-accent-border);
+}
+
+.mwai-sidebar {
+  background-color: var(--mwai-sidebar-bg);
+  border-color: var(--mwai-accent-border);
+}
+
+.mwai-accent-btn {
+  background: var(--mwai-accent-btn);
+  color: #ffffff;
+  transition: filter 150ms ease, opacity 150ms ease;
+}
+
+.mwai-accent-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.mwai-accent-text {
+  color: var(--mwai-accent-text);
+}
+
+.mwai-accent-soft {
+  background-color: var(--mwai-accent-soft);
+  border-color: var(--mwai-accent-border);
+  color: var(--mwai-accent-text);
+}
+
+.mwai-accent-dot {
+  background: var(--mwai-accent-btn);
+}
+
+.mwai-accent-range {
+  accent-color: var(--mwai-accent);
+}
+
+.mwai-accent-checkbox {
+  accent-color: var(--mwai-accent);
+}
+
+.mwai-focus-ring:focus-within {
+  border-color: var(--mwai-accent);
+  box-shadow: 0 0 0 1px var(--mwai-accent-border);
+}
+
+.mwai-msg-user {
+  background: var(--mwai-user-msg-bg);
+  border-color: var(--mwai-user-msg-border);
+}
+
+.mwai-msg-ai {
+  background-color: var(--mwai-ai-msg-bg);
+  border-color: var(--mwai-ai-msg-border);
+}
+
+/* Soft daylight canvas overrides for nested light surfaces */
+html:not(.dark) .mwai-app-shell {
+  background-color: var(--mwai-canvas-bg);
+}
+
+/* Wallpaper host uses isolated ::before layer so pattern opacity never dims text */
+.mwai-wallpaper-host {
+  position: relative;
+  isolation: isolate;
+  background-color: var(--mwai-canvas-bg);
+}
+
+.mwai-wallpaper-host::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  opacity: var(--mwai-pattern-opacity, 0.6);
+  transition: opacity 120ms ease;
+}
+
+.mwai-wallpaper-host > * {
+  position: relative;
+  z-index: 1;
+}
+
+.wallpaper-none::before {
+  opacity: 0;
+}
+
+/* Light theme wallpaper patterns */
+.wallpaper-grid::before {
   background-image:
-    linear-gradient(to right, rgba(15, 23, 42, 0.085) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(15, 23, 42, 0.085) 1px, transparent 1px);
+    linear-gradient(to right, rgba(15, 23, 42, 0.1) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(15, 23, 42, 0.1) 1px, transparent 1px);
   background-size: 32px 32px;
 }
 
-.wallpaper-dots {
-  background-color: #f8fafc;
-  background-image: radial-gradient(rgba(15, 23, 42, 0.18) 1.25px, transparent 1.25px);
+.wallpaper-dots::before {
+  background-image: radial-gradient(rgba(15, 23, 42, 0.24) 1.3px, transparent 1.3px);
   background-size: 20px 20px;
 }
 
-.wallpaper-topo {
-  background-color: #f4f7fb;
+.wallpaper-topo::before {
   background-image:
-    radial-gradient(circle at 18% 20%, rgba(14, 165, 233, 0.16) 0, transparent 42%),
-    radial-gradient(circle at 82% 76%, rgba(16, 185, 129, 0.14) 0, transparent 44%),
-    repeating-radial-gradient(circle at 22% 72%, rgba(15, 23, 42, 0.06) 0 1px, transparent 1px 28px);
+    radial-gradient(circle at 18% 20%, var(--mwai-aura-1) 0, transparent 46%),
+    radial-gradient(circle at 82% 76%, var(--mwai-aura-2) 0, transparent 48%),
+    repeating-radial-gradient(circle at 22% 72%, rgba(15, 23, 42, 0.085) 0 1px, transparent 1px 28px);
 }
 
-/* Dark theme wallpapers */
-.dark .wallpaper-grid {
-  background-color: #020617;
+.wallpaper-circuit::before {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120' fill='none' stroke='%231e293b' stroke-width='1.2' stroke-opacity='0.22'%3E%3Cpath d='M0 24h34l12 12h28'/%3E%3Ccircle cx='78' cy='36' r='3.5'/%3E%3Cpath d='M120 84H86L72 70H42'/%3E%3Ccircle cx='38' cy='70' r='3.5'/%3E%3Cpath d='M22 0v48l10 10'/%3E%3Ccircle cx='32' cy='62' r='2.5'/%3E%3Cpath d='M96 120V92l-8-8'/%3E%3Ccircle cx='88' cy='80' r='2.5'/%3E%3Cpath d='M52 14h18v12H52z'/%3E%3Cpath d='M60 120v-22'/%3E%3Ccircle cx='60' cy='94' r='3'/%3E%3C/svg%3E");
+  background-size: 160px 160px;
+}
+
+.wallpaper-aurora::before {
   background-image:
-    linear-gradient(to right, rgba(148, 163, 184, 0.09) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(148, 163, 184, 0.09) 1px, transparent 1px);
+    radial-gradient(ellipse 68% 58% at 14% 12%, var(--mwai-aura-1), transparent 72%),
+    radial-gradient(ellipse 60% 54% at 88% 82%, var(--mwai-aura-2), transparent 70%),
+    radial-gradient(ellipse 46% 42% at 62% 28%, var(--mwai-aura-1), transparent 74%);
+}
+
+/* Telegram-style seamless vector doodle wallpaper (light) */
+.wallpaper-doodles::before {
+  background-image:
+    radial-gradient(circle at 15% 18%, var(--mwai-aura-1) 0, transparent 48%),
+    radial-gradient(circle at 86% 80%, var(--mwai-aura-2) 0, transparent 48%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220' fill='none' stroke='%231e293b' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round' stroke-opacity='0.28'%3E%3C!-- Chat bubble --%3E%3Cpath d='M18 24c0-5 5-9 12-9s12 4 12 9-5 9-12 9c-2 0-4-.4-6-1l-6 3 1.4-5.5C19 28 18 26 18 24z'/%3E%3C!-- Paper plane --%3E%3Cpath d='M78 22l22-8-8 22-4.5-9-9.5-5z'/%3E%3Cpath d='M87.5 27l5-5'/%3E%3C!-- Code brackets --%3E%3Cpath d='M138 22l-7 7 7 7M154 22l7 7-7 7M149 18l-6 22'/%3E%3C!-- Spark --%3E%3Cpath d='M192 16l2.5 7.5 7.5 2.5-7.5 2.5-2.5 7.5-2.5-7.5-7.5-2.5 7.5-2.5z'/%3E%3C!-- Terminal --%3E%3Crect x='22' y='74' width='28' height='22' rx='4'/%3E%3Cpath d='M28 82l4 3-4 3M36 88h7'/%3E%3C!-- Coffee mug --%3E%3Cpath d='M86 78h16v11a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6V78zM102 81h3a3 3 0 0 1 0 6h-3'/%3E%3Cpath d='M91 72c0-2 2-2 2-4M97 72c0-2 2-2 2-4'/%3E%3C!-- Rocket --%3E%3Cpath d='M148 96c0-11 6-20 12-24 6 4 12 13 12 24l-6 3h-12l-6-3z'/%3E%3Ccircle cx='160' cy='85' r='3'/%3E%3Cpath d='M156 99l4 6 4-6'/%3E%3C!-- Crescent moon --%3E%3Cpath d='M196 76a11 11 0 1 0 8 18 9 9 0 1 1-8-18z'/%3E%3C!-- Light bulb --%3E%3Cpath d='M36 130a10 10 0 0 0-6 18v4h12v-4a10 10 0 0 0-6-18zM32 156h8'/%3E%3C!-- Cloud --%3E%3Cpath d='M78 148h24a7 7 0 0 0 1-14 9 9 0 0 0-17-2 6 6 0 0 0-8 16z'/%3E%3C!-- Leaf --%3E%3Cpath d='M146 154c0-12 10-20 22-20 0 12-8 22-22 20z'/%3E%3Cpath d='M146 154l13-12'/%3E%3C!-- Bolt --%3E%3Cpath d='M196 130l-9 14h8l-4 13 11-15h-8z'/%3E%3C!-- Music note --%3E%3Cpath d='M30 202v-16l16-4v16'/%3E%3Ccircle cx='27' cy='202' r='3.5'/%3E%3Ccircle cx='43' cy='198' r='3.5'/%3E%3C!-- Compass --%3E%3Ccircle cx='94' cy='192' r='12'/%3E%3Cpath d='M99 187l-3 8-8 3 3-8z'/%3E%3C!-- Star --%3E%3Cpath d='M150 182l3.4 7 7.6 1-5.5 5.3 1.3 7.7-6.8-3.6-6.8 3.6 1.3-7.7-5.5-5.3 7.6-1z'/%3E%3C!-- Heart --%3E%3Cpath d='M196 198s-10-6.2-10-12.5a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 6.3-10 12.5-10 12.5z'/%3E%3C!-- Scattered micro dots & crosses --%3E%3Ccircle cx='62' cy='54' r='1.5'/%3E%3Ccircle cx='120' cy='62' r='1.5'/%3E%3Ccircle cx='182' cy='56' r='1.5'/%3E%3Ccircle cx='62' cy='116' r='1.5'/%3E%3Ccircle cx='126' cy='124' r='1.5'/%3E%3Ccircle cx='178' cy='114' r='1.5'/%3E%3Ccircle cx='64' cy='174' r='1.5'/%3E%3Ccircle cx='128' cy='172' r='1.5'/%3E%3Ccircle cx='180' cy='168' r='1.5'/%3E%3Cpath d='M60 198h6M63 195v6M120 26h6M123 23v6M18 118h6M21 115v6'/%3E%3C/svg%3E");
+  background-size: 100% 100%, 100% 100%, 240px 240px;
+}
+
+/* Dark theme wallpaper patterns */
+.dark .wallpaper-grid::before {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.14) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.14) 1px, transparent 1px);
   background-size: 32px 32px;
 }
 
-.dark .wallpaper-dots {
-  background-color: #020617;
-  background-image: radial-gradient(rgba(148, 163, 184, 0.19) 1.2px, transparent 1.2px);
+.dark .wallpaper-dots::before {
+  background-image: radial-gradient(rgba(148, 163, 184, 0.28) 1.25px, transparent 1.25px);
   background-size: 20px 20px;
 }
 
-.dark .wallpaper-topo {
-  background-color: #020617;
+.dark .wallpaper-topo::before {
   background-image:
-    radial-gradient(circle at 20% 20%, rgba(14, 165, 233, 0.12) 0, transparent 42%),
-    radial-gradient(circle at 80% 75%, rgba(16, 185, 129, 0.1) 0, transparent 46%),
-    repeating-radial-gradient(circle at 22% 72%, rgba(148, 163, 184, 0.055) 0 1px, transparent 1px 28px);
+    radial-gradient(circle at 20% 20%, var(--mwai-aura-1) 0, transparent 46%),
+    radial-gradient(circle at 80% 75%, var(--mwai-aura-2) 0, transparent 48%),
+    repeating-radial-gradient(circle at 22% 72%, rgba(148, 163, 184, 0.09) 0 1px, transparent 1px 28px);
+}
+
+.dark .wallpaper-circuit::before {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120' viewBox='0 0 120 120' fill='none' stroke='%23cbd5e1' stroke-width='1.2' stroke-opacity='0.22'%3E%3Cpath d='M0 24h34l12 12h28'/%3E%3Ccircle cx='78' cy='36' r='3.5'/%3E%3Cpath d='M120 84H86L72 70H42'/%3E%3Ccircle cx='38' cy='70' r='3.5'/%3E%3Cpath d='M22 0v48l10 10'/%3E%3Ccircle cx='32' cy='62' r='2.5'/%3E%3Cpath d='M96 120V92l-8-8'/%3E%3Ccircle cx='88' cy='80' r='2.5'/%3E%3Cpath d='M52 14h18v12H52z'/%3E%3Cpath d='M60 120v-22'/%3E%3Ccircle cx='60' cy='94' r='3'/%3E%3C/svg%3E");
+  background-size: 160px 160px;
+}
+
+.dark .wallpaper-doodles::before {
+  background-image:
+    radial-gradient(circle at 18% 20%, var(--mwai-aura-1) 0, transparent 50%),
+    radial-gradient(circle at 82% 80%, var(--mwai-aura-2) 0, transparent 50%),
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='220' height='220' viewBox='0 0 220 220' fill='none' stroke='%23cbd5e1' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round' stroke-opacity='0.25'%3E%3Cpath d='M18 24c0-5 5-9 12-9s12 4 12 9-5 9-12 9c-2 0-4-.4-6-1l-6 3 1.4-5.5C19 28 18 26 18 24z'/%3E%3Cpath d='M78 22l22-8-8 22-4.5-9-9.5-5z'/%3E%3Cpath d='M87.5 27l5-5'/%3E%3Cpath d='M138 22l-7 7 7 7M154 22l7 7-7 7M149 18l-6 22'/%3E%3Cpath d='M192 16l2.5 7.5 7.5 2.5-7.5 2.5-2.5 7.5-2.5-7.5-7.5-2.5 7.5-2.5z'/%3E%3Crect x='22' y='74' width='28' height='22' rx='4'/%3E%3Cpath d='M28 82l4 3-4 3M36 88h7'/%3E%3Cpath d='M86 78h16v11a6 6 0 0 1-6 6h-4a6 6 0 0 1-6-6V78zM102 81h3a3 3 0 0 1 0 6h-3'/%3E%3Cpath d='M91 72c0-2 2-2 2-4M97 72c0-2 2-2 2-4'/%3E%3Cpath d='M148 96c0-11 6-20 12-24 6 4 12 13 12 24l-6 3h-12l-6-3z'/%3E%3Ccircle cx='160' cy='85' r='3'/%3E%3Cpath d='M156 99l4 6 4-6'/%3E%3Cpath d='M196 76a11 11 0 1 0 8 18 9 9 0 1 1-8-18z'/%3E%3Cpath d='M36 130a10 10 0 0 0-6 18v4h12v-4a10 10 0 0 0-6-18zM32 156h8'/%3E%3Cpath d='M78 148h24a7 7 0 0 0 1-14 9 9 0 0 0-17-2 6 6 0 0 0-8 16z'/%3E%3Cpath d='M146 154c0-12 10-20 22-20 0 12-8 22-22 20z'/%3E%3Cpath d='M146 154l13-12'/%3E%3Cpath d='M196 130l-9 14h8l-4 13 11-15h-8z'/%3E%3Cpath d='M30 202v-16l16-4v16'/%3E%3Ccircle cx='27' cy='202' r='3.5'/%3E%3Ccircle cx='43' cy='198' r='3.5'/%3E%3Ccircle cx='94' cy='192' r='12'/%3E%3Cpath d='M99 187l-3 8-8 3 3-8z'/%3E%3Cpath d='M150 182l3.4 7 7.6 1-5.5 5.3 1.3 7.7-6.8-3.6-6.8 3.6 1.3-7.7-5.5-5.3 7.6-1z'/%3E%3Cpath d='M196 198s-10-6.2-10-12.5a5.5 5.5 0 0 1 10-3 5.5 5.5 0 0 1 10 3c0 6.3-10 12.5-10 12.5z'/%3E%3Ccircle cx='62' cy='54' r='1.5'/%3E%3Ccircle cx='120' cy='62' r='1.5'/%3E%3Ccircle cx='182' cy='56' r='1.5'/%3E%3Ccircle cx='62' cy='116' r='1.5'/%3E%3Ccircle cx='126' cy='124' r='1.5'/%3E%3Ccircle cx='178' cy='114' r='1.5'/%3E%3Ccircle cx='64' cy='174' r='1.5'/%3E%3Ccircle cx='128' cy='172' r='1.5'/%3E%3Ccircle cx='180' cy='168' r='1.5'/%3E%3Cpath d='M60 198h6M63 195v6M120 26h6M123 23v6M18 118h6M21 115v6'/%3E%3C/svg%3E");
+  background-size: 100% 100%, 100% 100%, 240px 240px;
+}
+
+/* Miniature wallpaper swatch previews inside Settings */
+.mwai-swatch-preview {
+  position: relative;
+  overflow: hidden;
+  border-radius: 6px;
+}
+
+.mwai-swatch-preview::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  opacity: 0.9;
 }
 
 /* Custom sleek scrollbars */
@@ -92,12 +258,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.28);
+  background: rgba(var(--mwai-accent-rgb), 0.32);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.48);
+  background: rgba(var(--mwai-accent-rgb), 0.56);
 }
 
 @media (prefers-reduced-motion: reduce) {

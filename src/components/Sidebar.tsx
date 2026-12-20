@@ -57,15 +57,15 @@ export function Sidebar({
   const sidebarBody = (
     <aside
       aria-label={mode === 'chat' ? 'Список чатов' : 'Список проектов'}
-      className="flex h-full w-[268px] shrink-0 flex-col border-r border-slate-200 bg-slate-50/90 dark:border-slate-800 dark:bg-slate-900/75"
+      className="flex h-full w-[268px] shrink-0 flex-col border-r mwai-sidebar"
     >
       {/* Header action */}
-      <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-3 dark:border-slate-800">
+      <div className="flex items-center justify-between gap-2 border-b border-slate-400/20 px-3.5 py-3 dark:border-slate-800">
         {mode === 'chat' ? (
           <button
             type="button"
             onClick={onCreateChat}
-            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 transition-colors whitespace-nowrap"
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-2 text-xs font-semibold whitespace-nowrap"
           >
             <MessageSquarePlus className="h-4 w-4" />
             Новый чат
@@ -74,7 +74,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={onCreateProject}
-            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg bg-sky-600 px-3 py-2 text-xs font-semibold text-white hover:bg-sky-500 transition-colors whitespace-nowrap"
+            className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-2 text-xs font-semibold whitespace-nowrap"
           >
             <FolderPlus className="h-4 w-4" />
             Открыть проект
@@ -110,10 +110,10 @@ export function Sidebar({
               return (
                 <div
                   key={chat.id}
-                  className={`group flex items-start justify-between gap-1 rounded-lg px-2.5 py-2 transition-colors ${
+                  className={`group flex items-start justify-between gap-1 rounded-lg border px-2.5 py-2 transition-colors ${
                     isSelected
-                      ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200 dark:bg-slate-800 dark:text-slate-50 dark:ring-slate-700'
-                      : 'text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                      ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
+                      : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
                   }`}
                 >
                   <button
@@ -140,7 +140,7 @@ export function Sidebar({
                       {chat.systemPrompt && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="text-sky-600 dark:text-sky-400">Промпт</span>
+                          <span className="mwai-accent-text font-medium">Промпт</span>
                         </>
                       )}
                     </div>
@@ -184,10 +184,10 @@ export function Sidebar({
                     onSelectProject(proj.id);
                     onCloseMobile();
                   }}
-                  className={`flex w-full flex-col rounded-lg px-2.5 py-2 text-left transition-colors ${
+                  className={`flex w-full flex-col rounded-lg border px-2.5 py-2 text-left transition-colors ${
                     isSelected
-                      ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200 dark:bg-slate-800 dark:text-slate-50 dark:ring-slate-700'
-                      : 'text-slate-700 hover:bg-slate-200/60 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                      ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
+                      : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2 w-full">

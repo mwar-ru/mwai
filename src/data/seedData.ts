@@ -425,7 +425,11 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
 
 export const SEED_SETTINGS: SettingsState = {
   theme: 'dark',
-  wallpaper: 'grid',
+  wallpaper: 'doodles',
+  accentColor: '#0ea5e9',
+  accentIntensity: 70,
+  wallpaperIntensity: 60,
+  gradientEnabled: true,
   uiScaleLandscape: 100,
   uiScalePortrait: 100,
   chatsFolder: '<AppData>/mwai/chats',
@@ -451,7 +455,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.1.12 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.1.13 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

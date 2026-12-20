@@ -102,7 +102,7 @@ export function MessageFeed({
   return (
     <div className="relative flex flex-1 flex-col min-h-0 min-w-0">
       {findOpen && (
-        <div className="flex items-center gap-2 border-b border-slate-200 bg-white/95 px-4 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/95">
+        <div className="flex items-center gap-2 border-b mwai-chrome px-4 py-2 text-xs">
           <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
           <input
             type="text"
@@ -137,7 +137,7 @@ export function MessageFeed({
       >
         <div className="mx-auto max-w-4xl space-y-4">
           {filteredMessages.length === 0 ? (
-            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white/70 px-6 py-14 text-center dark:border-slate-800 dark:bg-slate-900/50">
+            <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-400/50 bg-[#eef3f8]/85 px-6 py-14 text-center dark:border-slate-700 dark:bg-slate-900/60">
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
                 {findQuery ? 'Совпадений не найдено' : emptyTitle}
               </h2>
@@ -159,30 +159,38 @@ export function MessageFeed({
                 'rounded-xl border transition-colors p-4 min-w-0';
               if (isTrigger) {
                 cardClasses +=
-                  ' border-amber-300/70 bg-amber-50/70 dark:border-amber-500/35 dark:bg-amber-950/20';
+                  ' border-amber-400/70 bg-amber-100/70 dark:border-amber-500/35 dark:bg-amber-950/25';
               } else if (hasIssue) {
                 cardClasses +=
-                  ' border-amber-400/80 bg-amber-50/50 dark:border-amber-500/45 dark:bg-slate-900/90';
+                  ' border-amber-400/80 bg-amber-100/50 dark:border-amber-500/45 dark:bg-slate-900/90';
               } else if (isUser) {
-                cardClasses +=
-                  ' border-sky-200/80 bg-sky-50/60 dark:border-sky-900/60 dark:bg-slate-900/80';
+                cardClasses += ' mwai-msg-user';
               } else {
-                cardClasses +=
-                  ' border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/70';
+                cardClasses += ' mwai-msg-ai';
               }
 
               return (
-                <article key={msg.id} className={cardClasses}>
+                <article
+                  key={msg.id}
+                  data-role={isTrigger ? 'trigger' : isUser ? 'user' : 'assistant'}
+                  className={cardClasses}
+                >
                   {/* Quiet metadata header (zero-pill discipline) */}
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
                     <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <span className="font-semibold text-slate-800 dark:text-slate-100">
+                      <span
+                        className={`font-semibold ${
+                          isUser && !isTrigger
+                            ? 'mwai-accent-text'
+                            : 'text-slate-800 dark:text-slate-100'
+                        }`}
+                      >
                         {isTrigger ? '⚙️ Система' : isUser ? 'Вы' : msg.model || 'Модель'}
                       </span>
                       {msg.stepNumber !== undefined && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums text-sky-600 dark:text-sky-400">
+                          <span className="font-mono tabular-nums mwai-accent-text">
                             шаг {msg.stepNumber}
                           </span>
                         </>
@@ -231,8 +239,8 @@ export function MessageFeed({
                         aria-label={`Временный контекст для сообщения ${msg.id}`}
                         className={`rounded px-1.5 py-1 text-xs transition-colors ${
                           msg.temporaryContext
-                            ? 'bg-sky-500/15 text-sky-700 dark:text-sky-300 font-medium'
-                            : 'text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
+                            ? 'mwai-accent-soft font-medium'
+                            : 'text-slate-500 hover:bg-slate-300/50 dark:text-slate-400 dark:hover:bg-slate-800'
                         }`}
                       >
                         <Clock className="h-3.5 w-3.5" />
@@ -416,8 +424,8 @@ export function MessageFeed({
           )}
 
           {isStreaming && (
-            <div className="flex items-center gap-2.5 rounded-xl border border-sky-200 bg-sky-50/70 px-4 py-3 text-xs text-sky-800 dark:border-sky-900/60 dark:bg-sky-950/30 dark:text-sky-200">
-              <span className="h-2 w-2 rounded-full bg-sky-500 animate-pulse shrink-0" />
+            <div className="flex items-center gap-2.5 rounded-xl border mwai-accent-soft px-4 py-3 text-xs">
+              <span className="h-2 w-2 rounded-full mwai-accent-dot animate-pulse shrink-0" />
               <span>
                 Потоковая генерация активна — вы можете свободно переключиться в другой чат или
                 проект, не прерывая ответ.
@@ -433,7 +441,7 @@ export function MessageFeed({
           type="button"
           onClick={() => setFindOpen((v) => !v)}
           aria-label={getFeedSearchAriaLabel(platform)}
-          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white/90 text-slate-600 shadow-sm hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-90 dark:text-slate-200"
         >
           <Search className="h-3.5 w-3.5" />
         </button>
@@ -441,7 +449,7 @@ export function MessageFeed({
           type="button"
           onClick={() => scrollTo('top')}
           aria-label="Прокрутить вверх"
-          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white/90 text-slate-600 shadow-sm hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-90 dark:text-slate-200"
         >
           <ArrowUp className="h-3.5 w-3.5" />
         </button>
@@ -449,7 +457,7 @@ export function MessageFeed({
           type="button"
           onClick={() => scrollTo('bottom')}
           aria-label="Прокрутить вниз"
-          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white/90 text-slate-600 shadow-sm hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300 dark:hover:bg-slate-800"
+          className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-90 dark:text-slate-200"
         >
           <ArrowDown className="h-3.5 w-3.5" />
         </button>

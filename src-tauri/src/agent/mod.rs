@@ -277,7 +277,96 @@ pub fn execute_project_tool(
             status: "error".to_string(),
             tool_name: other.to_string(),
             summary: format!("Неизвестный инструмент: {other}"),
-            output: "Доступные инструменты: project_list_files, project_read_file, project_search_text, project_write_file, project_edit_file, project_delete_file, git_status".to_string(),
+            output: "Доступные инструменты: project_list_files, project_read_file, project_search_text, project_write_file, project_edit_file, project_delete_file, git_status, project_run_command".to_string(),
+        },
+    }
+}
+
+/// Async dispatcher supporting both sandboxed file/git tools and opt-in `project_run_command`.
+pub async fn execute_project_tool_async(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    policy: AgentPolicy,
+    tool_name: &str,
+    args: &Value,
+    allow_local_shell: bool,
+    shell_approved: bool,
+) -> AgentToolExecutionResult {
+    let normalized = tool_name.trim();
+    if normalized != "project_run_command" {
+        return execute_project_tool(root_path, git_dir_override, policy, normalized, args);
+    }
+
+    if !is_tool_allowed(policy, normalized) {
+        return AgentToolExecutionResult {
+            status: "blocked".to_string(),
+            tool_name: normalized.to_string(),
+            summary: "Заблокировано политикой Plan (только чтение): project_run_command".to_string(),
+            output: "Переключите политику агента в Auto или Build, чтобы выполнять shell-команды.".to_string(),
+        };
+    }
+
+    if !allow_local_shell {
+        return AgentToolExecutionResult {
+            status: "blocked".to_string(),
+            tool_name: normalized.to_string(),
+            summary: "Локальный shell для агента отключён (opt-in)".to_string(),
+            output: "Включите «Локальный shell (opt-in)» в Настройках → Инструменты.".to_string(),
+        };
+    }
+
+    let Some(command) = arg_str(args, &["command", "cmd", "script"]) else {
+        return AgentToolExecutionResult {
+            status: "error".to_string(),
+            tool_name: normalized.to_string(),
+            summary: "Не указан параметр command".to_string(),
+            output: "Ожидается {\"command\": \"cargo check\"}".to_string(),
+        };
+    };
+
+    if project::requires_boundary_approval(command) && !shell_approved {
+        return AgentToolExecutionResult {
+            status: "blocked".to_string(),
+            tool_name: normalized.to_string(),
+            summary: format!("RepoBoundaryLock требует подтверждения для `{command}`"),
+            output: "Команда содержит потенциально разрушительную операцию и требует явного одобрения пользователя.".to_string(),
+        };
+    }
+
+    let timeout_secs = args
+        .get("timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(60);
+
+    match project::pty::run_oneshot_shell_command(root_path, command, timeout_secs).await {
+        Ok(out) => {
+            let status = if out.timed_out || out.exit_code != 0 {
+                "error"
+            } else {
+                "ok"
+            };
+            let summary = if out.timed_out {
+                format!("Таймаут команды `{command}`")
+            } else {
+                format!("`{command}` → exit {}", out.exit_code)
+            };
+            let body = if out.combined.trim().is_empty() {
+                format!("Команда завершилась с кодом {}", out.exit_code)
+            } else {
+                truncate_output(out.combined, 8000)
+            };
+            AgentToolExecutionResult {
+                status: status.to_string(),
+                tool_name: normalized.to_string(),
+                summary,
+                output: body,
+            }
+        }
+        Err(err) => AgentToolExecutionResult {
+            status: "error".to_string(),
+            tool_name: normalized.to_string(),
+            summary: format!("Ошибка выполнения `{command}`"),
+            output: err,
         },
     }
 }
