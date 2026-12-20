@@ -40,7 +40,7 @@ import {
   AgentWorkspaceBar,
   type AgentSidePanelTab,
 } from './components/agent/AgentWorkspaceBar';
-import { invokeBackend, isTauriRuntime } from './api/transport';
+import { formatError, invokeBackend, isTauriRuntime } from './api/transport';
 import {
   buildOpenAiMessages,
   fetchProviderModelsWeb,
@@ -268,7 +268,7 @@ export default function App() {
         showToast(`Установлена актуальная версия v${result.current_version}`);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Не удалось проверить обновления';
+      const msg = formatError(err, 'Не удалось проверить обновления');
       if (!silent) {
         setUpdateError(msg);
         showToast(`Ошибка проверки обновлений: ${msg}`);
@@ -331,7 +331,7 @@ export default function App() {
           }
         } catch (err) {
           if (!cancelled) {
-            const msg = err instanceof Error ? err.message : 'offline';
+            const msg = formatError(err, 'offline');
             appendLog('warn', 'updater', `Автопроверка обновлений пропущена: ${msg}`);
           }
         }
@@ -350,7 +350,7 @@ export default function App() {
         await invokeBackend('open_external_url', { url });
         return;
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Не удалось открыть ссылку';
+        const msg = formatError(err, 'Не удалось открыть ссылку');
         showToast(msg);
         return;
       }
@@ -417,7 +417,7 @@ export default function App() {
         showToast(outcome.message);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Ошибка загрузки или установки обновления';
+      const msg = formatError(err, 'Ошибка загрузки или установки обновления');
       setUpdateError(msg);
       appendLog('error', 'updater', msg);
       showToast(msg);
@@ -907,7 +907,7 @@ export default function App() {
 
           streamTimersRef.current.set(nativeReqId, pollTimer);
         } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Ошибка запуска LLM';
+          const msg = formatError(err, 'Ошибка запуска LLM');
           updateMessagesForScope(scopeType, scopeId, (prev) =>
             prev.map((m) =>
               m.id === assistantMsgId
@@ -1089,7 +1089,7 @@ export default function App() {
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Не удалось выполнить миграцию',
+        error: formatError(err, 'Не удалось выполнить миграцию'),
       };
     }
   };

@@ -19,6 +19,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatError } from '../../api/transport';
 import {
   formatBytes,
   type InstallOutcome,
@@ -306,7 +307,7 @@ export function SettingsDrawer({
                                   ...prev,
                                   [prov.id]: {
                                     ok: false,
-                                    text: err instanceof Error ? err.message : 'Ошибка запроса /models',
+                                    text: formatError(err, 'Ошибка запроса /models'),
                                   },
                                 }));
                               } finally {
@@ -369,6 +370,7 @@ export function SettingsDrawer({
                           </div>
                           <button
                             type="button"
+                            disabled={!keyValue.trim() && !prov.apiKeyMasked}
                             onClick={async () => {
                               await onSaveProviderApiKey(prov.id, keyValue);
                               setKeyDrafts((prev) => ({ ...prev, [prov.id]: '' }));
@@ -384,9 +386,9 @@ export function SettingsDrawer({
                                 },
                               }));
                             }}
-                            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
                           >
-                            {keyValue.trim() ? 'Сохранить' : prov.apiKeyMasked ? 'Очистить' : 'Ключ'}
+                            {keyValue.trim() ? 'Сохранить' : prov.apiKeyMasked ? 'Очистить' : 'Сохранить'}
                           </button>
                         </div>
                       </div>

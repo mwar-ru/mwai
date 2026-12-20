@@ -275,40 +275,86 @@ pub fn select_asset_for_platform(assets: &[ReleaseAsset], platform_key: &str) ->
     None
 }
 
-pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<UpdateCheckResult, String> {
-    let repo = sanitize_repo(repo_opt.as_deref());
+pub fn build_result_from_manifest(
+    manifest: ReleaseManifest,
+    repo: &str,
+    current_version: &str,
+    platform_key: &str,
+) -> UpdateCheckResult {
+    let tag = if manifest.tag.trim().is_empty() {
+        format!("v{}", manifest.version.trim().trim_start_matches(['v', 'V']))
+    } else {
+        manifest.tag.trim().to_string()
+    };
+    let latest_version = manifest
+        .version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let merged_assets: Vec<ReleaseAsset> = manifest
+        .assets
+        .into_iter()
+        .filter(|a| a.name != "release-manifest.json")
+        .map(|a| {
+            let download_url = if a.download_url.trim().is_empty() {
+                format!("https://github.com/{repo}/releases/download/{tag}/{}", a.name)
+            } else {
+                a.download_url
+            };
+            ReleaseAsset {
+                name: a.name,
+                size: a.size,
+                sha256: a.sha256,
+                download_url,
+            }
+        })
+        .collect();
+
+    let matched_asset = select_asset_for_platform(&merged_assets, platform_key);
+    let has_update = compare_semver(&latest_version, current_version) == Ordering::Greater;
+    let release_url = format!("https://github.com/{repo}/releases/tag/{tag}");
+
+    UpdateCheckResult {
+        current_version: current_version.to_string(),
+        latest_version,
+        tag,
+        has_update,
+        release_url,
+        published_at: manifest.published_at,
+        notes: String::new(),
+        platform_key: platform_key.to_string(),
+        matched_asset,
+    }
+}
+
+async fn fetch_release_via_api(
+    client: &reqwest::Client,
+    repo: &str,
+    platform_key: &str,
+) -> Result<UpdateCheckResult, String> {
     let api_url = format!("https://api.github.com/repos/{repo}/releases/latest");
-
-    let client = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
-
     let response = client
         .get(&api_url)
         .header("Accept", "application/vnd.github+json")
         .send()
         .await
-        .map_err(|e| format!("Failed to reach GitHub Releases: {e}"))?;
+        .map_err(|e| format!("GitHub API unreachable: {e}"))?;
 
     if !response.status().is_success() {
-        return Err(format!("GitHub Releases returned HTTP {}", response.status()));
+        return Err(format!("GitHub API HTTP {}", response.status()));
     }
 
     let release: GitHubRelease = response
         .json()
         .await
-        .map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
+        .map_err(|e| format!("GitHub API JSON parse error: {e}"))?;
 
     let latest_version = release
         .tag_name
         .trim()
-        .trim_start_matches('v')
-        .trim_start_matches('V')
+        .trim_start_matches(['v', 'V'])
         .to_string();
 
-    // Try loading SHA-256 checksums from release-manifest.json if attached
     let mut sha_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     if let Some(manifest_asset) = release.assets.iter().find(|a| a.name == "release-manifest.json") {
         if is_trusted_download_url(&manifest_asset.browser_download_url) {
@@ -339,8 +385,7 @@ pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<Update
         })
         .collect();
 
-    let platform_key = detect_platform_key(std::env::consts::OS, std::env::consts::ARCH).to_string();
-    let matched_asset = select_asset_for_platform(&merged_assets, &platform_key);
+    let matched_asset = select_asset_for_platform(&merged_assets, platform_key);
     let has_update = compare_semver(&latest_version, CURRENT_VERSION) == Ordering::Greater;
 
     Ok(UpdateCheckResult {
@@ -351,9 +396,57 @@ pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<Update
         release_url: release.html_url,
         published_at: release.published_at,
         notes: release.body,
-        platform_key,
+        platform_key: platform_key.to_string(),
         matched_asset,
     })
+}
+
+async fn fetch_release_via_manifest_cdn(
+    client: &reqwest::Client,
+    repo: &str,
+    platform_key: &str,
+) -> Result<UpdateCheckResult, String> {
+    let manifest_url = format!("https://github.com/{repo}/releases/latest/download/release-manifest.json");
+    let response = client
+        .get(&manifest_url)
+        .send()
+        .await
+        .map_err(|e| format!("GitHub CDN manifest unreachable: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("GitHub CDN manifest HTTP {}", response.status()));
+    }
+
+    let manifest: ReleaseManifest = response
+        .json()
+        .await
+        .map_err(|e| format!("Manifest JSON parse error: {e}"))?;
+
+    Ok(build_result_from_manifest(
+        manifest,
+        repo,
+        CURRENT_VERSION,
+        platform_key,
+    ))
+}
+
+pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<UpdateCheckResult, String> {
+    let repo = sanitize_repo(repo_opt.as_deref());
+    let platform_key = detect_platform_key(std::env::consts::OS, std::env::consts::ARCH).to_string();
+
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+
+    match fetch_release_via_api(&client, &repo, &platform_key).await {
+        Ok(res) => Ok(res),
+        Err(api_err) => match fetch_release_via_manifest_cdn(&client, &repo, &platform_key).await {
+            Ok(res) => Ok(res),
+            Err(cdn_err) => Err(format!("{api_err}; {cdn_err}")),
+        },
+    }
 }
 
 fn resolve_update_dir(app: &AppHandle) -> PathBuf {
