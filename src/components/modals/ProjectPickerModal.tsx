@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { FolderGit2, X } from 'lucide-react';
 
 interface ProjectPickerModalProps {
@@ -12,20 +12,45 @@ export function ProjectPickerModal({
   onClose,
   onCreateProject,
 }: ProjectPickerModalProps) {
+  const [mounted, setMounted] = useState(open);
+  const [closing, setClosing] = useState(false);
   const [name, setName] = useState('');
   const [rootPath, setRootPath] = useState('');
   const [gitDirOverride, setGitDirOverride] = useState('');
 
-  if (!open) return null;
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      setClosing(false);
+    } else if (mounted) {
+      setClosing(true);
+      const timer = window.setTimeout(() => {
+        setMounted(false);
+        setClosing(false);
+      }, 155);
+      return () => window.clearTimeout(timer);
+    }
+  }, [open, mounted]);
+
+  if (!mounted) return null;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Открыть папку проекта"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] ${
+        closing ? 'mwai-anim-backdrop-out' : 'mwai-anim-backdrop-in'
+      }`}
     >
-      <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-950">
+      <div
+        className={`w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
+          closing ? 'mwai-anim-modal-out' : 'mwai-anim-modal-in'
+        }`}
+      >
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FolderGit2 className="h-4 w-4 text-sky-600 dark:text-sky-400" />

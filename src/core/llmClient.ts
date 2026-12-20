@@ -1,4 +1,10 @@
-import type { AttachmentItem, MessageItem, ProviderConfig } from '../types/mwai';
+import type {
+  AttachmentItem,
+  MessageItem,
+  MessageUsageDetails,
+  ProviderConfig,
+  ReasoningEffort,
+} from '../types/mwai';
 import { mapAttachmentsToLlmPayloads, type LlmAttachmentPayload } from './attachmentsSearch';
 import {
   buildModelsRequestCandidates,
@@ -13,6 +19,20 @@ export interface LlmMessageInput {
   attachments?: LlmAttachmentPayload[];
 }
 
+export interface RustStreamUsageDetails {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  cached_input_tokens?: number | null;
+  total_tokens?: number | null;
+  prefill_ms?: number | null;
+  prefill_tok_per_sec?: number | null;
+  generation_ms?: number | null;
+  tok_per_sec?: number | null;
+  total_duration_ms?: number | null;
+  finish_reason?: string | null;
+}
+
 export interface StreamSnapshot {
   request_id: string;
   status: 'streaming' | 'done' | 'stopped' | 'error';
@@ -21,6 +41,14 @@ export interface StreamSnapshot {
   error: string | null;
   tokens_used: number;
   tok_per_sec: number;
+  usage?: RustStreamUsageDetails | null;
+}
+
+export interface DiscoveredModelMeta {
+  id: string;
+  supports_thinking?: boolean | null;
+  supported_levels?: string[];
+  context_length?: number | null;
 }
 
 export interface StartStreamResponse {
@@ -43,6 +71,43 @@ export interface RustProviderConfig {
   status: 'ok' | 'limit' | 'unavailable';
 }
 
+export function mapRustUsageToUi(
+  usage?: RustStreamUsageDetails | null,
+  fallback?: {
+    tokensUsed?: number;
+    tokPerSec?: number;
+    providerName?: string;
+    modelId?: string;
+  },
+): MessageUsageDetails | undefined {
+  if (!usage && !fallback?.tokensUsed && !fallback?.tokPerSec) return undefined;
+  const out: MessageUsageDetails = {
+    inputTokens: typeof usage?.input_tokens === 'number' ? usage.input_tokens : undefined,
+    outputTokens: typeof usage?.output_tokens === 'number' ? usage.output_tokens : undefined,
+    reasoningTokens: typeof usage?.reasoning_tokens === 'number' ? usage.reasoning_tokens : undefined,
+    cachedInputTokens: typeof usage?.cached_input_tokens === 'number' ? usage.cached_input_tokens : undefined,
+    totalTokens:
+      typeof usage?.total_tokens === 'number'
+        ? usage.total_tokens
+        : fallback?.tokensUsed,
+    prefillMs: typeof usage?.prefill_ms === 'number' ? usage.prefill_ms : undefined,
+    prefillTokPerSec:
+      typeof usage?.prefill_tok_per_sec === 'number' ? usage.prefill_tok_per_sec : undefined,
+    generationMs: typeof usage?.generation_ms === 'number' ? usage.generation_ms : undefined,
+    tokPerSec:
+      typeof usage?.tok_per_sec === 'number'
+        ? usage.tok_per_sec
+        : fallback?.tokPerSec,
+    totalDurationMs:
+      typeof usage?.total_duration_ms === 'number' ? usage.total_duration_ms : undefined,
+    finishReason: usage?.finish_reason ?? undefined,
+    providerName: fallback?.providerName,
+    modelId: fallback?.modelId,
+  };
+  const hasAny = Object.values(out).some((v) => v !== undefined);
+  return hasAny ? out : undefined;
+}
+
 export function normalizeBaseUrl(raw: string): string {
   return normalizeProviderEndpoint(raw);
 }
@@ -54,32 +119,123 @@ export function maskApiKey(key: string): string | undefined {
   return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
 }
 
-export function parseModelsPayload(payload: unknown): string[] {
-  if (!payload || typeof payload !== 'object') return [];
+function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): DiscoveredModelMeta {
+  let supportsThinking: boolean | null = null;
+  let supportedLevels: string[] = [];
+  let contextLength: number | null = null;
+
+  const ctx =
+    (typeof rec.context_length === 'number' && rec.context_length > 0 ? rec.context_length : null) ??
+    (typeof rec.inputTokenLimit === 'number' && rec.inputTokenLimit > 0 ? rec.inputTokenLimit : null) ??
+    (typeof rec.max_context_length === 'number' && rec.max_context_length > 0 ? rec.max_context_length : null);
+  if (ctx) contextLength = ctx;
+
+  // OpenRouter supported_parameters
+  if (Array.isArray(rec.supported_parameters)) {
+    const params = rec.supported_parameters.map((p) => String(p).toLowerCase());
+    if (
+      params.includes('reasoning') ||
+      params.includes('include_reasoning') ||
+      params.includes('reasoning_effort')
+    ) {
+      supportsThinking = true;
+      supportedLevels = ['none', 'low', 'medium', 'high'];
+    } else if (params.length > 0) {
+      supportsThinking = false;
+      supportedLevels = ['none'];
+    }
+  }
+
+  // Gemini Native thinking boolean
+  if (typeof rec.thinking === 'boolean') {
+    supportsThinking = rec.thinking;
+    supportedLevels = rec.thinking ? ['none', 'low', 'medium', 'high'] : ['none'];
+  }
+
+  // Ollama / generic capabilities array
+  if (Array.isArray(rec.capabilities)) {
+    const caps = rec.capabilities.map((c) => String(c).toLowerCase());
+    if (caps.some((c) => c === 'thinking' || c === 'reasoning')) {
+      supportsThinking = true;
+      supportedLevels = ['none', 'low', 'medium', 'high'];
+    }
+  }
+
+  // Custom explicit reasoning_efforts
+  if (Array.isArray(rec.reasoning_efforts) && rec.reasoning_efforts.length > 0) {
+    const levels = rec.reasoning_efforts.map((l) => String(l).toLowerCase());
+    supportedLevels = levels;
+    supportsThinking = levels.some((l) => l !== 'none');
+  }
+
+  return {
+    id,
+    supports_thinking: supportsThinking,
+    supported_levels: supportedLevels,
+    context_length: contextLength,
+  };
+}
+
+export function parseModelsPayloadDetailed(payload: unknown): {
+  models: string[];
+  modelDetails: DiscoveredModelMeta[];
+  contextLength?: number;
+} {
+  if (!payload || typeof payload !== 'object') {
+    return { models: [], modelDetails: [] };
+  }
   const obj = payload as Record<string, unknown>;
-  const out: string[] = [];
+  const models: string[] = [];
+  const modelDetails: DiscoveredModelMeta[] = [];
+  let maxContext = 0;
 
   if (Array.isArray(obj.data)) {
     for (const item of obj.data) {
-      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).id === 'string') {
-        const id = stripModelPrefix((item as Record<string, unknown>).id as string);
-        if (id && !out.includes(id)) out.push(id);
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        if (typeof rec.id === 'string') {
+          const id = stripModelPrefix(rec.id);
+          if (id && !models.includes(id)) {
+            models.push(id);
+            const meta = extractModelMetaFromEntry(rec, id);
+            modelDetails.push(meta);
+            if (meta.context_length && meta.context_length > maxContext) {
+              maxContext = meta.context_length;
+            }
+          }
+        }
       }
     }
   }
 
-  if (out.length === 0 && Array.isArray(obj.models)) {
+  if (models.length === 0 && Array.isArray(obj.models)) {
     for (const item of obj.models) {
       if (item && typeof item === 'object') {
         const rec = item as Record<string, unknown>;
-        const raw = typeof rec.name === 'string' ? rec.name : typeof rec.id === 'string' ? rec.id : '';
+        const raw =
+          typeof rec.name === 'string' ? rec.name : typeof rec.id === 'string' ? rec.id : '';
         const clean = stripModelPrefix(raw);
-        if (clean && !out.includes(clean)) out.push(clean);
+        if (clean && !models.includes(clean)) {
+          models.push(clean);
+          const meta = extractModelMetaFromEntry(rec, clean);
+          modelDetails.push(meta);
+          if (meta.context_length && meta.context_length > maxContext) {
+            maxContext = meta.context_length;
+          }
+        }
       }
     }
   }
 
-  return out;
+  return {
+    models,
+    modelDetails,
+    contextLength: maxContext > 0 ? maxContext : undefined,
+  };
+}
+
+export function parseModelsPayload(payload: unknown): string[] {
+  return parseModelsPayloadDetailed(payload).models;
 }
 
 export function buildOpenAiMessages(
@@ -144,7 +300,7 @@ export function mapRustProviderToUi(rp: RustProviderConfig): ProviderConfig {
     contextLength: rp.context_length,
     reasoningEfforts: (rp.reasoning_efforts.length > 0
       ? rp.reasoning_efforts
-      : ['none', 'medium', 'high']) as ProviderConfig['reasoningEfforts'],
+      : ['none', 'medium', 'high']) as ReasoningEffort[],
     status: rp.status,
     timeoutSec: 300,
   };
@@ -169,7 +325,12 @@ export function mapUiProviderToRust(p: ProviderConfig): RustProviderConfig {
 export async function fetchProviderModelsWeb(
   baseUrl: string,
   apiKey?: string,
-): Promise<{ models: string[]; contextLength?: number; resolvedUrl?: string }> {
+): Promise<{
+  models: string[];
+  modelDetails?: DiscoveredModelMeta[];
+  contextLength?: number;
+  resolvedUrl?: string;
+}> {
   const normalized = normalizeProviderEndpoint(baseUrl);
   if (!/^https?:\/\//i.test(normalized)) {
     throw new Error('Некорректный Base URL (ожидается http:// или https://)');
@@ -188,15 +349,20 @@ export async function fetchProviderModelsWeb(
         continue;
       }
       const data = await res.json();
-      const models = parseModelsPayload(data);
-      if (models.length === 0) {
+      const detailed = parseModelsPayloadDetailed(data);
+      if (detailed.models.length === 0) {
         lastError = 'Сервер ответил успешно, но список моделей пуст';
         continue;
       }
       const resolvedUrl = candidate.url
         .replace(/\/api\/tags$/i, '/v1')
         .replace(/\/models$/i, '');
-      return { models, resolvedUrl };
+      return {
+        models: detailed.models,
+        modelDetails: detailed.modelDetails,
+        contextLength: detailed.contextLength,
+        resolvedUrl,
+      };
     } catch (err) {
       lastError = err instanceof Error ? err.message : String(err);
     }
@@ -204,3 +370,4 @@ export async function fetchProviderModelsWeb(
 
   throw new Error(formatProviderConnectionError(lastError, normalized, hasKey, true));
 }
+

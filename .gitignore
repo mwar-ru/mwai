@@ -36,4 +36,3 @@ Thumbs.db
 .playwright-cli/
 drop_in/
 *.zip
-mwai-release-*.ps1

@@ -139,15 +139,17 @@
 .mwai-msg-user {
   background: var(--mwai-user-msg-bg);
   border-color: var(--mwai-user-msg-border);
-  backdrop-filter: blur(7px) saturate(1.14);
-  -webkit-backdrop-filter: blur(7px) saturate(1.14);
+  backdrop-filter: var(--mwai-msg-backdrop, none);
+  -webkit-backdrop-filter: var(--mwai-msg-backdrop, none);
+  transition: background-color 180ms ease, border-color 180ms ease, backdrop-filter 180ms ease;
 }
 
 .mwai-msg-ai {
   background-color: var(--mwai-ai-msg-bg);
   border-color: var(--mwai-ai-msg-border);
-  backdrop-filter: blur(7px) saturate(1.1);
-  -webkit-backdrop-filter: blur(7px) saturate(1.1);
+  backdrop-filter: var(--mwai-msg-backdrop, none);
+  -webkit-backdrop-filter: var(--mwai-msg-backdrop, none);
+  transition: background-color 180ms ease, border-color 180ms ease, backdrop-filter 180ms ease;
 }
 
 /* Soft daylight canvas overrides */
@@ -171,7 +173,7 @@ html:not(.dark) .mwai-app-shell {
   background-image: var(--mwai-wp-image, none);
   background-size: var(--mwai-wp-size, auto);
   opacity: var(--mwai-wp-layer-opacity, 0.7);
-  transition: opacity 140ms ease;
+  transition: opacity 160ms ease;
 }
 
 .mwai-wallpaper-host > * {
@@ -185,6 +187,188 @@ html:not(.dark) .mwai-app-shell {
   overflow: hidden;
   border-radius: 6px;
   background-color: var(--mwai-canvas-bg);
+}
+
+/* Smooth compositor-only animations for popovers, dropdowns, modals, drawers, and expandable blocks */
+@keyframes mwaiFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes mwaiFadeOut {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes mwaiPopUpIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mwaiPopUpOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(5px) scale(0.975);
+  }
+}
+
+@keyframes mwaiPopDownIn {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.975);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mwaiPopDownOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-5px) scale(0.975);
+  }
+}
+
+@keyframes mwaiModalIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mwaiModalOut {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(6px) scale(0.97);
+  }
+}
+
+@keyframes mwaiDrawerRightIn {
+  from {
+    opacity: 0.2;
+    transform: translateX(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes mwaiDrawerRightOut {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+}
+
+@keyframes mwaiMsgEnter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.mwai-anim-backdrop-in {
+  animation: mwaiFadeIn 170ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.mwai-anim-backdrop-out {
+  animation: mwaiFadeOut 140ms ease forwards;
+}
+
+.mwai-anim-pop-up-in {
+  animation: mwaiPopUpIn 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: bottom center;
+}
+
+.mwai-anim-pop-up-out {
+  animation: mwaiPopUpOut 130ms ease forwards;
+  transform-origin: bottom center;
+}
+
+.mwai-anim-pop-down-in {
+  animation: mwaiPopDownIn 160ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  transform-origin: top center;
+}
+
+.mwai-anim-pop-down-out {
+  animation: mwaiPopDownOut 130ms ease forwards;
+  transform-origin: top center;
+}
+
+.mwai-anim-modal-in {
+  animation: mwaiModalIn 180ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.mwai-anim-modal-out {
+  animation: mwaiModalOut 140ms ease forwards;
+}
+
+.mwai-anim-drawer-in {
+  animation: mwaiDrawerRightIn 200ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.mwai-anim-drawer-out {
+  animation: mwaiDrawerRightOut 150ms ease forwards;
+}
+
+.mwai-anim-msg-enter {
+  animation: mwaiMsgEnter 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.mwai-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 190ms cubic-bezier(0.16, 1, 0.3, 1), opacity 160ms ease;
+}
+
+.mwai-collapse[data-open='true'] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.mwai-collapse > div {
+  overflow: hidden;
 }
 
 /* Custom sleek scrollbars */
@@ -213,3 +397,4 @@ html:not(.dark) .mwai-app-shell {
     transition-duration: 0.01ms !important;
   }
 }
+

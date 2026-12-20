@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::sync::watch;
 
+use crate::llm::stream_registry::StreamUsageDetails;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlamaSwapProps {
     pub context_length: Option<usize>,
@@ -11,10 +13,20 @@ pub struct LlamaSwapProps {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredModelMeta {
+    pub id: String,
+    pub supports_thinking: Option<bool>,
+    pub supported_levels: Vec<String>,
+    pub context_length: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderDiscovery {
     pub models: Vec<String>,
     pub context_length: Option<usize>,
     pub reasoning_efforts: Vec<String>,
+    #[serde(default)]
+    pub model_meta: Vec<DiscoveredModelMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,12 +49,13 @@ pub struct LlmMessageInput {
     pub attachments: Vec<LlmAttachmentInput>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamDelta {
     pub content: String,
     pub reasoning: String,
     pub finish_reason: Option<String>,
     pub usage_tokens: Option<usize>,
+    pub usage: Option<StreamUsageDetails>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,12 +114,14 @@ pub fn strip_model_prefix(raw: &str) -> String {
     }
 }
 
-pub fn should_retry_without_reasoning_effort(status: reqwest::StatusCode, body: &str) -> bool {
+pub fn should_retry_without_optional_fields(status: reqwest::StatusCode, body: &str) -> bool {
     if status != reqwest::StatusCode::BAD_REQUEST && status != reqwest::StatusCode::UNPROCESSABLE_ENTITY {
         return false;
     }
     let lower = body.to_ascii_lowercase();
     lower.contains("reasoning_effort")
+        || lower.contains("stream_options")
+        || lower.contains("include_usage")
         || lower.contains("unknown name")
         || lower.contains("unknown field")
         || lower.contains("unrecognized")
@@ -151,15 +166,108 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
     }
     let json: serde_json::Value = serde_json::from_str(trimmed).ok()?;
     let mut delta = StreamDelta::default();
+    let mut usage = StreamUsageDetails::default();
+    let mut has_usage = false;
 
-    if let Some(total) = json
-        .pointer("/usage/total_tokens")
-        .or_else(|| json.pointer("/usageMetadata/totalTokenCount"))
-        .and_then(|v| v.as_u64())
-    {
-        delta.usage_tokens = Some(total as usize);
+    // 1. OpenAI / OpenRouter / DeepSeek / Groq / llama-swap usage object
+    if let Some(u) = json.get("usage").and_then(|v| v.as_object()) {
+        if let Some(v) = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(|v| v.as_u64()) {
+            usage.input_tokens = Some(v as usize);
+            has_usage = true;
+        }
+        if let Some(v) = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(|v| v.as_u64()) {
+            usage.output_tokens = Some(v as usize);
+            has_usage = true;
+        }
+        if let Some(v) = u.get("total_tokens").and_then(|v| v.as_u64()) {
+            usage.total_tokens = Some(v as usize);
+            delta.usage_tokens = Some(v as usize);
+            has_usage = true;
+        }
+        if let Some(v) = json
+            .pointer("/usage/completion_tokens_details/reasoning_tokens")
+            .or_else(|| json.pointer("/usage/output_tokens_details/reasoning_tokens"))
+            .or_else(|| u.get("reasoning_tokens"))
+            .and_then(|v| v.as_u64())
+        {
+            usage.reasoning_tokens = Some(v as usize);
+            has_usage = true;
+        }
+        if let Some(v) = json
+            .pointer("/usage/prompt_tokens_details/cached_tokens")
+            .or_else(|| u.get("prompt_cache_hit_tokens"))
+            .or_else(|| u.get("cache_read_input_tokens"))
+            .and_then(|v| v.as_u64())
+        {
+            usage.cached_input_tokens = Some(v as usize);
+            has_usage = true;
+        }
     }
 
+    // 2. llama.cpp / llama-swap timings block (prefill + generation exact timings)
+    if let Some(t) = json.get("timings").and_then(|v| v.as_object()) {
+        if let Some(v) = t.get("prompt_n").and_then(|v| v.as_u64()) {
+            if usage.input_tokens.is_none() {
+                usage.input_tokens = Some(v as usize);
+            }
+            has_usage = true;
+        }
+        if let Some(v) = t.get("predicted_n").and_then(|v| v.as_u64()) {
+            if usage.output_tokens.is_none() {
+                usage.output_tokens = Some(v as usize);
+            }
+            has_usage = true;
+        }
+        if let Some(v) = t.get("prompt_ms").and_then(|v| v.as_f64()) {
+            usage.prefill_ms = Some(v.round() as u64);
+            has_usage = true;
+        }
+        if let Some(v) = t.get("prompt_per_second").and_then(|v| v.as_f64()) {
+            usage.prefill_tok_per_sec = Some(v as f32);
+            has_usage = true;
+        }
+        if let Some(v) = t.get("predicted_ms").and_then(|v| v.as_f64()) {
+            usage.generation_ms = Some(v.round() as u64);
+            has_usage = true;
+        }
+        if let Some(v) = t.get("predicted_per_second").and_then(|v| v.as_f64()) {
+            usage.tok_per_sec = Some(v as f32);
+            has_usage = true;
+        }
+        if let Some(v) = t.get("cache_n").and_then(|v| v.as_u64()) {
+            if usage.cached_input_tokens.is_none() && v > 0 {
+                usage.cached_input_tokens = Some(v as usize);
+            }
+            has_usage = true;
+        }
+    }
+
+    // 3. Gemini Native usageMetadata
+    if let Some(um) = json.get("usageMetadata").and_then(|v| v.as_object()) {
+        if let Some(v) = um.get("promptTokenCount").and_then(|v| v.as_u64()) {
+            usage.input_tokens = Some(v as usize);
+            has_usage = true;
+        }
+        if let Some(v) = um.get("candidatesTokenCount").and_then(|v| v.as_u64()) {
+            usage.output_tokens = Some(v as usize);
+            has_usage = true;
+        }
+        if let Some(v) = um.get("thoughtsTokenCount").and_then(|v| v.as_u64()) {
+            usage.reasoning_tokens = Some(v as usize);
+            has_usage = true;
+        }
+        if let Some(v) = um.get("cachedContentTokenCount").and_then(|v| v.as_u64()) {
+            usage.cached_input_tokens = Some(v as usize);
+            has_usage = true;
+        }
+        if let Some(v) = um.get("totalTokenCount").and_then(|v| v.as_u64()) {
+            usage.total_tokens = Some(v as usize);
+            delta.usage_tokens = Some(v as usize);
+            has_usage = true;
+        }
+    }
+
+    // 4. OpenAI-compatible choices delta/message
     if let Some(choice) = json
         .get("choices")
         .and_then(|v| v.as_array())
@@ -167,6 +275,8 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
     {
         if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
             delta.finish_reason = Some(fr.to_string());
+            usage.finish_reason = Some(fr.to_string());
+            has_usage = true;
         }
         if let Some(d) = choice.get("delta") {
             if let Some(c) = d.get("content").and_then(|v| v.as_str()) {
@@ -193,7 +303,7 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         }
     }
 
-    // Native Gemini streamGenerateContent SSE shape
+    // 5. Native Gemini streamGenerateContent SSE shape
     if let Some(cand) = json
         .get("candidates")
         .and_then(|v| v.as_array())
@@ -201,6 +311,8 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
     {
         if let Some(fr) = cand.get("finishReason").and_then(|v| v.as_str()) {
             delta.finish_reason = Some(fr.to_string());
+            usage.finish_reason = Some(fr.to_string());
+            has_usage = true;
         }
         if let Some(parts) = cand.pointer("/content/parts").and_then(|v| v.as_array()) {
             for part in parts {
@@ -216,9 +328,21 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         }
     }
 
-    // Anthropic /v1/messages SSE shape
+    // 6. Anthropic /v1/messages SSE shape
     if let Some(ev_type) = json.get("type").and_then(|v| v.as_str()) {
-        if ev_type == "content_block_delta" {
+        if ev_type == "message_start" {
+            if let Some(in_tok) = json.pointer("/message/usage/input_tokens").and_then(|v| v.as_u64()) {
+                usage.input_tokens = Some(in_tok as usize);
+                has_usage = true;
+            }
+            if let Some(cached) = json
+                .pointer("/message/usage/cache_read_input_tokens")
+                .and_then(|v| v.as_u64())
+            {
+                usage.cached_input_tokens = Some(cached as usize);
+                has_usage = true;
+            }
+        } else if ev_type == "content_block_delta" {
             if let Some(d) = json.get("delta") {
                 match d.get("type").and_then(|v| v.as_str()) {
                     Some("text_delta") => {
@@ -237,17 +361,68 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         } else if ev_type == "message_delta" {
             if let Some(stop) = json.pointer("/delta/stop_reason").and_then(|v| v.as_str()) {
                 delta.finish_reason = Some(stop.to_string());
+                usage.finish_reason = Some(stop.to_string());
+                has_usage = true;
             }
             if let Some(out_tok) = json.pointer("/usage/output_tokens").and_then(|v| v.as_u64()) {
+                usage.output_tokens = Some(out_tok as usize);
                 delta.usage_tokens = Some(out_tok as usize);
+                has_usage = true;
             }
         }
+    }
+
+    // 7. Ollama NDJSON chat chunk shape
+    if let Some(msg) = json.get("message").and_then(|v| v.as_object()) {
+        if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
+            delta.content.push_str(c);
+        }
+        if let Some(t) = msg.get("thinking").and_then(|v| v.as_str()) {
+            delta.reasoning.push_str(t);
+        }
+    }
+    if let Some(pe) = json.get("prompt_eval_count").and_then(|v| v.as_u64()) {
+        usage.input_tokens = Some(pe as usize);
+        has_usage = true;
+    }
+    if let Some(ec) = json.get("eval_count").and_then(|v| v.as_u64()) {
+        usage.output_tokens = Some(ec as usize);
+        has_usage = true;
+    }
+    if let Some(ped) = json.get("prompt_eval_duration").and_then(|v| v.as_u64()) {
+        let ms = ped / 1_000_000;
+        usage.prefill_ms = Some(ms);
+        if let Some(pe) = usage.input_tokens {
+            if ped > 0 {
+                usage.prefill_tok_per_sec = Some((pe as f64 / (ped as f64 / 1_000_000_000.0)) as f32);
+            }
+        }
+        has_usage = true;
+    }
+    if let Some(ed) = json.get("eval_duration").and_then(|v| v.as_u64()) {
+        let ms = ed / 1_000_000;
+        usage.generation_ms = Some(ms);
+        if let Some(ec) = usage.output_tokens {
+            if ed > 0 {
+                usage.tok_per_sec = Some((ec as f64 / (ed as f64 / 1_000_000_000.0)) as f32);
+            }
+        }
+        has_usage = true;
+    }
+    if let Some(td) = json.get("total_duration").and_then(|v| v.as_u64()) {
+        usage.total_duration_ms = Some(td / 1_000_000);
+        has_usage = true;
+    }
+
+    if has_usage {
+        delta.usage = Some(usage);
     }
 
     if delta.content.is_empty()
         && delta.reasoning.is_empty()
         && delta.finish_reason.is_none()
         && delta.usage_tokens.is_none()
+        && delta.usage.is_none()
     {
         return None;
     }
@@ -600,6 +775,7 @@ impl LlmHttpClient {
             models,
             context_length: props.as_ref().and_then(|p| p.context_length),
             reasoning_efforts: props.map(|p| p.reasoning_efforts).unwrap_or_default(),
+            model_meta: Vec::new(),
         })
     }
 
@@ -613,7 +789,7 @@ impl LlmHttpClient {
         reasoning_effort: Option<&str>,
         mut cancel_rx: watch::Receiver<bool>,
         mut on_delta: F,
-    ) -> Result<(bool, Option<usize>), String>
+    ) -> Result<(bool, Option<StreamUsageDetails>), String>
     where
         F: FnMut(&StreamDelta),
     {
@@ -635,6 +811,7 @@ impl LlmHttpClient {
                     "model": clean_model,
                     "messages": build_openai_messages_json(messages),
                     "stream": true,
+                    "stream_options": { "include_usage": true },
                 });
                 if let Some(effort) = reasoning_effort.map(str::trim) {
                     if !effort.is_empty() && effort != "none" {
@@ -690,13 +867,15 @@ impl LlmHttpClient {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
 
-            // Retry once without reasoning_effort if provider rejects the optional field
-            if initial_payload.get("reasoning_effort").is_some()
-                && should_retry_without_reasoning_effort(status, &text)
+            // Retry once without optional fields (reasoning_effort / stream_options) if rejected
+            if (initial_payload.get("reasoning_effort").is_some()
+                || initial_payload.get("stream_options").is_some())
+                && should_retry_without_optional_fields(status, &text)
             {
                 let mut fallback_payload = initial_payload.clone();
                 if let Some(obj) = fallback_payload.as_object_mut() {
                     obj.remove("reasoning_effort");
+                    obj.remove("stream_options");
                 }
                 resp = tokio::select! {
                     _ = cancel_rx.changed() => {
@@ -726,13 +905,13 @@ impl LlmHttpClient {
             .unwrap_or("")
             .to_ascii_lowercase();
 
-        if content_type.contains("application/json") {
+        if content_type.contains("application/json") && !content_type.contains("ndjson") {
             let text = resp
                 .text()
                 .await
                 .map_err(|e| format!("Ошибка чтения ответа LLM: {e}"))?;
             if let Some(delta) = parse_sse_chunk(&text) {
-                let usage = delta.usage_tokens;
+                let usage = delta.usage.clone();
                 on_delta(&delta);
                 return Ok((false, usage));
             }
@@ -740,36 +919,69 @@ impl LlmHttpClient {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut line_buf = String::new();
-        let mut usage_tokens: Option<usize> = None;
+        let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut final_usage: Option<StreamUsageDetails> = None;
+
+        let handle_line = |raw_line: &str,
+                           final_usage: &mut Option<StreamUsageDetails>,
+                           on_delta: &mut F|
+         -> bool {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
+                return false;
+            }
+            let payload = if let Some(data) = line.strip_prefix("data:") {
+                data.trim()
+            } else if line.starts_with('{') {
+                // Support NDJSON streams (e.g. Ollama)
+                line
+            } else {
+                return false;
+            };
+            if payload == "[DONE]" {
+                return true;
+            }
+            if let Some(delta) = parse_sse_chunk(payload) {
+                if let Some(u) = delta.usage.as_ref() {
+                    match final_usage {
+                        Some(existing) => {
+                            if u.input_tokens.is_some() { existing.input_tokens = u.input_tokens; }
+                            if u.output_tokens.is_some() { existing.output_tokens = u.output_tokens; }
+                            if u.reasoning_tokens.is_some() { existing.reasoning_tokens = u.reasoning_tokens; }
+                            if u.cached_input_tokens.is_some() { existing.cached_input_tokens = u.cached_input_tokens; }
+                            if u.total_tokens.is_some() { existing.total_tokens = u.total_tokens; }
+                            if u.prefill_ms.is_some() { existing.prefill_ms = u.prefill_ms; }
+                            if u.prefill_tok_per_sec.is_some() { existing.prefill_tok_per_sec = u.prefill_tok_per_sec; }
+                            if u.generation_ms.is_some() { existing.generation_ms = u.generation_ms; }
+                            if u.tok_per_sec.is_some() { existing.tok_per_sec = u.tok_per_sec; }
+                            if u.total_duration_ms.is_some() { existing.total_duration_ms = u.total_duration_ms; }
+                            if u.finish_reason.is_some() { existing.finish_reason = u.finish_reason.clone(); }
+                        }
+                        None => *final_usage = Some(u.clone()),
+                    }
+                }
+                on_delta(&delta);
+            }
+            false
+        };
 
         loop {
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        return Ok((true, usage_tokens));
+                        return Ok((true, final_usage));
                     }
                 }
                 next_item = stream.next() => {
                     match next_item {
                         Some(Ok(bytes)) => {
-                            let chunk_str = String::from_utf8_lossy(&bytes);
-                            line_buf.push_str(&chunk_str);
+                            raw_buf.extend_from_slice(&bytes);
 
-                            while let Some(pos) = line_buf.find('\n') {
-                                let raw_line = line_buf[..pos].trim_end_matches('\r').to_string();
-                                line_buf.drain(..=pos);
-                                if let Some(data) = raw_line.strip_prefix("data:") {
-                                    let trimmed = data.trim();
-                                    if trimmed == "[DONE]" {
-                                        return Ok((false, usage_tokens));
-                                    }
-                                    if let Some(delta) = parse_sse_chunk(trimmed) {
-                                        if delta.usage_tokens.is_some() {
-                                            usage_tokens = delta.usage_tokens;
-                                        }
-                                        on_delta(&delta);
-                                    }
+                            while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                                let line_str = String::from_utf8_lossy(&line_bytes);
+                                if handle_line(&line_str, &mut final_usage, &mut on_delta) {
+                                    return Ok((false, final_usage));
                                 }
                             }
                         }
@@ -782,16 +994,12 @@ impl LlmHttpClient {
             }
         }
 
-        if let Some(data) = line_buf.trim().strip_prefix("data:") {
-            if let Some(delta) = parse_sse_chunk(data) {
-                if delta.usage_tokens.is_some() {
-                    usage_tokens = delta.usage_tokens;
-                }
-                on_delta(&delta);
-            }
+        if !raw_buf.is_empty() {
+            let tail = String::from_utf8_lossy(&raw_buf);
+            let _ = handle_line(&tail, &mut final_usage, &mut on_delta);
         }
 
-        Ok((false, usage_tokens))
+        Ok((false, final_usage))
     }
 }
 

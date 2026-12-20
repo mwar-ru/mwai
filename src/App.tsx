@@ -27,9 +27,11 @@ import type {
   GodotImportReport,
   McpServerConfig,
   MessageItem,
+  ModelCapabilityRecord,
   ProjectSession,
   ProviderConfig,
   ReasoningEffort,
+  RecentModelEntry,
   SettingsState,
   SlashCommandConfig,
   SystemLogEntry,
@@ -43,7 +45,12 @@ import {
   AgentWorkspaceBar,
   type AgentSidePanelTab,
 } from './components/agent/AgentWorkspaceBar';
-import { formatError, invokeBackend, isTauriRuntime } from './api/transport';
+import {
+  formatError,
+  invokeBackend,
+  isTauriRuntime,
+  listenBackendEvent,
+} from './api/transport';
 import {
   buildAgentSystemPrompt,
   extractAgentToolCalls,
@@ -57,12 +64,27 @@ import {
   buildOpenAiMessages,
   fetchProviderModelsWeb,
   mapRustProviderToUi,
+  mapRustUsageToUi,
   mapUiProviderToRust,
   maskApiKey,
   type RustProviderConfig,
   type StartStreamResponse,
   type StreamSnapshot,
 } from './core/llmClient';
+import {
+  clampReasoningEffortForModel,
+  learnCapabilityFromResponse,
+  loadCapabilityCache,
+  loadFavoriteModelKeys,
+  loadRecentModels,
+  mergeDiscoveredCapabilities,
+  recordRecentModel,
+  resolveModelCapability,
+  saveCapabilityCache,
+  saveFavoriteModelKeys,
+  saveRecentModels,
+  toggleFavoriteModelKey,
+} from './core/modelCapabilities';
 import {
   buildProjectFileTree,
   mapRustChatToUi,
@@ -281,6 +303,7 @@ export default function App() {
   const [whatsNewFromVersion, setWhatsNewFromVersion] = useState<string | null>(null);
 
   const streamTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
+  const streamUnlistenRef = useRef<Map<string, () => void>>(new Map());
   const previewKeysRef = useRef<Map<string, string>>(new Map());
   const ptyCursorRef = useRef<Map<string, number>>(new Map());
   const autoCheckRanRef = useRef(false);
@@ -291,6 +314,25 @@ export default function App() {
   const [mcpProbes, setMcpProbes] = useState<Record<string, McpProbeResult>>({});
   const [remoteHostStatus, setRemoteHostStatus] = useState<RemoteHostStatusUi | null>(null);
   const [remoteProbeStatus, setRemoteProbeStatus] = useState<RemoteProbeResultUi | null>(null);
+  const [capabilityCache, setCapabilityCache] = useState<Record<string, ModelCapabilityRecord>>(
+    () => loadCapabilityCache(),
+  );
+  const [favoriteModelKeys, setFavoriteModelKeys] = useState<string[]>(() =>
+    loadFavoriteModelKeys(initial.providers),
+  );
+  const [recentModels, setRecentModels] = useState<RecentModelEntry[]>(() => loadRecentModels());
+
+  useEffect(() => {
+    saveCapabilityCache(capabilityCache);
+  }, [capabilityCache]);
+
+  useEffect(() => {
+    saveFavoriteModelKeys(favoriteModelKeys);
+  }, [favoriteModelKeys]);
+
+  useEffect(() => {
+    saveRecentModels(recentModels);
+  }, [recentModels]);
 
   // Persist workspace to localStorage
   useEffect(() => {
@@ -345,6 +387,8 @@ export default function App() {
         accentIntensity: settings.accentIntensity,
         wallpaperIntensity: settings.wallpaperIntensity,
         wallpaper: settings.wallpaper,
+        bubbleSurfaceMode: settings.bubbleSurfaceMode,
+        bubbleOpacity: settings.bubbleOpacity,
         gradientEnabled: settings.gradientEnabled,
         isDark,
       });
@@ -365,6 +409,8 @@ export default function App() {
     settings.accentIntensity,
     settings.wallpaperIntensity,
     settings.wallpaper,
+    settings.bubbleSurfaceMode,
+    settings.bubbleOpacity,
     settings.gradientEnabled,
   ]);
 
@@ -394,12 +440,15 @@ export default function App() {
     };
   }, [settings.uiScaleLandscape, settings.uiScalePortrait]);
 
-  // Cleanup active timers on unmount
+  // Cleanup active timers and stream event listeners on unmount
   useEffect(() => {
     const timers = streamTimersRef.current;
+    const unlisteners = streamUnlistenRef.current;
     return () => {
       timers.forEach((t) => clearInterval(t));
       timers.clear();
+      unlisteners.forEach((fn) => fn());
+      unlisteners.clear();
     };
   }, []);
 
@@ -477,8 +526,8 @@ export default function App() {
       }
     } catch (err) {
       const msg = formatError(err, 'Не удалось проверить обновления');
+      setUpdateError(msg);
       if (!silent) {
-        setUpdateError(msg);
         showToast(`Ошибка проверки обновлений: ${msg}`);
       }
       appendLog('warn', 'updater', `Проверка обновлений: ${msg}`);
@@ -660,8 +709,9 @@ export default function App() {
           }
         } catch (err) {
           if (!cancelled) {
-            const msg = formatError(err, 'offline');
-            appendLog('warn', 'updater', `Автопроверка обновлений пропущена: ${msg}`);
+            const msg = formatError(err, 'Не удалось связаться с GitHub');
+            setUpdateError(msg);
+            appendLog('warn', 'updater', `Автопроверка обновлений: ${msg}`);
           }
         }
       }
@@ -879,6 +929,11 @@ export default function App() {
       clearInterval(timer);
       streamTimersRef.current.delete(requestId);
     }
+    const unlisten = streamUnlistenRef.current.get(requestId);
+    if (unlisten) {
+      unlisten();
+      streamUnlistenRef.current.delete(requestId);
+    }
     if (isTauriRuntime()) {
       void invokeBackend('stop_llm_request', { requestId }).catch(() => {});
     }
@@ -1012,10 +1067,30 @@ export default function App() {
           : p,
       ),
     );
+    if (result.modelDetails && result.modelDetails.length > 0) {
+      setCapabilityCache((prev) =>
+        mergeDiscoveredCapabilities(prev, providerId, result.modelDetails!, target),
+      );
+    }
     if (selectedProviderId === providerId && !result.models.includes(selectedModel)) {
       setSelectedModel(result.models[0]);
     }
     return `Загружено моделей: ${result.models.length}`;
+  };
+
+  const handleSelectProviderModel = (providerId: string, modelId: string) => {
+    setSelectedProviderId(providerId);
+    setSelectedModel(modelId);
+    setRecentModels((prev) => recordRecentModel(prev, providerId, modelId));
+    const prov = providers.find((p) => p.id === providerId);
+    if (prov && modelId) {
+      const cap = resolveModelCapability(capabilityCache, prov, modelId);
+      setReasoningEffort((prevEffort) => clampReasoningEffortForModel(prevEffort, cap));
+    }
+  };
+
+  const handleToggleFavoriteModel = (providerId: string, modelId: string) => {
+    setFavoriteModelKeys((prev) => toggleFavoriteModelKey(prev, providerId, modelId));
   };
 
   const handleDeleteProvider = (providerId: string) => {
@@ -1691,6 +1766,7 @@ export default function App() {
       showToast(check.reason || 'Провайдер занят');
       return;
     }
+    setRecentModels((prev) => recordRecentModel(prev, provider.id, selectedModel));
 
     const scopeType = mode;
     const scopeId = currentScopeId;
@@ -1834,39 +1910,76 @@ export default function App() {
             );
 
             snap = await new Promise<StreamSnapshot | null>((resolve) => {
+              let settled = false;
+              const applyAgentSnap = (cur: StreamSnapshot) => {
+                if (cur.request_id !== nativeReqId) return;
+                const mappedUsage = mapRustUsageToUi(cur.usage, {
+                  tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
+                  tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
+                  providerName: provider.name,
+                  modelId: selectedModel,
+                });
+                updateMessagesForScope(scopeType, scopeId, (prev) =>
+                  prev.map((m) =>
+                    m.id === stepMsgId
+                      ? {
+                          ...m,
+                          content:
+                            cur.status === 'error'
+                              ? `${cur.content}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
+                              : cur.content,
+                          thinking: cur.reasoning || m.thinking,
+                          interrupted: cur.status === 'stopped',
+                          tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
+                          tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
+                          usage: mappedUsage ?? m.usage,
+                        }
+                      : m,
+                  ),
+                );
+                if (cur.status !== 'streaming' && !settled) {
+                  settled = true;
+                  clearInterval(pollTimer);
+                  streamTimersRef.current.delete(nativeReqId);
+                  const unlisten = streamUnlistenRef.current.get(nativeReqId);
+                  if (unlisten) {
+                    unlisten();
+                    streamUnlistenRef.current.delete(nativeReqId);
+                  }
+                  setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+                  const finalStatus = cur.status;
+                  setCapabilityCache((prev) =>
+                    learnCapabilityFromResponse(prev, {
+                      providerId: provider.id,
+                      modelId: selectedModel,
+                      requestedEffort: reasoningEffort,
+                      observedThinkingText: cur.reasoning,
+                      observedReasoningTokens: cur.usage?.reasoning_tokens ?? undefined,
+                      status: finalStatus,
+                    }),
+                  );
+                  resolve(cur);
+                }
+              };
+
+              void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyAgentSnap).then(
+                (unlisten) => {
+                  if (settled) unlisten();
+                  else streamUnlistenRef.current.set(nativeReqId, unlisten);
+                },
+              );
+
               const pollTimer = setInterval(async () => {
+                if (settled) return;
                 try {
                   const cur = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
                     requestId: nativeReqId,
                   });
-                  if (!cur) return;
-                  updateMessagesForScope(scopeType, scopeId, (prev) =>
-                    prev.map((m) =>
-                      m.id === stepMsgId
-                        ? {
-                            ...m,
-                            content:
-                              cur.status === 'error'
-                                ? `${cur.content}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
-                                : cur.content,
-                            thinking: cur.reasoning || m.thinking,
-                            interrupted: cur.status === 'stopped',
-                            tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
-                            tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
-                          }
-                        : m,
-                    ),
-                  );
-                  if (cur.status !== 'streaming') {
-                    clearInterval(pollTimer);
-                    streamTimersRef.current.delete(nativeReqId);
-                    setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
-                    resolve(cur);
-                  }
+                  if (cur) applyAgentSnap(cur);
                 } catch {
                   // Ignore transient poll error
                 }
-              }, 120);
+              }, 110);
               streamTimersRef.current.set(nativeReqId, pollTimer);
             });
           } catch (err) {
@@ -2264,57 +2377,94 @@ export default function App() {
             `Запущен реальный поток ${selectedModel} (${provider.name}) в «${scopeTitle}»`,
           );
 
+          let chatStreamSettled = false;
+          const applyChatSnap = (snap: StreamSnapshot) => {
+            if (snap.request_id !== nativeReqId) return;
+            const mappedUsage = mapRustUsageToUi(snap.usage, {
+              tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
+              tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
+              providerName: provider.name,
+              modelId: selectedModel,
+            });
+
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      content:
+                        snap.status === 'error'
+                          ? `${snap.content}\n\n**Ошибка LLM:** ${snap.error || 'неизвестный сбой'}`.trim()
+                          : snap.content,
+                      thinking: snap.reasoning || m.thinking,
+                      interrupted: snap.status === 'stopped',
+                      tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
+                      tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
+                      usage: mappedUsage ?? m.usage,
+                    }
+                  : m,
+              ),
+            );
+
+            if (snap.status !== 'streaming' && !chatStreamSettled) {
+              chatStreamSettled = true;
+              clearInterval(pollTimer);
+              streamTimersRef.current.delete(nativeReqId);
+              const unlisten = streamUnlistenRef.current.get(nativeReqId);
+              if (unlisten) {
+                unlisten();
+                streamUnlistenRef.current.delete(nativeReqId);
+              }
+              setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+              const finalStatus = snap.status;
+              setCapabilityCache((prev) =>
+                learnCapabilityFromResponse(prev, {
+                  providerId: provider.id,
+                  modelId: selectedModel,
+                  requestedEffort: reasoningEffort,
+                  observedThinkingText: snap.reasoning,
+                  observedReasoningTokens: snap.usage?.reasoning_tokens ?? undefined,
+                  status: finalStatus,
+                }),
+              );
+              setChats((prev) => {
+                const finished = prev.find((c) => c.id === scopeId);
+                if (finished) persistChatToDisk(finished);
+                return prev;
+              });
+              if (snap.status === 'error' && snap.error) {
+                appendLog('error', 'llm::stream', snap.error);
+                playUiSound('error', settings.soundsEnabled);
+                showToast(`Ошибка LLM: ${snap.error}`);
+              } else if (snap.status === 'done') {
+                playUiSound('response_done', settings.soundsEnabled);
+                dispatchDesktopNotification(
+                  `mwai · ${scopeTitle}`,
+                  'Ответ модели готов',
+                  settings.notificationsEnabled,
+                );
+              }
+            }
+          };
+
+          void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyChatSnap).then(
+            (unlisten) => {
+              if (chatStreamSettled) unlisten();
+              else streamUnlistenRef.current.set(nativeReqId, unlisten);
+            },
+          );
+
           const pollTimer = setInterval(async () => {
+            if (chatStreamSettled) return;
             try {
               const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
                 requestId: nativeReqId,
               });
-              if (!snap) return;
-
-              updateMessagesForScope(scopeType, scopeId, (prev) =>
-                prev.map((m) =>
-                  m.id === assistantMsgId
-                    ? {
-                        ...m,
-                        content:
-                          snap.status === 'error'
-                            ? `${snap.content}\n\n**Ошибка LLM:** ${snap.error || 'неизвестный сбой'}`.trim()
-                            : snap.content,
-                        thinking: snap.reasoning || m.thinking,
-                        interrupted: snap.status === 'stopped',
-                        tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
-                        tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
-                      }
-                    : m,
-                ),
-              );
-
-              if (snap.status !== 'streaming') {
-                clearInterval(pollTimer);
-                streamTimersRef.current.delete(nativeReqId);
-                setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
-                setChats((prev) => {
-                  const finished = prev.find((c) => c.id === scopeId);
-                  if (finished) persistChatToDisk(finished);
-                  return prev;
-                });
-                if (snap.status === 'error' && snap.error) {
-                  appendLog('error', 'llm::stream', snap.error);
-                  playUiSound('error', settings.soundsEnabled);
-                  showToast(`Ошибка LLM: ${snap.error}`);
-                } else if (snap.status === 'done') {
-                  playUiSound('response_done', settings.soundsEnabled);
-                  dispatchDesktopNotification(
-                    `mwai · ${scopeTitle}`,
-                    'Ответ модели готов',
-                    settings.notificationsEnabled,
-                  );
-                }
-              }
+              if (snap) applyChatSnap(snap);
             } catch {
               // Ignore transient poll error
             }
-          }, 120);
+          }, 110);
 
           streamTimersRef.current.set(nativeReqId, pollTimer);
         } catch (err) {
@@ -2350,13 +2500,26 @@ export default function App() {
       `Запущен запрос ${selectedModel} (${provider.name}) в «${scopeTitle}»`,
     );
 
-    const chunks = fullResponseText.match(/.{1,18}/gs) || [fullResponseText];
+    const startedAtMs = Date.now();
+    const chunks = fullResponseText.match(/.{1,12}/gs) || [fullResponseText];
+    const estInputTokens = Math.max(
+      24,
+      Math.round((effectiveText.length + (activeChat.systemPrompt?.length || 0)) / 3.4) +
+        (payload.noContext ? 0 : 96),
+    );
+    const estReasoningTokens = thinkingText ? Math.max(18, Math.round(thinkingText.length / 3.2)) : 0;
+    const prefillMs = provider.isOnline ? 260 : 185;
     let cursor = 0;
 
     const timer = setInterval(() => {
       cursor += 1;
       const partial = chunks.slice(0, cursor).join('');
       const done = cursor >= chunks.length;
+      const elapsedMs = Math.max(1, Date.now() - startedAtMs);
+      const outputTokens = Math.max(8, Math.round(partial.length / 3.2));
+      const totalTokens = estInputTokens + outputTokens + estReasoningTokens;
+      const genMs = Math.max(80, elapsedMs);
+      const speed = Number(((outputTokens / genMs) * 1000).toFixed(1));
 
       updateMessagesForScope(scopeType, scopeId, (prev) =>
         prev.map((m) =>
@@ -2364,8 +2527,23 @@ export default function App() {
             ? {
                 ...m,
                 content: partial,
-                tokensUsed: done ? Math.max(84, Math.round(fullResponseText.length / 3.2)) : undefined,
-                tokPerSec: done ? (provider.isOnline ? 86.5 : 64.2) : undefined,
+                tokensUsed: totalTokens,
+                tokPerSec: speed,
+                usage: {
+                  inputTokens: estInputTokens,
+                  outputTokens,
+                  reasoningTokens: estReasoningTokens > 0 ? estReasoningTokens : undefined,
+                  cachedInputTokens: !payload.noContext ? 48 : undefined,
+                  totalTokens,
+                  prefillMs,
+                  prefillTokPerSec: Number(((estInputTokens / prefillMs) * 1000).toFixed(1)),
+                  generationMs: genMs,
+                  tokPerSec: speed,
+                  totalDurationMs: prefillMs + genMs,
+                  finishReason: done ? 'stop' : undefined,
+                  providerName: provider.name,
+                  modelId: selectedModel,
+                },
                 toolCalls:
                   done && m.toolCalls
                     ? m.toolCalls.map((tc) =>
@@ -2381,9 +2559,19 @@ export default function App() {
         clearInterval(timer);
         streamTimersRef.current.delete(requestId);
         setActiveSlots((prev) => prev.filter((s) => s.requestId !== requestId));
+        setCapabilityCache((prev) =>
+          learnCapabilityFromResponse(prev, {
+            providerId: provider.id,
+            modelId: selectedModel,
+            requestedEffort: reasoningEffort,
+            observedThinkingText: thinkingText,
+            observedReasoningTokens: estReasoningTokens,
+            status: 'done',
+          }),
+        );
         playUiSound('response_done', settings.soundsEnabled);
       }
-    }, 90);
+    }, 36);
 
     streamTimersRef.current.set(requestId, timer);
   };
@@ -2981,9 +3169,18 @@ export default function App() {
                 queuedCount={0}
                 webSearchEnabled={settings.webSearchEnabled}
                 slashCommands={slashCommands}
-                onSelectProviderModel={(provId, model) => {
-                  setSelectedProviderId(provId);
-                  setSelectedModel(model);
+                capabilityCache={capabilityCache}
+                favoriteModelKeys={favoriteModelKeys}
+                recentModels={recentModels}
+                onSelectProviderModel={handleSelectProviderModel}
+                onToggleFavoriteModel={handleToggleFavoriteModel}
+                onRefreshProviderModels={async (pid) => {
+                  try {
+                    const msg = await handleRefreshProviderModels(pid);
+                    showToast(msg);
+                  } catch (err) {
+                    showToast(formatError(err, 'Не удалось обновить модели'));
+                  }
                 }}
                 onSelectEffort={setReasoningEffort}
                 onToggleWebSearch={() =>
@@ -3164,7 +3361,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 max-w-[calc(100vw-2rem)] break-words rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-center text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800"
+          className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 max-w-[calc(100vw-2rem)] break-words rounded-lg border border-slate-700 bg-slate-900/95 backdrop-blur-md px-4 py-2 text-center text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800/95 mwai-anim-pop-up-in"
         >
           {toast}
         </div>

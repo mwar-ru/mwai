@@ -4,7 +4,9 @@ import {
   compareSemver,
   formatBytes,
   isTrustedDownloadUrl,
+  parseChangelogHistoryFromRaw,
   parseGitHubReleaseCheck,
+  parseReleaseManifestCheck,
   sanitizeRepo,
   selectAssetForPlatform,
 } from './updater';
@@ -77,4 +79,36 @@ test('parseGitHubReleaseCheck merges SHA-256 checksums from manifest', () => {
   assert.equal(isTrustedDownloadUrl(result.matched_asset!.download_url), true);
   assert.equal(isTrustedDownloadUrl('https://evil.example/x.exe'), false);
   assert.equal(sanitizeRepo('invalid repo path'), 'mwar-ru/mwai');
+});
+
+test('API-free manifest and raw CHANGELOG parsers resolve latest update and history cleanly', () => {
+  const check = parseReleaseManifestCheck(
+    {
+      version: '0.1.16',
+      tag: 'v0.1.16',
+      published_at: '2026-12-20T12:00:00Z',
+      assets: [
+        { name: 'mwai-v0.1.16-windows-x64.exe', size: 10_000_000, sha256: 'abc123' },
+        { name: 'mwai-v0.1.16-android-arm64.apk', size: 8_000_000, sha256: 'def456' },
+      ],
+    },
+    'mwar-ru/mwai',
+    '0.1.15',
+    'android-arm64',
+    '### Что нового\n- Потоковый рендер',
+  );
+  assert.equal(check.has_update, true);
+  assert.equal(check.matched_asset?.name, 'mwai-v0.1.16-android-arm64.apk');
+  assert.equal(
+    check.matched_asset?.download_url,
+    'https://github.com/mwar-ru/mwai/releases/download/v0.1.16/mwai-v0.1.16-android-arm64.apk',
+  );
+
+  const hist = parseChangelogHistoryFromRaw(
+    '# Changelog\n\n## [0.1.16] - 2026-12-20\n- Realtime\n\n## [0.1.15] - 2026-12-19\n- Scale\n',
+    'mwar-ru/mwai',
+  );
+  assert.equal(hist.length, 2);
+  assert.equal(hist[0].version, '0.1.16');
+  assert.equal(hist[0].html_url, 'https://github.com/mwar-ru/mwai/releases/tag/v0.1.16');
 });

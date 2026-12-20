@@ -26,7 +26,7 @@ use serde::Serialize;
 use slash::SlashCommandDef;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, State};
 use tokio::sync::RwLock;
 use updater::{
     AppVersionInfo, InstallOutcome, ReleaseHistoryItem, UpdateCheckResult, UpdateProgress,
@@ -168,6 +168,7 @@ async fn refresh_provider_models(
 
 #[tauri::command]
 async fn start_llm_stream(
+    app: AppHandle,
     state: State<'_, SharedState>,
     streams: State<'_, SharedStreams>,
     provider_id: String,
@@ -205,6 +206,10 @@ async fn start_llm_stream(
     let req_id_task = request_id.clone();
 
     tokio::spawn(async move {
+        let mut last_emit = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_millis(50))
+            .unwrap_or_else(std::time::Instant::now);
+
         let outcome = match LlmHttpClient::new(300) {
             Ok(client) => {
                 client
@@ -216,7 +221,18 @@ async fn start_llm_stream(
                         reasoning_effort.as_deref(),
                         cancel_rx,
                         |delta| {
-                            streams_arc.append_delta(&req_id_task, &delta.content, &delta.reasoning);
+                            if let Some(snap) = streams_arc.append_delta(
+                                &req_id_task,
+                                &delta.content,
+                                &delta.reasoning,
+                                delta.usage.as_ref(),
+                                delta.finish_reason.as_deref(),
+                            ) {
+                                if last_emit.elapsed() >= std::time::Duration::from_millis(24) {
+                                    let _ = app.emit("mwai://llm-stream", &snap);
+                                    last_emit = std::time::Instant::now();
+                                }
+                            }
                         },
                     )
                     .await
@@ -224,10 +240,13 @@ async fn start_llm_stream(
             Err(e) => Err(format!("HTTP client init failed: {e}")),
         };
 
-        match outcome {
+        let final_snap = match outcome {
             Ok((true, _)) => streams_arc.finish_stopped(&req_id_task),
             Ok((false, usage)) => streams_arc.finish_ok(&req_id_task, usage),
             Err(err) => streams_arc.finish_error(&req_id_task, err),
+        };
+        if let Some(snap) = final_snap {
+            let _ = app.emit("mwai://llm-stream", &snap);
         }
 
         let mut guard = state_arc.write().await;

@@ -84,3 +84,56 @@ test('UI scaling resolves orientation and computes proportional root font-size',
   assert.ok(computeRootFontSizePx(120) > computeRootFontSizePx(100));
   assert.ok(computeRootFontSizePx(85) < computeRootFontSizePx(100));
 });
+
+test('bubbleSurfaceMode and bubbleOpacity handle 0% transparent, mid blur/translucent, and 100% opaque', () => {
+  const zeroBlur = buildThemeCssVars({
+    accentColor: '#0ea5e9',
+    accentIntensity: 70,
+    wallpaperIntensity: 60,
+    bubbleSurfaceMode: 'blur',
+    bubbleOpacity: 0,
+    gradientEnabled: true,
+    isDark: true,
+  });
+  assert.equal(zeroBlur['--mwai-ai-msg-bg'], 'rgba(0, 0, 0, 0.000)');
+  assert.equal(zeroBlur['--mwai-user-msg-bg'], 'rgba(0, 0, 0, 0.000)');
+  assert.equal(zeroBlur['--mwai-msg-backdrop'], 'none');
+
+  const midBlur = buildThemeCssVars({
+    accentColor: '#d946ef',
+    accentIntensity: 70,
+    wallpaperIntensity: 60,
+    bubbleSurfaceMode: 'blur',
+    bubbleOpacity: 55,
+    gradientEnabled: true,
+    isDark: true,
+  });
+  assert.ok(midBlur['--mwai-msg-backdrop'].includes('blur('));
+  assert.notEqual(midBlur['--mwai-ai-msg-bg'], midBlur['--mwai-user-msg-bg']);
+
+  const midTranslucent = buildThemeCssVars({
+    accentColor: '#d946ef',
+    accentIntensity: 70,
+    wallpaperIntensity: 60,
+    bubbleSurfaceMode: 'translucent',
+    bubbleOpacity: 55,
+    gradientEnabled: true,
+    isDark: true,
+  });
+  assert.equal(midTranslucent['--mwai-msg-backdrop'], 'none');
+  assert.ok(midTranslucent['--mwai-ai-msg-bg'].includes('0.550'));
+
+  const solid100 = buildThemeCssVars({
+    accentColor: '#10b981',
+    accentIntensity: 70,
+    wallpaperIntensity: 60,
+    bubbleSurfaceMode: 'blur',
+    bubbleOpacity: 100,
+    gradientEnabled: true,
+    isDark: true,
+  });
+  assert.equal(solid100['--mwai-msg-backdrop'], 'none');
+  assert.ok(solid100['--mwai-ai-msg-bg'].includes('1.000)'));
+  assert.ok(solid100['--mwai-user-msg-bg'].includes('1.000)'));
+});
+

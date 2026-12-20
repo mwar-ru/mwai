@@ -416,6 +416,252 @@ async fn fetch_release_via_api(
     })
 }
 
+pub fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let marker = "/releases/tag/";
+    let idx = url.find(marker)?;
+    let rest = &url[idx + marker.len()..];
+    let tag = rest
+        .split(['?', '#', '/'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+pub fn parse_changelog_markdown_history(markdown: &str, repo: &str) -> Vec<ReleaseHistoryItem> {
+    let mut items: Vec<ReleaseHistoryItem> = Vec::new();
+    let mut current_version: Option<String> = None;
+    let mut current_date = String::new();
+    let mut body_lines: Vec<String> = Vec::new();
+
+    let flush = |items: &mut Vec<ReleaseHistoryItem>,
+                 ver_opt: &mut Option<String>,
+                 date: &mut String,
+                 lines: &mut Vec<String>| {
+        if let Some(version) = ver_opt.take() {
+            let tag = format!("v{version}");
+            let body = lines.join("\n").trim().to_string();
+            items.push(ReleaseHistoryItem {
+                version: version.clone(),
+                tag: tag.clone(),
+                name: format!("mwai {tag}"),
+                published_at: date.clone(),
+                body,
+                html_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+                source: "github".to_string(),
+            });
+            date.clear();
+            lines.clear();
+        }
+    };
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(rest) = trimmed.strip_prefix("## ") {
+            let cleaned = rest.trim();
+            let parsed_header = if let Some(after_bracket) = cleaned.strip_prefix('[') {
+                after_bracket.split_once(']').map(|(v, tail)| {
+                    let date_part = tail
+                        .trim()
+                        .trim_start_matches('-')
+                        .trim_start_matches('—')
+                        .trim();
+                    (v.trim().trim_start_matches(['v', 'V']).to_string(), date_part.to_string())
+                })
+            } else {
+                let first_token = cleaned.split_whitespace().next().unwrap_or("");
+                let stripped = first_token.trim_start_matches(['v', 'V']);
+                if stripped.chars().next().is_some_and(|c| c.is_ascii_digit()) && stripped.contains('.') {
+                    let date_part = cleaned[first_token.len()..]
+                        .trim()
+                        .trim_start_matches('-')
+                        .trim_start_matches('—')
+                        .trim();
+                    Some((stripped.to_string(), date_part.to_string()))
+                } else {
+                    None
+                }
+            };
+
+            if let Some((ver, date_str)) = parsed_header {
+                if ver.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    flush(&mut items, &mut current_version, &mut current_date, &mut body_lines);
+                    current_version = Some(ver);
+                    current_date = date_str;
+                    continue;
+                }
+            }
+        }
+        if current_version.is_some() {
+            body_lines.push(raw_line.to_string());
+        }
+    }
+    flush(&mut items, &mut current_version, &mut current_date, &mut body_lines);
+    items.sort_by(|a, b| compare_semver(&b.version, &a.version));
+    items
+}
+
+fn decode_basic_xml_entities(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn strip_basic_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    let normalized = input
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("</li>", "\n")
+        .replace("</p>", "\n\n")
+        .replace("<li>", "- ");
+    for ch in normalized.chars() {
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn extract_xml_tag_body(block: &str, tag_name: &str) -> Option<String> {
+    let open_prefix = format!("<{tag_name}");
+    let start_pos = block.find(&open_prefix)?;
+    let after_open = &block[start_pos + open_prefix.len()..];
+    let gt_pos = after_open.find('>')?;
+    let content_start = &after_open[gt_pos + 1..];
+    let close_tag = format!("</{tag_name}>");
+    let end_pos = content_start.find(&close_tag)?;
+    Some(content_start[..end_pos].to_string())
+}
+
+pub fn parse_releases_atom_xml(xml: &str, repo: &str) -> Vec<ReleaseHistoryItem> {
+    let mut items: Vec<ReleaseHistoryItem> = Vec::new();
+    let mut cursor = xml;
+    while let Some(entry_start) = cursor.find("<entry>") {
+        let rest = &cursor[entry_start + "<entry>".len()..];
+        let Some(entry_end) = rest.find("</entry>") else {
+            break;
+        };
+        let block = &rest[..entry_end];
+        cursor = &rest[entry_end + "</entry>".len()..];
+
+        let href_tag = block.find("href=\"").and_then(|i| {
+            let tail = &block[i + 6..];
+            let end = tail.find('"')?;
+            extract_tag_from_release_url(&tail[..end])
+        });
+        let title_raw = extract_xml_tag_body(block, "title")
+            .map(|s| decode_basic_xml_entities(&s).trim().to_string())
+            .unwrap_or_default();
+        let tag = href_tag.unwrap_or_else(|| {
+            title_raw
+                .split_whitespace()
+                .find(|tok| {
+                    let s = tok.trim_start_matches(['v', 'V']);
+                    s.chars().next().is_some_and(|c| c.is_ascii_digit()) && s.contains('.')
+                })
+                .unwrap_or("")
+                .to_string()
+        });
+        if tag.is_empty() {
+            continue;
+        }
+        let version = tag.trim_start_matches(['v', 'V']).to_string();
+        if !version.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let updated = extract_xml_tag_body(block, "updated")
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        let content_raw = extract_xml_tag_body(block, "content")
+            .map(|s| strip_basic_html_tags(&decode_basic_xml_entities(&s)))
+            .unwrap_or_default();
+        let normalized_tag = if tag.starts_with('v') || tag.starts_with('V') {
+            tag
+        } else {
+            format!("v{version}")
+        };
+        items.push(ReleaseHistoryItem {
+            version,
+            tag: normalized_tag.clone(),
+            name: if title_raw.is_empty() {
+                format!("mwai {normalized_tag}")
+            } else {
+                title_raw
+            },
+            published_at: updated,
+            body: content_raw,
+            html_url: format!("https://github.com/{repo}/releases/tag/{normalized_tag}"),
+            source: "github".to_string(),
+        });
+    }
+    items.sort_by(|a, b| compare_semver(&b.version, &a.version));
+    items
+}
+
+async fn fetch_raw_changelog_history(
+    client: &reqwest::Client,
+    repo: &str,
+) -> Result<Vec<ReleaseHistoryItem>, String> {
+    let url = format!("https://raw.githubusercontent.com/{repo}/main/CHANGELOG.md");
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("raw CHANGELOG.md unreachable: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("raw CHANGELOG.md HTTP {}", response.status()));
+    }
+    let text = response
+        .text()
+        .await
+        .map_err(|e| format!("raw CHANGELOG.md read error: {e}"))?;
+    let parsed = parse_changelog_markdown_history(&text, repo);
+    if parsed.is_empty() {
+        return Err("raw CHANGELOG.md contains no version sections".to_string());
+    }
+    Ok(parsed)
+}
+
+async fn fetch_releases_atom_history(
+    client: &reqwest::Client,
+    repo: &str,
+) -> Result<Vec<ReleaseHistoryItem>, String> {
+    let url = format!("https://github.com/{repo}/releases.atom");
+    let response = client
+        .get(&url)
+        .header("Accept", "application/atom+xml, application/xml, text/xml")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub releases.atom unreachable: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("GitHub releases.atom HTTP {}", response.status()));
+    }
+    let xml = response
+        .text()
+        .await
+        .map_err(|e| format!("GitHub releases.atom read error: {e}"))?;
+    let parsed = parse_releases_atom_xml(&xml, repo);
+    if parsed.is_empty() {
+        return Err("GitHub releases.atom contains no entries".to_string());
+    }
+    Ok(parsed)
+}
+
 async fn fetch_release_via_manifest_cdn(
     client: &reqwest::Client,
     repo: &str,
@@ -437,12 +683,84 @@ async fn fetch_release_via_manifest_cdn(
         .await
         .map_err(|e| format!("Manifest JSON parse error: {e}"))?;
 
-    Ok(build_result_from_manifest(
+    let mut result = build_result_from_manifest(
         manifest,
         repo,
         CURRENT_VERSION,
         platform_key,
-    ))
+    );
+
+    if let Ok(history) = fetch_raw_changelog_history(client, repo).await {
+        if let Some(entry) = history.into_iter().find(|h| h.version == result.latest_version) {
+            if !entry.body.trim().is_empty() {
+                result.notes = entry.body;
+            }
+            if result.published_at.trim().is_empty() && !entry.published_at.trim().is_empty() {
+                result.published_at = entry.published_at;
+            }
+        }
+    }
+
+    Ok(result)
+}
+
+async fn fetch_release_via_web_redirect(
+    client: &reqwest::Client,
+    repo: &str,
+    platform_key: &str,
+) -> Result<UpdateCheckResult, String> {
+    let latest_url = format!("https://github.com/{repo}/releases/latest");
+    let response = client
+        .get(&latest_url)
+        .send()
+        .await
+        .map_err(|e| format!("GitHub releases page unreachable: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("GitHub releases page HTTP {}", response.status()));
+    }
+    let final_url = response.url().as_str().to_string();
+    let tag = extract_tag_from_release_url(&final_url)
+        .ok_or_else(|| "Не удалось определить тег последнего релиза по URL".to_string())?;
+    let latest_version = tag.trim_start_matches(['v', 'V']).to_string();
+
+    // Try version-pinned manifest CDN URL first
+    let pinned_manifest_url =
+        format!("https://github.com/{repo}/releases/download/{tag}/release-manifest.json");
+    if let Ok(m_resp) = client.get(&pinned_manifest_url).send().await {
+        if m_resp.status().is_success() {
+            if let Ok(manifest) = m_resp.json::<ReleaseManifest>().await {
+                let mut result =
+                    build_result_from_manifest(manifest, repo, CURRENT_VERSION, platform_key);
+                if let Ok(history) = fetch_raw_changelog_history(client, repo).await {
+                    if let Some(entry) = history.into_iter().find(|h| h.version == result.latest_version) {
+                        result.notes = entry.body;
+                    }
+                }
+                return Ok(result);
+            }
+        }
+    }
+
+    let mut notes = String::new();
+    let mut published_at = String::new();
+    if let Ok(history) = fetch_raw_changelog_history(client, repo).await {
+        if let Some(entry) = history.into_iter().find(|h| h.version == latest_version) {
+            notes = entry.body;
+            published_at = entry.published_at;
+        }
+    }
+
+    Ok(UpdateCheckResult {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: latest_version.clone(),
+        tag: tag.clone(),
+        has_update: compare_semver(&latest_version, CURRENT_VERSION) == Ordering::Greater,
+        release_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        published_at,
+        notes,
+        platform_key: platform_key.to_string(),
+        matched_asset: None,
+    })
 }
 
 pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<UpdateCheckResult, String> {
@@ -455,12 +773,22 @@ pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<Update
         .build()
         .map_err(|e| format!("HTTP client init failed: {e}"))?;
 
+    // 1. Primary (zero GitHub API rate limit): direct release-manifest.json on GitHub Releases CDN
+    let cdn_err = match fetch_release_via_manifest_cdn(&client, &repo, &platform_key).await {
+        Ok(res) => return Ok(res),
+        Err(err) => err,
+    };
+
+    // 2. Secondary (zero GitHub API rate limit): /releases/latest HTTP redirect -> tag + raw CHANGELOG
+    let web_err = match fetch_release_via_web_redirect(&client, &repo, &platform_key).await {
+        Ok(res) => return Ok(res),
+        Err(err) => err,
+    };
+
+    // 3. Last resort: GitHub REST API
     match fetch_release_via_api(&client, &repo, &platform_key).await {
         Ok(res) => Ok(res),
-        Err(api_err) => match fetch_release_via_manifest_cdn(&client, &repo, &platform_key).await {
-            Ok(res) => Ok(res),
-            Err(cdn_err) => Err(format!("{api_err}; {cdn_err}")),
-        },
+        Err(api_err) => Err(format!("{cdn_err}; {web_err}; {api_err}")),
     }
 }
 
@@ -474,6 +802,42 @@ pub async fn list_releases_history_remote(
         .build()
         .map_err(|e| format!("HTTP client init failed: {e}"))?;
 
+    // 1. Primary (zero GitHub API rate limit): raw CHANGELOG.md + releases.atom
+    let raw_res = fetch_raw_changelog_history(&client, &repo).await;
+    let atom_res = fetch_releases_atom_history(&client, &repo).await;
+
+    let mut merged: std::collections::HashMap<String, ReleaseHistoryItem> =
+        std::collections::HashMap::new();
+    if let Ok(atom_items) = atom_res {
+        for item in atom_items {
+            merged.insert(item.version.clone(), item);
+        }
+    }
+    if let Ok(raw_items) = raw_res {
+        for item in raw_items {
+            match merged.get_mut(&item.version) {
+                Some(existing) => {
+                    if !item.body.trim().is_empty() {
+                        existing.body = item.body;
+                    }
+                    if existing.published_at.trim().is_empty() && !item.published_at.trim().is_empty() {
+                        existing.published_at = item.published_at;
+                    }
+                }
+                None => {
+                    merged.insert(item.version.clone(), item);
+                }
+            }
+        }
+    }
+
+    if !merged.is_empty() {
+        let mut out: Vec<ReleaseHistoryItem> = merged.into_values().collect();
+        out.sort_by(|a, b| compare_semver(&b.version, &a.version));
+        return Ok(out);
+    }
+
+    // 2. Last resort: GitHub REST API
     let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
     let response = client
         .get(&url)
@@ -933,5 +1297,26 @@ mod tests {
         assert!(sanitize_asset_filename("mwai-v0.1.5-windows-x64.exe").is_ok());
         assert!(sanitize_asset_filename("../evil.exe").is_err());
         assert!(sanitize_asset_filename("dir/evil.exe").is_err());
+    }
+
+    #[test]
+    fn test_api_free_parsers() {
+        assert_eq!(
+            extract_tag_from_release_url("https://github.com/mwar-ru/mwai/releases/tag/v0.1.16"),
+            Some("v0.1.16".to_string())
+        );
+
+        let md = "# Changelog\n\n## [0.1.16] - 2026-12-20\n- Realtime streaming\n\n## [0.1.15] - 2026-12-19\n- UI scale\n";
+        let hist = parse_changelog_markdown_history(md, "mwar-ru/mwai");
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0].version, "0.1.16");
+        assert_eq!(hist[0].tag, "v0.1.16");
+        assert!(hist[0].body.contains("Realtime streaming"));
+
+        let atom = r#"<feed><entry><title>mwai v0.1.16</title><updated>2026-12-20T10:00:00Z</updated><link href="https://github.com/mwar-ru/mwai/releases/tag/v0.1.16"/><content type="html">&lt;p&gt;Fast update&lt;/p&gt;</content></entry></feed>"#;
+        let atom_items = parse_releases_atom_xml(atom, "mwar-ru/mwai");
+        assert_eq!(atom_items.len(), 1);
+        assert_eq!(atom_items[0].version, "0.1.16");
+        assert!(atom_items[0].body.contains("Fast update"));
     }
 }

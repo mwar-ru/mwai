@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import type { ChatSession } from '../../types/mwai';
 
@@ -9,19 +9,47 @@ interface ChatMetaModalProps {
 }
 
 export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
+  const [renderedChat, setRenderedChat] = useState<ChatSession | null>(chat);
+  const [closing, setClosing] = useState(false);
   const [title, setTitle] = useState(chat?.title || '');
   const [systemPrompt, setSystemPrompt] = useState(chat?.systemPrompt || '');
 
-  if (!chat) return null;
+  useEffect(() => {
+    if (chat) {
+      setRenderedChat(chat);
+      setTitle(chat.title);
+      setSystemPrompt(chat.systemPrompt);
+      setClosing(false);
+    } else if (renderedChat) {
+      setClosing(true);
+      const timer = window.setTimeout(() => {
+        setRenderedChat(null);
+        setClosing(false);
+      }, 155);
+      return () => window.clearTimeout(timer);
+    }
+  }, [chat, renderedChat]);
+
+  const activeChat = chat || renderedChat;
+  if (!activeChat) return null;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="Настройки чата"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] ${
+        closing ? 'mwai-anim-backdrop-out' : 'mwai-anim-backdrop-in'
+      }`}
     >
-      <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-950">
+      <div
+        className={`w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
+          closing ? 'mwai-anim-modal-out' : 'mwai-anim-modal-in'
+        }`}
+      >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
             Параметры чата
@@ -40,7 +68,7 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
           onSubmit={(e) => {
             e.preventDefault();
             if (!title.trim()) return;
-            onSave(chat.id, title.trim(), systemPrompt);
+            onSave(activeChat.id, title.trim(), systemPrompt);
             onClose();
           }}
           className="space-y-4"
@@ -61,7 +89,7 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             />
             <p className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-              Файл истории: {chat.storageFile}
+              Файл истории: {activeChat.storageFile}
             </p>
           </div>
 

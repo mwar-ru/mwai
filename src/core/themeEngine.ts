@@ -434,6 +434,8 @@ export interface ThemeEngineInput {
   accentIntensity: number; // 0..100
   wallpaperIntensity: number; // 0..100
   wallpaper?: WallpaperStyle;
+  bubbleSurfaceMode?: 'translucent' | 'blur';
+  bubbleOpacity?: number; // 0..100
   gradientEnabled: boolean;
   isDark: boolean;
 }
@@ -443,15 +445,22 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
   const gradientEnd = computeGradientColor(accent);
   const aiFactor = Math.max(0, Math.min(100, input.accentIntensity)) / 100;
   const wpFactor = Math.max(0, Math.min(100, input.wallpaperIntensity)) / 100;
+  const bubbleMode = input.bubbleSurfaceMode === 'translucent' ? 'translucent' : 'blur';
+  const bubblePct = Math.max(
+    0,
+    Math.min(100, Number.isFinite(input.bubbleOpacity) ? (input.bubbleOpacity as number) : 72),
+  );
+  const bubbleFactor = bubblePct / 100;
   const isDark = input.isDark;
 
   const buttonBg = input.gradientEnabled
     ? `linear-gradient(135deg, ${accent} 0%, ${gradientEnd} 100%)`
     : accent;
 
-  // Translucent frosted surfaces so background patterns softly shine through
-  const userBgMix = isDark ? 0.14 + aiFactor * 0.24 : 0.1 + aiFactor * 0.22;
-  const userBorderAlpha = isDark ? 0.28 + aiFactor * 0.42 : 0.26 + aiFactor * 0.38;
+  // Translucent frosted chrome surfaces so background patterns softly shine through
+  const userBgMix = isDark ? 0.18 + aiFactor * 0.28 : 0.14 + aiFactor * 0.26;
+  const aiBgMix = isDark ? 0.05 + aiFactor * 0.08 : 0.04 + aiFactor * 0.07;
+  const userBorderAlpha = isDark ? 0.3 + aiFactor * 0.42 : 0.28 + aiFactor * 0.38;
   const surfaceTintAlpha = isDark ? aiFactor * 0.1 : aiFactor * 0.09;
   const chromeBorderAlpha = isDark ? 0.12 + aiFactor * 0.24 : 0.14 + aiFactor * 0.2;
   const activeBgAlpha = isDark ? 0.16 + aiFactor * 0.22 : 0.14 + aiFactor * 0.2;
@@ -459,21 +468,58 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
   const baseBg = isDark ? '#070b14' : '#d6e0ec';
   const chromeSolid = mixHex(isDark ? '#0b1120' : '#e6edf5', accent, surfaceTintAlpha);
   const sidebarSolid = mixHex(isDark ? '#0d1424' : '#dde6f0', accent, surfaceTintAlpha);
-  const aiSolid = isDark ? '#11192a' : '#eef3f9';
+  const aiBase = isDark ? '#11192a' : '#eef3f9';
+  const aiSolid = mixHex(aiBase, accent, aiBgMix);
 
   const chromeBg = hexToRgba(chromeSolid, isDark ? 0.72 : 0.76);
   const sidebarBg = hexToRgba(sidebarSolid, isDark ? 0.74 : 0.78);
-  const aiMsgBg = hexToRgba(aiSolid, isDark ? 0.68 : 0.72);
-  const aiMsgBorder = isDark ? 'rgba(148, 163, 184, 0.22)' : 'rgba(15, 23, 42, 0.16)';
 
-  const userStart = mixHex(aiSolid, accent, userBgMix);
+  const userStart = mixHex(aiBase, accent, userBgMix);
   const userEnd = mixHex(
-    aiSolid,
+    aiBase,
     input.gradientEnabled ? gradientEnd : accent,
-    userBgMix * (isDark ? 0.78 : 0.74),
+    userBgMix * (isDark ? 0.8 : 0.76),
   );
-  const userMsgBg = `linear-gradient(135deg, ${hexToRgba(userStart, isDark ? 0.74 : 0.76)}, ${hexToRgba(userEnd, isDark ? 0.68 : 0.72)})`;
-  const userMsgBorder = hexToRgba(accent, userBorderAlpha);
+
+  // Bubble surface mode:
+  // - 0%: completely transparent, no background fill, no blur
+  // - 100%: completely opaque solid in both modes, no blur needed
+  // - 1..99%: translucent tinted fill OR frosted blurred fill with active accent tint
+  let aiMsgBg: string;
+  let userMsgBg: string;
+  let msgBackdrop = 'none';
+
+  if (bubblePct <= 0) {
+    aiMsgBg = 'rgba(0, 0, 0, 0.000)';
+    userMsgBg = 'rgba(0, 0, 0, 0.000)';
+    msgBackdrop = 'none';
+  } else if (bubblePct >= 100) {
+    aiMsgBg = hexToRgba(aiSolid, 1);
+    userMsgBg = `linear-gradient(135deg, ${hexToRgba(userStart, 1)}, ${hexToRgba(userEnd, 1)})`;
+    msgBackdrop = 'none';
+  } else if (bubbleMode === 'blur') {
+    // Frosted glass: keep fill slightly airier in mid-range so the blur effect is vivid,
+    // reaching solid smoothly near 100%.
+    const aiAlpha = Number((Math.pow(bubbleFactor, 1.08) * 0.88).toFixed(3));
+    const userAlphaStart = Number((Math.pow(bubbleFactor, 1.02) * 0.92).toFixed(3));
+    const userAlphaEnd = Number((Math.pow(bubbleFactor, 1.06) * 0.86).toFixed(3));
+    const blurPx = Math.max(2, Math.round(2 + bubbleFactor * 16));
+    aiMsgBg = hexToRgba(aiSolid, aiAlpha);
+    userMsgBg = `linear-gradient(135deg, ${hexToRgba(userStart, userAlphaStart)}, ${hexToRgba(userEnd, userAlphaEnd)})`;
+    msgBackdrop = `blur(${blurPx}px) saturate(1.18)`;
+  } else {
+    // Pure translucent tint without backdrop blur
+    const aiAlpha = Number(bubbleFactor.toFixed(3));
+    const userAlphaStart = Number(Math.min(1, bubbleFactor * 1.04).toFixed(3));
+    const userAlphaEnd = Number(Math.max(0.02, bubbleFactor * 0.94).toFixed(3));
+    aiMsgBg = hexToRgba(aiSolid, aiAlpha);
+    userMsgBg = `linear-gradient(135deg, ${hexToRgba(userStart, userAlphaStart)}, ${hexToRgba(userEnd, userAlphaEnd)})`;
+    msgBackdrop = 'none';
+  }
+
+  const aiBorderBase = mixHex(isDark ? '#64748b' : '#334155', accent, 0.22 + aiFactor * 0.25);
+  const aiMsgBorder = hexToRgba(aiBorderBase, bubblePct <= 0 ? 0.26 : isDark ? 0.28 : 0.22);
+  const userMsgBorder = hexToRgba(accent, bubblePct <= 0 ? Math.max(0.32, userBorderAlpha * 0.75) : userBorderAlpha);
 
   const wp = buildWallpaperCss(
     input.wallpaper ?? 'doodles',
@@ -509,6 +555,7 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
     '--mwai-ai-msg-border': aiMsgBorder,
     '--mwai-user-msg-bg': userMsgBg,
     '--mwai-user-msg-border': userMsgBorder,
+    '--mwai-msg-backdrop': msgBackdrop,
     '--mwai-accent-text': isDark
       ? rgbToHex(hslToRgb({ ...rgbToHsl(hexToRgb(accent)), l: Math.max(66, Math.min(78, rgbToHsl(hexToRgb(accent)).l + 14)) }))
       : rgbToHex(hslToRgb({ ...rgbToHsl(hexToRgb(accent)), l: Math.max(30, Math.min(42, rgbToHsl(hexToRgb(accent)).l - 12)) })),
@@ -516,3 +563,4 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
     '--mwai-aura-2': hexToRgba(gradientEnd, (isDark ? 0.2 : 0.22) * Math.max(0.25, wpFactor)),
   };
 }
+

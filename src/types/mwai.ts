@@ -17,6 +17,24 @@ export type WallpaperStyle =
   | 'circuit'
   | 'aurora';
 export type PlatformKind = 'windows' | 'linux' | 'macos' | 'android' | 'web';
+export type BubbleSurfaceMode = 'translucent' | 'blur';
+
+export interface ModelCapabilityRecord {
+  key: string;
+  providerId: string;
+  modelId: string;
+  supportsThinking: boolean | null;
+  supportedLevels: ReasoningEffort[];
+  source: 'api_metadata' | 'heuristic' | 'observed';
+  contextLength?: number;
+  updatedAt: string;
+}
+
+export interface RecentModelEntry {
+  providerId: string;
+  modelId: string;
+  usedAt: string;
+}
 
 export interface ProviderConfig {
   id: string;
@@ -43,6 +61,22 @@ export interface ToolCallTrace {
   argsPreview: string;
 }
 
+export interface MessageUsageDetails {
+  inputTokens?: number;
+  outputTokens?: number;
+  reasoningTokens?: number;
+  cachedInputTokens?: number;
+  totalTokens?: number;
+  prefillMs?: number;
+  prefillTokPerSec?: number;
+  generationMs?: number;
+  tokPerSec?: number;
+  totalDurationMs?: number;
+  finishReason?: string;
+  providerName?: string;
+  modelId?: string;
+}
+
 export interface MessageItem {
   id: string;
   role: 'user' | 'assistant';
@@ -53,6 +87,7 @@ export interface MessageItem {
   providerId?: string;
   tokensUsed?: number;
   tokPerSec?: number;
+  usage?: MessageUsageDetails;
   inContext: boolean;
   temporaryContext: boolean;
   isSystemTrigger?: boolean;
@@ -164,6 +199,8 @@ export interface SettingsState {
   accentColor: string;
   accentIntensity: number;
   wallpaperIntensity: number;
+  bubbleSurfaceMode: BubbleSurfaceMode;
+  bubbleOpacity: number;
   gradientEnabled: boolean;
   uiScaleLandscape: number;
   uiScalePortrait: number;

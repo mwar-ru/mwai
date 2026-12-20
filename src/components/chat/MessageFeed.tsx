@@ -1,5 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowUp,
@@ -15,7 +16,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { MessageItem, PlatformKind } from '../../types/mwai';
+import type { MessageItem, MessageUsageDetails, PlatformKind } from '../../types/mwai';
 import { matchGlobalHotkey } from '../../core/hotkeys';
 import { getFeedSearchAriaLabel } from '../../core/platformCopy';
 import { MarkdownRenderer } from './MarkdownRenderer';
@@ -35,6 +36,64 @@ interface MessageFeedProps {
   platform?: PlatformKind;
 }
 
+function formatDurationMs(ms?: number): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return '—';
+  if (ms < 1000) return `${Math.round(ms)} мс`;
+  return `${(ms / 1000).toFixed(2)} с`;
+}
+
+function formatInt(n?: number): string {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
+  return Math.round(n).toLocaleString('ru-RU');
+}
+
+function formatSpeed(tps?: number): string {
+  if (typeof tps !== 'number' || !Number.isFinite(tps) || tps <= 0) return '—';
+  return `${tps.toFixed(1)} ток/с`;
+}
+
+function buildUsageGridItems(msg: MessageItem): Array<{ label: string; value: string }> {
+  const u: MessageUsageDetails = msg.usage ?? {};
+  const total = u.totalTokens ?? msg.tokensUsed;
+  const speed = u.tokPerSec ?? msg.tokPerSec;
+  const items: Array<{ label: string; value: string }> = [];
+
+  if (typeof u.inputTokens === 'number') {
+    items.push({ label: 'Входящие (prompt)', value: `${formatInt(u.inputTokens)} ток` });
+  }
+  if (typeof u.cachedInputTokens === 'number' && u.cachedInputTokens > 0) {
+    items.push({ label: 'Из кэша (cached)', value: `${formatInt(u.cachedInputTokens)} ток` });
+  }
+  if (typeof u.outputTokens === 'number') {
+    items.push({ label: 'Исходящие (ответ)', value: `${formatInt(u.outputTokens)} ток` });
+  }
+  if (typeof u.reasoningTokens === 'number' && u.reasoningTokens > 0) {
+    items.push({ label: 'Размышления', value: `${formatInt(u.reasoningTokens)} ток` });
+  }
+  if (typeof total === 'number') {
+    items.push({ label: 'Всего токенов', value: `${formatInt(total)} ток` });
+  }
+  if (typeof u.prefillMs === 'number') {
+    items.push({ label: 'Prefill (TTFT)', value: formatDurationMs(u.prefillMs) });
+  }
+  if (typeof u.prefillTokPerSec === 'number' && u.prefillTokPerSec > 0) {
+    items.push({ label: 'Скорость prefill', value: formatSpeed(u.prefillTokPerSec) });
+  }
+  if (typeof u.generationMs === 'number') {
+    items.push({ label: 'Генерация', value: formatDurationMs(u.generationMs) });
+  }
+  if (typeof speed === 'number' && speed > 0) {
+    items.push({ label: 'Скорость генерации', value: formatSpeed(speed) });
+  }
+  if (typeof u.totalDurationMs === 'number') {
+    items.push({ label: 'Общее время', value: formatDurationMs(u.totalDurationMs) });
+  }
+  if (u.finishReason) {
+    items.push({ label: 'Статус завершения', value: u.finishReason });
+  }
+  return items;
+}
+
 export function MessageFeed({
   messages,
   isChatMode,
@@ -50,8 +109,15 @@ export function MessageFeed({
   platform = 'windows',
 }: MessageFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const isPinnedToBottomRef = useRef(true);
+  const programmaticScrollUntilRef = useRef(0);
+  const lastUserMsgIdRef = useRef<string | null>(
+    [...messages].reverse().find((m) => m.role === 'user')?.id ?? null,
+  );
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
   const [expandedTriggers, setExpandedTriggers] = useState<Record<string, boolean>>({});
+  const [expandedUsage, setExpandedUsage] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [internalFindOpen, setInternalFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -88,41 +154,109 @@ export function MessageFeed({
   const [canScrollUp, setCanScrollUp] = useState(false);
   const [canScrollDown, setCanScrollDown] = useState(false);
 
-  const updateScrollArrows = () => {
+  const updateScrollState = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const threshold = 24;
-    setCanScrollUp(el.scrollTop > threshold);
-    setCanScrollDown(el.scrollHeight - el.clientHeight - el.scrollTop > threshold);
-  };
+    const distanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const inProgrammaticScroll = Date.now() < programmaticScrollUntilRef.current;
+    if (!inProgrammaticScroll) {
+      isPinnedToBottomRef.current = distanceFromBottom <= 56;
+    } else if (distanceFromBottom <= 8) {
+      isPinnedToBottomRef.current = true;
+    }
+    setCanScrollUp(el.scrollTop > 24);
+    setCanScrollDown(distanceFromBottom > 24);
+  }, []);
 
+  const stickToBottomIfPinned = useCallback(
+    (smooth = false, force = false) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      if (!force && !isPinnedToBottomRef.current) return;
+      programmaticScrollUntilRef.current = Date.now() + (smooth ? 480 : 140);
+      if (smooth) {
+        el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+      } else {
+        el.scrollTop = el.scrollHeight;
+      }
+      requestAnimationFrame(() => {
+        if (scrollRef.current && isPinnedToBottomRef.current && !smooth) {
+          scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+        }
+        updateScrollState();
+      });
+    },
+    [updateScrollState],
+  );
+
+  // Observe both container & inner content height so streaming growth auto-scrolls smoothly
   useEffect(() => {
     const el = scrollRef.current;
+    const inner = contentRef.current;
     if (!el) return;
-    updateScrollArrows();
-    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(updateScrollArrows) : null;
+    updateScrollState();
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            if (isPinnedToBottomRef.current) {
+              programmaticScrollUntilRef.current = Date.now() + 140;
+              el.scrollTop = el.scrollHeight;
+            }
+            updateScrollState();
+          })
+        : null;
     ro?.observe(el);
-    window.addEventListener('resize', updateScrollArrows);
+    if (inner) ro?.observe(inner);
+    window.addEventListener('resize', updateScrollState);
     return () => {
       ro?.disconnect();
-      window.removeEventListener('resize', updateScrollArrows);
+      window.removeEventListener('resize', updateScrollState);
     };
-  }, [filteredMessages.length, findOpen]);
+  }, [filteredMessages.length, findOpen, updateScrollState]);
 
+  // Auto-scroll on outgoing user messages, incoming assistant messages, and live streaming updates
   const prevCountRef = useRef(messages.length);
+  const lastMsg = messages[messages.length - 1];
+  const lastUserMsgId = [...messages].reverse().find((m) => m.role === 'user')?.id ?? null;
+  const lastContentLen = lastMsg?.content.length ?? 0;
+  const lastThinkingLen = lastMsg?.thinking?.length ?? 0;
+
   useEffect(() => {
-    if (messages.length > prevCountRef.current && scrollRef.current) {
-      scrollRef.current.scrollTo({
-        top: scrollRef.current.scrollHeight,
-        behavior: 'smooth',
-      });
-    }
+    const added = messages.length > prevCountRef.current;
     prevCountRef.current = messages.length;
-    requestAnimationFrame(updateScrollArrows);
-  }, [messages.length]);
+    const newUserMessageSent =
+      lastUserMsgId !== null && lastUserMsgId !== lastUserMsgIdRef.current && added;
+    lastUserMsgIdRef.current = lastUserMsgId;
+
+    if (newUserMessageSent) {
+      // User just sent a new prompt (often appended together with the streaming assistant bubble)
+      isPinnedToBottomRef.current = true;
+      stickToBottomIfPinned(false, true);
+    } else if (added && isPinnedToBottomRef.current) {
+      stickToBottomIfPinned(false, false);
+    } else if (isPinnedToBottomRef.current) {
+      // Content grew during live streaming or updated metadata while pinned to bottom
+      stickToBottomIfPinned(false, false);
+    }
+  }, [
+    messages.length,
+    lastMsg?.id,
+    lastUserMsgId,
+    lastContentLen,
+    lastThinkingLen,
+    isStreaming,
+    stickToBottomIfPinned,
+  ]);
 
   const scrollTo = (pos: 'top' | 'bottom') => {
     if (!scrollRef.current) return;
+    if (pos === 'bottom') {
+      isPinnedToBottomRef.current = true;
+      programmaticScrollUntilRef.current = Date.now() + 550;
+    } else {
+      isPinnedToBottomRef.current = false;
+      programmaticScrollUntilRef.current = 0;
+    }
     scrollRef.current.scrollTo({
       top: pos === 'top' ? 0 : scrollRef.current.scrollHeight,
       behavior: 'smooth',
@@ -138,7 +272,7 @@ export function MessageFeed({
   return (
     <div className="relative flex flex-1 flex-col min-h-0 min-w-0">
       {findOpen && (
-        <div className="flex items-center gap-2 border-b mwai-chrome px-3.5 py-1.5 text-xs">
+        <div className="flex items-center gap-2 border-b mwai-chrome px-3.5 py-1.5 text-xs mwai-anim-pop-down-in">
           <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
           <input
             type="text"
@@ -168,11 +302,11 @@ export function MessageFeed({
 
       <div
         ref={scrollRef}
-        onScroll={updateScrollArrows}
+        onScroll={updateScrollState}
         className="flex-1 overflow-y-auto px-3 py-3 sm:px-5 min-w-0"
         data-testid="message-feed"
       >
-        <div className="mx-auto max-w-4xl space-y-2.5">
+        <div ref={contentRef} className="mx-auto max-w-4xl space-y-2.5">
           {filteredMessages.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-400/50 mwai-glass-card px-5 py-10 text-center dark:border-slate-700/80">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -191,9 +325,14 @@ export function MessageFeed({
               const isTrigger = Boolean(msg.isSystemTrigger);
               const isThinkOpen = Boolean(expandedThink[msg.id]);
               const isTriggerOpen = Boolean(expandedTriggers[msg.id]);
+              const isUsageOpen = Boolean(expandedUsage[msg.id]);
+              const usageItems = !isUser && !isTrigger ? buildUsageGridItems(msg) : [];
+              const hasUsageStats = usageItems.length > 0;
+              const summaryTokens = msg.usage?.totalTokens ?? msg.tokensUsed;
+              const summarySpeed = msg.usage?.tokPerSec ?? msg.tokPerSec;
 
               let cardClasses =
-                'rounded-xl border transition-colors px-3 py-2.5 sm:px-3.5 sm:py-3 min-w-0';
+                'rounded-xl border transition-colors px-3 py-2.5 sm:px-3.5 sm:py-3 min-w-0 mwai-anim-msg-enter';
               if (isTrigger) {
                 cardClasses +=
                   ' border-amber-400/60 bg-amber-100/65 backdrop-blur-sm dark:border-amber-500/35 dark:bg-amber-950/30';
@@ -240,13 +379,32 @@ export function MessageFeed({
                       )}
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">{msg.createdAt}</span>
-                      {msg.tokensUsed !== undefined && (
+                      {hasUsageStats && (
                         <>
                           <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">
-                            {msg.tokensUsed} tok
-                            {msg.tokPerSec ? ` (${msg.tokPerSec.toFixed(1)} tok/s)` : ''}
-                          </span>
+                          <button
+                            type="button"
+                            data-testid={`usage-toggle-${msg.id}`}
+                            aria-expanded={isUsageOpen}
+                            onClick={() =>
+                              setExpandedUsage((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                            }
+                            title="Показать подробную детализацию токенов и таймингов запроса"
+                            className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono tabular-nums text-slate-600 hover:bg-slate-300/40 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 transition-colors"
+                          >
+                            <Activity className="h-3 w-3 opacity-75 mwai-accent-text" />
+                            <span>
+                              {summaryTokens !== undefined ? `${summaryTokens} tok` : 'Метрики'}
+                              {summarySpeed && summarySpeed > 0
+                                ? ` (${summarySpeed.toFixed(1)} tok/s)`
+                                : ''}
+                            </span>
+                            <ChevronDown
+                              className={`h-3 w-3 opacity-70 transition-transform duration-150 ${
+                                isUsageOpen ? 'rotate-180' : ''
+                              }`}
+                            />
+                          </button>
                         </>
                       )}
                     </div>
@@ -307,6 +465,38 @@ export function MessageFeed({
                     </div>
                   </div>
 
+                  {/* Expandable per-request token & timing breakdown */}
+                  {hasUsageStats && (
+                    <div
+                      className="mwai-collapse"
+                      data-open={isUsageOpen ? 'true' : 'false'}
+                      data-testid={`usage-panel-${msg.id}`}
+                    >
+                      <div>
+                        <div className="mb-2.5 rounded-lg border border-slate-300/60 bg-slate-100/55 px-3 py-2 text-[11px] dark:border-slate-700/70 dark:bg-slate-950/55">
+                          <div className="mb-1.5 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                            <span>Детализация запроса и токенов</span>
+                            {msg.usage?.providerName && (
+                              <span className="font-normal normal-case">{msg.usage.providerName}</span>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 sm:grid-cols-3">
+                            {usageItems.map((item) => (
+                              <div key={item.label} className="min-w-0">
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                  {item.label}
+                                </div>
+                                <div className="font-mono font-semibold text-slate-800 dark:text-slate-100 tabular-nums truncate">
+                                  {item.value}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Warning label for preserved failed attempts */}
                   {hasIssue && (
                     <div className="mb-2.5 flex items-center gap-2 text-xs font-medium text-amber-700 dark:text-amber-300">
@@ -334,17 +524,19 @@ export function MessageFeed({
                         <span className="flex-1 truncate">
                           {msg.systemTriggerSummary || '⚙️ Система: системный промпт-триггер'}
                         </span>
-                        {isTriggerOpen ? (
-                          <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-                        ) : (
-                          <ChevronRight className="h-3.5 w-3.5 shrink-0" />
-                        )}
+                        <ChevronRight
+                          className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
+                            isTriggerOpen ? 'rotate-90' : ''
+                          }`}
+                        />
                       </button>
-                      {isTriggerOpen && (
-                        <div className="mt-2.5 border-t border-amber-300/50 pt-2.5 text-xs leading-relaxed text-slate-700 dark:border-amber-500/30 dark:text-slate-300">
-                          {msg.content}
+                      <div className="mwai-collapse" data-open={isTriggerOpen ? 'true' : 'false'}>
+                        <div>
+                          <div className="mt-2.5 border-t border-amber-300/50 pt-2.5 text-xs leading-relaxed text-slate-700 dark:border-amber-500/30 dark:text-slate-300">
+                            {msg.content}
+                          </div>
                         </div>
-                      )}
+                      </div>
                     </div>
                   ) : (
                     <>
@@ -360,17 +552,19 @@ export function MessageFeed({
                             className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
                           >
                             <span>Размышления модели (&lt;think&gt;)</span>
-                            {isThinkOpen ? (
-                              <ChevronDown className="h-3.5 w-3.5" />
-                            ) : (
-                              <ChevronRight className="h-3.5 w-3.5" />
-                            )}
+                            <ChevronRight
+                              className={`h-3.5 w-3.5 transition-transform duration-150 ${
+                                isThinkOpen ? 'rotate-90' : ''
+                              }`}
+                            />
                           </button>
-                          {isThinkOpen && (
-                            <div className="border-t border-slate-200/70 px-3 py-2.5 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap dark:border-slate-800 dark:text-slate-400">
-                              {msg.thinking}
+                          <div className="mwai-collapse" data-open={isThinkOpen ? 'true' : 'false'}>
+                            <div>
+                              <div className="border-t border-slate-200/70 px-3 py-2.5 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap dark:border-slate-800 dark:text-slate-400">
+                                {msg.thinking}
+                              </div>
                             </div>
-                          )}
+                          </div>
                         </div>
                       )}
 
@@ -475,11 +669,10 @@ export function MessageFeed({
           )}
 
           {isStreaming && (
-            <div className="flex items-center gap-2.5 rounded-xl border mwai-accent-soft px-4 py-3 text-xs">
+            <div className="flex items-center gap-2.5 rounded-xl border mwai-accent-soft px-4 py-2.5 text-xs mwai-anim-msg-enter">
               <span className="h-2 w-2 rounded-full mwai-accent-dot animate-pulse shrink-0" />
               <span>
-                Потоковая генерация активна — вы можете свободно переключиться в другой чат или
-                проект, не прерывая ответ.
+                Потоковая генерация в реальном времени — можно свободно переключаться между чатами и проектами.
               </span>
             </div>
           )}
@@ -494,7 +687,7 @@ export function MessageFeed({
               type="button"
               onClick={() => scrollTo('top')}
               aria-label="Прокрутить вверх"
-              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200"
+              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200 mwai-anim-pop-up-in"
             >
               <ArrowUp className="h-3.5 w-3.5" />
             </button>
@@ -504,7 +697,7 @@ export function MessageFeed({
               type="button"
               onClick={() => scrollTo('bottom')}
               aria-label="Прокрутить вниз"
-              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200"
+              className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200 mwai-anim-pop-up-in"
             >
               <ArrowDown className="h-3.5 w-3.5" />
             </button>
@@ -514,3 +707,4 @@ export function MessageFeed({
     </div>
   );
 }
+

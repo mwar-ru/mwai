@@ -59,7 +59,9 @@ import {
   normalizeHexColor,
 } from '../../core/themeEngine';
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
+import { AnimatedSelect } from '../ui/AnimatedSelect';
 import type {
+  BubbleSurfaceMode,
   McpServerConfig,
   PlatformKind,
   ProviderConfig,
@@ -67,7 +69,6 @@ import type {
   SlashCommandConfig,
   SystemLogEntry,
   ThemeMode,
-  WallpaperStyle,
 } from '../../types/mwai';
 
 export type SettingsSection =
@@ -266,13 +267,21 @@ export function SettingsDrawer({
     setNewProvKeyHint(preset.keyPlaceholder);
   };
 
+  const [rendered, setRendered] = useState(open);
+
   useEffect(() => {
-    if (open && !activeSection) {
-      setInternalSection(initialSection);
+    if (open) {
+      setRendered(true);
+      if (!activeSection) {
+        setInternalSection(initialSection);
+      }
+      return;
     }
+    const timer = window.setTimeout(() => setRendered(false), 160);
+    return () => window.clearTimeout(timer);
   }, [open, initialSection, activeSection]);
 
-  if (!open) return null;
+  if (!rendered) return null;
 
   const isDesktop = isDesktopPlatform(settings.platform);
   const powerCopy = getSettingsPowerCopy(settings.platform, {
@@ -338,9 +347,18 @@ export function SettingsDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="Настройки mwai"
-      className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-[2px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className={`fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-[2px] ${
+        open ? 'mwai-anim-backdrop-in' : 'mwai-anim-backdrop-out pointer-events-none'
+      }`}
     >
-      <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-400/35 bg-[#e6edf5]/88 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/86 safe-area-shell overflow-hidden">
+      <div
+        className={`flex h-full w-full max-w-xl flex-col border-l border-slate-400/35 bg-[#e6edf5]/88 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/86 safe-area-shell overflow-hidden ${
+          open ? 'mwai-anim-drawer-in' : 'mwai-anim-drawer-out'
+        }`}
+      >
         {/* Drawer header */}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-400/25 px-3.5 py-2.5 dark:border-slate-800/80 sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
@@ -913,10 +931,9 @@ export function SettingsDrawer({
                       aria-label="Название MCP-сервера"
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs sm:col-span-2 dark:border-slate-700 dark:bg-slate-900"
                     />
-                    <select
+                    <AnimatedSelect<'http_sse' | 'stdio'>
                       value={newMcpTransport}
-                      onChange={(e) => {
-                        const next = e.target.value as 'http_sse' | 'stdio';
+                      onChange={(next) => {
                         setNewMcpTransport(next);
                         setNewMcpTarget(
                           next === 'http_sse'
@@ -924,12 +941,13 @@ export function SettingsDrawer({
                             : 'npx -y @modelcontextprotocol/server-filesystem .',
                         );
                       }}
-                      aria-label="Транспорт MCP"
-                      className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-                    >
-                      <option value="http_sse">HTTP / SSE</option>
-                      {isDesktop && <option value="stdio">stdio (ПК)</option>}
-                    </select>
+                      ariaLabel="Транспорт MCP"
+                      size="sm"
+                      options={[
+                        { value: 'http_sse', label: 'HTTP / SSE' },
+                        ...(isDesktop ? [{ value: 'stdio' as const, label: 'stdio (ПК)' }] : []),
+                      ]}
+                    />
                   </div>
                   <input
                     type="text"
@@ -1293,6 +1311,97 @@ export function SettingsDrawer({
                   </div>
                 </div>
 
+                {/* Message bubble surface mode: Translucent vs Blur + 0..100% intensity */}
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      Фон сообщений в ленте
+                    </div>
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {settings.bubbleOpacity}%
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'translucent', label: 'Полупрозрачный' },
+                        { id: 'blur', label: 'Размытие (Blur)' },
+                      ] as Array<{ id: BubbleSurfaceMode; label: string }>
+                    ).map((modeOpt) => {
+                      const active = settings.bubbleSurfaceMode === modeOpt.id;
+                      return (
+                        <button
+                          key={modeOpt.id}
+                          type="button"
+                          data-testid={`bubble-mode-${modeOpt.id}`}
+                          aria-pressed={active}
+                          onClick={() => onUpdateSettings({ bubbleSurfaceMode: modeOpt.id })}
+                          className={`rounded-lg border px-3 py-2 font-medium transition-colors ${
+                            active
+                              ? 'mwai-accent-soft'
+                              : 'border-slate-200 text-slate-600 hover:bg-slate-100/70 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                          }`}
+                        >
+                          {modeOpt.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div>
+                    <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                      <span>
+                        {settings.bubbleSurfaceMode === 'blur'
+                          ? 'Интенсивность размытия и плотности'
+                          : 'Плотность полупрозрачного фона'}
+                      </span>
+                      <span>{settings.bubbleOpacity}%</span>
+                    </label>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={settings.bubbleOpacity}
+                      onChange={(e) =>
+                        onUpdateSettings({ bubbleOpacity: Number(e.target.value) })
+                      }
+                      aria-label="Плотность фона сообщений"
+                      data-testid="bubble-opacity-slider"
+                      className="w-full mwai-accent-range"
+                    />
+                    <div className="mt-1 flex justify-between text-[10px] text-slate-500 dark:text-slate-400">
+                      <span>0% — без фона</span>
+                      <span>
+                        {settings.bubbleSurfaceMode === 'blur'
+                          ? '1–99% — размытие с акцентом'
+                          : '1–99% — просвечивает с акцентом'}
+                      </span>
+                      <span>100% — сплошной</span>
+                    </div>
+                  </div>
+
+                  {/* Live mini preview of AI and User bubbles over the current wallpaper */}
+                  <div
+                    className="rounded-lg border border-black/10 dark:border-white/10 p-2.5 space-y-1.5 relative overflow-hidden"
+                    style={{
+                      backgroundColor: 'var(--mwai-canvas-bg)',
+                      backgroundImage: 'var(--mwai-wp-image)',
+                      backgroundSize: 'var(--mwai-wp-size)',
+                    }}
+                  >
+                    <div className="rounded-lg border px-2.5 py-1.5 text-[11px] text-slate-900 dark:text-slate-100 mwai-msg-user">
+                      <span className="font-semibold mwai-accent-text">Вы:</span>{' '}
+                      Сообщение пользователя с оттенком акцента
+                    </div>
+                    <div className="rounded-lg border px-2.5 py-1.5 text-[11px] text-slate-800 dark:text-slate-100 mwai-msg-ai">
+                      <span className="font-semibold">Модель:</span>{' '}
+                      Ответ ИИ на фоне активных обоев
+                    </div>
+                  </div>
+                </div>
+
                 {/* Live wallpaper selector */}
                 <div>
                   <div className="mb-2 flex items-center justify-between">
@@ -1544,19 +1653,21 @@ export function SettingsDrawer({
                     {getPlatformDisplayLabel(settings.platform)}
                   </span>
                 ) : (
-                  <select
+                  <AnimatedSelect<PlatformKind>
                     value={settings.platform}
-                    onChange={(e) =>
-                      onUpdateSettings({ platform: e.target.value as PlatformKind })
-                    }
-                    aria-label="Платформа устройства"
-                    className="rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
-                  >
-                    <option value="windows">Windows</option>
-                    <option value="linux">Linux</option>
-                    <option value="macos">macOS</option>
-                    <option value="android">Android</option>
-                  </select>
+                    onChange={(next) => onUpdateSettings({ platform: next })}
+                    ariaLabel="Платформа устройства"
+                    placement="top"
+                    align="right"
+                    size="sm"
+                    className="w-36"
+                    options={[
+                      { value: 'windows', label: 'Windows' },
+                      { value: 'linux', label: 'Linux' },
+                      { value: 'macos', label: 'macOS' },
+                      { value: 'android', label: 'Android' },
+                    ]}
+                  />
                 )}
               </div>
             </div>

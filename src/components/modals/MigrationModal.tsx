@@ -51,7 +51,24 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
     };
   }, [open]);
 
-  if (!open) return null;
+  const [mounted, setMounted] = useState(open);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setMounted(true);
+      setClosing(false);
+    } else if (mounted) {
+      setClosing(true);
+      const timer = window.setTimeout(() => {
+        setMounted(false);
+        setClosing(false);
+      }, 155);
+      return () => window.clearTimeout(timer);
+    }
+  }, [open, mounted]);
+
+  if (!mounted) return null;
 
   const handleLoadCandidate = async (path: string) => {
     setError(null);
@@ -103,9 +120,18 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
       role="dialog"
       aria-modal="true"
       aria-label="Миграция из mwai_godot"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] ${
+        closing ? 'mwai-anim-backdrop-out' : 'mwai-anim-backdrop-in'
+      }`}
     >
-      <div className="flex max-h-[90vh] w-full max-w-2xl flex-col rounded-xl border border-slate-200 bg-[#eef3f8] shadow-xl dark:border-slate-800 dark:bg-slate-950">
+      <div
+        className={`flex max-h-[90vh] w-full max-w-2xl flex-col rounded-xl border border-slate-200 bg-[#eef3f8] shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
+          closing ? 'mwai-anim-modal-out' : 'mwai-anim-modal-in'
+        }`}
+      >
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">

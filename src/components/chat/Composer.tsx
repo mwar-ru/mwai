@@ -1,6 +1,7 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Brain,
   Globe,
   Paperclip,
   Send,
@@ -8,15 +9,23 @@ import {
   X,
   Zap,
 } from 'lucide-react';
-import { canAcquireProviderSlot, countActiveForProvider, getEffectiveConcurrencyLimit } from '../../core/concurrency';
+import { canAcquireProviderSlot } from '../../core/concurrency';
 import { formatAttachmentSize, readBrowserFileAsAttachment } from '../../core/attachmentsSearch';
+import {
+  REASONING_EFFORT_LABELS,
+  resolveModelCapability,
+} from '../../core/modelCapabilities';
 import { getComposerPlaceholder } from '../../core/platformCopy';
+import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect';
+import { ModelProviderPicker } from './ModelProviderPicker';
 import type {
   ActiveRequestSlot,
   AttachmentItem,
+  ModelCapabilityRecord,
   PlatformKind,
   ProviderConfig,
   ReasoningEffort,
+  RecentModelEntry,
   SlashCommandConfig,
 } from '../../types/mwai';
 
@@ -31,7 +40,12 @@ interface ComposerProps {
   queuedCount: number;
   webSearchEnabled: boolean;
   slashCommands: SlashCommandConfig[];
+  capabilityCache?: Record<string, ModelCapabilityRecord>;
+  favoriteModelKeys?: string[];
+  recentModels?: RecentModelEntry[];
   onSelectProviderModel: (providerId: string, model: string) => void;
+  onToggleFavoriteModel?: (providerId: string, model: string) => void;
+  onRefreshProviderModels?: (providerId: string) => Promise<void> | void;
   onSelectEffort: (effort: ReasoningEffort) => void;
   onToggleWebSearch: () => void;
   onSend: (payload: {
@@ -56,7 +70,12 @@ export function Composer({
   queuedCount,
   webSearchEnabled,
   slashCommands,
+  capabilityCache = {},
+  favoriteModelKeys = [],
+  recentModels = [],
   onSelectProviderModel,
+  onToggleFavoriteModel,
+  onRefreshProviderModels,
   onSelectEffort,
   onToggleWebSearch,
   onSend,
@@ -74,6 +93,24 @@ export function Composer({
   const concurrencyCheck = activeProvider
     ? canAcquireProviderSlot(activeProvider, activeSlots)
     : { allowed: true, activeCount: 0, limit: 1 };
+
+  const activeCapability = useMemo(() => {
+    if (!activeProvider || !selectedModel) return null;
+    return resolveModelCapability(capabilityCache, activeProvider, selectedModel);
+  }, [capabilityCache, activeProvider, selectedModel]);
+
+  const effortOptions: AnimatedSelectOption<ReasoningEffort>[] = useMemo(() => {
+    const levels = activeCapability?.supportedLevels?.length
+      ? activeCapability.supportedLevels
+      : activeProvider?.reasoningEfforts || (['none', 'medium', 'high'] as ReasoningEffort[]);
+    return levels.map((eff) => ({
+      value: eff,
+      label: REASONING_EFFORT_LABELS[eff] ?? eff,
+      hint: eff === 'none' ? 'Без цепочки рассуждений' : `reasoning_effort: ${eff}`,
+    }));
+  }, [activeCapability, activeProvider]);
+
+  const thinkingUnsupported = activeCapability?.supportsThinking === false;
 
   const slashPrefix = text.startsWith('/') ? text.split(/\s/)[0].toLowerCase() : '';
   const matchingSlash =
@@ -133,7 +170,7 @@ export function Composer({
         {!concurrencyCheck.allowed && (
           <div
             role="alert"
-            className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200"
+            className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200 mwai-anim-pop-up-in"
           >
             <div className="flex items-center gap-2 min-w-0">
               <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
@@ -144,15 +181,15 @@ export function Composer({
 
         {/* Slash command autocomplete popup */}
         {matchingSlash.length > 0 && (
-          <div className="mb-2 max-h-48 overflow-y-auto rounded-lg border border-slate-200 bg-white shadow-md dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-2 max-h-48 overflow-y-auto rounded-xl border border-slate-300/80 bg-white/95 shadow-lg backdrop-blur-xl dark:border-slate-700/80 dark:bg-[#0d1424]/95 mwai-anim-pop-up-in">
             {matchingSlash.map((cmd) => (
               <button
                 key={cmd.command}
                 type="button"
                 onClick={() => setText(`${cmd.command} `)}
-                className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors"
               >
-                <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
+                <span className="font-mono font-semibold mwai-accent-text">
                   {cmd.command}
                 </span>
                 <span className="truncate text-slate-500 dark:text-slate-400">
@@ -163,72 +200,55 @@ export function Composer({
           </div>
         )}
 
-        {/* Controls row: provider/model selector, reasoning effort, context flags */}
+        {/* Controls row: searchable provider/model picker, capability-aware thinking select, context flags */}
         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11.5px]">
           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            <label className="sr-only" htmlFor="composer-provider-select">
-              Выбор провайдера
-            </label>
-            <select
-              id="composer-provider-select"
-              value={selectedProviderId}
-              onChange={(e) => {
-                const nextProv = providers.find((p) => p.id === e.target.value);
-                if (nextProv) {
-                  onSelectProviderModel(nextProv.id, nextProv.models[0] || '');
+            <ModelProviderPicker
+              providers={providers}
+              selectedProviderId={selectedProviderId}
+              selectedModel={selectedModel}
+              activeRequests={activeSlots}
+              capabilityCache={capabilityCache}
+              favoriteModelKeys={favoriteModelKeys}
+              recentModels={recentModels}
+              onSelectProviderAndModel={onSelectProviderModel}
+              onToggleFavoriteModel={(pid, mid) => onToggleFavoriteModel?.(pid, mid)}
+              onRefreshProviderModels={onRefreshProviderModels}
+            />
+
+            {thinkingUnsupported ? (
+              <div
+                data-testid="thinking-unsupported-indicator"
+                title="Модель не поддерживает режим размышлений (определено автоматически; при появлении размышлений в ответе статус обновится)"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300/60 bg-slate-200/35 px-2.5 py-1 text-xs text-slate-400 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-500 select-none"
+              >
+                <Brain className="h-3.5 w-3.5 opacity-50" />
+                <span>Без размышлений</span>
+              </div>
+            ) : (
+              <AnimatedSelect<ReasoningEffort>
+                value={reasoningEffort}
+                options={effortOptions}
+                onChange={onSelectEffort}
+                placement="top"
+                size="sm"
+                testId="composer-effort-select"
+                ariaLabel="Уровень размышлений"
+                title={
+                  activeCapability?.supportsThinking === null
+                    ? 'Способность к размышлениям уточнится автоматически после первого ответа модели'
+                    : 'Уровень размышлений модели (reasoning_effort)'
                 }
-              }}
-              className="max-w-[180px] truncate rounded-md border border-slate-400/35 bg-white/55 px-2 py-1 text-[11.5px] font-medium text-slate-800 outline-none focus:border-sky-500 backdrop-blur-sm dark:border-slate-700/75 dark:bg-slate-900/65 dark:text-slate-100"
-            >
-              {providers.map((p) => {
-                const busy = countActiveForProvider(p.id, activeSlots);
-                const limit = getEffectiveConcurrencyLimit(p);
-                const statusTag =
-                  busy >= limit
-                    ? ` [Занят ${busy}/${limit}]`
-                    : busy > 0
-                      ? ` [${busy}/${limit}]`
-                      : '';
-                return (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                    {statusTag}
-                  </option>
-                );
-              })}
-            </select>
-
-            <label className="sr-only" htmlFor="composer-model-select">
-              Выбор модели
-            </label>
-            <select
-              id="composer-model-select"
-              value={selectedModel}
-              onChange={(e) => onSelectProviderModel(selectedProviderId, e.target.value)}
-              className="max-w-[195px] truncate rounded-md border border-slate-400/35 bg-white/55 px-2 py-1 font-mono text-[11.5px] text-slate-800 outline-none focus:border-sky-500 backdrop-blur-sm dark:border-slate-700/75 dark:bg-slate-900/65 dark:text-slate-100"
-            >
-              {(activeProvider?.models || []).map((m) => (
-                <option key={m} value={m}>
-                  {m}
-                </option>
-              ))}
-            </select>
-
-            <label className="sr-only" htmlFor="composer-effort-select">
-              Уровень размышлений
-            </label>
-            <select
-              id="composer-effort-select"
-              value={reasoningEffort}
-              onChange={(e) => onSelectEffort(e.target.value as ReasoningEffort)}
-              className="rounded-md border border-slate-400/35 bg-white/55 px-2 py-1 text-[11.5px] text-slate-700 outline-none focus:border-sky-500 backdrop-blur-sm dark:border-slate-700/75 dark:bg-slate-900/65 dark:text-slate-300"
-            >
-              {(activeProvider?.reasoningEfforts || ['none', 'medium', 'high']).map((eff) => (
-                <option key={eff} value={eff}>
-                  Think: {eff}
-                </option>
-              ))}
-            </select>
+                prefix={
+                  <Brain
+                    className={`h-3.5 w-3.5 shrink-0 ${
+                      reasoningEffort !== 'none' ? 'mwai-accent-text' : 'text-slate-400'
+                    }`}
+                  />
+                }
+                className="min-w-[116px]"
+              />
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">

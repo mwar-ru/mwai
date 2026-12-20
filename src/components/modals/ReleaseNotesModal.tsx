@@ -33,8 +33,18 @@ export function ReleaseNotesModal({
   onOpenExternalUrl,
   onSwitchMode,
 }: ReleaseNotesModalProps) {
+  const [rendered, setRendered] = React.useState(open);
 
-  if (!open) return null;
+  React.useEffect(() => {
+    if (open) {
+      setRendered(true);
+      return;
+    }
+    const timer = window.setTimeout(() => setRendered(false), 150);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
+  if (!rendered) return null;
 
   const isWhatsNew = mode === 'whats_new';
 
@@ -43,7 +53,9 @@ export function ReleaseNotesModal({
       role="dialog"
       aria-modal="true"
       aria-label={isWhatsNew ? 'Что нового в mwai' : 'История всех обновлений mwai'}
-      className="fixed inset-0 z-[60] flex flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 safe-area-shell overflow-hidden"
+      className={`fixed inset-0 z-[60] flex flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 safe-area-shell overflow-hidden ${
+        open ? 'mwai-anim-modal-in' : 'mwai-anim-modal-out pointer-events-none'
+      }`}
     >
       {/* Full-screen header */}
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white/95 px-4 py-3 dark:border-slate-800 dark:bg-slate-950/95 sm:px-6">

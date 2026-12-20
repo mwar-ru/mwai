@@ -1,8 +1,8 @@
 import type { PlatformKind } from '../types/mwai';
-import type { ReleaseHistoryItem } from './patchNotes';
+import { parseChangelogMarkdownSections, type ReleaseHistoryItem } from './patchNotes';
 
 export const DEFAULT_GITHUB_REPO = 'mwar-ru/mwai';
-export const FALLBACK_APP_VERSION = '0.1.15';
+export const FALLBACK_APP_VERSION = '0.1.16';
 
 export interface AppVersionInfo {
   version: string;
@@ -200,24 +200,150 @@ export function parseGitHubReleaseCheck(
   };
 }
 
+export interface ReleaseManifestJson {
+  version?: string;
+  tag?: string;
+  published_at?: string;
+  assets?: Array<{
+    name?: string;
+    size?: number;
+    sha256?: string;
+    download_url?: string;
+  }>;
+}
+
+export function parseReleaseManifestCheck(
+  manifest: ReleaseManifestJson,
+  repo: string,
+  currentVersion: string,
+  platformKey: string,
+  notes = '',
+): UpdateCheckResult {
+  const safeRepo = sanitizeRepo(repo);
+  const rawTag = String(manifest.tag ?? '').trim();
+  const rawVersion = String(manifest.version ?? '').trim().replace(/^[vV]+/, '');
+  const latestVersion = rawVersion || rawTag.replace(/^[vV]+/, '') || currentVersion;
+  const tag = rawTag || `v${latestVersion}`;
+  const assets: ReleaseAssetInfo[] = (manifest.assets ?? [])
+    .filter((a) => a.name && a.name !== 'release-manifest.json')
+    .map((a) => {
+      const name = String(a.name);
+      return {
+        name,
+        size: Number(a.size ?? 0),
+        sha256: String(a.sha256 ?? ''),
+        download_url:
+          String(a.download_url ?? '').trim() ||
+          `https://github.com/${safeRepo}/releases/download/${tag}/${name}`,
+      };
+    });
+
+  return {
+    current_version: currentVersion,
+    latest_version: latestVersion,
+    tag,
+    has_update: compareSemver(latestVersion, currentVersion) === 1,
+    release_url: `https://github.com/${safeRepo}/releases/tag/${tag}`,
+    published_at: String(manifest.published_at ?? ''),
+    notes,
+    platform_key: platformKey,
+    matched_asset: selectAssetForPlatform(assets, platformKey),
+  };
+}
+
+export function parseChangelogHistoryFromRaw(
+  markdown: string,
+  repo: string,
+): ReleaseHistoryItem[] {
+  const safeRepo = sanitizeRepo(repo);
+  return parseChangelogMarkdownSections(markdown).map((item) => ({
+    ...item,
+    html_url: `https://github.com/${safeRepo}/releases/tag/${item.tag}`,
+    source: 'github' as const,
+  }));
+}
+
 export async function checkForUpdatesWeb(
   repo: string,
   currentVersion: string,
   platform: PlatformKind,
 ): Promise<UpdateCheckResult> {
   const safeRepo = sanitizeRepo(repo);
+  const platformKey = platformKindToKey(platform);
+
+  // 1. Primary (zero GitHub API rate limit): raw CHANGELOG.md on raw.githubusercontent.com (CORS-friendly)
+  let rawHistory: ReleaseHistoryItem[] = [];
+  try {
+    const rawRes = await fetch(`https://raw.githubusercontent.com/${safeRepo}/main/CHANGELOG.md`);
+    if (rawRes.ok) {
+      const md = await rawRes.text();
+      rawHistory = parseChangelogHistoryFromRaw(md, safeRepo);
+    }
+  } catch {
+    // Continue to next source
+  }
+
+  // Try raw package.json as lightweight version corroboration (zero API quota)
+  let rawPkgVersion = '';
+  try {
+    const pkgRes = await fetch(`https://raw.githubusercontent.com/${safeRepo}/main/package.json`);
+    if (pkgRes.ok) {
+      const pkg = (await pkgRes.json()) as { version?: string };
+      if (typeof pkg.version === 'string') {
+        rawPkgVersion = pkg.version.trim().replace(/^[vV]+/, '');
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  if (rawHistory.length > 0 || rawPkgVersion) {
+    const topHist = rawHistory[0];
+    const latestVersion =
+      topHist && (!rawPkgVersion || compareSemver(topHist.version, rawPkgVersion) >= 0)
+        ? topHist.version
+        : rawPkgVersion;
+    const tag = `v${latestVersion}`;
+    return {
+      current_version: currentVersion,
+      latest_version: latestVersion,
+      tag,
+      has_update: compareSemver(latestVersion, currentVersion) === 1,
+      release_url: `https://github.com/${safeRepo}/releases/tag/${tag}`,
+      published_at: topHist?.published_at ?? '',
+      notes: topHist?.body ?? '',
+      platform_key: platformKey,
+      matched_asset: null,
+    };
+  }
+
+  // 2. Fallback: GitHub REST API
   const res = await fetch(`https://api.github.com/repos/${safeRepo}/releases/latest`, {
     headers: { Accept: 'application/vnd.github+json' },
   });
   if (!res.ok) {
-    throw new Error(`GitHub API HTTP ${res.status}`);
+    throw new Error(`GitHub HTTP ${res.status}`);
   }
   const payload = (await res.json()) as GitHubReleasePayload;
-  return parseGitHubReleaseCheck(payload, currentVersion, platformKindToKey(platform), null);
+  return parseGitHubReleaseCheck(payload, currentVersion, platformKey, null);
 }
 
 export async function fetchAllReleasesWeb(repo: string): Promise<ReleaseHistoryItem[]> {
   const safeRepo = sanitizeRepo(repo);
+
+  // 1. Primary (zero GitHub API rate limit): raw CHANGELOG.md
+  try {
+    const rawRes = await fetch(`https://raw.githubusercontent.com/${safeRepo}/main/CHANGELOG.md`);
+    if (rawRes.ok) {
+      const md = await rawRes.text();
+      const parsed = parseChangelogHistoryFromRaw(md, safeRepo);
+      if (parsed.length > 0) return parsed;
+    }
+  } catch {
+    // Fallback to REST API below
+  }
+
+  // 2. Fallback: GitHub REST API
   const res = await fetch(`https://api.github.com/repos/${safeRepo}/releases?per_page=100`, {
     headers: { Accept: 'application/vnd.github+json' },
   });
