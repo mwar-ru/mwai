@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React from 'react';
 import { ExternalLink, RefreshCw, Sparkles, History, X } from 'lucide-react';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import { compareSemver } from '../../core/updater';
@@ -33,14 +33,6 @@ export function ReleaseNotesModal({
   onOpenExternalUrl,
   onSwitchMode,
 }: ReleaseNotesModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [open, onClose]);
 
   if (!open) return null;
 

@@ -5,6 +5,8 @@ import {
   isAgentToolAllowed,
   shouldKeepAwake,
 } from './core/concurrency';
+import { resolveBackAction, type BackNavigationSource } from './core/backStack';
+import { matchGlobalHotkey } from './core/hotkeys';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
   SEED_CHATS,
@@ -190,6 +192,7 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [findOpen, setFindOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const [currentVersion, setCurrentVersion] = useState<string>(FALLBACK_APP_VERSION);
@@ -849,23 +852,84 @@ export default function App() {
     }
   };
 
-  // Global desktop hotkeys (Ctrl+Q quit, Ctrl+N new chat, Ctrl+, settings, Ctrl+Shift+M mode switch)
+  const handleBackNavigation = (source: BackNavigationSource): boolean => {
+    const action = resolveBackAction(
+      {
+        releaseNotesOpen,
+        migrationOpen,
+        projectPickerOpen,
+        editingChatOpen: editingChat !== null,
+        settingsOpen,
+        settingsSection,
+        sidebarMobileOpen,
+        findOpen,
+        mode,
+      },
+      source,
+    );
+    switch (action) {
+      case 'close_release_notes':
+        setReleaseNotesOpen(false);
+        return true;
+      case 'close_migration':
+        setMigrationOpen(false);
+        return true;
+      case 'close_project_picker':
+        setProjectPickerOpen(false);
+        return true;
+      case 'close_chat_meta':
+        setEditingChat(null);
+        return true;
+      case 'settings_to_hub':
+        setSettingsSection('hub');
+        return true;
+      case 'close_settings':
+        setSettingsOpen(false);
+        return true;
+      case 'close_mobile_sidebar':
+        setSidebarMobileOpen(false);
+        return true;
+      case 'close_find':
+        setFindOpen(false);
+        return true;
+      case 'switch_to_chat':
+        setMode('chat');
+        return true;
+      case 'none':
+      default:
+        return false;
+    }
+  };
+
+  // Expose unified hierarchical Back handler for Android native OnBackPressedCallback
+  useEffect(() => {
+    const win = window as Window & { __mwaiHandleBack?: () => boolean };
+    win.__mwaiHandleBack = () => handleBackNavigation('android_back');
+    return () => {
+      delete win.__mwaiHandleBack;
+    };
+  });
+
+  // Global desktop hotkeys (layout-independent: Ctrl+Q/Й, Ctrl+N/Т, Ctrl+,/Б, Ctrl+Shift+M/Ь, plus Escape back stack)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const mod = e.ctrlKey || e.metaKey;
-      if (!mod || e.altKey) return;
-      const key = e.key.toLowerCase();
-
-      if (key === 'q' && !e.shiftKey) {
+      if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (handleBackNavigation('escape')) {
+          e.preventDefault();
+        }
+        return;
+      }
+      const action = matchGlobalHotkey(e);
+      if (action === 'quit_app') {
         e.preventDefault();
         handleQuitApp();
-      } else if (key === 'n' && !e.shiftKey) {
+      } else if (action === 'new_chat') {
         e.preventDefault();
         handleCreateChat();
-      } else if (e.key === ',' && !e.shiftKey) {
+      } else if (action === 'toggle_settings') {
         e.preventDefault();
         setSettingsOpen((prev) => !prev);
-      } else if (key === 'm' && e.shiftKey) {
+      } else if (action === 'toggle_mode') {
         e.preventDefault();
         setMode((prev) => (prev === 'chat' ? 'agent' : 'chat'));
       }
@@ -1847,6 +1911,8 @@ export default function App() {
                 onToggleContext={handleToggleContext}
                 onDeleteMessage={handleDeleteMessage}
                 onContinueFromInterrupt={handleContinueFromInterrupt}
+                findOpen={findOpen}
+                onFindOpenChange={setFindOpen}
                 onReplaceSource={(filename, code) => {
                   if (isTauriRuntime()) {
                     void (async () => {
@@ -1938,6 +2004,8 @@ export default function App() {
       <SettingsDrawer
         open={settingsOpen}
         initialSection={settingsSection}
+        activeSection={settingsSection}
+        onSectionChange={setSettingsSection}
         currentVersion={currentVersion}
         settings={settings}
         providers={providers}

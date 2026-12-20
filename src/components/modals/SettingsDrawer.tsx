@@ -56,6 +56,8 @@ export type SettingsSection =
 interface SettingsDrawerProps {
   open: boolean;
   initialSection?: SettingsSection;
+  activeSection?: SettingsSection;
+  onSectionChange?: (section: SettingsSection) => void;
   currentVersion: string;
   settings: SettingsState;
   providers: ProviderConfig[];
@@ -94,6 +96,8 @@ interface SettingsDrawerProps {
 export function SettingsDrawer({
   open,
   initialSection = 'hub',
+  activeSection,
+  onSectionChange,
   currentVersion,
   settings,
   providers,
@@ -128,7 +132,12 @@ export function SettingsDrawer({
   onQuitApp,
   isTauri,
 }: SettingsDrawerProps) {
-  const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [internalSection, setInternalSection] = useState<SettingsSection>(initialSection);
+  const section = activeSection ?? internalSection;
+  const setSection = (next: SettingsSection) => {
+    if (onSectionChange) onSectionChange(next);
+    else setInternalSection(next);
+  };
   const [newProvName, setNewProvName] = useState('');
   const [newProvUrl, setNewProvUrl] = useState('http://127.0.0.1:8081/v1');
   const [newProvModel, setNewProvModel] = useState('qwen3-coder');
@@ -140,10 +149,10 @@ export function SettingsDrawer({
   const [remoteTarget, setRemoteTarget] = useState('192.168.1.42:18480');
 
   useEffect(() => {
-    if (open) {
-      setSection(initialSection);
+    if (open && !activeSection) {
+      setInternalSection(initialSection);
     }
-  }, [open, initialSection]);
+  }, [open, initialSection, activeSection]);
 
   if (!open) return null;
 
@@ -805,16 +814,20 @@ export function SettingsDrawer({
                 </label>
 
                 <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800">
-                  <div className="mb-2 font-semibold text-slate-900 dark:text-slate-100">
+                  <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
                     Горячие клавиши (ПК)
+                  </div>
+                  <div className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
                   </div>
                   <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
                     {[
-                      ['Ctrl+Q', 'Полностью закрыть приложение'],
-                      ['Ctrl+N', 'Создать новый чат'],
-                      ['Ctrl+,', 'Открыть / закрыть настройки'],
-                      ['Ctrl+Shift+M', 'Переключить Чат / Агент'],
-                      ['Ctrl+F', 'Поиск по текущей ленте'],
+                      ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
+                      ['Ctrl+N / Т', 'Создать новый чат'],
+                      ['Ctrl+, / Б', 'Открыть / закрыть настройки'],
+                      ['Ctrl+Shift+M / Ь', 'Переключить Чат / Агент'],
+                      ['Ctrl+F / А', 'Поиск по текущей ленте'],
+                      ['Esc', 'Назад на уровень выше'],
                     ].map(([combo, desc]) => (
                       <div
                         key={combo}

@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import type { MessageItem } from '../../types/mwai';
+import { matchGlobalHotkey } from '../../core/hotkeys';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface MessageFeedProps {
@@ -28,6 +29,8 @@ interface MessageFeedProps {
   onDeleteMessage: (msgId: string) => void;
   onContinueFromInterrupt: (msgId: string) => void;
   onReplaceSource?: (filename: string, code: string) => void;
+  findOpen?: boolean;
+  onFindOpenChange?: (open: boolean) => void;
 }
 
 export function MessageFeed({
@@ -40,27 +43,36 @@ export function MessageFeed({
   onDeleteMessage,
   onContinueFromInterrupt,
   onReplaceSource,
+  findOpen: controlledFindOpen,
+  onFindOpenChange,
 }: MessageFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
   const [expandedTriggers, setExpandedTriggers] = useState<Record<string, boolean>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [findOpen, setFindOpen] = useState(false);
+  const [internalFindOpen, setInternalFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
+
+  const findOpen = controlledFindOpen ?? internalFindOpen;
+  const setFindOpen = (next: boolean | ((prev: boolean) => boolean)) => {
+    const value = typeof next === 'function' ? next(findOpen) : next;
+    if (onFindOpenChange) onFindOpenChange(value);
+    else setInternalFindOpen(value);
+    if (!value) setFindQuery('');
+  };
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+      if (matchGlobalHotkey(e) === 'open_find') {
         e.preventDefault();
         setFindOpen(true);
-      } else if (e.key === 'Escape' && findOpen) {
+      } else if (e.key === 'Escape' && findOpen && !onFindOpenChange) {
         setFindOpen(false);
-        setFindQuery('');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [findOpen]);
+  }, [findOpen, onFindOpenChange]);
 
   const filteredMessages = findQuery.trim()
     ? messages.filter(

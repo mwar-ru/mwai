@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.10)'
+        description: 'Release tag (e.g. v0.1.11)'
         required: true
         type: string
 
@@ -117,10 +117,10 @@ jobs:
           set +e
           (
             set -e
-            if [ -f src-tauri/icons/icon.png ]; then
-              SOURCE_ICON="src-tauri/icons/icon.png"
-            elif [ -f icon.png ]; then
+            if [ -f icon.png ]; then
               SOURCE_ICON="icon.png"
+            elif [ -f src-tauri/icons/icon.png ]; then
+              SOURCE_ICON="src-tauri/icons/icon.png"
             else
               node -e '
                 const fs = require("fs");
@@ -162,7 +162,13 @@ jobs:
               '
               SOURCE_ICON="src-tauri/icons/icon.png"
             fi
-            node node_modules/@tauri-apps/cli/tauri.js icon "$SOURCE_ICON"
+            RIMMED_ICON="$RUNNER_TEMP/mwai-icon-rimmed.png"
+            if [ -f scripts/add-icon-contour.mjs ]; then
+              node scripts/add-icon-contour.mjs "$SOURCE_ICON" "$RIMMED_ICON" || cp "$SOURCE_ICON" "$RIMMED_ICON"
+            else
+              cp "$SOURCE_ICON" "$RIMMED_ICON"
+            fi
+            node node_modules/@tauri-apps/cli/tauri.js icon "$RIMMED_ICON"
           ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/icons.log"
           EXIT_CODE=${PIPESTATUS[0]}
           set -e
@@ -372,10 +378,21 @@ jobs:
             set -e
             TAURI_JS="node_modules/@tauri-apps/cli/tauri.js"
             echo "Node $(node -v) | npm $(npm -v) | tauri script: $(node -p "require('./package.json').scripts?.tauri || 'MISSING'")"
-            if [ -f src-tauri/icons/icon.png ]; then
-              node "$TAURI_JS" icon src-tauri/icons/icon.png
-            elif [ -f icon.png ]; then
-              node "$TAURI_JS" icon icon.png
+            if [ -f icon.png ]; then
+              PRE_ICON="icon.png"
+            elif [ -f src-tauri/icons/icon.png ]; then
+              PRE_ICON="src-tauri/icons/icon.png"
+            else
+              PRE_ICON=""
+            fi
+            if [ -n "$PRE_ICON" ]; then
+              RIMMED_ICON="$RUNNER_TEMP/mwai-icon-rimmed.png"
+              if [ -f scripts/add-icon-contour.mjs ]; then
+                node scripts/add-icon-contour.mjs "$PRE_ICON" "$RIMMED_ICON" || cp "$PRE_ICON" "$RIMMED_ICON"
+              else
+                cp "$PRE_ICON" "$RIMMED_ICON"
+              fi
+              node "$TAURI_JS" icon "$RIMMED_ICON"
             else
               node -e '
                 const fs = require("fs");
@@ -422,16 +439,22 @@ jobs:
             node "$TAURI_JS" android init --ci
 
             # Run tauri icon AFTER android init so Android mipmap/adaptive launcher icons are overwritten with the real app icon
-            if [ -f src-tauri/icons/icon.png ]; then
-              SOURCE_ICON="src-tauri/icons/icon.png"
-            elif [ -f icon.png ]; then
+            if [ -f icon.png ]; then
               SOURCE_ICON="icon.png"
+            elif [ -f src-tauri/icons/icon.png ]; then
+              SOURCE_ICON="src-tauri/icons/icon.png"
             else
               echo "error: no icon.png or src-tauri/icons/icon.png found"
               exit 1
             fi
-            echo "Generating Android launcher icons from: $SOURCE_ICON"
-            node "$TAURI_JS" icon "$SOURCE_ICON"
+            RIMMED_ICON="$RUNNER_TEMP/mwai-icon-rimmed.png"
+            if [ -f scripts/add-icon-contour.mjs ]; then
+              node scripts/add-icon-contour.mjs "$SOURCE_ICON" "$RIMMED_ICON" || cp "$SOURCE_ICON" "$RIMMED_ICON"
+            else
+              cp "$SOURCE_ICON" "$RIMMED_ICON"
+            fi
+            echo "Generating Android launcher icons from: $SOURCE_ICON (rimmed: $RIMMED_ICON)"
+            node "$TAURI_JS" icon "$RIMMED_ICON"
             ls -la src-tauri/gen/android/app/src/main/res/mipmap-xxxhdpi/ || true
 
             # Patch AndroidManifest.xml, FileProvider paths, and MainActivity.kt (APK installer + readable system bars)
@@ -521,6 +544,7 @@ jobs:
                   "import android.provider.Settings",
                   "import android.webkit.JavascriptInterface",
                   "import android.webkit.WebView",
+                  "import androidx.activity.OnBackPressedCallback",
                   "import androidx.core.content.FileProvider",
                   "import androidx.core.view.ViewCompat",
                   "import androidx.core.view.WindowCompat",
@@ -576,6 +600,8 @@ jobs:
                   "}",
                   "",
                   "class MainActivity : TauriActivity() {",
+                  "  private var mwaiWebView: WebView? = null",
+                  "",
                   "  override fun onCreate(savedInstanceState: Bundle?) {",
                   "    super.onCreate(savedInstanceState)",
                   "    WindowCompat.setDecorFitsSystemWindows(window, true)",
@@ -590,6 +616,26 @@ jobs:
                   "        insets",
                   "      }",
                   "    }",
+                  "    onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {",
+                  "      override fun handleOnBackPressed() {",
+                  "        val wv = mwaiWebView",
+                  "        if (wv == null) {",
+                  "          isEnabled = false",
+                  "          onBackPressedDispatcher.onBackPressed()",
+                  "          isEnabled = true",
+                  "          return",
+                  "        }",
+                  "        wv.evaluateJavascript(\"window.__mwaiHandleBack ? window.__mwaiHandleBack() : false\") { result ->",
+                  "          if (result != \"true\") {",
+                  "            runOnUiThread {",
+                  "              isEnabled = false",
+                  "              onBackPressedDispatcher.onBackPressed()",
+                  "              isEnabled = true",
+                  "            }",
+                  "          }",
+                  "        }",
+                  "      }",
+                  "    })",
                   "  }",
                   "",
                   "  @Suppress(\"DEPRECATION\")",
@@ -606,6 +652,7 @@ jobs:
                   "  @SuppressLint(\"SetJavaScriptEnabled\")",
                   "  override fun onWebViewCreate(webView: WebView) {",
                   "    super.onWebViewCreate(webView)",
+                  "    mwaiWebView = webView",
                   "    webView.settings.javaScriptEnabled = true",
                   "    webView.addJavascriptInterface(MwaiAndroidBridge(this), \"MwaiAndroid\")",
                   "  }",
