@@ -1,0 +1,169 @@
+export type AppMode = 'chat' | 'agent';
+export type AgentPolicy = 'auto' | 'plan' | 'build';
+export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
+export type ProviderStatus = 'ok' | 'limit' | 'unavailable';
+export type ThemeMode = 'dark' | 'light' | 'system';
+export type WallpaperStyle = 'none' | 'grid' | 'dots' | 'topo';
+export type PlatformKind = 'windows' | 'linux' | 'macos' | 'android' | 'web';
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  baseUrl: string;
+  isOnline: boolean;
+  allowParallel: boolean;
+  maxConcurrent: number;
+  apiKeyMasked?: string;
+  models: string[];
+  favoriteModels: string[];
+  contextLength: number;
+  reasoningEfforts: ReasoningEffort[];
+  status: ProviderStatus;
+  timeoutSec: number;
+}
+
+export interface ToolCallTrace {
+  id: string;
+  toolName: string;
+  timestamp: string;
+  status: 'running' | 'ok' | 'blocked' | 'error';
+  summary: string;
+  argsPreview: string;
+}
+
+export interface MessageItem {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  thinking?: string;
+  createdAt: string;
+  model?: string;
+  providerId?: string;
+  tokensUsed?: number;
+  tokPerSec?: number;
+  inContext: boolean;
+  temporaryContext: boolean;
+  isSystemTrigger?: boolean;
+  systemTriggerSummary?: string;
+  stepNumber?: number;
+  stepIssueLabel?: string;
+  toolCalls?: ToolCallTrace[];
+  attachments?: AttachmentItem[];
+  sourceDevice?: string;
+  interrupted?: boolean;
+}
+
+export interface AttachmentItem {
+  id: string;
+  name: string;
+  sizeBytes: number;
+  kind: 'image' | 'code' | 'document';
+  previewText?: string;
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  autoTitled: boolean;
+  systemPrompt: string;
+  storageFile: string;
+  updatedAt: string;
+  messages: MessageItem[];
+}
+
+export interface ProjectFileNode {
+  path: string;
+  name: string;
+  kind: 'file' | 'dir';
+  language?: string;
+  sizeBytes?: number;
+  content?: string;
+  children?: ProjectFileNode[];
+}
+
+export interface ApprovalRequest {
+  id: string;
+  severity: 'amber' | 'danger';
+  title: string;
+  command: string;
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+}
+
+export interface ProjectSession {
+  id: string;
+  name: string;
+  rootPath: string;
+  gitBranch: string;
+  gitDirOverride?: string;
+  policy: AgentPolicy;
+  hasAgentsMd: boolean;
+  agentsFilesCount: number;
+  previewRunning: boolean;
+  previewHtml: string;
+  files: ProjectFileNode[];
+  messages: MessageItem[];
+  approvals: ApprovalRequest[];
+  ptyLines: string[];
+}
+
+export interface ActiveRequestSlot {
+  requestId: string;
+  providerId: string;
+  model: string;
+  scopeType: AppMode;
+  scopeId: string;
+  scopeTitle: string;
+  startedAt: number;
+}
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  transport: 'http_sse' | 'stdio';
+  target: string;
+  enabled: boolean;
+  learnedNotes?: string;
+}
+
+export interface SlashCommandConfig {
+  command: string;
+  description: string;
+  category: 'builtin' | 'custom';
+  runOnStartup?: boolean;
+  script?: string;
+}
+
+export interface SystemLogEntry {
+  id: string;
+  timestamp: string;
+  level: 'info' | 'warn' | 'error';
+  module: string;
+  message: string;
+}
+
+export interface SettingsState {
+  theme: ThemeMode;
+  wallpaper: WallpaperStyle;
+  uiScaleLandscape: number;
+  uiScalePortrait: number;
+  chatsFolder: string;
+  projectsContextFolder: string;
+  keepAwakeDesktop: boolean;
+  allowLocalShellTool: boolean;
+  webSearchEnabled: boolean;
+  soundsEnabled: boolean;
+  notificationsEnabled: boolean;
+  remoteHostEnabled: boolean;
+  remoteHostPort: number;
+  remoteConnectedHost: string | null;
+  platform: PlatformKind;
+}
+
+export interface GodotImportReport {
+  providersImported: number;
+  projectsImported: number;
+  mcpImported: number;
+  slashImported: number;
+  warnings: string[];
+}

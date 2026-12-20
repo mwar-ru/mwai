@@ -1,0 +1,270 @@
+import React, { useState } from 'react';
+import { Check, ChevronDown, ChevronUp, Copy, Save } from 'lucide-react';
+import { parseMarkdownBlocks, tokenizeInline, type MarkdownBlock } from '../../core/parser';
+
+interface MarkdownRendererProps {
+  content: string;
+  showReplaceSourceAction?: boolean;
+  onReplaceSource?: (filename: string, code: string) => void;
+}
+
+function InlineTokens({ text }: { text: string }) {
+  const tokens = tokenizeInline(text);
+  return (
+    <>
+      {tokens.map((tok, idx) => {
+        if (tok.type === 'code') {
+          return (
+            <code
+              key={idx}
+              className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[12.5px] text-slate-800 dark:bg-slate-800 dark:text-sky-200"
+            >
+              {tok.value}
+            </code>
+          );
+        }
+        if (tok.type === 'bold') {
+          return (
+            <strong key={idx} className="font-semibold text-slate-900 dark:text-slate-50">
+              {tok.value}
+            </strong>
+          );
+        }
+        if (tok.type === 'link') {
+          return (
+            <a
+              key={idx}
+              href={tok.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="text-sky-600 underline decoration-sky-500/40 underline-offset-2 hover:text-sky-500 dark:text-sky-400 break-all"
+            >
+              {tok.label}
+            </a>
+          );
+        }
+        return <React.Fragment key={idx}>{tok.value}</React.Fragment>;
+      })}
+    </>
+  );
+}
+
+function CodeBlockView({
+  block,
+  showReplaceSourceAction,
+  onReplaceSource,
+}: {
+  block: Extract<MarkdownBlock, { type: 'code' }>;
+  showReplaceSourceAction?: boolean;
+  onReplaceSource?: (filename: string, code: string) => void;
+}) {
+  const [copied, setCopied] = useState(false);
+  const [collapsed, setCollapsed] = useState(false);
+  const lines = block.code.split('\n');
+
+  const handleCopy = () => {
+    navigator.clipboard?.writeText(block.code).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1600);
+  };
+
+  const toolbar = (
+    <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-100 px-3 py-1.5 text-xs text-slate-600 dark:bg-slate-900/90 dark:text-slate-400">
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
+          {block.language || 'text'}
+        </span>
+        {block.filename && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span className="truncate font-mono text-slate-500 dark:text-slate-400">
+              {block.filename}
+            </span>
+          </>
+        )}
+        <span aria-hidden="true">·</span>
+        <span className="tabular-nums">{lines.length} стр.</span>
+      </div>
+      <div className="flex items-center gap-1.5 shrink-0">
+        {showReplaceSourceAction && block.filename && onReplaceSource && (
+          <button
+            type="button"
+            onClick={() => onReplaceSource(block.filename!, block.code)}
+            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
+          >
+            <Save className="h-3 w-3" />
+            Заменить исходный
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setCollapsed((c) => !c)}
+          aria-label={collapsed ? 'Развернуть блок кода' : 'Свернуть блок кода'}
+          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          {collapsed ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
+          {collapsed ? 'Развернуть' : 'Свернуть'}
+        </button>
+        <button
+          type="button"
+          onClick={handleCopy}
+          aria-label="Скопировать код"
+          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+          {copied ? 'Скопировано' : 'Копировать'}
+        </button>
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="my-2.5 overflow-hidden rounded-lg border border-slate-200 bg-slate-50 dark:border-slate-800 dark:bg-slate-950">
+      {toolbar}
+      {!collapsed && (
+        <div className="overflow-x-auto">
+          <pre className="py-2 text-[12.5px] leading-relaxed font-mono">
+            {lines.map((line, index) => {
+              let rowClass = 'text-slate-800 dark:text-slate-200';
+              if (block.isDiff) {
+                if (line.startsWith('+') && !line.startsWith('+++')) {
+                  rowClass = 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-200';
+                } else if (line.startsWith('-') && !line.startsWith('---')) {
+                  rowClass = 'bg-rose-500/12 text-rose-800 dark:text-rose-200';
+                } else if (line.startsWith('@@')) {
+                  rowClass = 'bg-sky-500/12 text-sky-700 dark:text-sky-300';
+                }
+              }
+              return (
+                <div key={index} className={`flex px-3 ${rowClass}`}>
+                  <span className="mr-3 w-8 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
+                    {index + 1}
+                  </span>
+                  <span className="whitespace-pre-wrap break-words flex-1 min-w-0">{line || ' '}</span>
+                </div>
+              );
+            })}
+          </pre>
+        </div>
+      )}
+      {!collapsed && lines.length > 10 && (
+        <div className="border-t border-slate-200 dark:border-slate-800">{toolbar}</div>
+      )}
+    </div>
+  );
+}
+
+function TableBlockView({ block }: { block: Extract<MarkdownBlock, { type: 'table' }> }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopyTable = () => {
+    const tsv = [block.headers.join('\t'), ...block.rows.map((r) => r.join('\t'))].join('\n');
+    navigator.clipboard?.writeText(tsv).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  };
+
+  return (
+    <div className="my-3 overflow-hidden rounded-lg border border-slate-200 dark:border-slate-800">
+      <div className="flex items-center justify-between bg-slate-100/80 px-3 py-1.5 text-xs text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+        <span className="tabular-nums">Таблица · {block.rows.length} строк</span>
+        <button
+          type="button"
+          onClick={handleCopyTable}
+          className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] hover:bg-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+          {copied ? 'Скопировано' : 'Копировать таблицу'}
+        </button>
+      </div>
+      <div className="overflow-x-auto max-w-full">
+        <table className="w-full border-collapse text-left text-[13px]">
+          <thead>
+            <tr className="border-b border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-200">
+              {block.headers.map((header, idx) => (
+                <th key={idx} className="px-3 py-2 font-semibold whitespace-nowrap">
+                  <InlineTokens text={header} />
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {block.rows.map((row, rIdx) => (
+              <tr
+                key={rIdx}
+                className="border-b border-slate-100 last:border-b-0 odd:bg-white even:bg-slate-50/60 dark:border-slate-800/70 dark:odd:bg-slate-950/40 dark:even:bg-slate-900/40"
+              >
+                {row.map((cell, cIdx) => (
+                  <td key={cIdx} className="px-3 py-2 align-top text-slate-700 dark:text-slate-300">
+                    <InlineTokens text={cell} />
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+export function MarkdownRenderer({
+  content,
+  showReplaceSourceAction,
+  onReplaceSource,
+}: MarkdownRendererProps) {
+  const blocks = parseMarkdownBlocks(content);
+
+  return (
+    <div className="space-y-2.5 text-[14.5px] leading-[1.6] text-slate-800 dark:text-slate-200 break-words">
+      {blocks.map((block, idx) => {
+        if (block.type === 'heading') {
+          const sizes = [
+            'text-lg font-semibold text-slate-900 dark:text-slate-50',
+            'text-base font-semibold text-slate-900 dark:text-slate-50',
+            'text-[15px] font-semibold text-slate-900 dark:text-slate-100',
+            'text-sm font-semibold text-slate-800 dark:text-slate-200',
+          ];
+          return (
+            <h3 key={idx} className={sizes[Math.min(block.level - 1, 3)]}>
+              <InlineTokens text={block.text} />
+            </h3>
+          );
+        }
+        if (block.type === 'code') {
+          return (
+            <CodeBlockView
+              key={idx}
+              block={block}
+              showReplaceSourceAction={showReplaceSourceAction}
+              onReplaceSource={onReplaceSource}
+            />
+          );
+        }
+        if (block.type === 'table') {
+          return <TableBlockView key={idx} block={block} />;
+        }
+        if (block.type === 'list') {
+          const ListTag = block.ordered ? 'ol' : 'ul';
+          return (
+            <ListTag
+              key={idx}
+              className={`space-y-1 pl-5 ${block.ordered ? 'list-decimal' : 'list-disc'}`}
+            >
+              {block.items.map((item, iIdx) => (
+                <li key={iIdx}>
+                  <InlineTokens text={item} />
+                </li>
+              ))}
+            </ListTag>
+          );
+        }
+        return (
+          <p key={idx} className="whitespace-pre-wrap">
+            <InlineTokens text={block.text} />
+          </p>
+        );
+      })}
+    </div>
+  );
+}

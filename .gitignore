@@ -1,0 +1,39 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/local.properties
+src-tauri/WixTools/
+*.rs.bk
+
+# HTML preview sandbox (never commit)
+.mwai_preview/
+
+# Local private specs, secrets, keys and logs
+AGENTS.md
+.env
+.env.*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pem
+mwai_last_run.log
+system_events.json
+
+# IDE / OS / tooling
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+.playwright-cli/
+drop_in/
+*.zip
+mwai-release-*.ps1

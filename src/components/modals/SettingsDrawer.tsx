@@ -1,0 +1,669 @@
+import React, { useState } from 'react';
+import {
+  ArrowLeft,
+  Bell,
+  Cpu,
+  FolderGit2,
+  Globe,
+  History,
+  Palette,
+  Plus,
+  Search,
+  Sun,
+  X,
+} from 'lucide-react';
+import type {
+  McpServerConfig,
+  PlatformKind,
+  ProviderConfig,
+  SettingsState,
+  SlashCommandConfig,
+  SystemLogEntry,
+  ThemeMode,
+  WallpaperStyle,
+} from '../../types/mwai';
+
+type SettingsSection =
+  | 'hub'
+  | 'providers'
+  | 'search_mcp'
+  | 'agent_git'
+  | 'appearance'
+  | 'sounds_power'
+  | 'remote'
+  | 'updates_logs';
+
+interface SettingsDrawerProps {
+  open: boolean;
+  settings: SettingsState;
+  providers: ProviderConfig[];
+  mcpServers: McpServerConfig[];
+  slashCommands: SlashCommandConfig[];
+  logs: SystemLogEntry[];
+  onClose: () => void;
+  onOpenMigration: () => void;
+  onUpdateSettings: (patch: Partial<SettingsState>) => void;
+  onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
+  onAddCustomProvider: (provider: ProviderConfig) => void;
+  onToggleMcp: (mcpId: string) => void;
+}
+
+export function SettingsDrawer({
+  open,
+  settings,
+  providers,
+  mcpServers,
+  slashCommands,
+  logs,
+  onClose,
+  onOpenMigration,
+  onUpdateSettings,
+  onUpdateProvider,
+  onAddCustomProvider,
+  onToggleMcp,
+}: SettingsDrawerProps) {
+  const [section, setSection] = useState<SettingsSection>('hub');
+  const [newProvName, setNewProvName] = useState('');
+  const [newProvUrl, setNewProvUrl] = useState('http://127.0.0.1:8081/v1');
+  const [newProvModel, setNewProvModel] = useState('qwen3-coder');
+  const [remoteTarget, setRemoteTarget] = useState('192.168.1.42:18480');
+
+  if (!open) return null;
+
+  const hubItems: Array<{
+    id: Exclude<SettingsSection, 'hub'>;
+    title: string;
+    subtitle: string;
+    icon: React.ReactNode;
+  }> = [
+    {
+      id: 'providers',
+      title: 'Провайдеры, модели и параллельность',
+      subtitle: `${providers.length} провайдеров · лимиты параллельных запросов`,
+      icon: <Cpu className="h-4 w-4 text-sky-600 dark:text-sky-400" />,
+    },
+    {
+      id: 'search_mcp',
+      title: 'Поиск, MCP (HTTP/stdio) и /-команды',
+      subtitle: `${mcpServers.length} MCP-серверов · ${slashCommands.length} команд`,
+      icon: <Search className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />,
+    },
+    {
+      id: 'agent_git',
+      title: 'Агент, папки чатов/проектов и Git',
+      subtitle: 'Политика shell, .mwai_preview/, папка чатов',
+      icon: <FolderGit2 className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
+    },
+    {
+      id: 'appearance',
+      title: 'Оформление, тема и обои',
+      subtitle: `Тема: ${settings.theme} · Обои: ${settings.wallpaper}`,
+      icon: <Palette className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />,
+    },
+    {
+      id: 'sounds_power',
+      title: 'Звуки, уведомления и Keep-Awake (ПК)',
+      subtitle: settings.keepAwakeDesktop
+        ? 'Экран ПК не гаснет при работе моделей'
+        : 'Удержание экрана отключено',
+      icon: <Bell className="h-4 w-4 text-rose-600 dark:text-rose-400" />,
+    },
+    {
+      id: 'remote',
+      title: 'Удалённый доступ (Host / Client)',
+      subtitle: `Порт ${settings.remoteHostPort} · LAN / Tailscale + PWA`,
+      icon: <Globe className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />,
+    },
+    {
+      id: 'updates_logs',
+      title: 'Обновления, Patch Notes и Системный лог',
+      subtitle: `v0.1.0 · ${logs.length} записей в журнале`,
+      icon: <History className="h-4 w-4 text-slate-600 dark:text-slate-400" />,
+    },
+  ];
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Настройки mwai"
+      className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-[2px]"
+    >
+      <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950">
+        {/* Drawer header */}
+        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+          <div className="flex items-center gap-2">
+            {section !== 'hub' && (
+              <button
+                type="button"
+                onClick={() => setSection('hub')}
+                aria-label="Назад к разделам настроек"
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-900"
+              >
+                <ArrowLeft className="h-4 w-4" />
+                Назад
+              </button>
+            )}
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              {section === 'hub'
+                ? 'Настройки mwai'
+                : hubItems.find((i) => i.id === section)?.title}
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрыть настройки"
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Drawer body */}
+        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+          {section === 'hub' && (
+            <div className="space-y-2">
+              {hubItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSection(item.id)}
+                  className="flex w-full items-center gap-3.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-left transition-colors hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:hover:bg-slate-900"
+                >
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-white ring-1 ring-slate-200 dark:bg-slate-950 dark:ring-slate-800">
+                    {item.icon}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {item.title}
+                    </div>
+                    <div className="mt-0.5 truncate text-xs text-slate-500 dark:text-slate-400">
+                      {item.subtitle}
+                    </div>
+                  </div>
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenMigration();
+                }}
+                className="flex w-full items-center justify-between rounded-xl border border-dashed border-sky-400/60 bg-sky-50/50 p-3.5 text-left text-xs font-semibold text-sky-800 hover:bg-sky-50 dark:border-sky-500/40 dark:bg-sky-950/30 dark:text-sky-200 dark:hover:bg-sky-950/50"
+              >
+                <span>Импорт настроек и проектов из mwai_godot…</span>
+                <span>Открыть</span>
+              </button>
+            </div>
+          )}
+
+          {section === 'providers' && (
+            <div className="space-y-4">
+              <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                По умолчанию локальным провайдерам разрешены параллельные запросы между чатами и
+                проектами. Если снять опцию параллельности (1 слот), на время ответа блокируются
+                только модели этого провайдера.
+              </p>
+
+              <div className="space-y-3">
+                {providers.map((prov) => (
+                  <div
+                    key={prov.id}
+                    className="rounded-xl border border-slate-200 p-3.5 dark:border-slate-800"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {prov.name}
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                          {prov.baseUrl} · {prov.isOnline ? 'Онлайн' : 'Локальный'} · n_ctx{' '}
+                          {prov.contextLength.toLocaleString('ru-RU')}
+                        </div>
+                      </div>
+                      {prov.apiKeyMasked && (
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {prov.apiKeyMasked}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800/80">
+                      <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={prov.allowParallel}
+                          onChange={(e) =>
+                            onUpdateProvider(prov.id, {
+                              allowParallel: e.target.checked,
+                              maxConcurrent: e.target.checked
+                                ? Math.max(2, prov.maxConcurrent)
+                                : 1,
+                            })
+                          }
+                          className="h-4 w-4 rounded border-slate-300 accent-sky-600"
+                        />
+                        Разрешить параллельные запросы
+                      </label>
+
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-500 dark:text-slate-400">Лимит слотов:</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={16}
+                          disabled={!prov.allowParallel}
+                          value={prov.allowParallel ? prov.maxConcurrent : 1}
+                          onChange={(e) =>
+                            onUpdateProvider(prov.id, {
+                              maxConcurrent: Math.max(1, Math.min(16, Number(e.target.value) || 1)),
+                            })
+                          }
+                          className="w-14 rounded border border-slate-300 bg-white px-2 py-1 text-center font-mono text-xs tabular-nums disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!newProvName.trim() || !newProvUrl.trim()) return;
+                  const isOnline = !/127\.0\.0\.1|localhost/i.test(newProvUrl);
+                  onAddCustomProvider({
+                    id: `custom-${Date.now()}`,
+                    name: newProvName.trim(),
+                    baseUrl: newProvUrl.trim(),
+                    isOnline,
+                    allowParallel: !isOnline,
+                    maxConcurrent: isOnline ? 1 : 4,
+                    models: [newProvModel.trim() || 'default-model'],
+                    favoriteModels: [],
+                    contextLength: 32768,
+                    reasoningEfforts: ['none', 'medium', 'high'],
+                    status: 'ok',
+                    timeoutSec: 300,
+                  });
+                  setNewProvName('');
+                }}
+                className="space-y-2.5 rounded-xl border border-dashed border-slate-300 p-3.5 dark:border-slate-700"
+              >
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Добавить OpenAI-compatible провайдера
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={newProvName}
+                    onChange={(e) => setNewProvName(e.target.value)}
+                    placeholder="Название (напр. LM Studio)"
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <input
+                    type="text"
+                    value={newProvModel}
+                    onChange={(e) => setNewProvModel(e.target.value)}
+                    placeholder="ID модели"
+                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </div>
+                <input
+                  type="text"
+                  value={newProvUrl}
+                  onChange={(e) => setNewProvUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:1234/v1"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                />
+                <button
+                  type="submit"
+                  className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  Добавить провайдера
+                </button>
+              </form>
+            </div>
+          )}
+
+          {section === 'search_mcp' && (
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  MCP-серверы (HTTP/SSE и локальный stdio в Rust)
+                </h3>
+                {mcpServers.map((mcp) => (
+                  <div
+                    key={mcp.id}
+                    className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                        {mcp.name}
+                      </div>
+                      <div className="truncate font-mono text-[11px] text-slate-500">
+                        {mcp.transport} · {mcp.target}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={mcp.enabled}
+                      onChange={() => onToggleMcp(mcp.id)}
+                      aria-label={`Включить MCP ${mcp.name}`}
+                      className="h-4 w-4 accent-sky-600"
+                    />
+                  </div>
+                ))}
+              </div>
+
+              <div className="space-y-1.5">
+                <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  Слэш-команды ({slashCommands.length})
+                </h3>
+                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                  {slashCommands.map((cmd) => (
+                    <div key={cmd.command} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                      <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
+                        {cmd.command}
+                      </span>
+                      <span className="truncate text-slate-500 dark:text-slate-400">
+                        {cmd.description}
+                        {cmd.runOnStartup ? ' · автостарт' : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {section === 'agent_git' && (
+            <div className="space-y-4 text-xs">
+              <div>
+                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                  Фиксированная папка хранения отдельных чатов
+                </label>
+                <input
+                  type="text"
+                  value={settings.chatsFolder}
+                  onChange={(e) => onUpdateSettings({ chatsFolder: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                  Общая папка контекстов проектов
+                </label>
+                <input
+                  type="text"
+                  value={settings.projectsContextFolder}
+                  onChange={(e) => onUpdateSettings({ projectsContextFolder: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                />
+              </div>
+              <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <input
+                  type="checkbox"
+                  checked={settings.allowLocalShellTool}
+                  onChange={(e) => onUpdateSettings({ allowLocalShellTool: e.target.checked })}
+                  className="mt-0.5 h-4 w-4 accent-sky-600"
+                />
+                <div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    Разрешить локальный инструмент project_run_command (opt-in)
+                  </div>
+                  <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                    По умолчанию выключено в пользу GitHub Actions CI. Встроенный PTY-терминал
+                    всегда доступен пользователю вручную.
+                  </div>
+                </div>
+              </label>
+            </div>
+          )}
+
+          {section === 'appearance' && (
+            <div className="space-y-5 text-xs">
+              <div>
+                <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
+                  Тема интерфейса
+                </div>
+                <div className="grid grid-cols-3 gap-2">
+                  {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
+                    <button
+                      key={t}
+                      type="button"
+                      onClick={() => onUpdateSettings({ theme: t })}
+                      aria-pressed={settings.theme === t}
+                      className={`rounded-lg border px-3 py-2 font-medium transition-colors ${
+                        settings.theme === t
+                          ? 'border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                          : 'border-slate-200 text-slate-600 hover:bg-slate-50 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                      }`}
+                    >
+                      {t === 'dark' ? 'Тёмная' : t === 'light' ? 'Светлая' : 'Системная'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
+                  Векторный фон рабочей области
+                </div>
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {(['none', 'grid', 'dots', 'topo'] as WallpaperStyle[]).map((w) => (
+                    <button
+                      key={w}
+                      type="button"
+                      onClick={() => onUpdateSettings({ wallpaper: w })}
+                      className={`rounded-lg border px-3 py-2 font-medium capitalize ${
+                        settings.wallpaper === w
+                          ? 'border-sky-500 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                          : 'border-slate-200 text-slate-600 dark:border-slate-800 dark:text-slate-400'
+                      }`}
+                    >
+                      {w === 'none' ? 'Чистый' : w}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                    <span>Масштаб (Ландшафт)</span>
+                    <span>{settings.uiScaleLandscape}%</span>
+                  </label>
+                  <input
+                    type="range"
+                    min={85}
+                    max={120}
+                    step={5}
+                    value={settings.uiScaleLandscape}
+                    onChange={(e) =>
+                      onUpdateSettings({ uiScaleLandscape: Number(e.target.value) })
+                    }
+                    className="w-full accent-sky-600"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 flex justify-between font-medium text-slate-700 dark:text-slate-300 tabular-nums">
+                    <span>Масштаб (Портрет)</span>
+                    <span>{settings.uiScalePortrait}%</span>
+                  </label>
+                  <input
+                    type="range"
+                    min={85}
+                    max={120}
+                    step={5}
+                    value={settings.uiScalePortrait}
+                    onChange={(e) =>
+                      onUpdateSettings({ uiScalePortrait: Number(e.target.value) })
+                    }
+                    className="w-full accent-sky-600"
+                  />
+                </div>
+              </div>
+            </div>
+          )}
+
+          {section === 'sounds_power' && (
+            <div className="space-y-3 text-xs">
+              <div className="rounded-xl border border-amber-300/70 bg-amber-50/70 p-3.5 dark:border-amber-500/35 dark:bg-amber-950/25">
+                <label className="flex items-start gap-2.5">
+                  <input
+                    type="checkbox"
+                    checked={settings.keepAwakeDesktop}
+                    disabled={settings.platform === 'android'}
+                    onChange={(e) => onUpdateSettings({ keepAwakeDesktop: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 accent-sky-600"
+                  />
+                  <div>
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                      <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                      Не выключать экран и не уводить ПК в сон при работе моделей
+                    </div>
+                    <div className="mt-1 text-slate-600 dark:text-slate-400">
+                      Работает только на ПК (Windows / Linux / macOS) через Rust crate{' '}
+                      <code className="font-mono">keepawake</code>, пока активен хотя бы один запрос
+                      в любом чате или проекте. На Android автоматически отключено.
+                    </div>
+                  </div>
+                </label>
+
+                <div className="mt-3 flex items-center justify-between border-t border-amber-200/70 pt-2.5 dark:border-amber-500/20">
+                  <span className="text-slate-600 dark:text-slate-400">Платформа профиля:</span>
+                  <select
+                    value={settings.platform}
+                    onChange={(e) =>
+                      onUpdateSettings({ platform: e.target.value as PlatformKind })
+                    }
+                    aria-label="Платформа устройства"
+                    className="rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  >
+                    <option value="windows">Windows (Desktop)</option>
+                    <option value="linux">Linux (Desktop)</option>
+                    <option value="macos">macOS (Desktop)</option>
+                    <option value="android">Android (Keep-Awake выкл.)</option>
+                  </select>
+                </div>
+              </div>
+
+              <label className="flex items-center justify-between rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <span className="font-medium text-slate-800 dark:text-slate-200">
+                  Звуковые сигналы завершения ответа и одобрений
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.soundsEnabled}
+                  onChange={(e) => onUpdateSettings({ soundsEnabled: e.target.checked })}
+                  className="h-4 w-4 accent-sky-600"
+                />
+              </label>
+
+              <label className="flex items-center justify-between rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <span className="font-medium text-slate-800 dark:text-slate-200">
+                  Нативные системные уведомления ОС
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.notificationsEnabled}
+                  onChange={(e) => onUpdateSettings({ notificationsEnabled: e.target.checked })}
+                  className="h-4 w-4 accent-sky-600"
+                />
+              </label>
+            </div>
+          )}
+
+          {section === 'remote' && (
+            <div className="space-y-4 text-xs">
+              <label className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
+                <div>
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    Включить Remote Host (0.0.0.0:{settings.remoteHostPort} + UDP 18481)
+                  </div>
+                  <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                    Позволяет подключаться с телефона (Tauri Android или браузер PWA) без передачи API-ключей.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={settings.remoteHostEnabled}
+                  onChange={(e) => onUpdateSettings({ remoteHostEnabled: e.target.checked })}
+                  className="mt-1 h-4 w-4 accent-sky-600"
+                />
+              </label>
+
+              <div className="space-y-2 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  Подключиться к удалённому хосту (LAN / Tailscale)
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={remoteTarget}
+                    onChange={(e) => setRemoteTarget(e.target.value)}
+                    placeholder="192.168.1.42:18480"
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onUpdateSettings({ remoteConnectedHost: remoteTarget.trim() || null })}
+                    className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500 whitespace-nowrap"
+                  >
+                    Подключить
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {section === 'updates_logs' && (
+            <div className="space-y-4 text-xs">
+              <div className="rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
+                <div className="font-semibold text-slate-900 dark:text-slate-100">
+                  mwai v0.1.0 · История изменений (Patch Notes)
+                </div>
+                <ul className="mt-2 list-disc space-y-1 pl-4 text-slate-600 dark:text-slate-400">
+                  <li>Раздельные режимы Чат и Агент на стеке Rust + Tauri v2 + React 19.</li>
+                  <li>Параллельные запросы с per-provider лимитами конкурентности.</li>
+                  <li>Независимые чаты в единой папке с авто-названием и системным промптом.</li>
+                  <li>Миграция провайдеров, проектов и MCP из mwai_godot.</li>
+                  <li>Desktop Keep-Awake (не выключает экран ПК во время работы моделей).</li>
+                </ul>
+              </div>
+
+              <div>
+                <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
+                  Системный журнал (SystemLogView)
+                </div>
+                <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] text-slate-200 dark:border-slate-800">
+                  {logs.map((log) => (
+                    <div key={log.id} className="flex gap-2">
+                      <span className="shrink-0 text-slate-500 tabular-nums">{log.timestamp}</span>
+                      <span
+                        className={`shrink-0 uppercase ${
+                          log.level === 'error'
+                            ? 'text-rose-400'
+                            : log.level === 'warn'
+                              ? 'text-amber-400'
+                              : 'text-sky-400'
+                        }`}
+                      >
+                        {log.level}
+                      </span>
+                      <span className="shrink-0 text-slate-400">{log.module}</span>
+                      <span className="break-words text-slate-200">{log.message}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,224 @@
+name: Release mwai
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  TAURI_TELEMETRY_DISABLED: 1
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Resolve tag and version
+        id: ver
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  build-desktop:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform: windows-x64
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Rust toolchain
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: ${{ matrix.target }}
+
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Install frontend dependencies & check types
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run lint
+          npm run build
+
+      - name: Check Rust workspace (zero warnings)
+        working-directory: src-tauri
+        run: cargo check --all-targets
+
+      - name: Build Tauri application
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: .
+          args: --target ${{ matrix.target }}
+
+      - name: Collect desktop artifacts
+        shell: bash
+        run: |
+          mkdir -p artifacts
+          VER="${{ needs.prepare.outputs.version }}"
+          find src-tauri/target/${{ matrix.target }}/release/bundle -type f \( -name "*.exe" -o -name "*.msi" -o -name "*.AppImage" -o -name "*.deb" \) | while read -r file; do
+            ext="${file##*.}"
+            cp "$file" "artifacts/mwai-v${VER}-${{ matrix.platform }}.${ext}"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: artifacts/*
+          if-no-files-found: warn
+
+  build-android:
+    needs: prepare
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Rust Android targets
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: aarch64-linux-android,armv7-linux-androideabi
+
+      - name: Install dependencies & build web bundle
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm run build
+
+      - name: Decode and validate Android release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "ANDROID_KEYSTORE_BASE64 secret is missing" >&2
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | tr -d '\r\n' | base64 -d > "$RUNNER_TEMP/mwai-release.keystore"
+          keytool -list -keystore "$RUNNER_TEMP/mwai-release.keystore" -storepass "$KEYSTORE_PASS" -alias "$KEYSTORE_ALIAS"
+
+      - name: Build signed Android APK (Tauri v2)
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/mwai-release.keystore
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
+          ANDROID_KEYSTORE_KEY_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_KEY_PASSWORD }}
+        run: |
+          cargo install tauri-cli --version "^2" --locked
+          cargo tauri android init --ci || true
+          cargo tauri android build --apk --target aarch64
+          mkdir -p artifacts
+          VER="${{ needs.prepare.outputs.version }}"
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
+          if [ -n "$APK" ]; then
+            cp "$APK" "artifacts/mwai-v${VER}-android-arm64.apk"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: artifacts/*
+          if-no-files-found: warn
+
+  publish-release:
+    needs: [prepare, build-desktop, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate release-manifest.json with SHA-256
+        shell: bash
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const crypto = require("crypto");
+            const dir = "release-assets";
+            const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter(f => f !== "release-manifest.json").sort() : [];
+            const assets = files.map(name => {
+              const buf = fs.readFileSync(path.join(dir, name));
+              return {
+                name,
+                size: buf.length,
+                sha256: crypto.createHash("sha256").update(buf).digest("hex"),
+              };
+            });
+            const manifest = {
+              app: "mwai",
+              identifier: "mwar.ru.mwai",
+              version: process.env.VER,
+              tag: process.env.TAG,
+              published_at: new Date().toISOString(),
+              assets,
+            };
+            fs.mkdirSync(dir, { recursive: true });
+            fs.writeFileSync(path.join(dir, "release-manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+          '
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: mwai ${{ needs.prepare.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          files: release-assets/*

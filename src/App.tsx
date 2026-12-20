@@ -1,0 +1,896 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  autoGenerateChatTitle,
+  canAcquireProviderSlot,
+  isAgentToolAllowed,
+  shouldKeepAwake,
+} from './core/concurrency';
+import { parseMwaiGodotMigration } from './core/migration';
+import {
+  SEED_CHATS,
+  SEED_LOGS,
+  SEED_MCP_SERVERS,
+  SEED_PROJECTS,
+  SEED_PROVIDERS,
+  SEED_SETTINGS,
+  SEED_SLASH_COMMANDS,
+} from './data/seedData';
+import type {
+  ActiveRequestSlot,
+  AgentPolicy,
+  AppMode,
+  AttachmentItem,
+  ChatSession,
+  GodotImportReport,
+  McpServerConfig,
+  MessageItem,
+  ProjectSession,
+  ProviderConfig,
+  ReasoningEffort,
+  SettingsState,
+  SlashCommandConfig,
+  SystemLogEntry,
+} from './types/mwai';
+import { TopBar } from './components/TopBar';
+import { Sidebar } from './components/Sidebar';
+import { MessageFeed } from './components/chat/MessageFeed';
+import { Composer } from './components/chat/Composer';
+import {
+  AgentSidePanel,
+  AgentWorkspaceBar,
+  type AgentSidePanelTab,
+} from './components/agent/AgentWorkspaceBar';
+import { ChatMetaModal } from './components/modals/ChatMetaModal';
+import { MigrationModal } from './components/modals/MigrationModal';
+import { ReleaseModal } from './components/modals/ReleaseModal';
+import { SettingsDrawer } from './components/modals/SettingsDrawer';
+import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
+
+const STORAGE_KEY = 'mwai_workspace_v1';
+
+interface PersistedWorkspace {
+  mode: AppMode;
+  chats: ChatSession[];
+  activeChatId: string;
+  projects: ProjectSession[];
+  activeProjectId: string;
+  providers: ProviderConfig[];
+  selectedProviderId: string;
+  selectedModel: string;
+  reasoningEffort: ReasoningEffort;
+  mcpServers: McpServerConfig[];
+  slashCommands: SlashCommandConfig[];
+  settings: SettingsState;
+}
+
+function loadWorkspace(): PersistedWorkspace {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedWorkspace>;
+      if (Array.isArray(parsed.chats) && parsed.chats.length > 0 && Array.isArray(parsed.providers)) {
+        return {
+          mode: parsed.mode === 'agent' ? 'agent' : 'chat',
+          chats: parsed.chats,
+          activeChatId: parsed.activeChatId || parsed.chats[0].id,
+          projects: Array.isArray(parsed.projects) && parsed.projects.length > 0 ? parsed.projects : SEED_PROJECTS,
+          activeProjectId: parsed.activeProjectId || (parsed.projects?.[0]?.id ?? SEED_PROJECTS[0].id),
+          providers: parsed.providers.length > 0 ? parsed.providers : SEED_PROVIDERS,
+          selectedProviderId: parsed.selectedProviderId || SEED_PROVIDERS[0].id,
+          selectedModel: parsed.selectedModel || SEED_PROVIDERS[0].models[0],
+          reasoningEffort: parsed.reasoningEffort || 'medium',
+          mcpServers: Array.isArray(parsed.mcpServers) ? parsed.mcpServers : SEED_MCP_SERVERS,
+          slashCommands: Array.isArray(parsed.slashCommands) ? parsed.slashCommands : SEED_SLASH_COMMANDS,
+          settings: { ...SEED_SETTINGS, ...(parsed.settings || {}) },
+        };
+      }
+    }
+  } catch {
+    // Fallback to clean seed workspace
+  }
+  return {
+    mode: 'chat',
+    chats: SEED_CHATS,
+    activeChatId: SEED_CHATS[0].id,
+    projects: SEED_PROJECTS,
+    activeProjectId: SEED_PROJECTS[0].id,
+    providers: SEED_PROVIDERS,
+    selectedProviderId: SEED_PROVIDERS[0].id,
+    selectedModel: SEED_PROVIDERS[0].models[0],
+    reasoningEffort: 'medium',
+    mcpServers: SEED_MCP_SERVERS,
+    slashCommands: SEED_SLASH_COMMANDS,
+    settings: SEED_SETTINGS,
+  };
+}
+
+function formatTime(): string {
+  const now = new Date();
+  return now.toTimeString().slice(0, 5);
+}
+
+function formatFullTime(): string {
+  return new Date().toTimeString().slice(0, 8);
+}
+
+export default function App() {
+  const initial = useMemo(() => loadWorkspace(), []);
+
+  const [mode, setMode] = useState<AppMode>(initial.mode);
+  const [chats, setChats] = useState<ChatSession[]>(initial.chats);
+  const [activeChatId, setActiveChatId] = useState<string>(initial.activeChatId);
+  const [projects, setProjects] = useState<ProjectSession[]>(initial.projects);
+  const [activeProjectId, setActiveProjectId] = useState<string>(initial.activeProjectId);
+  const [providers, setProviders] = useState<ProviderConfig[]>(initial.providers);
+  const [selectedProviderId, setSelectedProviderId] = useState<string>(initial.selectedProviderId);
+  const [selectedModel, setSelectedModel] = useState<string>(initial.selectedModel);
+  const [reasoningEffort, setReasoningEffort] = useState<ReasoningEffort>(initial.reasoningEffort);
+  const [mcpServers, setMcpServers] = useState<McpServerConfig[]>(initial.mcpServers);
+  const [slashCommands, setSlashCommands] = useState<SlashCommandConfig[]>(initial.slashCommands);
+  const [settings, setSettings] = useState<SettingsState>(initial.settings);
+  const [logs, setLogs] = useState<SystemLogEntry[]>(SEED_LOGS);
+
+  const [activeSlots, setActiveSlots] = useState<ActiveRequestSlot[]>([]);
+  const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
+  const [agentSideTab, setAgentSideTab] = useState<AgentSidePanelTab>('files');
+  const [pinnedFiles, setPinnedFiles] = useState(true);
+  const [editingChat, setEditingChat] = useState<ChatSession | null>(null);
+  const [migrationOpen, setMigrationOpen] = useState(false);
+  const [releaseOpen, setReleaseOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const streamTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
+
+  // Persist workspace to localStorage
+  useEffect(() => {
+    try {
+      const payload: PersistedWorkspace = {
+        mode,
+        chats,
+        activeChatId,
+        projects,
+        activeProjectId,
+        providers,
+        selectedProviderId,
+        selectedModel,
+        reasoningEffort,
+        mcpServers,
+        slashCommands,
+        settings,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota issues
+    }
+  }, [
+    mode,
+    chats,
+    activeChatId,
+    projects,
+    activeProjectId,
+    providers,
+    selectedProviderId,
+    selectedModel,
+    reasoningEffort,
+    mcpServers,
+    slashCommands,
+    settings,
+  ]);
+
+  // Apply Dark/Light/System theme to <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
+    const isDark =
+      settings.theme === 'dark' || (settings.theme === 'system' && prefersDark);
+    root.classList.toggle('dark', isDark);
+  }, [settings.theme]);
+
+  // Cleanup active timers on unmount
+  useEffect(() => {
+    const timers = streamTimersRef.current;
+    return () => {
+      timers.forEach((t) => clearInterval(t));
+      timers.clear();
+    };
+  }, []);
+
+  const showToast = (message: string) => {
+    setToast(message);
+    setTimeout(() => {
+      setToast((prev) => (prev === message ? null : prev));
+    }, 3200);
+  };
+
+  const appendLog = (level: SystemLogEntry['level'], module: string, message: string) => {
+    setLogs((prev) => [
+      { id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, timestamp: formatFullTime(), level, module, message },
+      ...prev.slice(0, 99),
+    ]);
+  };
+
+  const activeChat = chats.find((c) => c.id === activeChatId) || chats[0];
+  const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0];
+  const currentScopeId = mode === 'chat' ? activeChat.id : activeProject.id;
+  const currentScopeSlot = activeSlots.find(
+    (s) => s.scopeType === mode && s.scopeId === currentScopeId,
+  );
+  const keepAwakeActive = shouldKeepAwake(
+    settings.keepAwakeDesktop,
+    settings.platform,
+    activeSlots,
+  );
+
+  const wallpaperClass =
+    settings.wallpaper === 'grid'
+      ? 'wallpaper-grid'
+      : settings.wallpaper === 'dots'
+        ? 'wallpaper-dots'
+        : settings.wallpaper === 'topo'
+          ? 'wallpaper-topo'
+          : '';
+
+  const updateMessagesForScope = (
+    scopeType: AppMode,
+    scopeId: string,
+    updater: (prev: MessageItem[]) => MessageItem[],
+  ) => {
+    if (scopeType === 'chat') {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === scopeId
+            ? { ...c, updatedAt: formatTime(), messages: updater(c.messages) }
+            : c,
+        ),
+      );
+    } else {
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === scopeId ? { ...p, messages: updater(p.messages) } : p,
+        ),
+      );
+    }
+  };
+
+  const stopRequest = (requestId: string) => {
+    const timer = streamTimersRef.current.get(requestId);
+    if (timer) {
+      clearInterval(timer);
+      streamTimersRef.current.delete(requestId);
+    }
+    const slot = activeSlots.find((s) => s.requestId === requestId);
+    setActiveSlots((prev) => prev.filter((s) => s.requestId !== requestId));
+    if (slot) {
+      updateMessagesForScope(slot.scopeType, slot.scopeId, (msgs) =>
+        msgs.map((m, idx) =>
+          idx === msgs.length - 1 && m.role === 'assistant'
+            ? { ...m, interrupted: true }
+            : m,
+        ),
+      );
+      appendLog('warn', 'llm::stream', `Генерация остановлена вручную (${slot.scopeTitle})`);
+    }
+  };
+
+  const handleCreateChat = () => {
+    const id = `chat-${Date.now()}`;
+    const nextChat: ChatSession = {
+      id,
+      title: 'Новый чат',
+      autoTitled: true,
+      systemPrompt: '',
+      storageFile: `${settings.chatsFolder}/${id}.json`,
+      updatedAt: formatTime(),
+      messages: [],
+    };
+    setChats((prev) => [nextChat, ...prev]);
+    setActiveChatId(id);
+    setMode('chat');
+    appendLog('info', 'chats::manager', `Создан новый чат (${nextChat.storageFile})`);
+  };
+
+  const handleSaveChatMeta = (chatId: string, title: string, systemPrompt: string) => {
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id === chatId ? { ...c, title, autoTitled: false, systemPrompt } : c,
+      ),
+    );
+    showToast(`Чат «${title}» обновлён`);
+  };
+
+  const handleDeleteChat = (chatId: string) => {
+    setChats((prev) => {
+      const next = prev.filter((c) => c.id !== chatId);
+      if (next.length === 0) return prev;
+      if (activeChatId === chatId) {
+        setActiveChatId(next[0].id);
+      }
+      return next;
+    });
+    showToast('Чат удалён из локальной папки');
+  };
+
+  const handleSlashCommand = (rawText: string): boolean => {
+    const [cmd] = rawText.trim().split(/\s+/);
+    const lower = cmd.toLowerCase();
+
+    if (lower === '/clear') {
+      updateMessagesForScope(mode, currentScopeId, () => []);
+      showToast('Лента очищена');
+      return true;
+    }
+    if (lower === '/compact') {
+      updateMessagesForScope(mode, currentScopeId, (msgs) =>
+        msgs.map((m, i) => ({ ...m, inContext: i >= msgs.length - 4 })),
+      );
+      showToast('Контекст сжат до последних 4 сообщений');
+      return true;
+    }
+    if (lower === '/auto' || lower === '/plan' || lower === '/build') {
+      const nextPol = lower.slice(1) as AgentPolicy;
+      setProjects((prev) =>
+        prev.map((p) => (p.id === activeProject.id ? { ...p, policy: nextPol } : p)),
+      );
+      setMode('agent');
+      showToast(`Политика агента переключена на ${nextPol.toUpperCase()}`);
+      return true;
+    }
+    if (lower === '/remote') {
+      setSettingsOpen(true);
+      return true;
+    }
+    if (lower === '/project') {
+      setProjectPickerOpen(true);
+      return true;
+    }
+    if (lower === '/status' || lower === '/help') {
+      const helpContent =
+        lower === '/help'
+          ? `### Встроенные слэш-команды\n\n${slashCommands
+              .map((c) => `- \`${c.command}\` — ${c.description}`)
+              .join('\n')}`
+          : `### Статус рабочей станции mwai\n\n- **Активных параллельных запросов:** ${activeSlots.length}\n- **Desktop Keep-Awake:** ${keepAwakeActive ? 'Активен (экран не погаснет)' : settings.keepAwakeDesktop ? 'Ожидание (включится при запросе)' : 'Отключён'}\n- **Платформа:** ${settings.platform}\n- **Папка чатов:** \`${settings.chatsFolder}\``;
+      updateMessagesForScope(mode, currentScopeId, (prev) => [
+        ...prev,
+        {
+          id: `sys-${Date.now()}`,
+          role: 'assistant',
+          model: 'mwai-system',
+          createdAt: formatTime(),
+          inContext: false,
+          temporaryContext: false,
+          content: helpContent,
+        },
+      ]);
+      return true;
+    }
+    return false;
+  };
+
+  const handleSendMessage = (payload: {
+    text: string;
+    noContext: boolean;
+    tempContext: boolean;
+    attachments: AttachmentItem[];
+    interrupt?: boolean;
+  }) => {
+    if (payload.text.startsWith('/') && handleSlashCommand(payload.text)) {
+      return;
+    }
+
+    if (payload.interrupt && currentScopeSlot) {
+      stopRequest(currentScopeSlot.requestId);
+    }
+
+    const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
+    const check = canAcquireProviderSlot(provider, activeSlots);
+    if (!check.allowed) {
+      showToast(check.reason || 'Провайдер занят');
+      return;
+    }
+
+    const scopeType = mode;
+    const scopeId = currentScopeId;
+    const scopeTitle = scopeType === 'chat' ? activeChat.title : activeProject.name;
+    const userMsgId = `u-${Date.now()}`;
+    const assistantMsgId = `a-${Date.now() + 1}`;
+    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+    // Auto-title new chat on first prompt
+    if (scopeType === 'chat' && activeChat.autoTitled && activeChat.messages.length === 0) {
+      const nextTitle = autoGenerateChatTitle(payload.text);
+      setChats((prev) =>
+        prev.map((c) => (c.id === scopeId ? { ...c, title: nextTitle, autoTitled: false } : c)),
+      );
+    }
+
+    const userMsg: MessageItem = {
+      id: userMsgId,
+      role: 'user',
+      content: payload.text,
+      createdAt: formatTime(),
+      inContext: !payload.noContext && !payload.tempContext,
+      temporaryContext: payload.tempContext,
+      attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+    };
+
+    const isAgentPlanBlocked =
+      scopeType === 'agent' &&
+      activeProject.policy === 'plan' &&
+      /(исправ|запиш|удал|edit|write|commit|push|создай файл)/i.test(payload.text);
+
+    const plannedTool = isAgentPlanBlocked ? 'project_edit_file' : 'project_read_file';
+    const toolAllowed = isAgentToolAllowed(activeProject.policy, plannedTool);
+
+    const fullResponseText =
+      scopeType === 'chat'
+        ? `Ответ сформирован моделью **${selectedModel}** (${provider.name}, reasoning: \`${reasoningEffort}\`).\n\nВы запросили: *«${payload.text}»*.\n\n${
+            activeChat.systemPrompt
+              ? `Учтён внутренний системный промпт этого чата.\n\n`
+              : ''
+          }Этот поток выполняется независимо: вы можете прямо сейчас переключиться в другой чат или в режим **Агент** и запустить параллельную задачу.`
+        : !toolAllowed
+          ? `Режим **Plan** активно заблокировал мутирующий вызов \`${plannedTool}\`.\n\n### Предложенный план действий\n1. Проанализировать затронутые модули проекта \`${activeProject.name}\`.\n2. После переключения политики в **Auto** или **Build** применить правки с последующей проверкой \`cargo check\`.`
+          : `Шаг выполнен в проекте **${activeProject.name}** (политика \`${activeProject.policy}\`).\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${activeProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
+
+    const thinkingText =
+      reasoningEffort === 'none'
+        ? undefined
+        : scopeType === 'chat'
+          ? `Режим Чат (${provider.name}): агентные инструменты не подключаются, формирую прямой структурированный ответ.`
+          : `Режим Агент (${activeProject.name}, политика ${activeProject.policy}): проверяю разрешённые инструменты и формирую пошаговую карточку.`;
+
+    const assistantMsg: MessageItem = {
+      id: assistantMsgId,
+      role: 'assistant',
+      model: selectedModel,
+      providerId: provider.id,
+      createdAt: formatTime(),
+      inContext: !payload.noContext,
+      temporaryContext: payload.tempContext,
+      thinking: thinkingText,
+      stepNumber: scopeType === 'agent' ? activeProject.messages.length + 1 : undefined,
+      toolCalls:
+        scopeType === 'agent'
+          ? [
+              {
+                id: `tc-${Date.now()}`,
+                toolName: plannedTool,
+                timestamp: formatFullTime(),
+                status: toolAllowed ? 'running' : 'blocked',
+                summary: toolAllowed
+                  ? `Чтение контекста проекта ${activeProject.name}`
+                  : 'Отклонено политикой Plan (только чтение)',
+                argsPreview: `{"project": "${activeProject.name}"}`,
+              },
+            ]
+          : undefined,
+      content: '',
+    };
+
+    updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, userMsg, assistantMsg]);
+
+    const slot: ActiveRequestSlot = {
+      requestId,
+      providerId: provider.id,
+      model: selectedModel,
+      scopeType,
+      scopeId,
+      scopeTitle,
+      startedAt: Date.now(),
+    };
+    setActiveSlots((prev) => [...prev, slot]);
+    appendLog(
+      'info',
+      'llm::stream',
+      `Запущен запрос ${selectedModel} (${provider.name}) в «${scopeTitle}»`,
+    );
+
+    const chunks = fullResponseText.match(/.{1,18}/gs) || [fullResponseText];
+    let cursor = 0;
+
+    const timer = setInterval(() => {
+      cursor += 1;
+      const partial = chunks.slice(0, cursor).join('');
+      const done = cursor >= chunks.length;
+
+      updateMessagesForScope(scopeType, scopeId, (prev) =>
+        prev.map((m) =>
+          m.id === assistantMsgId
+            ? {
+                ...m,
+                content: partial,
+                tokensUsed: done ? Math.max(84, Math.round(fullResponseText.length / 3.2)) : undefined,
+                tokPerSec: done ? (provider.isOnline ? 86.5 : 64.2) : undefined,
+                toolCalls:
+                  done && m.toolCalls
+                    ? m.toolCalls.map((tc) =>
+                        tc.status === 'running' ? { ...tc, status: 'ok' } : tc,
+                      )
+                    : m.toolCalls,
+              }
+            : m,
+        ),
+      );
+
+      if (done) {
+        clearInterval(timer);
+        streamTimersRef.current.delete(requestId);
+        setActiveSlots((prev) => prev.filter((s) => s.requestId !== requestId));
+      }
+    }, 90);
+
+    streamTimersRef.current.set(requestId, timer);
+  };
+
+  const handleToggleContext = (msgId: string, kind: 'permanent' | 'temporary') => {
+    updateMessagesForScope(mode, currentScopeId, (prev) =>
+      prev.map((m) => {
+        if (m.id !== msgId) return m;
+        if (kind === 'permanent') {
+          return { ...m, inContext: !m.inContext, temporaryContext: false };
+        }
+        return { ...m, temporaryContext: !m.temporaryContext, inContext: false };
+      }),
+    );
+  };
+
+  const handleDeleteMessage = (msgId: string) => {
+    updateMessagesForScope(mode, currentScopeId, (prev) => prev.filter((m) => m.id !== msgId));
+  };
+
+  const handleContinueFromInterrupt = (msgId: string) => {
+    updateMessagesForScope(mode, currentScopeId, (prev) =>
+      prev.map((m) =>
+        m.id === msgId
+          ? {
+              ...m,
+              interrupted: false,
+              content: `${m.content}\n\n*(Продолжение с места обрыва завершено корректно.)*`,
+            }
+          : m,
+      ),
+    );
+    showToast('Ответ догенерирован с места обрыва');
+  };
+
+  const handleResolveApproval = (approvalId: string, decision: 'approved' | 'rejected') => {
+    const target = activeProject.approvals.find((a) => a.id === approvalId);
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? {
+              ...p,
+              approvals: p.approvals.map((a) =>
+                a.id === approvalId ? { ...a, status: decision } : a,
+              ),
+              messages: [
+                ...p.messages,
+                {
+                  id: `appr-log-${Date.now()}`,
+                  role: 'user',
+                  isSystemTrigger: true,
+                  systemTriggerSummary: `⚙️ Система: Решение пользователя по «${target?.command || 'Git'}» — ${decision === 'approved' ? 'Одобрено' : 'Отклонено'}`,
+                  content: `RepoBoundaryLock: команда \`${target?.command}\` ${decision === 'approved' ? 'разрешена пользователем' : 'отклонена пользователем'}.`,
+                  createdAt: formatTime(),
+                  inContext: false,
+                  temporaryContext: false,
+                },
+              ],
+            }
+          : p,
+      ),
+    );
+    appendLog(
+      'info',
+      'git::boundary',
+      `Approval ${decision}: ${target?.command || approvalId}`,
+    );
+  };
+
+  const handleRunPtyCommand = (command: string) => {
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== activeProject.id) return p;
+        if (command === 'clear') {
+          return { ...p, ptyLines: [] };
+        }
+        let output = `Выполнено в ${p.rootPath}`;
+        if (command.startsWith('git status')) {
+          output = `## ${p.gitBranch}...origin/${p.gitBranch} (working tree clean)`;
+        } else if (command.startsWith('cargo check')) {
+          output = '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.84s (0 warnings)';
+        } else if (command === 'ls' || command === 'dir') {
+          output = p.files.map((f) => f.name).join('   ');
+        }
+        return {
+          ...p,
+          ptyLines: [...p.ptyLines, `$ ${command}`, output],
+        };
+      }),
+    );
+  };
+
+  const handleGodotImport = (
+    rawJson: string,
+  ): { ok: true; report: GodotImportReport } | { ok: false; error: string } => {
+    try {
+      const migrated = parseMwaiGodotMigration(rawJson, {
+        providers,
+        projects,
+        mcpServers,
+        slashCommands,
+      });
+      setProviders(migrated.providers);
+      setProjects(migrated.projects);
+      setMcpServers(migrated.mcpServers);
+      setSlashCommands(migrated.slashCommands);
+      appendLog(
+        'info',
+        'migration::godot',
+        `Импорт mwai_godot: +${migrated.report.providersImported} провайдеров, +${migrated.report.projectsImported} проектов`,
+      );
+      showToast(
+        `Импортировано: ${migrated.report.providersImported} провайдеров, ${migrated.report.projectsImported} проектов`,
+      );
+      return { ok: true, report: migrated.report };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Не удалось выполнить миграцию',
+      };
+    }
+  };
+
+  const handleCreateProject = (data: {
+    name: string;
+    rootPath: string;
+    gitDirOverride?: string;
+  }) => {
+    const nextProj: ProjectSession = {
+      id: `proj-${Date.now()}`,
+      name: data.name,
+      rootPath: data.rootPath,
+      gitBranch: 'main',
+      gitDirOverride: data.gitDirOverride,
+      policy: 'auto',
+      hasAgentsMd: false,
+      agentsFilesCount: 0,
+      previewRunning: false,
+      previewHtml: `<!doctype html><html><body style="font-family:sans-serif;padding:24px;background:#0f172a;color:#e2e8f0;"><h2>${data.name}</h2><p>HTML-демо (.mwai_preview/) готово к запуску.</p></body></html>`,
+      files: [
+        {
+          path: 'README.md',
+          name: 'README.md',
+          kind: 'file',
+          language: 'markdown',
+          sizeBytes: 120,
+          content: `# ${data.name}\n\nПуть: ${data.rootPath}`,
+        },
+      ],
+      messages: [],
+      approvals: [],
+      ptyLines: [`$ cd "${data.rootPath}"`, 'Готово к работе в режиме Агент'],
+    };
+    setProjects((prev) => [nextProj, ...prev]);
+    setActiveProjectId(nextProj.id);
+    setMode('agent');
+    showToast(`Проект «${data.name}» добавлен`);
+  };
+
+  const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
+
+  return (
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <TopBar
+        mode={mode}
+        activeRequestCount={activeSlots.length}
+        keepAwakeActive={keepAwakeActive}
+        remoteConnectedHost={settings.remoteConnectedHost}
+        onChangeMode={setMode}
+        onToggleSidebar={() => setSidebarMobileOpen((v) => !v)}
+        onOpenMigration={() => setMigrationOpen(true)}
+        onOpenRelease={() => setReleaseOpen(true)}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onDisconnectRemote={() =>
+          setSettings((prev) => ({ ...prev, remoteConnectedHost: null }))
+        }
+      />
+
+      <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
+        <Sidebar
+          openMobile={sidebarMobileOpen}
+          mode={mode}
+          chatsFolder={settings.chatsFolder}
+          chats={chats}
+          activeChatId={activeChat.id}
+          projects={projects}
+          activeProjectId={activeProject.id}
+          activeSlots={activeSlots}
+          keepAwakeActive={keepAwakeActive}
+          onCloseMobile={() => setSidebarMobileOpen(false)}
+          onSelectChat={setActiveChatId}
+          onCreateChat={handleCreateChat}
+          onEditChat={setEditingChat}
+          onDeleteChat={handleDeleteChat}
+          onSelectProject={setActiveProjectId}
+          onCreateProject={() => setProjectPickerOpen(true)}
+          onStopRequest={stopRequest}
+        />
+
+        <main className={`flex flex-1 flex-col min-w-0 min-h-0 ${wallpaperClass}`}>
+          {mode === 'chat' ? (
+            <div className="flex items-center justify-between gap-3 border-b border-slate-200 bg-white/90 px-4 py-2.5 text-xs dark:border-slate-800 dark:bg-slate-950/90 sm:px-6">
+              <div className="flex items-center gap-2 min-w-0">
+                <h1 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {activeChat.title}
+                </h1>
+                {activeChat.systemPrompt && (
+                  <>
+                    <span aria-hidden="true" className="text-slate-400">
+                      ·
+                    </span>
+                    <span className="hidden sm:inline truncate max-w-[260px] text-slate-500 dark:text-slate-400">
+                      Промпт задан
+                    </span>
+                  </>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setEditingChat(activeChat)}
+                className="rounded-md border border-slate-200 px-2.5 py-1 font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap shrink-0"
+              >
+                Название и промпт
+              </button>
+            </div>
+          ) : (
+            <AgentWorkspaceBar
+              project={activeProject}
+              sideTab={agentSideTab}
+              pinnedFiles={pinnedFiles}
+              onChangePolicy={(pol) =>
+                setProjects((prev) =>
+                  prev.map((p) => (p.id === activeProject.id ? { ...p, policy: pol } : p)),
+                )
+              }
+              onChangeSideTab={setAgentSideTab}
+              onTogglePinFiles={() => setPinnedFiles((v) => !v)}
+              onResolveApproval={handleResolveApproval}
+              onSwitchProjectPrompt={() => setProjectPickerOpen(true)}
+            />
+          )}
+
+          <div className="flex flex-1 flex-col xl:flex-row min-h-0 min-w-0 overflow-hidden">
+            <div
+              className={`flex-1 flex-col min-h-0 min-w-0 ${
+                mode === 'agent' && agentSideTab !== 'none' ? 'hidden xl:flex' : 'flex'
+              }`}
+            >
+              <MessageFeed
+                messages={currentMessages}
+                isChatMode={mode === 'chat'}
+                isStreaming={Boolean(currentScopeSlot)}
+                emptyTitle={
+                  mode === 'chat'
+                    ? 'Новый чистый диалог'
+                    : `Проект «${activeProject.name}» готов к задачам`
+                }
+                emptyDescription={
+                  mode === 'chat'
+                    ? 'Общайтесь напрямую с LLM без агентных промптов. История чата сохраняется отдельно в фиксированной папке.'
+                    : 'Выберите политику Auto / Plan / Build и поставьте задачу. Вы можете переключаться в чаты или другие проекты прямо во время работы агента.'
+                }
+                onToggleContext={handleToggleContext}
+                onDeleteMessage={handleDeleteMessage}
+                onContinueFromInterrupt={handleContinueFromInterrupt}
+                onReplaceSource={(filename) => {
+                  appendLog('info', 'chat::replace', `Применён код в файл ${filename}`);
+                  showToast(`Файл «${filename}» обновлён из блока кода`);
+                }}
+              />
+
+              <Composer
+                modeLabel={mode === 'chat' ? 'Чат' : 'Агент'}
+                providers={providers}
+                selectedProviderId={selectedProviderId}
+                selectedModel={selectedModel}
+                reasoningEffort={reasoningEffort}
+                activeSlots={activeSlots}
+                isCurrentScopeStreaming={Boolean(currentScopeSlot)}
+                queuedCount={0}
+                webSearchEnabled={settings.webSearchEnabled}
+                slashCommands={slashCommands}
+                onSelectProviderModel={(provId, model) => {
+                  setSelectedProviderId(provId);
+                  setSelectedModel(model);
+                }}
+                onSelectEffort={setReasoningEffort}
+                onToggleWebSearch={() =>
+                  setSettings((prev) => ({
+                    ...prev,
+                    webSearchEnabled: !prev.webSearchEnabled,
+                  }))
+                }
+                onSend={handleSendMessage}
+                onStopCurrentScope={() => {
+                  if (currentScopeSlot) stopRequest(currentScopeSlot.requestId);
+                }}
+              />
+            </div>
+
+            {mode === 'agent' && agentSideTab !== 'none' && (
+              <AgentSidePanel
+                project={activeProject}
+                tab={agentSideTab}
+                onClose={() => setAgentSideTab('none')}
+                onRunPtyCommand={handleRunPtyCommand}
+              />
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* Modals & Drawers */}
+      <ChatMetaModal
+        key={editingChat?.id || 'none'}
+        chat={editingChat}
+        onClose={() => setEditingChat(null)}
+        onSave={handleSaveChatMeta}
+      />
+
+      <MigrationModal
+        open={migrationOpen}
+        onClose={() => setMigrationOpen(false)}
+        onImportJson={handleGodotImport}
+      />
+
+      <ReleaseModal open={releaseOpen} onClose={() => setReleaseOpen(false)} />
+
+      <ProjectPickerModal
+        open={projectPickerOpen}
+        onClose={() => setProjectPickerOpen(false)}
+        onCreateProject={handleCreateProject}
+      />
+
+      <SettingsDrawer
+        open={settingsOpen}
+        settings={settings}
+        providers={providers}
+        mcpServers={mcpServers}
+        slashCommands={slashCommands}
+        logs={logs}
+        onClose={() => setSettingsOpen(false)}
+        onOpenMigration={() => setMigrationOpen(true)}
+        onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+        onUpdateProvider={(provId, patch) =>
+          setProviders((prev) =>
+            prev.map((p) => (p.id === provId ? { ...p, ...patch } : p)),
+          )
+        }
+        onAddCustomProvider={(prov) => {
+          setProviders((prev) => [...prev, prov]);
+          showToast(`Провайдер «${prov.name}» добавлен`);
+        }}
+        onToggleMcp={(mcpId) =>
+          setMcpServers((prev) =>
+            prev.map((m) => (m.id === mcpId ? { ...m, enabled: !m.enabled } : m)),
+          )
+        }
+      />
+
+      {/* Non-intrusive toast feedback */}
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

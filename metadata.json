@@ -1,0 +1,6 @@
+{
+  "name": "mwai",
+  "description": "Cross-platform AI client, autonomous engineering agent, and local/cloud LLM workstation built on Rust + Tauri v2 + React + TypeScript.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

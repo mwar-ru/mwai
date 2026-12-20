@@ -1,0 +1,134 @@
+import React, { useState } from 'react';
+import { FolderGit2, X } from 'lucide-react';
+
+interface ProjectPickerModalProps {
+  open: boolean;
+  onClose: () => void;
+  onCreateProject: (data: { name: string; rootPath: string; gitDirOverride?: string }) => void;
+}
+
+export function ProjectPickerModal({
+  open,
+  onClose,
+  onCreateProject,
+}: ProjectPickerModalProps) {
+  const [name, setName] = useState('');
+  const [rootPath, setRootPath] = useState('');
+  const [gitDirOverride, setGitDirOverride] = useState('');
+
+  if (!open) return null;
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Открыть папку проекта"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px]"
+    >
+      <div className="w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-950">
+        <div className="mb-4 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <FolderGit2 className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              Открыть или добавить проект
+            </h2>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрыть выбор папки проекта"
+            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!name.trim() || !rootPath.trim()) return;
+            onCreateProject({
+              name: name.trim(),
+              rootPath: rootPath.trim(),
+              gitDirOverride: gitDirOverride.trim() || undefined,
+            });
+            setName('');
+            setRootPath('');
+            setGitDirOverride('');
+            onClose();
+          }}
+          className="space-y-3.5 text-xs"
+        >
+          <div>
+            <label
+              htmlFor="proj-name-input"
+              className="mb-1 block font-medium text-slate-700 dark:text-slate-300"
+            >
+              Название проекта
+            </label>
+            <input
+              id="proj-name-input"
+              type="text"
+              required
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="Например: my-tauri-service"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="proj-path-input"
+              className="mb-1 block font-medium text-slate-700 dark:text-slate-300"
+            >
+              Путь к рабочей папке проекта
+            </label>
+            <input
+              id="proj-path-input"
+              type="text"
+              required
+              value={rootPath}
+              onChange={(e) => setRootPath(e.target.value)}
+              placeholder="C:\Projects\my-tauri-service"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+
+          <div>
+            <label
+              htmlFor="proj-gitdir-input"
+              className="mb-1 block font-medium text-slate-700 dark:text-slate-300"
+            >
+              Внешний --git-dir (опционально, для папок в OneDrive)
+            </label>
+            <input
+              id="proj-gitdir-input"
+              type="text"
+              value={gitDirOverride}
+              onChange={(e) => setGitDirOverride(e.target.value)}
+              placeholder="C:\GitRepos\my-tauri-service.git"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-slate-200 px-4 py-2 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900"
+            >
+              Отмена
+            </button>
+            <button
+              type="submit"
+              className="rounded-lg bg-sky-600 px-4 py-2 font-semibold text-white hover:bg-sky-500"
+            >
+              Добавить проект
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
