@@ -1,7 +1,7 @@
 import type { PlatformKind } from '../types/mwai';
 
 export const DEFAULT_GITHUB_REPO = 'mwar-ru/mwai';
-export const FALLBACK_APP_VERSION = '0.1.7';
+export const FALLBACK_APP_VERSION = '0.1.8';
 
 export interface AppVersionInfo {
   version: string;

@@ -52,6 +52,16 @@ import {
   type StreamSnapshot,
 } from './core/llmClient';
 import {
+  buildProjectFileTree,
+  mapRustChatToUi,
+  mapRustProjectToUi,
+  mapUiChatToRust,
+  type RustChatSession,
+  type RustGitStatusSummary,
+  type RustProjectEntry,
+  type RustProjectFileEntry,
+} from './core/persistence';
+import {
   checkForUpdatesWeb,
   DEFAULT_GITHUB_REPO,
   FALLBACK_APP_VERSION,
@@ -241,6 +251,37 @@ export default function App() {
     ]);
   };
 
+  const persistChatToDisk = (chat: ChatSession) => {
+    if (!isTauriRuntime()) return;
+    void invokeBackend<RustChatSession>('save_chat_session', {
+      chat: mapUiChatToRust(chat),
+    }).catch((err) => {
+      appendLog('warn', 'chats::disk', `Не удалось сохранить чат на диск: ${formatError(err, 'error')}`);
+    });
+  };
+
+  const hydrateProjectDetails = async (projectId: string) => {
+    if (!isTauriRuntime()) return;
+    try {
+      const [entries, gitSummary] = await Promise.all([
+        invokeBackend<RustProjectFileEntry[]>('list_project_files', { projectId }).catch(() => null),
+        invokeBackend<RustGitStatusSummary>('get_project_git_status', { projectId }).catch(() => null),
+      ]);
+      setProjects((prev) =>
+        prev.map((p) => {
+          if (p.id !== projectId) return p;
+          return {
+            ...p,
+            files: entries ? buildProjectFileTree(entries) : p.files,
+            gitBranch: gitSummary?.branch || p.gitBranch,
+          };
+        }),
+      );
+    } catch (err) {
+      appendLog('warn', 'project::fs', formatError(err, 'Не удалось прочитать проект'));
+    }
+  };
+
   const runUpdateCheck = async (silent: boolean) => {
     if (updateChecking || updateInstalling) return;
     setUpdateChecking(true);
@@ -294,9 +335,15 @@ export default function App() {
             resolvedVersion = info.version;
             setCurrentVersion(info.version);
           }
-          const snap = await invokeBackend<{ providers?: RustProviderConfig[] }>(
-            'get_workspace_snapshot',
-          );
+          const snap = await invokeBackend<{
+            chats_dir?: string;
+            providers?: RustProviderConfig[];
+            chats?: RustChatSession[];
+            projects?: RustProjectEntry[];
+          }>('get_workspace_snapshot');
+          if (!cancelled && snap?.chats_dir) {
+            setSettings((prev) => ({ ...prev, chatsFolder: snap.chats_dir || prev.chatsFolder }));
+          }
           if (!cancelled && Array.isArray(snap?.providers) && snap.providers.length > 0) {
             const mapped = snap.providers.map(mapRustProviderToUi);
             setProviders(mapped);
@@ -308,8 +355,28 @@ export default function App() {
               return owner ? prev : mapped[0].models[0];
             });
           }
+          if (!cancelled && Array.isArray(snap?.chats) && snap.chats.length > 0) {
+            const hasSavedData =
+              snap.chats.length > 1 ||
+              snap.chats.some((c) => c.id !== 'chat-default' || (c.messages?.length ?? 0) > 0);
+            if (hasSavedData) {
+              const mappedChats = snap.chats.map(mapRustChatToUi);
+              setChats(mappedChats);
+              setActiveChatId((prev) =>
+                mappedChats.some((c) => c.id === prev) ? prev : mappedChats[0].id,
+              );
+            }
+          }
+          if (!cancelled && Array.isArray(snap?.projects) && snap.projects.length > 0) {
+            const mappedProjects = snap.projects.map(mapRustProjectToUi);
+            setProjects(mappedProjects);
+            setActiveProjectId((prev) =>
+              mappedProjects.some((p) => p.id === prev) ? prev : mappedProjects[0].id,
+            );
+            void hydrateProjectDetails(mappedProjects[0].id);
+          }
         } catch {
-          // Keep fallback version / local providers
+          // Keep fallback version / local state
         }
       }
       if (!cancelled && settings.autoCheckUpdates) {
@@ -642,14 +709,18 @@ export default function App() {
     setChats((prev) => [nextChat, ...prev]);
     setActiveChatId(id);
     setMode('chat');
+    persistChatToDisk(nextChat);
     appendLog('info', 'chats::manager', `Создан новый чат (${nextChat.storageFile})`);
   };
 
   const handleSaveChatMeta = (chatId: string, title: string, systemPrompt: string) => {
     setChats((prev) =>
-      prev.map((c) =>
-        c.id === chatId ? { ...c, title, autoTitled: false, systemPrompt } : c,
-      ),
+      prev.map((c) => {
+        if (c.id !== chatId) return c;
+        const updated = { ...c, title, autoTitled: false, systemPrompt };
+        persistChatToDisk(updated);
+        return updated;
+      }),
     );
     showToast(`Чат «${title}» обновлён`);
   };
@@ -663,6 +734,11 @@ export default function App() {
       }
       return next;
     });
+    if (isTauriRuntime()) {
+      void invokeBackend('delete_chat_session', { chatId }).catch((err) => {
+        appendLog('warn', 'chats::disk', formatError(err, 'Не удалось удалить чат с диска'));
+      });
+    }
     showToast('Чат удалён из локальной папки');
   };
 
@@ -895,6 +971,11 @@ export default function App() {
                 clearInterval(pollTimer);
                 streamTimersRef.current.delete(nativeReqId);
                 setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+                setChats((prev) => {
+                  const finished = prev.find((c) => c.id === scopeId);
+                  if (finished) persistChatToDisk(finished);
+                  return prev;
+                });
                 if (snap.status === 'error' && snap.error) {
                   appendLog('error', 'llm::stream', snap.error);
                   showToast(`Ошибка LLM: ${snap.error}`);
@@ -976,24 +1057,34 @@ export default function App() {
   };
 
   const handleToggleContext = (msgId: string, kind: 'permanent' | 'temporary') => {
-    updateMessagesForScope(mode, currentScopeId, (prev) =>
-      prev.map((m) => {
+    updateMessagesForScope(mode, currentScopeId, (prev) => {
+      const next = prev.map((m) => {
         if (m.id !== msgId) return m;
         if (kind === 'permanent') {
           return { ...m, inContext: !m.inContext, temporaryContext: false };
         }
         return { ...m, temporaryContext: !m.temporaryContext, inContext: false };
-      }),
-    );
+      });
+      if (mode === 'chat') {
+        persistChatToDisk({ ...activeChat, messages: next });
+      }
+      return next;
+    });
   };
 
   const handleDeleteMessage = (msgId: string) => {
-    updateMessagesForScope(mode, currentScopeId, (prev) => prev.filter((m) => m.id !== msgId));
+    updateMessagesForScope(mode, currentScopeId, (prev) => {
+      const next = prev.filter((m) => m.id !== msgId);
+      if (mode === 'chat') {
+        persistChatToDisk({ ...activeChat, messages: next });
+      }
+      return next;
+    });
   };
 
   const handleContinueFromInterrupt = (msgId: string) => {
-    updateMessagesForScope(mode, currentScopeId, (prev) =>
-      prev.map((m) =>
+    updateMessagesForScope(mode, currentScopeId, (prev) => {
+      const next = prev.map((m) =>
         m.id === msgId
           ? {
               ...m,
@@ -1001,8 +1092,12 @@ export default function App() {
               content: `${m.content}\n\n*(Продолжение с места обрыва завершено корректно.)*`,
             }
           : m,
-      ),
-    );
+      );
+      if (mode === 'chat') {
+        persistChatToDisk({ ...activeChat, messages: next });
+      }
+      return next;
+    });
     showToast('Ответ догенерирован с места обрыва');
   };
 
@@ -1041,6 +1136,37 @@ export default function App() {
   };
 
   const handleRunPtyCommand = (command: string) => {
+    if (isTauriRuntime() && command.startsWith('git status')) {
+      const projId = activeProject.id;
+      void (async () => {
+        try {
+          const summary = await invokeBackend<RustGitStatusSummary>('get_project_git_status', {
+            projectId: projId,
+          });
+          const out = summary?.raw || `## ${summary?.branch || 'main'}`;
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projId
+                ? {
+                    ...p,
+                    gitBranch: summary?.branch || p.gitBranch,
+                    ptyLines: [...p.ptyLines, `$ ${command}`, out],
+                  }
+                : p,
+            ),
+          );
+        } catch (err) {
+          const msg = formatError(err, 'Ошибка git status');
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projId ? { ...p, ptyLines: [...p.ptyLines, `$ ${command}`, msg] } : p,
+            ),
+          );
+        }
+      })();
+      return;
+    }
+
     setProjects((prev) =>
       prev.map((p) => {
         if (p.id !== activeProject.id) return p;
@@ -1061,6 +1187,14 @@ export default function App() {
         };
       }),
     );
+  };
+
+  const handleReadProjectFile = async (relativePath: string): Promise<string | null> => {
+    if (!isTauriRuntime()) return null;
+    return invokeBackend<string>('read_project_file', {
+      projectId: activeProject.id,
+      relativePath,
+    });
   };
 
   const handleGodotImport = (
@@ -1099,6 +1233,30 @@ export default function App() {
     rootPath: string;
     gitDirOverride?: string;
   }) => {
+    if (isTauriRuntime()) {
+      void (async () => {
+        try {
+          const created = await invokeBackend<RustProjectEntry>('add_project', {
+            name: data.name,
+            rootPath: data.rootPath,
+            gitDirOverride: data.gitDirOverride || null,
+          });
+          if (!created) throw new Error('Backend не вернул проект');
+          const nextProj = mapRustProjectToUi(created);
+          setProjects((prev) => [nextProj, ...prev.filter((p) => p.id !== nextProj.id)]);
+          setActiveProjectId(nextProj.id);
+          setMode('agent');
+          showToast(`Проект «${nextProj.name}» сохранён`);
+          void hydrateProjectDetails(nextProj.id);
+        } catch (err) {
+          const msg = formatError(err, 'Не удалось добавить проект');
+          appendLog('error', 'project::add', msg);
+          showToast(msg);
+        }
+      })();
+      return;
+    }
+
     const nextProj: ProjectSession = {
       id: `proj-${Date.now()}`,
       name: data.name,
@@ -1280,10 +1438,12 @@ export default function App() {
 
             {mode === 'agent' && agentSideTab !== 'none' && (
               <AgentSidePanel
+                key={activeProject.id}
                 project={activeProject}
                 tab={agentSideTab}
                 onClose={() => setAgentSideTab('none')}
                 onRunPtyCommand={handleRunPtyCommand}
+                onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
               />
             )}
           </div>

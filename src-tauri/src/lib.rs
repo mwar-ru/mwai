@@ -10,10 +10,11 @@ pub mod slash;
 pub mod system;
 pub mod updater;
 
-use app_state::{AppMode, AppState, ChatSession, ProviderConfig, WorkspaceSnapshot};
+use app_state::{AppMode, AppState, ChatSession, ProjectEntry, ProviderConfig, WorkspaceSnapshot};
 use llm::client::{LlmHttpClient, LlmMessageInput};
 use llm::stream_registry::{StreamRegistry, StreamSnapshot};
 use migration::{GodotImportReport, GodotMigrationCandidate};
+use project::{GitStatusSummary, ProjectFileEntry};
 use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
@@ -258,6 +259,103 @@ async fn set_keep_awake_enabled(
 }
 
 #[tauri::command]
+async fn save_chat_session(
+    state: State<'_, SharedState>,
+    chat: ChatSession,
+) -> Result<ChatSession, String> {
+    let mut guard = state.write().await;
+    guard.save_chat_session(chat)
+}
+
+#[tauri::command]
+async fn add_project(
+    state: State<'_, SharedState>,
+    name: String,
+    root_path: String,
+    git_dir_override: Option<String>,
+) -> Result<ProjectEntry, String> {
+    let mut guard = state.write().await;
+    guard.add_project(name, root_path, git_dir_override)
+}
+
+#[tauri::command]
+async fn remove_project(state: State<'_, SharedState>, project_id: String) -> Result<(), String> {
+    let mut guard = state.write().await;
+    guard.remove_project(&project_id)
+}
+
+#[tauri::command]
+async fn list_project_files(
+    state: State<'_, SharedState>,
+    project_id: String,
+) -> Result<Vec<ProjectFileEntry>, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::list_project_files_sandboxed(&root_path, 600)
+}
+
+#[tauri::command]
+async fn read_project_file(
+    state: State<'_, SharedState>,
+    project_id: String,
+    relative_path: String,
+) -> Result<String, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::read_project_file_sandboxed(&root_path, &relative_path)
+}
+
+#[tauri::command]
+async fn write_project_file(
+    state: State<'_, SharedState>,
+    project_id: String,
+    relative_path: String,
+    content: String,
+) -> Result<(), String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::write_project_file_sandboxed(&root_path, &relative_path, &content)
+}
+
+#[tauri::command]
+async fn get_project_git_status(
+    state: State<'_, SharedState>,
+    project_id: String,
+) -> Result<GitStatusSummary, String> {
+    let (root_path, git_dir_override) = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| (p.root_path.clone(), p.git_dir_override.clone()))
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::get_git_status_summary(&root_path, git_dir_override.as_deref())
+}
+
+#[tauri::command]
 async fn detect_godot_migration() -> Result<Vec<GodotMigrationCandidate>, String> {
     Ok(migration::detect_mwai_godot_configs())
 }
@@ -323,6 +421,13 @@ pub fn run() {
             create_chat_session,
             update_chat_session,
             delete_chat_session,
+            save_chat_session,
+            add_project,
+            remove_project,
+            list_project_files,
+            read_project_file,
+            write_project_file,
+            get_project_git_status,
             upsert_provider,
             set_provider_api_key,
             delete_provider,

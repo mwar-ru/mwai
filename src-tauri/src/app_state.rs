@@ -165,12 +165,18 @@ impl AppState {
             });
         }
 
+        let projects_path = base_dir.join("projects.json");
+        let projects: Vec<ProjectEntry> = fs::read_to_string(&projects_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
         Self {
             mode: AppMode::Chat,
             data_dir: base_dir,
             chats_dir,
             chats,
-            projects: Vec::new(),
+            projects,
             providers,
             secrets,
             concurrency: ConcurrencyManager::new(),
@@ -246,6 +252,89 @@ impl AppState {
         } else {
             Err(format!("Chat not found: {chat_id}"))
         }
+    }
+
+    pub fn save_chat_session(&mut self, mut chat: ChatSession) -> Result<ChatSession, String> {
+        let safe_id: String = chat
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        let effective_id = if safe_id.is_empty() {
+            format!("chat-{}", Uuid::new_v4())
+        } else {
+            safe_id
+        };
+        if chat.id.trim().is_empty() {
+            chat.id = effective_id.clone();
+        }
+        let storage_path = std::path::Path::new(&chat.storage_file);
+        let inside_chats_dir = storage_path.is_absolute()
+            && !chat.storage_file.contains("<AppData>")
+            && storage_path.starts_with(&self.chats_dir);
+        if !inside_chats_dir {
+            chat.storage_file = self
+                .chats_dir
+                .join(format!("{effective_id}.json"))
+                .to_string_lossy()
+                .into_owned();
+        }
+        chat.updated_at = Utc::now();
+        self.persist_chat(&chat)?;
+        if let Some(existing) = self.chats.iter_mut().find(|c| c.id == chat.id) {
+            *existing = chat.clone();
+        } else {
+            self.chats.insert(0, chat.clone());
+        }
+        Ok(chat)
+    }
+
+    pub fn add_project(
+        &mut self,
+        name: String,
+        root_path: String,
+        git_dir_override: Option<String>,
+    ) -> Result<ProjectEntry, String> {
+        let trimmed_root = root_path.trim().to_string();
+        if trimmed_root.is_empty() {
+            return Err("Путь к папке проекта не может быть пустым".to_string());
+        }
+        if let Some(existing) = self.projects.iter().find(|p| p.root_path == trimmed_root) {
+            return Ok(existing.clone());
+        }
+        let has_agents_md = std::path::Path::new(&trimmed_root).join("AGENTS.md").is_file();
+        let clean_name = if name.trim().is_empty() {
+            PathBuf::from(&trimmed_root)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Project".to_string())
+        } else {
+            name.trim().to_string()
+        };
+        let entry = ProjectEntry {
+            id: format!("proj-{}", Uuid::new_v4()),
+            name: clean_name,
+            root_path: trimmed_root,
+            git_dir_override: git_dir_override.filter(|s| !s.trim().is_empty()),
+            policy: AgentPolicy::Auto,
+            has_agents_md,
+            preview_running: false,
+        };
+        self.projects.insert(0, entry.clone());
+        self.save_projects()?;
+        Ok(entry)
+    }
+
+    pub fn remove_project(&mut self, project_id: &str) -> Result<(), String> {
+        self.projects.retain(|p| p.id != project_id);
+        self.save_projects()
+    }
+
+    pub fn save_projects(&self) -> Result<(), String> {
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("projects.json");
+        let serialized = serde_json::to_string_pretty(&self.projects).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())
     }
 
     pub fn upsert_provider(&mut self, mut provider: ProviderConfig) -> Result<(), String> {

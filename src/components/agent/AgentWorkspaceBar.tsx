@@ -234,6 +234,7 @@ interface AgentSidePanelProps {
   tab: AgentSidePanelTab;
   onClose: () => void;
   onRunPtyCommand: (command: string) => void;
+  onReadProjectFile?: (relativePath: string) => Promise<string | null>;
 }
 
 function FileTreeItem({
@@ -297,9 +298,36 @@ export function AgentSidePanel({
   tab,
   onClose,
   onRunPtyCommand,
+  onReadProjectFile,
 }: AgentSidePanelProps) {
   const [selectedFile, setSelectedFile] = useState<ProjectFileNode | null>(null);
+  const [loadedContent, setLoadedContent] = useState<string | null>(null);
+  const [loadingFile, setLoadingFile] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
   const [ptyInput, setPtyInput] = useState('');
+
+  const handleSelectFile = async (node: ProjectFileNode) => {
+    setSelectedFile(node);
+    setFileError(null);
+    if (node.content !== undefined) {
+      setLoadedContent(node.content);
+      return;
+    }
+    if (!onReadProjectFile) {
+      setLoadedContent(null);
+      return;
+    }
+    setLoadingFile(true);
+    try {
+      const content = await onReadProjectFile(node.path);
+      setLoadedContent(content);
+    } catch (err) {
+      setLoadedContent(null);
+      setFileError(typeof err === 'string' ? err : err instanceof Error ? err.message : 'Не удалось прочитать файл');
+    } finally {
+      setLoadingFile(false);
+    }
+  };
 
   if (tab === 'none') return null;
 
@@ -329,15 +357,23 @@ export function AgentSidePanel({
       {tab === 'files' && (
         <div className="flex flex-1 flex-col min-h-0">
           <div className="max-h-56 overflow-y-auto border-b border-slate-200 p-2 dark:border-slate-800">
-            {project.files.map((node) => (
-              <FileTreeItem
-                key={node.path}
-                node={node}
-                depth={0}
-                selectedPath={selectedFile?.path || null}
-                onSelect={setSelectedFile}
-              />
-            ))}
+            {project.files.length === 0 ? (
+              <p className="px-2 py-1 text-xs text-slate-500 dark:text-slate-400">
+                Файлы пока не загружены или папка пуста.
+              </p>
+            ) : (
+              project.files.map((node) => (
+                <FileTreeItem
+                  key={node.path}
+                  node={node}
+                  depth={0}
+                  selectedPath={selectedFile?.path || null}
+                  onSelect={(n) => {
+                    void handleSelectFile(n);
+                  }}
+                />
+              ))
+            )}
           </div>
           <div className="flex-1 overflow-auto p-3">
             {selectedFile ? (
@@ -345,9 +381,15 @@ export function AgentSidePanel({
                 <div className="mb-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">
                   {selectedFile.path}
                 </div>
-                <pre className="rounded-lg border border-slate-200 bg-white p-3 font-mono text-xs leading-relaxed text-slate-800 whitespace-pre-wrap dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
-                  {selectedFile.content || '// Пустой файл'}
-                </pre>
+                {loadingFile ? (
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Чтение файла…</p>
+                ) : fileError ? (
+                  <p className="text-xs text-rose-600 dark:text-rose-400">{fileError}</p>
+                ) : (
+                  <pre className="rounded-lg border border-slate-200 bg-white p-3 font-mono text-xs leading-relaxed text-slate-800 whitespace-pre-wrap dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
+                    {loadedContent ?? selectedFile.content ?? '// Пустой файл'}
+                  </pre>
+                )}
               </div>
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400">

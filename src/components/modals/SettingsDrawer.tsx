@@ -19,7 +19,10 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import changelogRaw from '../../../CHANGELOG.md?raw';
 import { formatError } from '../../api/transport';
+import { tokenizeInline } from '../../core/parser';
+import { parseChangelogSections } from '../../core/patchNotes';
 import {
   formatBytes,
   type InstallOutcome,
@@ -955,6 +958,78 @@ export function SettingsDrawer({
                     )}
                   </div>
                 )}
+
+                {!updateResult?.has_update && updateResult?.notes && (
+                  <div className="space-y-1.5 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                    <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      Описание последнего релиза на GitHub ({updateResult.tag})
+                    </div>
+                    <pre className="max-h-56 overflow-auto whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-950 p-3 font-sans text-[11px] leading-relaxed text-slate-200 dark:border-slate-800">
+                      {updateResult.notes}
+                    </pre>
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
+                  История изменений (Patch Notes)
+                </div>
+                <div className="space-y-2">
+                  {parseChangelogSections(changelogRaw).slice(0, 5).map((rel) => (
+                    <div
+                      key={rel.version}
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
+                          v{rel.version}
+                        </span>
+                        {rel.date && (
+                          <span className="font-mono text-[10.5px] text-slate-500 tabular-nums">
+                            {rel.date}
+                          </span>
+                        )}
+                      </div>
+                      <ul className="mt-1.5 space-y-1.5 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300 list-disc pl-4">
+                        {rel.highlights.map((item, idx) => (
+                          <li key={idx}>
+                            {tokenizeInline(item).map((tok, ti) => {
+                              if (tok.type === 'code') {
+                                return (
+                                  <code
+                                    key={ti}
+                                    className="rounded bg-slate-200/80 px-1 py-0.5 font-mono text-[10.5px] text-slate-900 dark:bg-slate-800 dark:text-sky-300"
+                                  >
+                                    {tok.value}
+                                  </code>
+                                );
+                              }
+                              if (tok.type === 'bold') {
+                                return (
+                                  <strong
+                                    key={ti}
+                                    className="font-semibold text-slate-900 dark:text-slate-100"
+                                  >
+                                    {tok.value}
+                                  </strong>
+                                );
+                              }
+                              if (tok.type === 'link') {
+                                return (
+                                  <span key={ti} className="text-sky-600 dark:text-sky-400">
+                                    {tok.label}
+                                  </span>
+                                );
+                              }
+                              return <React.Fragment key={ti}>{tok.value}</React.Fragment>;
+                            })}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
+                </div>
               </div>
 
               <div>
