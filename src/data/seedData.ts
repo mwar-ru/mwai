@@ -176,9 +176,9 @@ export const SEED_PROJECTS: ProjectSession[] = [
   {
     id: 'proj-mwai',
     name: 'mwai',
-    rootPath: 'C:\\Users\\mwarr\\OneDrive\\Documents\\My_Docs\\Code\\Opencode\\mwai',
+    rootPath: 'C:\\Projects\\mwai',
     gitBranch: 'main',
-    gitDirOverride: 'C:\\Other\\AI\\Builds\\GitRepos\\mwai.git',
+    gitDirOverride: 'C:\\GitRepos\\mwai.git',
     policy: 'auto',
     hasAgentsMd: true,
     agentsFilesCount: 2,
@@ -441,6 +441,8 @@ export const SEED_SETTINGS: SettingsState = {
   remoteHostPort: 18480,
   remoteConnectedHost: null,
   platform: 'windows',
+  autoCheckUpdates: true,
+  updateRepo: 'mwar-ru/mwai',
 };
 
 export const SEED_LOGS: SystemLogEntry[] = [
@@ -449,7 +451,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.1.0 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.1.5 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

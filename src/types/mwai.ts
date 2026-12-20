@@ -158,6 +158,8 @@ export interface SettingsState {
   remoteHostPort: number;
   remoteConnectedHost: string | null;
   platform: PlatformKind;
+  autoCheckUpdates: boolean;
+  updateRepo: string;
 }
 
 export interface GodotImportReport {

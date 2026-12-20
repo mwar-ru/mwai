@@ -1,11 +1,11 @@
 import React from 'react';
 import {
+  ArrowDownToLine,
   Bot,
   Download,
   Globe,
   Menu,
   MessageSquare,
-  Package,
   Settings,
   Sun,
 } from 'lucide-react';
@@ -16,11 +16,12 @@ interface TopBarProps {
   activeRequestCount: number;
   keepAwakeActive: boolean;
   remoteConnectedHost: string | null;
+  availableUpdateVersion: string | null;
   onChangeMode: (mode: AppMode) => void;
   onToggleSidebar: () => void;
   onOpenMigration: () => void;
-  onOpenRelease: () => void;
   onOpenSettings: () => void;
+  onOpenUpdates: () => void;
   onDisconnectRemote: () => void;
 }
 
@@ -29,11 +30,12 @@ export function TopBar({
   activeRequestCount,
   keepAwakeActive,
   remoteConnectedHost,
+  availableUpdateVersion,
   onChangeMode,
   onToggleSidebar,
   onOpenMigration,
-  onOpenRelease,
   onOpenSettings,
+  onOpenUpdates,
   onDisconnectRemote,
 }: TopBarProps) {
   return (
@@ -126,6 +128,17 @@ export function TopBar({
             </span>
           )}
 
+          {availableUpdateVersion && (
+            <button
+              type="button"
+              onClick={onOpenUpdates}
+              aria-label={`Доступно обновление v${availableUpdateVersion}`}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/10 px-2.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-300 whitespace-nowrap shrink-0"
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">v{availableUpdateVersion}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenMigration}
@@ -134,15 +147,6 @@ export function TopBar({
           >
             <Download className="h-3.5 w-3.5" />
             Импорт
-          </button>
-          <button
-            type="button"
-            onClick={onOpenRelease}
-            aria-label="Экспорт релиза ZIP и скриптов"
-            className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 px-2.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-800 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap shrink-0"
-          >
-            <Package className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">Релиз</span>
           </button>
           <button
             type="button"

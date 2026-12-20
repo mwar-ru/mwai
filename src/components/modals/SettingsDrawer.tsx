@@ -1,17 +1,28 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Bell,
+  CheckCircle2,
   Cpu,
+  Download,
+  ExternalLink,
   FolderGit2,
   Globe,
   History,
   Palette,
   Plus,
+  RefreshCw,
   Search,
+  ShieldCheck,
   Sun,
   X,
 } from 'lucide-react';
+import {
+  formatBytes,
+  type InstallOutcome,
+  type UpdateCheckResult,
+  type UpdateProgress,
+} from '../../core/updater';
 import type {
   McpServerConfig,
   PlatformKind,
@@ -23,7 +34,7 @@ import type {
   WallpaperStyle,
 } from '../../types/mwai';
 
-type SettingsSection =
+export type SettingsSection =
   | 'hub'
   | 'providers'
   | 'search_mcp'
@@ -35,38 +46,66 @@ type SettingsSection =
 
 interface SettingsDrawerProps {
   open: boolean;
+  initialSection?: SettingsSection;
+  currentVersion: string;
   settings: SettingsState;
   providers: ProviderConfig[];
   mcpServers: McpServerConfig[];
   slashCommands: SlashCommandConfig[];
   logs: SystemLogEntry[];
+  updateResult: UpdateCheckResult | null;
+  updateChecking: boolean;
+  updateError: string | null;
+  updateInstalling: boolean;
+  updateProgress: UpdateProgress | null;
+  updateOutcome: InstallOutcome | null;
   onClose: () => void;
   onOpenMigration: () => void;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
   onAddCustomProvider: (provider: ProviderConfig) => void;
   onToggleMcp: (mcpId: string) => void;
+  onCheckUpdates: () => void;
+  onInstallUpdate: () => void;
+  onOpenExternalUrl: (url: string) => void;
 }
 
 export function SettingsDrawer({
   open,
+  initialSection = 'hub',
+  currentVersion,
   settings,
   providers,
   mcpServers,
   slashCommands,
   logs,
+  updateResult,
+  updateChecking,
+  updateError,
+  updateInstalling,
+  updateProgress,
+  updateOutcome,
   onClose,
   onOpenMigration,
   onUpdateSettings,
   onUpdateProvider,
   onAddCustomProvider,
   onToggleMcp,
+  onCheckUpdates,
+  onInstallUpdate,
+  onOpenExternalUrl,
 }: SettingsDrawerProps) {
-  const [section, setSection] = useState<SettingsSection>('hub');
+  const [section, setSection] = useState<SettingsSection>(initialSection);
   const [newProvName, setNewProvName] = useState('');
   const [newProvUrl, setNewProvUrl] = useState('http://127.0.0.1:8081/v1');
   const [newProvModel, setNewProvModel] = useState('qwen3-coder');
   const [remoteTarget, setRemoteTarget] = useState('192.168.1.42:18480');
+
+  useEffect(() => {
+    if (open) {
+      setSection(initialSection);
+    }
+  }, [open, initialSection]);
 
   if (!open) return null;
 
@@ -117,7 +156,9 @@ export function SettingsDrawer({
     {
       id: 'updates_logs',
       title: 'Обновления, Patch Notes и Системный лог',
-      subtitle: `v0.1.0 · ${logs.length} записей в журнале`,
+      subtitle: updateResult?.has_update
+        ? `Доступна v${updateResult.latest_version} (текущая v${currentVersion})`
+        : `v${currentVersion} · ${logs.length} записей в журнале`,
       icon: <History className="h-4 w-4 text-slate-600 dark:text-slate-400" />,
     },
   ];
@@ -622,17 +663,151 @@ export function SettingsDrawer({
 
           {section === 'updates_logs' && (
             <div className="space-y-4 text-xs">
-              <div className="rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
-                <div className="font-semibold text-slate-900 dark:text-slate-100">
-                  mwai v0.1.0 · История изменений (Patch Notes)
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-4 dark:border-slate-800 dark:bg-slate-900/50">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      Автообновление mwai · v{currentVersion}
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                      GitHub Releases: {settings.updateRepo}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onCheckUpdates}
+                    disabled={updateChecking || updateInstalling}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${updateChecking ? 'animate-spin' : ''}`} />
+                    {updateChecking ? 'Проверка…' : 'Проверить обновления'}
+                  </button>
                 </div>
-                <ul className="mt-2 list-disc space-y-1 pl-4 text-slate-600 dark:text-slate-400">
-                  <li>Раздельные режимы Чат и Агент на стеке Rust + Tauri v2 + React 19.</li>
-                  <li>Параллельные запросы с per-provider лимитами конкурентности.</li>
-                  <li>Независимые чаты в единой папке с авто-названием и системным промптом.</li>
-                  <li>Миграция провайдеров, проектов и MCP из mwai_godot.</li>
-                  <li>Desktop Keep-Awake (не выключает экран ПК во время работы моделей).</li>
-                </ul>
+
+                <label className="flex items-center justify-between gap-2 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                  <span className="font-medium text-slate-700 dark:text-slate-300">
+                    Проверять обновления автоматически при запуске
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={settings.autoCheckUpdates}
+                    onChange={(e) => onUpdateSettings({ autoCheckUpdates: e.target.checked })}
+                    className="h-4 w-4 accent-sky-600"
+                  />
+                </label>
+
+                {updateError && (
+                  <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-700 dark:text-rose-300">
+                    Ошибка проверки: {updateError}
+                  </div>
+                )}
+
+                {updateResult && !updateResult.has_update && !updateError && (
+                  <div className="flex items-center gap-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-emerald-700 dark:text-emerald-300">
+                    <CheckCircle2 className="h-4 w-4 shrink-0" />
+                    <span>
+                      Установлена актуальная версия <strong>v{currentVersion}</strong> (последний релиз: {updateResult.tag}).
+                    </span>
+                  </div>
+                )}
+
+                {updateResult?.has_update && (
+                  <div className="space-y-3 rounded-lg border border-sky-500/40 bg-white p-3.5 dark:bg-slate-950">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          Доступно обновление {updateResult.tag}
+                        </div>
+                        {updateResult.published_at && (
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            Опубликовано: {updateResult.published_at.slice(0, 10)} · цель: {updateResult.platform_key}
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenExternalUrl(updateResult.release_url)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                        GitHub
+                      </button>
+                    </div>
+
+                    {updateResult.matched_asset ? (
+                      <div className="space-y-2 rounded-md border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-900/70">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                          <span className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                            {updateResult.matched_asset.name}
+                          </span>
+                          <span className="shrink-0 text-slate-500 tabular-nums">
+                            {formatBytes(updateResult.matched_asset.size)}
+                          </span>
+                        </div>
+                        {updateResult.matched_asset.sha256 && (
+                          <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-emerald-700 dark:text-emerald-400">
+                            <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+                            <span className="truncate">
+                              SHA-256: {updateResult.matched_asset.sha256}
+                            </span>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          onClick={onInstallUpdate}
+                          disabled={updateInstalling}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          {updateInstalling
+                            ? updateProgress?.stage === 'verifying'
+                              ? 'Проверка SHA-256…'
+                              : updateProgress?.stage === 'installing'
+                                ? 'Запуск установщика…'
+                                : `Скачивание ${Math.round(updateProgress?.percent ?? 0)}%`
+                            : 'Скачать и установить'}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                        Подходящий файл для платформы «{updateResult.platform_key}» не найден в релизе. Откройте страницу GitHub.
+                      </div>
+                    )}
+
+                    {updateInstalling && updateProgress && (
+                      <div className="space-y-1">
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                          <div
+                            className="h-full bg-sky-500 transition-all duration-200"
+                            style={{ width: `${Math.max(4, Math.min(100, updateProgress.percent))}%` }}
+                          />
+                        </div>
+                        <div className="flex justify-between font-mono text-[10.5px] text-slate-500 tabular-nums">
+                          <span>{updateProgress.stage}</span>
+                          <span>
+                            {formatBytes(updateProgress.downloaded_bytes)}
+                            {updateProgress.total_bytes > 0 ? ` / ${formatBytes(updateProgress.total_bytes)}` : ''}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {updateOutcome && (
+                      <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
+                        <div className="font-semibold">{updateOutcome.message}</div>
+                        <div className="mt-0.5 truncate font-mono text-[10px] opacity-80">
+                          {updateOutcome.file_path}
+                        </div>
+                      </div>
+                    )}
+
+                    {updateResult.notes && (
+                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-950 p-2.5 font-sans text-[11px] leading-relaxed text-slate-200 dark:border-slate-800">
+                        {updateResult.notes}
+                      </pre>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div>

@@ -40,10 +40,20 @@ import {
   AgentWorkspaceBar,
   type AgentSidePanelTab,
 } from './components/agent/AgentWorkspaceBar';
+import { invokeBackend, isTauriRuntime } from './api/transport';
+import {
+  checkForUpdatesWeb,
+  DEFAULT_GITHUB_REPO,
+  FALLBACK_APP_VERSION,
+  isTrustedDownloadUrl,
+  type AppVersionInfo,
+  type InstallOutcome,
+  type UpdateCheckResult,
+  type UpdateProgress,
+} from './core/updater';
 import { ChatMetaModal } from './components/modals/ChatMetaModal';
 import { MigrationModal } from './components/modals/MigrationModal';
-import { ReleaseModal } from './components/modals/ReleaseModal';
-import { SettingsDrawer } from './components/modals/SettingsDrawer';
+import { SettingsDrawer, type SettingsSection } from './components/modals/SettingsDrawer';
 import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
 
 const STORAGE_KEY = 'mwai_workspace_v1';
@@ -136,12 +146,21 @@ export default function App() {
   const [pinnedFiles, setPinnedFiles] = useState(true);
   const [editingChat, setEditingChat] = useState<ChatSession | null>(null);
   const [migrationOpen, setMigrationOpen] = useState(false);
-  const [releaseOpen, setReleaseOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  const [currentVersion, setCurrentVersion] = useState<string>(FALLBACK_APP_VERSION);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [updateInstalling, setUpdateInstalling] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateOutcome, setUpdateOutcome] = useState<InstallOutcome | null>(null);
+
   const streamTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
+  const autoCheckRanRef = useRef(false);
 
   // Persist workspace to localStorage
   useEffect(() => {
@@ -209,6 +228,178 @@ export default function App() {
       { id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, timestamp: formatFullTime(), level, module, message },
       ...prev.slice(0, 99),
     ]);
+  };
+
+  const runUpdateCheck = async (silent: boolean) => {
+    if (updateChecking || updateInstalling) return;
+    setUpdateChecking(true);
+    setUpdateError(null);
+    const repo = settings.updateRepo || DEFAULT_GITHUB_REPO;
+    try {
+      let result: UpdateCheckResult;
+      if (isTauriRuntime()) {
+        const nativeRes = await invokeBackend<UpdateCheckResult>('check_for_updates', { repo });
+        if (!nativeRes) throw new Error('Backend не вернул результат проверки');
+        result = nativeRes;
+      } else {
+        result = await checkForUpdatesWeb(repo, currentVersion, settings.platform);
+      }
+      setUpdateResult(result);
+      if (result.has_update) {
+        appendLog('info', 'updater', `Доступно обновление ${result.tag} (текущая v${result.current_version})`);
+        if (silent) {
+          showToast(`Доступно обновление mwai ${result.tag}`);
+        } else {
+          showToast(`Найдено обновление ${result.tag}`);
+        }
+      } else if (!silent) {
+        appendLog('info', 'updater', `Установлена актуальная версия v${result.current_version}`);
+        showToast(`Установлена актуальная версия v${result.current_version}`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Не удалось проверить обновления';
+      if (!silent) {
+        setUpdateError(msg);
+        showToast(`Ошибка проверки обновлений: ${msg}`);
+      }
+      appendLog('warn', 'updater', `Проверка обновлений: ${msg}`);
+    } finally {
+      setUpdateChecking(false);
+    }
+  };
+
+  // Query compiled version in Tauri and perform optional startup auto-check
+  useEffect(() => {
+    if (autoCheckRanRef.current) return;
+    autoCheckRanRef.current = true;
+
+    let cancelled = false;
+    (async () => {
+      let resolvedVersion = FALLBACK_APP_VERSION;
+      if (isTauriRuntime()) {
+        try {
+          const info = await invokeBackend<AppVersionInfo>('get_app_version');
+          if (!cancelled && info?.version) {
+            resolvedVersion = info.version;
+            setCurrentVersion(info.version);
+          }
+        } catch {
+          // Keep fallback version
+        }
+      }
+      if (!cancelled && settings.autoCheckUpdates) {
+        const repo = settings.updateRepo || DEFAULT_GITHUB_REPO;
+        try {
+          const result = isTauriRuntime()
+            ? await invokeBackend<UpdateCheckResult>('check_for_updates', { repo })
+            : await checkForUpdatesWeb(repo, resolvedVersion, settings.platform);
+          if (!cancelled && result) {
+            setUpdateResult(result);
+            if (result.has_update) {
+              appendLog(
+                'info',
+                'updater',
+                `Доступно обновление ${result.tag} (текущая v${result.current_version})`,
+              );
+              showToast(`Доступно обновление mwai ${result.tag}`);
+            }
+          }
+        } catch (err) {
+          if (!cancelled) {
+            const msg = err instanceof Error ? err.message : 'offline';
+            appendLog('warn', 'updater', `Автопроверка обновлений пропущена: ${msg}`);
+          }
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.autoCheckUpdates, settings.platform, settings.updateRepo]);
+
+  const handleOpenExternalUrl = async (url: string) => {
+    if (!url.startsWith('https://')) return;
+    if (isTauriRuntime()) {
+      try {
+        await invokeBackend('open_external_url', { url });
+        return;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Не удалось открыть ссылку';
+        showToast(msg);
+        return;
+      }
+    }
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.target = '_blank';
+    anchor.rel = 'noopener noreferrer';
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+  };
+
+  const handleInstallUpdate = async () => {
+    const asset = updateResult?.matched_asset;
+    if (!asset || updateInstalling) return;
+    if (!isTrustedDownloadUrl(asset.download_url)) {
+      setUpdateError('Недоверенный URL загрузки обновления');
+      return;
+    }
+
+    if (!isTauriRuntime()) {
+      const anchor = document.createElement('a');
+      anchor.href = asset.download_url;
+      anchor.download = asset.name;
+      anchor.rel = 'noopener noreferrer';
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      showToast(`Загрузка ${asset.name} начата в браузере`);
+      return;
+    }
+
+    setUpdateInstalling(true);
+    setUpdateError(null);
+    setUpdateOutcome(null);
+    setUpdateProgress({
+      active: true,
+      asset_name: asset.name,
+      downloaded_bytes: 0,
+      total_bytes: asset.size,
+      percent: 0,
+      stage: 'downloading',
+    });
+
+    const pollTimer = setInterval(async () => {
+      try {
+        const snap = await invokeBackend<UpdateProgress>('get_update_progress');
+        if (snap) setUpdateProgress(snap);
+      } catch {
+        // Ignore transient polling error
+      }
+    }, 250);
+
+    try {
+      const outcome = await invokeBackend<InstallOutcome>('download_and_install_update', {
+        assetUrl: asset.download_url,
+        assetName: asset.name,
+        expectedSha256: asset.sha256 || null,
+      });
+      if (outcome) {
+        setUpdateOutcome(outcome);
+        appendLog('info', 'updater', outcome.message);
+        showToast(outcome.message);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка загрузки или установки обновления';
+      setUpdateError(msg);
+      appendLog('error', 'updater', msg);
+      showToast(msg);
+    } finally {
+      clearInterval(pollTimer);
+      setUpdateInstalling(false);
+    }
   };
 
   const activeChat = chats.find((c) => c.id === activeChatId) || chats[0];
@@ -689,11 +880,18 @@ export default function App() {
         activeRequestCount={activeSlots.length}
         keepAwakeActive={keepAwakeActive}
         remoteConnectedHost={settings.remoteConnectedHost}
+        availableUpdateVersion={updateResult?.has_update ? updateResult.latest_version : null}
         onChangeMode={setMode}
         onToggleSidebar={() => setSidebarMobileOpen((v) => !v)}
         onOpenMigration={() => setMigrationOpen(true)}
-        onOpenRelease={() => setReleaseOpen(true)}
-        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenSettings={() => {
+          setSettingsSection('hub');
+          setSettingsOpen(true);
+        }}
+        onOpenUpdates={() => {
+          setSettingsSection('updates_logs');
+          setSettingsOpen(true);
+        }}
         onDisconnectRemote={() =>
           setSettings((prev) => ({ ...prev, remoteConnectedHost: null }))
         }
@@ -847,8 +1045,6 @@ export default function App() {
         onImportJson={handleGodotImport}
       />
 
-      <ReleaseModal open={releaseOpen} onClose={() => setReleaseOpen(false)} />
-
       <ProjectPickerModal
         open={projectPickerOpen}
         onClose={() => setProjectPickerOpen(false)}
@@ -857,11 +1053,19 @@ export default function App() {
 
       <SettingsDrawer
         open={settingsOpen}
+        initialSection={settingsSection}
+        currentVersion={currentVersion}
         settings={settings}
         providers={providers}
         mcpServers={mcpServers}
         slashCommands={slashCommands}
         logs={logs}
+        updateResult={updateResult}
+        updateChecking={updateChecking}
+        updateError={updateError}
+        updateInstalling={updateInstalling}
+        updateProgress={updateProgress}
+        updateOutcome={updateOutcome}
         onClose={() => setSettingsOpen(false)}
         onOpenMigration={() => setMigrationOpen(true)}
         onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
@@ -879,6 +1083,15 @@ export default function App() {
             prev.map((m) => (m.id === mcpId ? { ...m, enabled: !m.enabled } : m)),
           )
         }
+        onCheckUpdates={() => {
+          void runUpdateCheck(false);
+        }}
+        onInstallUpdate={() => {
+          void handleInstallUpdate();
+        }}
+        onOpenExternalUrl={(url) => {
+          void handleOpenExternalUrl(url);
+        }}
       />
 
       {/* Non-intrusive toast feedback */}

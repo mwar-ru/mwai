@@ -25,7 +25,7 @@ export type InlineToken =
 
 /**
  * Recovers JSON payloads that contain trailing commentary, literal newlines inside strings,
- * or unescaped Windows backslashes (e.g. C:\Users\mwarr).
+ * or unescaped Windows backslashes (e.g. C:\Users\dev).
  */
 export function recoverJsonObject(raw: string): Record<string, unknown> | null {
   const start = raw.indexOf('{');

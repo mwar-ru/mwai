@@ -1,7 +1,9 @@
-# mwai v0.1.3
+# mwai v0.1.5
 
-Обход вызова `npm run tauri` внутри Gradle при сборке Android APK (`:app:rustBuildArm64Release`).
+Добавлено встроенное кроссплатформенное автообновление через GitHub Releases с проверкой SHA-256.
 
 ## Изменения
-- В `.github/workflows/release.yml` генерация и сборка переведены на прямой запуск `node node_modules/@tauri-apps/cli/tauri.js` (минуя `npx`/`npm`), чтобы `BuildTask.kt` напрямую вызывал `node ../node_modules/@tauri-apps/cli/tauri.js android android-studio-script`.
-- Добавлена автоматическая проверка и фиксация `executable = "node"` в `BuildTask.kt` перед запуском сборки APK, а также вывод версий Node/npm и найденного скрипта `tauri` в лог CI.
+- Реализован модуль автообновления в Rust (`src-tauri/src/updater/mod.rs`) для Windows (`.exe`/`.msi`), Linux (`.AppImage`/`.deb`) и Android (`.apk`).
+- Проверка обновлений загружает последний релиз `mwar-ru/mwai` и сверяет контрольную сумму SHA-256 по `release-manifest.json` перед запуском установщика.
+- В шапке приложения появляется компактный индикатор новой версии при наличии обновления, а в разделе **Настройки → Обновления, Patch Notes и Системный лог** добавлены ручная проверка, автопроверка при запуске, прогресс-бар загрузки и кнопка установки.
+- Добавлены чистые TypeScript-утилиты (`src/core/updater.ts`) и юнит-тесты для сравнения semver, подбора артефакта под платформу и валидации доверенных URL.

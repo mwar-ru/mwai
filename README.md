@@ -15,7 +15,7 @@
 
 ```bash
 npm install
-npm run dev          # Веб-превью + /api/export-zip (порт 3000)
+npm run dev          # Локальный dev-сервер Vite (порт 3000)
 cargo tauri dev      # Полный нативный Desktop-режим Tauri v2
 ```
 

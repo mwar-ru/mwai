@@ -1,0 +1,203 @@
+import type { PlatformKind } from '../types/mwai';
+
+export const DEFAULT_GITHUB_REPO = 'mwar-ru/mwai';
+export const FALLBACK_APP_VERSION = '0.1.5';
+
+export interface AppVersionInfo {
+  version: string;
+  os: string;
+  arch: string;
+  platform_key: string;
+  repo: string;
+}
+
+export interface ReleaseAssetInfo {
+  name: string;
+  size: number;
+  sha256: string;
+  download_url: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string;
+  tag: string;
+  has_update: boolean;
+  release_url: string;
+  published_at: string;
+  notes: string;
+  platform_key: string;
+  matched_asset: ReleaseAssetInfo | null;
+}
+
+export interface UpdateProgress {
+  active: boolean;
+  asset_name: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  stage: string;
+}
+
+export interface InstallOutcome {
+  status: string;
+  file_path: string;
+  sha256_verified: boolean;
+  message: string;
+}
+
+interface GitHubReleasePayload {
+  tag_name?: string;
+  html_url?: string;
+  published_at?: string;
+  body?: string;
+  assets?: Array<{
+    name?: string;
+    size?: number;
+    browser_download_url?: string;
+  }>;
+}
+
+interface ReleaseManifestPayload {
+  assets?: Array<{
+    name?: string;
+    sha256?: string;
+  }>;
+}
+
+export function normalizeSemver(raw: string): [number, number, number, string | null] {
+  const cleaned = raw.trim().replace(/^[vV]+/, '');
+  const dashIdx = cleaned.indexOf('-');
+  const core = dashIdx >= 0 ? cleaned.slice(0, dashIdx) : cleaned;
+  const pre = dashIdx >= 0 ? cleaned.slice(dashIdx + 1) : null;
+  const parts = core.split('.');
+  const major = Number.parseInt(parts[0] ?? '0', 10) || 0;
+  const minor = Number.parseInt(parts[1] ?? '0', 10) || 0;
+  const patch = Number.parseInt(parts[2] ?? '0', 10) || 0;
+  return [major, minor, patch, pre];
+}
+
+export function compareSemver(a: string, b: string): -1 | 0 | 1 {
+  const [ma, nia, pa, prea] = normalizeSemver(a);
+  const [mb, nib, pb, preb] = normalizeSemver(b);
+  if (ma !== mb) return ma > mb ? 1 : -1;
+  if (nia !== nib) return nia > nib ? 1 : -1;
+  if (pa !== pb) return pa > pb ? 1 : -1;
+  if (prea === preb) return 0;
+  if (prea === null) return 1;
+  if (preb === null) return -1;
+  return prea > preb ? 1 : -1;
+}
+
+export function platformKindToKey(platform: PlatformKind): string {
+  switch (platform) {
+    case 'windows':
+      return 'windows-x64';
+    case 'linux':
+      return 'linux-x64';
+    case 'android':
+      return 'android-arm64';
+    case 'macos':
+      return 'macos-arm64';
+    default:
+      return 'windows-x64';
+  }
+}
+
+export function selectAssetForPlatform(
+  assets: ReleaseAssetInfo[],
+  platformKey: string,
+): ReleaseAssetInfo | null {
+  const suffixes =
+    platformKey === 'windows-x64'
+      ? ['windows-x64.exe', 'windows-x64.msi']
+      : platformKey === 'linux-x64'
+        ? ['linux-x64.appimage', 'linux-x64.deb']
+        : platformKey === 'android-arm64'
+          ? ['android-arm64.apk', '.apk']
+          : [];
+
+  for (const suffix of suffixes) {
+    const match = assets.find((a) => a.name.toLowerCase().endsWith(suffix));
+    if (match) return match;
+  }
+  return null;
+}
+
+export function isTrustedDownloadUrl(url: string): boolean {
+  return (
+    url.startsWith('https://github.com/') ||
+    url.startsWith('https://objects.githubusercontent.com/') ||
+    url.startsWith('https://release-assets.githubusercontent.com/')
+  );
+}
+
+export function sanitizeRepo(raw?: string): string {
+  const candidate = (raw ?? DEFAULT_GITHUB_REPO).trim();
+  if (/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(candidate)) {
+    return candidate;
+  }
+  return DEFAULT_GITHUB_REPO;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 Б';
+  if (bytes < 1024) return `${bytes} Б`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} КБ`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} МБ`;
+}
+
+export function parseGitHubReleaseCheck(
+  payload: GitHubReleasePayload,
+  currentVersion: string,
+  platformKey: string,
+  manifest?: ReleaseManifestPayload | null,
+): UpdateCheckResult {
+  const tag = String(payload.tag_name ?? '').trim();
+  const latestVersion = tag.replace(/^[vV]+/, '');
+  const shaMap = new Map<string, string>();
+  for (const item of manifest?.assets ?? []) {
+    if (item.name && item.sha256) {
+      shaMap.set(item.name, item.sha256);
+    }
+  }
+  const assets: ReleaseAssetInfo[] = (payload.assets ?? [])
+    .filter((a) => a.name && a.name !== 'release-manifest.json' && a.browser_download_url)
+    .map((a) => {
+      const name = String(a.name);
+      return {
+        name,
+        size: Number(a.size ?? 0),
+        sha256: shaMap.get(name) ?? '',
+        download_url: String(a.browser_download_url),
+      };
+    });
+
+  return {
+    current_version: currentVersion,
+    latest_version: latestVersion || currentVersion,
+    tag: tag || `v${currentVersion}`,
+    has_update: Boolean(latestVersion) && compareSemver(latestVersion, currentVersion) === 1,
+    release_url: String(payload.html_url ?? `https://github.com/${DEFAULT_GITHUB_REPO}/releases`),
+    published_at: String(payload.published_at ?? ''),
+    notes: String(payload.body ?? ''),
+    platform_key: platformKey,
+    matched_asset: selectAssetForPlatform(assets, platformKey),
+  };
+}
+
+export async function checkForUpdatesWeb(
+  repo: string,
+  currentVersion: string,
+  platform: PlatformKind,
+): Promise<UpdateCheckResult> {
+  const safeRepo = sanitizeRepo(repo);
+  const res = await fetch(`https://api.github.com/repos/${safeRepo}/releases/latest`, {
+    headers: { Accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) {
+    throw new Error(`GitHub API HTTP ${res.status}`);
+  }
+  const payload = (await res.json()) as GitHubReleasePayload;
+  return parseGitHubReleaseCheck(payload, currentVersion, platformKindToKey(platform), null);
+}

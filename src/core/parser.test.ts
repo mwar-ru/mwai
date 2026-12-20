@@ -9,12 +9,12 @@ import {
 } from './parser';
 
 test('recoverJsonObject repairs unescaped Windows paths and trailing text', () => {
-  const raw = '{"name":"project_read_file","arguments":{"path":"C:\\Users\\mwarr\\mwai\\Cargo.toml"}} extra trailing note';
+  const raw = '{"name":"project_read_file","arguments":{"path":"C:\\Users\\dev\\sample-app\\Cargo.toml"}} extra trailing note';
   const obj = recoverJsonObject(raw);
   assert.ok(obj);
   assert.equal(obj.name, 'project_read_file');
   const args = obj.arguments as Record<string, unknown>;
-  assert.equal(args.path, 'C:\\Users\\mwarr\\mwai\\Cargo.toml');
+  assert.equal(args.path, 'C:\\Users\\dev\\sample-app\\Cargo.toml');
 });
 
 test('parseAssistantPayload extracts <think>, XML/BBCode tool calls, and strips empty <details>', () => {
