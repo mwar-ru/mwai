@@ -42,6 +42,16 @@ import {
 } from './components/agent/AgentWorkspaceBar';
 import { invokeBackend, isTauriRuntime } from './api/transport';
 import {
+  buildOpenAiMessages,
+  fetchProviderModelsWeb,
+  mapRustProviderToUi,
+  mapUiProviderToRust,
+  maskApiKey,
+  type RustProviderConfig,
+  type StartStreamResponse,
+  type StreamSnapshot,
+} from './core/llmClient';
+import {
   checkForUpdatesWeb,
   DEFAULT_GITHUB_REPO,
   FALLBACK_APP_VERSION,
@@ -160,6 +170,7 @@ export default function App() {
   const [updateOutcome, setUpdateOutcome] = useState<InstallOutcome | null>(null);
 
   const streamTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
+  const previewKeysRef = useRef<Map<string, string>>(new Map());
   const autoCheckRanRef = useRef(false);
 
   // Persist workspace to localStorage
@@ -283,8 +294,22 @@ export default function App() {
             resolvedVersion = info.version;
             setCurrentVersion(info.version);
           }
+          const snap = await invokeBackend<{ providers?: RustProviderConfig[] }>(
+            'get_workspace_snapshot',
+          );
+          if (!cancelled && Array.isArray(snap?.providers) && snap.providers.length > 0) {
+            const mapped = snap.providers.map(mapRustProviderToUi);
+            setProviders(mapped);
+            setSelectedProviderId((prev) =>
+              mapped.some((p) => p.id === prev) ? prev : mapped[0].id,
+            );
+            setSelectedModel((prev) => {
+              const owner = mapped.find((p) => p.models.includes(prev));
+              return owner ? prev : mapped[0].models[0];
+            });
+          }
         } catch {
-          // Keep fallback version
+          // Keep fallback version / local providers
         }
       }
       if (!cancelled && settings.autoCheckUpdates) {
@@ -451,6 +476,9 @@ export default function App() {
       clearInterval(timer);
       streamTimersRef.current.delete(requestId);
     }
+    if (isTauriRuntime()) {
+      void invokeBackend('stop_llm_request', { requestId }).catch(() => {});
+    }
     const slot = activeSlots.find((s) => s.requestId === requestId);
     setActiveSlots((prev) => prev.filter((s) => s.requestId !== requestId));
     if (slot) {
@@ -463,6 +491,141 @@ export default function App() {
       );
       appendLog('warn', 'llm::stream', `Генерация остановлена вручную (${slot.scopeTitle})`);
     }
+  };
+
+  const handleUpdateProvider = (provId: string, patch: Partial<ProviderConfig>) => {
+    setProviders((prev) => {
+      const next = prev.map((p) => (p.id === provId ? { ...p, ...patch } : p));
+      const updated = next.find((p) => p.id === provId);
+      if (updated && isTauriRuntime()) {
+        void invokeBackend('upsert_provider', {
+          provider: mapUiProviderToRust(updated),
+        }).catch((err) => {
+          appendLog('warn', 'providers', `Не удалось сохранить провайдера: ${String(err)}`);
+        });
+      }
+      return next;
+    });
+  };
+
+  const handleAddCustomProvider = async (prov: ProviderConfig, apiKey?: string) => {
+    const nextProv: ProviderConfig = {
+      ...prov,
+      apiKeyMasked: apiKey ? maskApiKey(apiKey) : undefined,
+    };
+    setProviders((prev) => [...prev, nextProv]);
+    if (isTauriRuntime()) {
+      try {
+        await invokeBackend('upsert_provider', { provider: mapUiProviderToRust(nextProv) });
+        if (apiKey?.trim()) {
+          const masked = await invokeBackend<string | null>('set_provider_api_key', {
+            providerId: nextProv.id,
+            apiKey: apiKey.trim(),
+          });
+          setProviders((prev) =>
+            prev.map((p) =>
+              p.id === nextProv.id ? { ...p, apiKeyMasked: masked ?? undefined } : p,
+            ),
+          );
+        }
+      } catch (err) {
+        appendLog('warn', 'providers', `Ошибка сохранения провайдера: ${String(err)}`);
+      }
+    } else if (apiKey?.trim()) {
+      previewKeysRef.current.set(nextProv.id, apiKey.trim());
+    }
+    showToast(`Провайдер «${prov.name}» добавлен`);
+  };
+
+  const handleSaveProviderApiKey = async (providerId: string, apiKey: string) => {
+    const trimmed = apiKey.trim();
+    if (isTauriRuntime()) {
+      const masked = await invokeBackend<string | null>('set_provider_api_key', {
+        providerId,
+        apiKey: trimmed,
+      });
+      setProviders((prev) =>
+        prev.map((p) =>
+          p.id === providerId ? { ...p, apiKeyMasked: masked ?? undefined } : p,
+        ),
+      );
+      appendLog('info', 'secrets', trimmed ? `API-ключ обновлён (${providerId})` : `API-ключ удалён (${providerId})`);
+      return;
+    }
+    if (trimmed) {
+      previewKeysRef.current.set(providerId, trimmed);
+    } else {
+      previewKeysRef.current.delete(providerId);
+    }
+    setProviders((prev) =>
+      prev.map((p) =>
+        p.id === providerId ? { ...p, apiKeyMasked: trimmed ? maskApiKey(trimmed) : undefined } : p,
+      ),
+    );
+  };
+
+  const handleRefreshProviderModels = async (
+    providerId: string,
+    baseUrlOverride?: string,
+  ): Promise<string> => {
+    const target = providers.find((p) => p.id === providerId);
+    if (!target) throw new Error('Провайдер не найден');
+    const urlToUse = baseUrlOverride?.trim() || target.baseUrl;
+
+    if (isTauriRuntime()) {
+      const updatedRust = await invokeBackend<RustProviderConfig>('refresh_provider_models', {
+        providerId,
+        baseUrlOverride: urlToUse,
+      });
+      if (!updatedRust) throw new Error('Backend не вернул список моделей');
+      const mapped = mapRustProviderToUi(updatedRust);
+      setProviders((prev) => prev.map((p) => (p.id === providerId ? mapped : p)));
+      if (selectedProviderId === providerId && !mapped.models.includes(selectedModel)) {
+        setSelectedModel(mapped.models[0]);
+      }
+      appendLog(
+        'info',
+        'llm::models',
+        `Обновлён список моделей ${mapped.name}: ${mapped.models.length} шт. (n_ctx ${mapped.contextLength})`,
+      );
+      return `Загружено моделей: ${mapped.models.length} (n_ctx ${mapped.contextLength.toLocaleString('ru-RU')})`;
+    }
+
+    const sessionKey = previewKeysRef.current.get(providerId);
+    const result = await fetchProviderModelsWeb(urlToUse, sessionKey);
+    setProviders((prev) =>
+      prev.map((p) =>
+        p.id === providerId
+          ? {
+              ...p,
+              baseUrl: urlToUse,
+              models: result.models,
+              contextLength: result.contextLength ?? p.contextLength,
+            }
+          : p,
+      ),
+    );
+    if (selectedProviderId === providerId && !result.models.includes(selectedModel)) {
+      setSelectedModel(result.models[0]);
+    }
+    return `Загружено моделей: ${result.models.length}`;
+  };
+
+  const handleDeleteProvider = (providerId: string) => {
+    if (providers.length <= 1) return;
+    setProviders((prev) => {
+      const next = prev.filter((p) => p.id !== providerId);
+      if (selectedProviderId === providerId && next[0]) {
+        setSelectedProviderId(next[0].id);
+        setSelectedModel(next[0].models[0]);
+      }
+      return next;
+    });
+    previewKeysRef.current.delete(providerId);
+    if (isTauriRuntime()) {
+      void invokeBackend('delete_provider', { providerId }).catch(() => {});
+    }
+    showToast('Провайдер удалён');
   };
 
   const handleCreateChat = () => {
@@ -626,12 +789,13 @@ export default function App() {
           ? `Режим **Plan** активно заблокировал мутирующий вызов \`${plannedTool}\`.\n\n### Предложенный план действий\n1. Проанализировать затронутые модули проекта \`${activeProject.name}\`.\n2. После переключения политики в **Auto** или **Build** применить правки с последующей проверкой \`cargo check\`.`
           : `Шаг выполнен в проекте **${activeProject.name}** (политика \`${activeProject.policy}\`).\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${activeProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
 
-    const thinkingText =
-      reasoningEffort === 'none'
-        ? undefined
-        : scopeType === 'chat'
-          ? `Режим Чат (${provider.name}): агентные инструменты не подключаются, формирую прямой структурированный ответ.`
-          : `Режим Агент (${activeProject.name}, политика ${activeProject.policy}): проверяю разрешённые инструменты и формирую пошаговую карточку.`;
+    const isNativeChatStream = isTauriRuntime() && scopeType === 'chat';
+
+    const thinkingText = isNativeChatStream || reasoningEffort === 'none'
+      ? undefined
+      : scopeType === 'chat'
+        ? `Режим Чат (${provider.name}): агентные инструменты не подключаются, формирую прямой структурированный ответ.`
+        : `Режим Агент (${activeProject.name}, политика ${activeProject.policy}): проверяю разрешённые инструменты и формирую пошаговую карточку.`;
 
     const assistantMsg: MessageItem = {
       id: assistantMsgId,
@@ -662,6 +826,101 @@ export default function App() {
     };
 
     updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, userMsg, assistantMsg]);
+
+    // Real OpenAI-compatible SSE streaming in native Tauri runtime (Chat mode)
+    if (isTauriRuntime() && scopeType === 'chat') {
+      const openAiMessages = buildOpenAiMessages(
+        activeChat.messages,
+        payload.text,
+        activeChat.systemPrompt,
+        { noContext: payload.noContext, tempContext: payload.tempContext },
+      );
+
+      void (async () => {
+        try {
+          const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
+            providerId: provider.id,
+            model: selectedModel,
+            messages: openAiMessages,
+            reasoningEffort,
+            scopeId,
+          });
+          if (!started) throw new Error('Не удалось запустить поток LLM');
+
+          const nativeReqId = started.request_id;
+          setActiveSlots((prev) => [
+            ...prev,
+            {
+              requestId: nativeReqId,
+              providerId: provider.id,
+              model: selectedModel,
+              scopeType,
+              scopeId,
+              scopeTitle,
+              startedAt: Date.now(),
+            },
+          ]);
+          appendLog(
+            'info',
+            'llm::stream',
+            `Запущен реальный поток ${selectedModel} (${provider.name}) в «${scopeTitle}»`,
+          );
+
+          const pollTimer = setInterval(async () => {
+            try {
+              const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+                requestId: nativeReqId,
+              });
+              if (!snap) return;
+
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        content:
+                          snap.status === 'error'
+                            ? `${snap.content}\n\n**Ошибка LLM:** ${snap.error || 'неизвестный сбой'}`.trim()
+                            : snap.content,
+                        thinking: snap.reasoning || m.thinking,
+                        interrupted: snap.status === 'stopped',
+                        tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
+                        tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
+                      }
+                    : m,
+                ),
+              );
+
+              if (snap.status !== 'streaming') {
+                clearInterval(pollTimer);
+                streamTimersRef.current.delete(nativeReqId);
+                setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+                if (snap.status === 'error' && snap.error) {
+                  appendLog('error', 'llm::stream', snap.error);
+                  showToast(`Ошибка LLM: ${snap.error}`);
+                }
+              }
+            } catch {
+              // Ignore transient poll error
+            }
+          }, 120);
+
+          streamTimersRef.current.set(nativeReqId, pollTimer);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Ошибка запуска LLM';
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            prev.map((m) =>
+              m.id === assistantMsgId
+                ? { ...m, content: `**Ошибка подключения к модели:** ${msg}` }
+                : m,
+            ),
+          );
+          appendLog('error', 'llm::stream', msg);
+          showToast(msg);
+        }
+      })();
+      return;
+    }
 
     const slot: ActiveRequestSlot = {
       requestId,
@@ -1069,15 +1328,13 @@ export default function App() {
         onClose={() => setSettingsOpen(false)}
         onOpenMigration={() => setMigrationOpen(true)}
         onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
-        onUpdateProvider={(provId, patch) =>
-          setProviders((prev) =>
-            prev.map((p) => (p.id === provId ? { ...p, ...patch } : p)),
-          )
-        }
-        onAddCustomProvider={(prov) => {
-          setProviders((prev) => [...prev, prov]);
-          showToast(`Провайдер «${prov.name}» добавлен`);
+        onUpdateProvider={handleUpdateProvider}
+        onAddCustomProvider={(prov, apiKey) => {
+          void handleAddCustomProvider(prov, apiKey);
         }}
+        onSaveProviderApiKey={handleSaveProviderApiKey}
+        onRefreshProviderModels={handleRefreshProviderModels}
+        onDeleteProvider={handleDeleteProvider}
         onToggleMcp={(mcpId) =>
           setMcpServers((prev) =>
             prev.map((m) => (m.id === mcpId ? { ...m, enabled: !m.enabled } : m)),
@@ -1092,6 +1349,7 @@ export default function App() {
         onOpenExternalUrl={(url) => {
           void handleOpenExternalUrl(url);
         }}
+        isTauri={isTauriRuntime()}
       />
 
       {/* Non-intrusive toast feedback */}

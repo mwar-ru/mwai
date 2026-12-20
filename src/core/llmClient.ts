@@ -1,0 +1,164 @@
+import type { MessageItem, ProviderConfig } from '../types/mwai';
+
+export interface LlmMessageInput {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface StreamSnapshot {
+  request_id: string;
+  status: 'streaming' | 'done' | 'stopped' | 'error';
+  content: string;
+  reasoning: string;
+  error: string | null;
+  tokens_used: number;
+  tok_per_sec: number;
+}
+
+export interface StartStreamResponse {
+  request_id: string;
+  active_requests: number;
+  keep_awake_active: boolean;
+}
+
+export interface RustProviderConfig {
+  id: string;
+  name: string;
+  base_url: string;
+  is_online: boolean;
+  allow_parallel: boolean;
+  max_concurrent: number;
+  api_key_masked: string | null;
+  models: string[];
+  context_length: number;
+  reasoning_efforts: string[];
+  status: 'ok' | 'limit' | 'unavailable';
+}
+
+export function normalizeBaseUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+export function maskApiKey(key: string): string | undefined {
+  const trimmed = key.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length <= 8) return '••••••••';
+  return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
+}
+
+export function parseModelsPayload(payload: unknown): string[] {
+  if (!payload || typeof payload !== 'object') return [];
+  const obj = payload as Record<string, unknown>;
+  const out: string[] = [];
+
+  if (Array.isArray(obj.data)) {
+    for (const item of obj.data) {
+      if (item && typeof item === 'object' && typeof (item as Record<string, unknown>).id === 'string') {
+        const id = ((item as Record<string, unknown>).id as string).trim();
+        if (id && !out.includes(id)) out.push(id);
+      }
+    }
+  }
+
+  if (out.length === 0 && Array.isArray(obj.models)) {
+    for (const item of obj.models) {
+      if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        const raw = typeof rec.name === 'string' ? rec.name : typeof rec.id === 'string' ? rec.id : '';
+        const clean = raw.trim();
+        if (clean && !out.includes(clean)) out.push(clean);
+      }
+    }
+  }
+
+  return out;
+}
+
+export function buildOpenAiMessages(
+  history: MessageItem[],
+  userText: string,
+  systemPrompt?: string,
+  options?: { noContext?: boolean; tempContext?: boolean },
+): LlmMessageInput[] {
+  const result: LlmMessageInput[] = [];
+  const cleanSystem = systemPrompt?.trim();
+  if (cleanSystem) {
+    result.push({ role: 'system', content: cleanSystem });
+  }
+
+  if (!options?.noContext) {
+    for (const msg of history) {
+      if (msg.isSystemTrigger) continue;
+      if (!msg.inContext && !msg.temporaryContext) continue;
+      if (msg.role === 'user' || msg.role === 'assistant') {
+        const trimmed = msg.content.trim();
+        if (trimmed) {
+          result.push({ role: msg.role, content: trimmed });
+        }
+      }
+    }
+  }
+
+  result.push({ role: 'user', content: userText });
+  return result;
+}
+
+export function mapRustProviderToUi(rp: RustProviderConfig): ProviderConfig {
+  return {
+    id: rp.id,
+    name: rp.name,
+    baseUrl: rp.base_url,
+    isOnline: rp.is_online,
+    allowParallel: rp.allow_parallel,
+    maxConcurrent: rp.max_concurrent,
+    apiKeyMasked: rp.api_key_masked ?? undefined,
+    models: rp.models.length > 0 ? rp.models : ['default-model'],
+    favoriteModels: [],
+    contextLength: rp.context_length,
+    reasoningEfforts: (rp.reasoning_efforts.length > 0
+      ? rp.reasoning_efforts
+      : ['none', 'medium', 'high']) as ProviderConfig['reasoningEfforts'],
+    status: rp.status,
+    timeoutSec: 300,
+  };
+}
+
+export function mapUiProviderToRust(p: ProviderConfig): RustProviderConfig {
+  return {
+    id: p.id,
+    name: p.name,
+    base_url: normalizeBaseUrl(p.baseUrl),
+    is_online: p.isOnline,
+    allow_parallel: p.allowParallel,
+    max_concurrent: Math.max(1, p.maxConcurrent),
+    api_key_masked: p.apiKeyMasked ?? null,
+    models: p.models,
+    context_length: p.contextLength,
+    reasoning_efforts: p.reasoningEfforts,
+    status: p.status,
+  };
+}
+
+export async function fetchProviderModelsWeb(
+  baseUrl: string,
+  apiKey?: string,
+): Promise<{ models: string[]; contextLength?: number }> {
+  const normalized = normalizeBaseUrl(baseUrl);
+  if (!/^https?:\/\//i.test(normalized)) {
+    throw new Error('Некорректный Base URL (ожидается http:// или https://)');
+  }
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (apiKey?.trim()) {
+    headers.Authorization = `Bearer ${apiKey.trim()}`;
+  }
+  const res = await fetch(`${normalized}/models`, { headers });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status} при запросе /models`);
+  }
+  const data = await res.json();
+  const models = parseModelsPayload(data);
+  if (models.length === 0) {
+    throw new Error('Список моделей пуст');
+  }
+  return { models };
+}

@@ -1,8 +1,9 @@
 use crate::llm::concurrency::ConcurrencyManager;
-use crate::llm::vendors::default_providers;
+use crate::llm::vendors::{default_providers, mask_api_key};
 use crate::system::KeepAwakeCoordinator;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -97,10 +98,12 @@ pub struct WorkspaceSnapshot {
 
 pub struct AppState {
     pub mode: AppMode,
+    pub data_dir: PathBuf,
     pub chats_dir: PathBuf,
     pub chats: Vec<ChatSession>,
     pub projects: Vec<ProjectEntry>,
     pub providers: Vec<ProviderConfig>,
+    secrets: HashMap<String, String>,
     pub concurrency: ConcurrencyManager,
     pub keep_awake: KeepAwakeCoordinator,
 }
@@ -113,24 +116,63 @@ impl AppState {
         let chats_dir = base_dir.join("chats");
         let _ = fs::create_dir_all(&chats_dir);
 
-        let now = Utc::now();
-        let initial_chat = ChatSession {
-            id: "chat-default".to_string(),
-            title: "Новый чат".to_string(),
-            auto_titled: true,
-            system_prompt: String::new(),
-            storage_file: chats_dir.join("chat-default.json").to_string_lossy().into_owned(),
-            created_at: now,
-            updated_at: now,
-            messages: Vec::new(),
-        };
+        let secrets_path = base_dir.join("secrets.json");
+        let secrets: HashMap<String, String> = fs::read_to_string(&secrets_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let providers_path = base_dir.join("providers.json");
+        let mut providers: Vec<ProviderConfig> = fs::read_to_string(&providers_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .filter(|v: &Vec<ProviderConfig>| !v.is_empty())
+            .unwrap_or_else(default_providers);
+
+        for prov in &mut providers {
+            prov.api_key_masked = secrets.get(&prov.id).and_then(|k| mask_api_key(k));
+        }
+
+        let mut chats: Vec<ChatSession> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&chats_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(raw) = fs::read_to_string(&path) {
+                        if let Ok(session) = serde_json::from_str::<ChatSession>(&raw) {
+                            chats.push(session);
+                        }
+                    }
+                }
+            }
+        }
+        chats.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+
+        if chats.is_empty() {
+            let now = Utc::now();
+            chats.push(ChatSession {
+                id: "chat-default".to_string(),
+                title: "Новый чат".to_string(),
+                auto_titled: true,
+                system_prompt: String::new(),
+                storage_file: chats_dir
+                    .join("chat-default.json")
+                    .to_string_lossy()
+                    .into_owned(),
+                created_at: now,
+                updated_at: now,
+                messages: Vec::new(),
+            });
+        }
 
         Self {
             mode: AppMode::Chat,
+            data_dir: base_dir,
             chats_dir,
-            chats: vec![initial_chat],
+            chats,
             projects: Vec::new(),
-            providers: default_providers(),
+            providers,
+            secrets,
             concurrency: ConcurrencyManager::new(),
             keep_awake: KeepAwakeCoordinator::new(true),
         }
@@ -206,16 +248,78 @@ impl AppState {
         }
     }
 
-    pub fn upsert_provider(&mut self, provider: ProviderConfig) {
+    pub fn upsert_provider(&mut self, mut provider: ProviderConfig) -> Result<(), String> {
+        provider.api_key_masked = self.secrets.get(&provider.id).and_then(|k| mask_api_key(k));
         if let Some(existing) = self.providers.iter_mut().find(|p| p.id == provider.id) {
             *existing = provider;
         } else {
             self.providers.push(provider);
         }
+        self.save_providers()
+    }
+
+    pub fn delete_provider(&mut self, provider_id: &str) -> Result<(), String> {
+        self.providers.retain(|p| p.id != provider_id);
+        self.secrets.remove(provider_id);
+        self.save_providers()?;
+        self.save_secrets()
+    }
+
+    pub fn set_provider_api_key(
+        &mut self,
+        provider_id: &str,
+        raw_key: &str,
+    ) -> Result<Option<String>, String> {
+        let trimmed = raw_key.trim();
+        let masked = if trimmed.is_empty() {
+            self.secrets.remove(provider_id);
+            None
+        } else {
+            self.secrets.insert(provider_id.to_string(), trimmed.to_string());
+            mask_api_key(trimmed)
+        };
+        if let Some(prov) = self.providers.iter_mut().find(|p| p.id == provider_id) {
+            prov.api_key_masked = masked.clone();
+        }
+        self.save_secrets()?;
+        self.save_providers()?;
+        Ok(masked)
+    }
+
+    pub fn get_provider_api_key(&self, provider_id: &str) -> Option<String> {
+        self.secrets
+            .get(provider_id)
+            .cloned()
+            .filter(|k| !k.trim().is_empty())
     }
 
     pub fn set_keep_awake_enabled(&mut self, enabled: bool) {
-        self.keep_awake.set_enabled(enabled, self.concurrency.total_active());
+        self.keep_awake
+            .set_enabled(enabled, self.concurrency.total_active());
+    }
+
+    pub fn save_providers(&self) -> Result<(), String> {
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("providers.json");
+        let serialized = serde_json::to_string_pretty(&self.providers).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())
+    }
+
+    fn save_secrets(&self) -> Result<(), String> {
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("secrets.json");
+        let serialized = serde_json::to_string_pretty(&self.secrets).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o600);
+                let _ = fs::set_permissions(&path, perms);
+            }
+        }
+        Ok(())
     }
 
     fn persist_chat(&self, chat: &ChatSession) -> Result<(), String> {

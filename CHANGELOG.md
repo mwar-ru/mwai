@@ -2,6 +2,14 @@
 
 Все заметные изменения в проекте `mwai` фиксируются в этом файле.
 
+## [0.1.6] - 2026-12-20
+
+### Добавлено
+- Настоящий потоковый SSE-клиент LLM в Rust (`src-tauri/src/llm/client.rs` + `stream_registry.rs`) для OpenAI-compatible серверов (llama-swap, Ollama, OpenRouter, Gemini, OpenAI) с поддержкой `reasoning_content`, отмены генерации, подсчёта токенов/`tok/s`, блокировки конкурентности и Desktop Keep-Awake.
+- Раздельное хранение API-ключей в `<AppData>/mwai/secrets.json` (с маскированием в интерфейсе) и сохранение `providers.json` и `chats/*.json` на диск.
+- В **Настройки → Провайдеры** добавлено редактирование Base URL, сохранение/очистка API-ключа, автообнаружение моделей `/models` + `/props` и удаление провайдеров.
+- Добавлены чистые утилиты `src/core/llmClient.ts` и юнит-тесты для Rust и TypeScript.
+
 ## [0.1.5] - 2026-12-20
 
 ### Добавлено

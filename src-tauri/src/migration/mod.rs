@@ -88,7 +88,7 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                 .map(|arr| arr.iter().filter_map(|m| m.as_str().map(ToString::to_string)).collect())
                 .unwrap_or_default();
 
-            state.upsert_provider(ProviderConfig {
+            let _ = state.upsert_provider(ProviderConfig {
                 id,
                 name: name.to_string(),
                 base_url: base_url.to_string(),

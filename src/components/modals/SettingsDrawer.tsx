@@ -9,12 +9,14 @@ import {
   FolderGit2,
   Globe,
   History,
+  KeyRound,
   Palette,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
   Sun,
+  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -63,11 +65,15 @@ interface SettingsDrawerProps {
   onOpenMigration: () => void;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
-  onAddCustomProvider: (provider: ProviderConfig) => void;
+  onAddCustomProvider: (provider: ProviderConfig, apiKey?: string) => void;
+  onSaveProviderApiKey: (providerId: string, apiKey: string) => Promise<void>;
+  onRefreshProviderModels: (providerId: string, baseUrlOverride?: string) => Promise<string>;
+  onDeleteProvider: (providerId: string) => void;
   onToggleMcp: (mcpId: string) => void;
   onCheckUpdates: () => void;
   onInstallUpdate: () => void;
   onOpenExternalUrl: (url: string) => void;
+  isTauri: boolean;
 }
 
 export function SettingsDrawer({
@@ -90,15 +96,24 @@ export function SettingsDrawer({
   onUpdateSettings,
   onUpdateProvider,
   onAddCustomProvider,
+  onSaveProviderApiKey,
+  onRefreshProviderModels,
+  onDeleteProvider,
   onToggleMcp,
   onCheckUpdates,
   onInstallUpdate,
   onOpenExternalUrl,
+  isTauri,
 }: SettingsDrawerProps) {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [newProvName, setNewProvName] = useState('');
   const [newProvUrl, setNewProvUrl] = useState('http://127.0.0.1:8081/v1');
   const [newProvModel, setNewProvModel] = useState('qwen3-coder');
+  const [newProvKey, setNewProvKey] = useState('');
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
+  const [refreshingProvId, setRefreshingProvId] = useState<string | null>(null);
+  const [provStatus, setProvStatus] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [remoteTarget, setRemoteTarget] = useState('192.168.1.42:18480');
 
   useEffect(() => {
@@ -248,87 +263,210 @@ export function SettingsDrawer({
               </p>
 
               <div className="space-y-3">
-                {providers.map((prov) => (
-                  <div
-                    key={prov.id}
-                    className="rounded-xl border border-slate-200 p-3.5 dark:border-slate-800"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                          {prov.name}
+                {providers.map((prov) => {
+                  const urlValue = urlDrafts[prov.id] ?? prov.baseUrl;
+                  const keyValue = keyDrafts[prov.id] ?? '';
+                  const isRefreshing = refreshingProvId === prov.id;
+                  const statusNote = provStatus[prov.id];
+
+                  return (
+                    <div
+                      key={prov.id}
+                      className="rounded-xl border border-slate-200 p-3.5 dark:border-slate-800 space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                            {prov.name}
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {prov.isOnline ? 'Онлайн' : 'Локальный'} · {prov.models.length} мод. · n_ctx{' '}
+                            {prov.contextLength.toLocaleString('ru-RU')}
+                          </div>
                         </div>
-                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                          {prov.baseUrl} · {prov.isOnline ? 'Онлайн' : 'Локальный'} · n_ctx{' '}
-                          {prov.contextLength.toLocaleString('ru-RU')}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={isRefreshing}
+                            onClick={async () => {
+                              setRefreshingProvId(prov.id);
+                              setProvStatus((prev) => {
+                                const next = { ...prev };
+                                delete next[prov.id];
+                                return next;
+                              });
+                              try {
+                                const msg = await onRefreshProviderModels(prov.id, urlValue);
+                                setProvStatus((prev) => ({
+                                  ...prev,
+                                  [prov.id]: { ok: true, text: msg },
+                                }));
+                              } catch (err) {
+                                setProvStatus((prev) => ({
+                                  ...prev,
+                                  [prov.id]: {
+                                    ok: false,
+                                    text: err instanceof Error ? err.message : 'Ошибка запроса /models',
+                                  },
+                                }));
+                              } finally {
+                                setRefreshingProvId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${isRefreshing ? 'animate-spin' : ''}`} />
+                            Модели
+                          </button>
+                          {providers.length > 1 && (
+                            <button
+                              type="button"
+                              aria-label={`Удалить провайдера ${prov.name}`}
+                              onClick={() => onDeleteProvider(prov.id)}
+                              className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                         </div>
                       </div>
-                      {prov.apiKeyMasked && (
-                        <span className="font-mono text-[11px] text-slate-400">
-                          {prov.apiKeyMasked}
-                        </span>
+
+                      <div className="grid grid-cols-1 gap-2">
+                        <input
+                          type="text"
+                          value={urlValue}
+                          aria-label={`Base URL для ${prov.name}`}
+                          onChange={(e) =>
+                            setUrlDrafts((prev) => ({ ...prev, [prov.id]: e.target.value }))
+                          }
+                          onBlur={() => {
+                            const cleaned = urlValue.trim();
+                            if (cleaned && cleaned !== prov.baseUrl) {
+                              onUpdateProvider(prov.id, { baseUrl: cleaned });
+                            }
+                          }}
+                          placeholder="http://127.0.0.1:8080/v1"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                        />
+
+                        <div className="flex items-center gap-2">
+                          <div className="relative flex-1">
+                            <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                            <input
+                              type="password"
+                              value={keyValue}
+                              aria-label={`API ключ для ${prov.name}`}
+                              onChange={(e) =>
+                                setKeyDrafts((prev) => ({ ...prev, [prov.id]: e.target.value }))
+                              }
+                              placeholder={
+                                prov.apiKeyMasked
+                                  ? `Сохранён: ${prov.apiKeyMasked} (введите новый для замены)`
+                                  : 'API-ключ (опционально для локальных)'
+                              }
+                              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                            />
+                          </div>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await onSaveProviderApiKey(prov.id, keyValue);
+                              setKeyDrafts((prev) => ({ ...prev, [prov.id]: '' }));
+                              setProvStatus((prev) => ({
+                                ...prev,
+                                [prov.id]: {
+                                  ok: true,
+                                  text: keyValue.trim()
+                                    ? isTauri
+                                      ? 'Ключ сохранён в защищённом файле приложения'
+                                      : 'Ключ применён для текущей сессии превью'
+                                    : 'Ключ очищен',
+                                },
+                              }));
+                            }}
+                            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                          >
+                            {keyValue.trim() ? 'Сохранить' : prov.apiKeyMasked ? 'Очистить' : 'Ключ'}
+                          </button>
+                        </div>
+                      </div>
+
+                      {statusNote && (
+                        <div
+                          className={`rounded-md px-2.5 py-1.5 text-[11px] ${
+                            statusNote.ok
+                              ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {statusNote.text}
+                        </div>
                       )}
-                    </div>
 
-                    <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800/80">
-                      <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={prov.allowParallel}
-                          onChange={(e) =>
-                            onUpdateProvider(prov.id, {
-                              allowParallel: e.target.checked,
-                              maxConcurrent: e.target.checked
-                                ? Math.max(2, prov.maxConcurrent)
-                                : 1,
-                            })
-                          }
-                          className="h-4 w-4 rounded border-slate-300 accent-sky-600"
-                        />
-                        Разрешить параллельные запросы
-                      </label>
+                      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800/80">
+                        <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={prov.allowParallel}
+                            onChange={(e) =>
+                              onUpdateProvider(prov.id, {
+                                allowParallel: e.target.checked,
+                                maxConcurrent: e.target.checked
+                                  ? Math.max(2, prov.maxConcurrent)
+                                  : 1,
+                              })
+                            }
+                            className="h-4 w-4 rounded border-slate-300 accent-sky-600"
+                          />
+                          Разрешить параллельные запросы
+                        </label>
 
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-slate-500 dark:text-slate-400">Лимит слотов:</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={16}
-                          disabled={!prov.allowParallel}
-                          value={prov.allowParallel ? prov.maxConcurrent : 1}
-                          onChange={(e) =>
-                            onUpdateProvider(prov.id, {
-                              maxConcurrent: Math.max(1, Math.min(16, Number(e.target.value) || 1)),
-                            })
-                          }
-                          className="w-14 rounded border border-slate-300 bg-white px-2 py-1 text-center font-mono text-xs tabular-nums disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
-                        />
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-slate-500 dark:text-slate-400">Лимит слотов:</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={16}
+                            disabled={!prov.allowParallel}
+                            value={prov.allowParallel ? prov.maxConcurrent : 1}
+                            onChange={(e) =>
+                              onUpdateProvider(prov.id, {
+                                maxConcurrent: Math.max(1, Math.min(16, Number(e.target.value) || 1)),
+                              })
+                            }
+                            className="w-14 rounded border border-slate-300 bg-white px-2 py-1 text-center font-mono text-xs tabular-nums disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                          />
+                        </div>
                       </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
 
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   if (!newProvName.trim() || !newProvUrl.trim()) return;
-                  const isOnline = !/127\.0\.0\.1|localhost/i.test(newProvUrl);
-                  onAddCustomProvider({
-                    id: `custom-${Date.now()}`,
-                    name: newProvName.trim(),
-                    baseUrl: newProvUrl.trim(),
-                    isOnline,
-                    allowParallel: !isOnline,
-                    maxConcurrent: isOnline ? 1 : 4,
-                    models: [newProvModel.trim() || 'default-model'],
-                    favoriteModels: [],
-                    contextLength: 32768,
-                    reasoningEfforts: ['none', 'medium', 'high'],
-                    status: 'ok',
-                    timeoutSec: 300,
-                  });
+                  const isOnline = !/127\.0\.0\.1|localhost|192\.168\.|10\./i.test(newProvUrl);
+                  onAddCustomProvider(
+                    {
+                      id: `custom-${Date.now()}`,
+                      name: newProvName.trim(),
+                      baseUrl: newProvUrl.trim().replace(/\/+$/, ''),
+                      isOnline,
+                      allowParallel: !isOnline,
+                      maxConcurrent: isOnline ? 1 : 4,
+                      models: [newProvModel.trim() || 'default-model'],
+                      favoriteModels: [],
+                      contextLength: 32768,
+                      reasoningEfforts: ['none', 'medium', 'high'],
+                      status: 'ok',
+                      timeoutSec: 300,
+                    },
+                    newProvKey.trim() || undefined,
+                  );
                   setNewProvName('');
+                  setNewProvKey('');
                 }}
                 className="space-y-2.5 rounded-xl border border-dashed border-slate-300 p-3.5 dark:border-slate-700"
               >
@@ -356,6 +494,13 @@ export function SettingsDrawer({
                   value={newProvUrl}
                   onChange={(e) => setNewProvUrl(e.target.value)}
                   placeholder="http://127.0.0.1:1234/v1"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                />
+                <input
+                  type="password"
+                  value={newProvKey}
+                  onChange={(e) => setNewProvKey(e.target.value)}
+                  placeholder="API-ключ (необязательно для локальных серверов)"
                   className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                 />
                 <button

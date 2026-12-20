@@ -11,16 +11,28 @@ pub mod system;
 pub mod updater;
 
 use app_state::{AppMode, AppState, ChatSession, ProviderConfig, WorkspaceSnapshot};
+use llm::client::{LlmHttpClient, LlmMessageInput};
+use llm::stream_registry::{StreamRegistry, StreamSnapshot};
 use migration::{GodotImportReport, GodotMigrationCandidate};
+use serde::Serialize;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tokio::sync::RwLock;
 use updater::{
     AppVersionInfo, InstallOutcome, UpdateCheckResult, UpdateProgress, UpdateProgressTracker,
 };
+use uuid::Uuid;
 
 pub type SharedState = Arc<RwLock<AppState>>;
 pub type SharedUpdater = Arc<UpdateProgressTracker>;
+pub type SharedStreams = Arc<StreamRegistry>;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StartStreamResponse {
+    pub request_id: String,
+    pub active_requests: usize,
+    pub keep_awake_active: bool,
+}
 
 #[tauri::command]
 async fn get_workspace_snapshot(state: State<'_, SharedState>) -> Result<WorkspaceSnapshot, String> {
@@ -69,8 +81,170 @@ async fn upsert_provider(
     provider: ProviderConfig,
 ) -> Result<WorkspaceSnapshot, String> {
     let mut guard = state.write().await;
-    guard.upsert_provider(provider);
+    guard.upsert_provider(provider)?;
     Ok(guard.snapshot())
+}
+
+#[tauri::command]
+async fn set_provider_api_key(
+    state: State<'_, SharedState>,
+    provider_id: String,
+    api_key: String,
+) -> Result<Option<String>, String> {
+    let mut guard = state.write().await;
+    guard.set_provider_api_key(&provider_id, &api_key)
+}
+
+#[tauri::command]
+async fn delete_provider(
+    state: State<'_, SharedState>,
+    provider_id: String,
+) -> Result<WorkspaceSnapshot, String> {
+    let mut guard = state.write().await;
+    guard.delete_provider(&provider_id)?;
+    Ok(guard.snapshot())
+}
+
+#[tauri::command]
+async fn refresh_provider_models(
+    state: State<'_, SharedState>,
+    provider_id: String,
+    base_url_override: Option<String>,
+) -> Result<ProviderConfig, String> {
+    let (base_url, api_key) = {
+        let guard = state.read().await;
+        let prov = guard
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
+        let url = base_url_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| prov.base_url.clone());
+        let key = guard.get_provider_api_key(&provider_id);
+        (url, key)
+    };
+
+    let client = LlmHttpClient::new(60).map_err(|e| e.to_string())?;
+    let discovery = client.discover_provider(&base_url, api_key.as_deref()).await?;
+
+    let mut guard = state.write().await;
+    let prov = guard
+        .providers
+        .iter_mut()
+        .find(|p| p.id == provider_id)
+        .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
+    prov.base_url = base_url;
+    prov.models = discovery.models;
+    if let Some(ctx) = discovery.context_length {
+        prov.context_length = ctx;
+    }
+    if !discovery.reasoning_efforts.is_empty() {
+        prov.reasoning_efforts = discovery.reasoning_efforts;
+    }
+    prov.status = app_state::ProviderStatus::Ok;
+    let updated = prov.clone();
+    guard.save_providers()?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn start_llm_stream(
+    state: State<'_, SharedState>,
+    streams: State<'_, SharedStreams>,
+    provider_id: String,
+    model: String,
+    messages: Vec<LlmMessageInput>,
+    reasoning_effort: Option<String>,
+    scope_id: String,
+) -> Result<StartStreamResponse, String> {
+    let request_id = format!("req-{}", Uuid::new_v4());
+
+    let (base_url, api_key, active_requests, keep_awake_active) = {
+        let mut guard = state.write().await;
+        let provider = guard
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned()
+            .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
+
+        guard.concurrency.acquire(
+            &provider,
+            request_id.clone(),
+            model.clone(),
+            scope_id,
+        )?;
+        let active = guard.concurrency.total_active();
+        guard.keep_awake.sync(active);
+        let key = guard.get_provider_api_key(&provider_id);
+        (provider.base_url, key, active, guard.keep_awake.is_active())
+    };
+
+    let cancel_rx = streams.register(&request_id);
+    let state_arc = Arc::clone(state.inner());
+    let streams_arc = Arc::clone(streams.inner());
+    let req_id_task = request_id.clone();
+
+    tokio::spawn(async move {
+        let outcome = match LlmHttpClient::new(300) {
+            Ok(client) => {
+                client
+                    .stream_chat_completion(
+                        &base_url,
+                        api_key.as_deref(),
+                        &model,
+                        &messages,
+                        reasoning_effort.as_deref(),
+                        cancel_rx,
+                        |delta| {
+                            streams_arc.append_delta(&req_id_task, &delta.content, &delta.reasoning);
+                        },
+                    )
+                    .await
+            }
+            Err(e) => Err(format!("HTTP client init failed: {e}")),
+        };
+
+        match outcome {
+            Ok((true, _)) => streams_arc.finish_stopped(&req_id_task),
+            Ok((false, usage)) => streams_arc.finish_ok(&req_id_task, usage),
+            Err(err) => streams_arc.finish_error(&req_id_task, err),
+        }
+
+        let mut guard = state_arc.write().await;
+        guard.concurrency.release(&req_id_task);
+        let remaining = guard.concurrency.total_active();
+        guard.keep_awake.sync(remaining);
+    });
+
+    Ok(StartStreamResponse {
+        request_id,
+        active_requests,
+        keep_awake_active,
+    })
+}
+
+#[tauri::command]
+fn poll_llm_stream(
+    streams: State<'_, SharedStreams>,
+    request_id: String,
+) -> Option<StreamSnapshot> {
+    streams.snapshot(&request_id)
+}
+
+#[tauri::command]
+async fn stop_llm_request(
+    state: State<'_, SharedState>,
+    streams: State<'_, SharedStreams>,
+    request_id: String,
+) -> Result<bool, String> {
+    let cancelled = streams.request_cancel(&request_id);
+    let mut guard = state.write().await;
+    guard.concurrency.release(&request_id);
+    let remaining = guard.concurrency.total_active();
+    guard.keep_awake.sync(remaining);
+    Ok(cancelled)
 }
 
 #[tauri::command]
@@ -134,6 +308,7 @@ pub fn run() {
     logging::init_tracing();
     let app_state = Arc::new(RwLock::new(AppState::load_or_default()));
     let updater_state: SharedUpdater = Arc::new(UpdateProgressTracker::default());
+    let stream_state: SharedStreams = Arc::new(StreamRegistry::new());
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -141,6 +316,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .manage(updater_state)
+        .manage(stream_state)
         .invoke_handler(tauri::generate_handler![
             get_workspace_snapshot,
             set_app_mode,
@@ -148,6 +324,12 @@ pub fn run() {
             update_chat_session,
             delete_chat_session,
             upsert_provider,
+            set_provider_api_key,
+            delete_provider,
+            refresh_provider_models,
+            start_llm_stream,
+            poll_llm_stream,
+            stop_llm_request,
             set_keep_awake_enabled,
             detect_godot_migration,
             import_godot_config,
