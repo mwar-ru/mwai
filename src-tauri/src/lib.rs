@@ -277,6 +277,17 @@ async fn set_minimize_to_tray(
 }
 
 #[tauri::command]
+async fn set_autostart_enabled(
+    state: State<'_, SharedState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let applied = system::set_autostart_enabled(enabled)?;
+    let mut guard = state.write().await;
+    guard.set_autostart_enabled(applied)?;
+    Ok(applied)
+}
+
+#[tauri::command]
 fn quit_app(app: AppHandle) {
     app.exit(0);
 }
@@ -585,6 +596,7 @@ pub fn run() {
             stop_llm_request,
             set_keep_awake_enabled,
             set_minimize_to_tray,
+            set_autostart_enabled,
             quit_app,
             detect_godot_migration,
             import_godot_config,

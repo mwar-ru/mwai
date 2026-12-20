@@ -9,9 +9,11 @@ import {
   Zap,
 } from 'lucide-react';
 import { canAcquireProviderSlot, countActiveForProvider, getEffectiveConcurrencyLimit } from '../../core/concurrency';
+import { getComposerPlaceholder } from '../../core/platformCopy';
 import type {
   ActiveRequestSlot,
   AttachmentItem,
+  PlatformKind,
   ProviderConfig,
   ReasoningEffort,
   SlashCommandConfig,
@@ -39,6 +41,7 @@ interface ComposerProps {
     interrupt?: boolean;
   }) => void;
   onStopCurrentScope: () => void;
+  platform?: PlatformKind;
 }
 
 export function Composer({
@@ -57,6 +60,7 @@ export function Composer({
   onToggleWebSearch,
   onSend,
   onStopCurrentScope,
+  platform = 'windows',
 }: ComposerProps) {
   const [text, setText] = useState('');
   const [noContext, setNoContext] = useState(false);
@@ -308,7 +312,7 @@ export function Composer({
                 handleSubmit(false);
               }
             }}
-            placeholder={`Сообщение для режима «${modeLabel}» (Enter — отправить, / — слэш-команды)…`}
+            placeholder={getComposerPlaceholder(modeLabel, platform)}
             aria-label={`Поле ввода для режима ${modeLabel}`}
             className="max-h-40 min-h-[42px] flex-1 resize-none bg-transparent py-2 text-sm text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
           />

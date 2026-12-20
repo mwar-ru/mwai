@@ -151,6 +151,7 @@ export interface SettingsState {
   projectsContextFolder: string;
   keepAwakeDesktop: boolean;
   minimizeToTray: boolean;
+  autostartEnabled: boolean;
   allowLocalShellTool: boolean;
   webSearchEnabled: boolean;
   soundsEnabled: boolean;

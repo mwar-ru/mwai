@@ -1,0 +1,176 @@
+import type { PlatformKind } from '../types/mwai';
+
+export function isDesktopPlatform(platform: PlatformKind): boolean {
+  return platform !== 'android';
+}
+
+export function normalizeRuntimePlatform(rawOs?: string | null): PlatformKind | null {
+  if (!rawOs) return null;
+  const lower = rawOs.trim().toLowerCase();
+  if (lower.includes('mac') || lower.includes('darwin')) return 'macos';
+  if (lower.includes('android')) return 'android';
+  if (lower.includes('linux')) return 'linux';
+  if (lower === 'windows' || lower.startsWith('win')) return 'windows';
+  return null;
+}
+
+export interface UpdateUiCopy {
+  showManualModeToggle: boolean;
+  supportsShiftManual: boolean;
+  installButtonLabel: string;
+  manualInstallButtonLabel: string;
+  installButtonTitle: string;
+  manualModeTitle: string;
+  manualModeHint: string;
+  platformHint: string | null;
+}
+
+export function getUpdateUiCopy(platform: PlatformKind): UpdateUiCopy {
+  if (platform === 'android') {
+    return {
+      showManualModeToggle: false,
+      supportsShiftManual: false,
+      installButtonLabel: 'Скачать и установить APK',
+      manualInstallButtonLabel: 'Скачать и установить APK',
+      installButtonTitle: 'Скачать APK и открыть системный установщик Android',
+      manualModeTitle: '',
+      manualModeHint: '',
+      platformHint:
+        'После загрузки откроется системный установщик Android. При первом обновлении разрешите установку из этого источника.',
+    };
+  }
+
+  if (platform === 'windows') {
+    return {
+      showManualModeToggle: true,
+      supportsShiftManual: true,
+      installButtonLabel: 'Скачать и установить',
+      manualInstallButtonLabel: 'Скачать и открыть мастер установки',
+      installButtonTitle:
+        'Обычный клик: тихое обновление и перезапуск. Shift+клик: открыть мастер установки.',
+      manualModeTitle: 'Ручной режим (открыть мастер установки).',
+      manualModeHint:
+        'По умолчанию на Windows обновление ставится тихо и само перезапускает mwai; также можно зажать Shift при клике.',
+      platformHint: null,
+    };
+  }
+
+  if (platform === 'linux') {
+    return {
+      showManualModeToggle: false,
+      supportsShiftManual: false,
+      installButtonLabel: 'Скачать и обновить',
+      manualInstallButtonLabel: 'Скачать и обновить',
+      installButtonTitle: 'Скачать обновление для Linux и запустить установку',
+      manualModeTitle: '',
+      manualModeHint: '',
+      platformHint: 'После загрузки будет обновлён пакет AppImage или запущен установщик пакета.',
+    };
+  }
+
+  if (platform === 'macos') {
+    return {
+      showManualModeToggle: false,
+      supportsShiftManual: false,
+      installButtonLabel: 'Скачать обновление',
+      manualInstallButtonLabel: 'Скачать обновление',
+      installButtonTitle: 'Скачать пакет обновления для macOS',
+      manualModeTitle: '',
+      manualModeHint: '',
+      platformHint: 'После загрузки откроется пакет обновления для macOS.',
+    };
+  }
+
+  return {
+    showManualModeToggle: false,
+    supportsShiftManual: false,
+    installButtonLabel: 'Скачать обновление',
+    manualInstallButtonLabel: 'Скачать обновление',
+    installButtonTitle: 'Скачать пакет обновления для текущей платформы',
+    manualModeTitle: '',
+    manualModeHint: '',
+    platformHint: null,
+  };
+}
+
+export interface SettingsPowerCopy {
+  hubTitle: string;
+  hubSubtitle: string;
+  autostartTitle: string;
+  autostartDescription: string;
+  keepAwakeTitle: string;
+  keepAwakeDescription: string;
+  quitButtonLabel: string;
+}
+
+export function getSettingsPowerCopy(
+  platform: PlatformKind,
+  prefs: { minimizeToTray: boolean; autostartEnabled: boolean },
+): SettingsPowerCopy {
+  if (platform === 'android') {
+    return {
+      hubTitle: 'Звук и уведомления',
+      hubSubtitle: 'Сигналы завершения и системные уведомления Android',
+      autostartTitle: '',
+      autostartDescription: '',
+      keepAwakeTitle: '',
+      keepAwakeDescription: '',
+      quitButtonLabel: '',
+    };
+  }
+
+  const trayText = prefs.minimizeToTray ? 'в трей' : 'обычное закрытие';
+  const autostartText = prefs.autostartEnabled ? 'автозапуск вкл.' : 'автозапуск выкл.';
+  const autostartDescription =
+    platform === 'windows'
+      ? 'Добавляет mwai в автозагрузку текущего пользователя Windows (HKCU\\…\\Run) без прав администратора.'
+      : platform === 'linux'
+        ? 'Создаёт файл ~/.config/autostart/mwai.desktop для запуска при входе в систему.'
+        : platform === 'macos'
+          ? 'Создаёт LaunchAgent в ~/Library/LaunchAgents для запуска при входе в систему.'
+          : 'Запускает mwai автоматически при входе в систему на ПК.';
+
+  return {
+    hubTitle: 'Звук, питание, автозапуск и хоткеи',
+    hubSubtitle: `${autostartText} · ${trayText} · Ctrl+Q — выход`,
+    autostartTitle: 'Запускать mwai при включении ПК',
+    autostartDescription,
+    keepAwakeTitle: 'Не выключать экран и не уводить ПК в сон при работе моделей',
+    keepAwakeDescription:
+      'Работает только на ПК (Windows / Linux / macOS), пока активен хотя бы один запрос в любом чате или проекте.',
+    quitButtonLabel: 'Закрыть полностью (Ctrl+Q)',
+  };
+}
+
+export function getComposerPlaceholder(modeLabel: string, platform: PlatformKind): string {
+  if (platform === 'android') {
+    return `Сообщение для режима «${modeLabel}» (/ — команды)…`;
+  }
+  return `Сообщение для режима «${modeLabel}» (Enter — отправить, / — команды)…`;
+}
+
+export function getFeedSearchAriaLabel(platform: PlatformKind): string {
+  return platform === 'android' ? 'Поиск по ленте' : 'Поиск по ленте (Ctrl+F)';
+}
+
+export function getQuitToastMessage(platform: PlatformKind): string {
+  if (platform === 'android') {
+    return 'Для выхода на Android используйте системный жест «Назад» с корневого экрана «Чат».';
+  }
+  return 'Горячая клавиша Ctrl+Q полностью завершает mwai в десктоп-версии.';
+}
+
+export function getPlatformDisplayLabel(platform: PlatformKind): string {
+  switch (platform) {
+    case 'windows':
+      return 'Windows';
+    case 'linux':
+      return 'Linux';
+    case 'macos':
+      return 'macOS';
+    case 'android':
+      return 'Android';
+    default:
+      return 'Web';
+  }
+}

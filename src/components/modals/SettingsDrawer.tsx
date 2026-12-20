@@ -25,6 +25,12 @@ import {
 import { formatError } from '../../api/transport';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import {
+  getPlatformDisplayLabel,
+  getSettingsPowerCopy,
+  getUpdateUiCopy,
+  isDesktopPlatform,
+} from '../../core/platformCopy';
+import {
   compareSemver,
   formatBytes,
   type InstallOutcome,
@@ -156,6 +162,13 @@ export function SettingsDrawer({
 
   if (!open) return null;
 
+  const isDesktop = isDesktopPlatform(settings.platform);
+  const powerCopy = getSettingsPowerCopy(settings.platform, {
+    minimizeToTray: settings.minimizeToTray,
+    autostartEnabled: settings.autostartEnabled,
+  });
+  const updateCopy = getUpdateUiCopy(settings.platform);
+
   const hubItems: Array<{
     id: Exclude<SettingsSection, 'hub'>;
     title: string;
@@ -188,8 +201,8 @@ export function SettingsDrawer({
     },
     {
       id: 'sounds_power',
-      title: 'Звук, питание, трей и хоткеи (ПК)',
-      subtitle: `${settings.minimizeToTray ? 'Сворачивается в трей' : 'Обычное закрытие'} · Ctrl+Q — выход`,
+      title: powerCopy.hubTitle,
+      subtitle: powerCopy.hubSubtitle,
       icon: <Bell className="h-4 w-4 text-rose-600 dark:text-rose-400" />,
     },
     {
@@ -728,45 +741,27 @@ export function SettingsDrawer({
 
           {section === 'sounds_power' && (
             <div className="space-y-3 text-xs">
-              <div className="rounded-xl border border-amber-300/70 bg-amber-50/70 p-3.5 dark:border-amber-500/35 dark:bg-amber-950/25">
-                <label className="flex items-start gap-2.5">
-                  <input
-                    type="checkbox"
-                    checked={settings.keepAwakeDesktop}
-                    disabled={settings.platform === 'android'}
-                    onChange={(e) => onUpdateSettings({ keepAwakeDesktop: e.target.checked })}
-                    className="mt-0.5 h-4 w-4 accent-sky-600"
-                  />
-                  <div>
-                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                      <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                      Не выключать экран и не уводить ПК в сон при работе моделей
+              {isDesktop && (
+                <div className="rounded-xl border border-amber-300/70 bg-amber-50/70 p-3.5 dark:border-amber-500/35 dark:bg-amber-950/25">
+                  <label className="flex items-start gap-2.5">
+                    <input
+                      type="checkbox"
+                      checked={settings.keepAwakeDesktop}
+                      onChange={(e) => onUpdateSettings({ keepAwakeDesktop: e.target.checked })}
+                      className="mt-0.5 h-4 w-4 accent-sky-600"
+                    />
+                    <div>
+                      <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                        <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                        {powerCopy.keepAwakeTitle}
+                      </div>
+                      <div className="mt-1 text-slate-600 dark:text-slate-400">
+                        {powerCopy.keepAwakeDescription}
+                      </div>
                     </div>
-                    <div className="mt-1 text-slate-600 dark:text-slate-400">
-                      Работает только на ПК (Windows / Linux / macOS) через Rust crate{' '}
-                      <code className="font-mono">keepawake</code>, пока активен хотя бы один запрос
-                      в любом чате или проекте. На Android автоматически отключено.
-                    </div>
-                  </div>
-                </label>
-
-                <div className="mt-3 flex items-center justify-between border-t border-amber-200/70 pt-2.5 dark:border-amber-500/20">
-                  <span className="text-slate-600 dark:text-slate-400">Платформа профиля:</span>
-                  <select
-                    value={settings.platform}
-                    onChange={(e) =>
-                      onUpdateSettings({ platform: e.target.value as PlatformKind })
-                    }
-                    aria-label="Платформа устройства"
-                    className="rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
-                  >
-                    <option value="windows">Windows (Desktop)</option>
-                    <option value="linux">Linux (Desktop)</option>
-                    <option value="macos">macOS (Desktop)</option>
-                    <option value="android">Android (Keep-Awake выкл.)</option>
-                  </select>
+                  </label>
                 </div>
-              </div>
+              )}
 
               <label className="flex items-center justify-between rounded-xl border border-slate-200 p-3 dark:border-slate-800">
                 <span className="font-medium text-slate-800 dark:text-slate-200">
@@ -792,65 +787,112 @@ export function SettingsDrawer({
                 />
               </label>
 
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
-                <label className="flex items-start justify-between gap-3">
-                  <div>
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      Сворачивать в системный трей при закрытии окна
-                    </div>
-                    <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                      На ПК кнопка закрытия скрывает окно в трей вместо остановки активных запросов.
-                      Вернуть окно можно кликом по иконке в трее, полностью выйти — через меню трея
-                      или <code className="font-mono">Ctrl+Q</code>.
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.minimizeToTray}
-                    disabled={settings.platform === 'android'}
-                    onChange={(e) => onUpdateSettings({ minimizeToTray: e.target.checked })}
-                    className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
-                  />
-                </label>
-
-                <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800">
-                  <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
-                    Горячие клавиши (ПК)
-                  </div>
-                  <div className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
-                    Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
-                  </div>
-                  <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
-                    {[
-                      ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
-                      ['Ctrl+N / Т', 'Создать новый чат'],
-                      ['Ctrl+, / Б', 'Открыть / закрыть настройки'],
-                      ['Ctrl+Shift+M / Ь', 'Переключить Чат / Агент'],
-                      ['Ctrl+F / А', 'Поиск по текущей ленте'],
-                      ['Esc', 'Назад на уровень выше'],
-                    ].map(([combo, desc]) => (
-                      <div
-                        key={combo}
-                        className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
-                      >
-                        <span className="text-slate-600 dark:text-slate-400">{desc}</span>
-                        <kbd className="shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
-                          {combo}
-                        </kbd>
+              {isDesktop ? (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
+                  <label className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        {powerCopy.autostartTitle}
                       </div>
-                    ))}
-                  </div>
-                </div>
+                      <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                        {powerCopy.autostartDescription}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.autostartEnabled}
+                      onChange={(e) => onUpdateSettings({ autostartEnabled: e.target.checked })}
+                      aria-label={powerCopy.autostartTitle}
+                      className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
+                    />
+                  </label>
 
-                {settings.platform !== 'android' && (
+                  <label className="flex items-start justify-between gap-3 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                    <div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        Сворачивать в системный трей при закрытии окна
+                      </div>
+                      <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                        Кнопка закрытия скрывает окно в трей вместо остановки активных запросов.
+                        Вернуть окно можно кликом по иконке в трее, полностью выйти — через меню трея
+                        или <code className="font-mono">Ctrl+Q</code>.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={settings.minimizeToTray}
+                      onChange={(e) => onUpdateSettings({ minimizeToTray: e.target.checked })}
+                      className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
+                    />
+                  </label>
+
+                  <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                    <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
+                      Горячие клавиши
+                    </div>
+                    <div className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
+                      {[
+                        ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
+                        ['Ctrl+N / Т', 'Создать новый чат'],
+                        ['Ctrl+, / Б', 'Открыть / закрыть настройки'],
+                        ['Ctrl+Shift+M / Ь', 'Переключить Чат / Агент'],
+                        ['Ctrl+F / А', 'Поиск по текущей ленте'],
+                        ['Esc', 'Назад на уровень выше'],
+                      ].map(([combo, desc]) => (
+                        <div
+                          key={combo}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
+                        >
+                          <span className="text-slate-600 dark:text-slate-400">{desc}</span>
+                          <kbd className="shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                            {combo}
+                          </kbd>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
                   <button
                     type="button"
                     onClick={onQuitApp}
                     className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-500/40 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/50"
                   >
                     <Power className="h-3.5 w-3.5" />
-                    Закрыть полностью (Ctrl+Q)
+                    {powerCopy.quitButtonLabel}
                   </button>
+                </div>
+              ) : (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+                  Системный жест «Назад» закрывает открытые окна и подразделы по одному уровню.
+                  Выход из приложения выполняется только с корневого экрана «Чат».
+                </div>
+              )}
+
+              <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2.5 dark:border-slate-800">
+                <span className="text-slate-600 dark:text-slate-400">
+                  {isTauri ? 'Платформа устройства:' : 'Предпросмотр платформы:'}
+                </span>
+                {isTauri ? (
+                  <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                    {getPlatformDisplayLabel(settings.platform)}
+                  </span>
+                ) : (
+                  <select
+                    value={settings.platform}
+                    onChange={(e) =>
+                      onUpdateSettings({ platform: e.target.value as PlatformKind })
+                    }
+                    aria-label="Платформа устройства"
+                    className="rounded border border-slate-300 bg-white px-2 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  >
+                    <option value="windows">Windows</option>
+                    <option value="linux">Linux</option>
+                    <option value="macos">macOS</option>
+                    <option value="android">Android</option>
+                  </select>
                 )}
               </div>
             </div>
@@ -990,25 +1032,35 @@ export function SettingsDrawer({
                             </span>
                           </div>
                         )}
-                        <label className="flex items-start gap-2 pt-1 text-[11px] text-slate-600 dark:text-slate-300">
-                          <input
-                            type="checkbox"
-                            checked={manualUpdateMode}
-                            onChange={(e) => onToggleManualUpdateMode(e.target.checked)}
-                            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
-                          />
-                          <span>
-                            Ручной режим (открыть мастер установки).{' '}
-                            <span className="text-slate-500 dark:text-slate-400">
-                              По умолчанию на Windows обновление ставится тихо и само перезапускает mwai; также можно зажать Shift при клике.
+                        {updateCopy.showManualModeToggle ? (
+                          <label className="flex items-start gap-2 pt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                            <input
+                              type="checkbox"
+                              checked={manualUpdateMode}
+                              onChange={(e) => onToggleManualUpdateMode(e.target.checked)}
+                              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
+                            />
+                            <span>
+                              {updateCopy.manualModeTitle}{' '}
+                              <span className="text-slate-500 dark:text-slate-400">
+                                {updateCopy.manualModeHint}
+                              </span>
                             </span>
-                          </span>
-                        </label>
+                          </label>
+                        ) : updateCopy.platformHint ? (
+                          <p className="pt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            {updateCopy.platformHint}
+                          </p>
+                        ) : null}
                         <button
                           type="button"
-                          onClick={(e) => onInstallUpdate(e.shiftKey || manualUpdateMode)}
+                          onClick={(e) =>
+                            onInstallUpdate(
+                              updateCopy.supportsShiftManual && (e.shiftKey || manualUpdateMode),
+                            )
+                          }
                           disabled={updateInstalling}
-                          title="Обычный клик: тихое обновление и перезапуск. Shift+клик: открыть мастер установки."
+                          title={updateCopy.installButtonTitle}
                           className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
                         >
                           <Download className="h-3.5 w-3.5" />
@@ -1018,9 +1070,9 @@ export function SettingsDrawer({
                               : updateProgress?.stage === 'installing'
                                 ? 'Подготовка установки…'
                                 : `Скачивание ${Math.round(updateProgress?.percent ?? 0)}%`
-                            : manualUpdateMode
-                              ? 'Скачать и открыть мастер установки'
-                              : 'Скачать и установить'}
+                            : updateCopy.showManualModeToggle && manualUpdateMode
+                              ? updateCopy.manualInstallButtonLabel
+                              : updateCopy.installButtonLabel}
                         </button>
                       </div>
                     ) : (

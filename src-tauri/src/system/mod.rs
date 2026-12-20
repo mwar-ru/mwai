@@ -82,3 +82,180 @@ impl KeepAwakeCoordinator {
         self.active = false;
     }
 }
+
+/// Checks whether mwai is currently registered to launch at user login / PC boot.
+/// Always returns `false` on Android.
+pub fn is_autostart_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "mwai",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        linux_autostart_path()
+            .map(|p| p.is_file())
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_autostart_path()
+            .map(|p| p.is_file())
+            .unwrap_or(false)
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        false
+    }
+}
+
+/// Enables or disables launching mwai automatically on PC boot / user login.
+/// Returns an error on Android where OS autostart is not applicable.
+pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Не удалось определить путь к mwai.exe: {e}"))?;
+            let quoted = format!("\"{}\"", exe.to_string_lossy());
+            std::process::Command::new("reg.exe")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "mwai",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &quoted,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Не удалось вызвать reg.exe: {e}"))?
+        } else {
+            let out = std::process::Command::new("reg.exe")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "mwai",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Не удалось вызвать reg.exe: {e}"))?;
+            if !out.status.success() && !is_autostart_enabled() {
+                return Ok(false);
+            }
+            out
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if stderr.is_empty() {
+                "Ошибка обновления записи автозапуска Windows".to_string()
+            } else {
+                stderr
+            });
+        }
+        Ok(enabled)
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let path = linux_autostart_path()
+            .ok_or_else(|| "Не удалось определить папку ~/.config/autostart".to_string())?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку autostart: {e}"))?;
+            }
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Не удалось определить путь к бинарнику mwai: {e}"))?;
+            let escaped_exec = exe.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+            let desktop_entry = format!(
+                "[Desktop Entry]\nType=Application\nName=mwai\nComment=AI client and autonomous agent workstation\nExec=\"{escaped_exec}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+            );
+            std::fs::write(&path, desktop_entry)
+                .map_err(|e| format!("Не удалось записать mwai.desktop: {e}"))?;
+        } else if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Не удалось удалить mwai.desktop: {e}"))?;
+        }
+        Ok(enabled)
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let path = macos_autostart_path()
+            .ok_or_else(|| "Не удалось определить папку ~/Library/LaunchAgents".to_string())?;
+        if enabled {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку LaunchAgents: {e}"))?;
+            }
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("Не удалось определить путь к mwai: {e}"))?;
+            let escaped_exec = xml_escape(&exe.to_string_lossy());
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>mwar.ru.mwai</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>{escaped_exec}</string>\n  </array>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n"
+            );
+            std::fs::write(&path, plist)
+                .map_err(|e| format!("Не удалось записать LaunchAgent: {e}"))?;
+        } else if path.exists() {
+            std::fs::remove_file(&path)
+                .map_err(|e| format!("Не удалось удалить LaunchAgent: {e}"))?;
+        }
+        Ok(enabled)
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        if enabled {
+            Err("Автозапуск при включении ПК недоступен на Android".to_string())
+        } else {
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_autostart_path() -> Option<std::path::PathBuf> {
+    dirs::config_dir().map(|dir| dir.join("autostart").join("mwai.desktop"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_autostart_path() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|dir| {
+        dir.join("Library")
+            .join("LaunchAgents")
+            .join("mwar.ru.mwai.plist")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+

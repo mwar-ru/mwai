@@ -92,6 +92,11 @@ import {
   mergeReleaseHistory,
   type ReleaseHistoryItem,
 } from './core/patchNotes';
+import {
+  getQuitToastMessage,
+  isDesktopPlatform,
+  normalizeRuntimePlatform,
+} from './core/platformCopy';
 import { ChatMetaModal } from './components/modals/ChatMetaModal';
 import { MigrationModal } from './components/modals/MigrationModal';
 import { SettingsDrawer, type SettingsSection } from './components/modals/SettingsDrawer';
@@ -387,6 +392,7 @@ export default function App() {
       if (isTauriRuntime()) {
         try {
           const info = await invokeBackend<AppVersionInfo>('get_app_version');
+          const detectedPlatform = normalizeRuntimePlatform(info?.os);
           if (!cancelled && info?.version) {
             resolvedVersion = info.version;
             setCurrentVersion(info.version);
@@ -397,15 +403,29 @@ export default function App() {
             chats?: RustChatSession[];
             projects?: RustProjectEntry[];
             minimize_to_tray?: boolean;
+            autostart_enabled?: boolean;
+            is_desktop?: boolean;
           }>('get_workspace_snapshot');
-          if (!cancelled && (snap?.chats_dir || typeof snap?.minimize_to_tray === 'boolean')) {
+          if (
+            !cancelled &&
+            (detectedPlatform ||
+              snap?.chats_dir ||
+              typeof snap?.minimize_to_tray === 'boolean' ||
+              typeof snap?.autostart_enabled === 'boolean')
+          ) {
             setSettings((prev) => ({
               ...prev,
-              chatsFolder: snap.chats_dir || prev.chatsFolder,
+              platform:
+                detectedPlatform ?? (snap?.is_desktop === false ? 'android' : prev.platform),
+              chatsFolder: snap?.chats_dir || prev.chatsFolder,
               minimizeToTray:
-                typeof snap.minimize_to_tray === 'boolean'
+                typeof snap?.minimize_to_tray === 'boolean'
                   ? snap.minimize_to_tray
                   : prev.minimizeToTray,
+              autostartEnabled:
+                typeof snap?.autostart_enabled === 'boolean'
+                  ? snap.autostart_enabled
+                  : prev.autostartEnabled,
             }));
           }
           if (!cancelled && Array.isArray(snap?.providers) && snap.providers.length > 0) {
@@ -835,7 +855,7 @@ export default function App() {
       });
       return;
     }
-    showToast('Горячая клавиша Ctrl+Q полностью завершает mwai в десктоп-версии (Windows / Linux / macOS).');
+    showToast(getQuitToastMessage(settings.platform));
   };
 
   const handleUpdateSettings = (patch: Partial<SettingsState>) => {
@@ -844,6 +864,21 @@ export default function App() {
       void invokeBackend('set_minimize_to_tray', { enabled: patch.minimizeToTray }).catch((err) => {
         showToast(`Не удалось сохранить настройку трея: ${formatError(err, 'ошибка записи')}`);
       });
+    }
+    if (isTauriRuntime() && typeof patch.autostartEnabled === 'boolean') {
+      const requested = patch.autostartEnabled;
+      void invokeBackend<boolean>('set_autostart_enabled', { enabled: requested })
+        .then((applied) => {
+          if (typeof applied === 'boolean') {
+            setSettings((prev) => ({ ...prev, autostartEnabled: applied }));
+          }
+        })
+        .catch((err) => {
+          setSettings((prev) => ({ ...prev, autostartEnabled: !requested }));
+          showToast(
+            `Не удалось изменить автозапуск: ${formatError(err, 'ошибка регистрации в ОС')}`,
+          );
+        });
     }
     if (isTauriRuntime() && typeof patch.keepAwakeDesktop === 'boolean') {
       void invokeBackend('set_keep_awake_enabled', { enabled: patch.keepAwakeDesktop }).catch(() => {
@@ -919,6 +954,7 @@ export default function App() {
         }
         return;
       }
+      if (!isDesktopPlatform(settings.platform)) return;
       const action = matchGlobalHotkey(e);
       if (action === 'quit_app') {
         e.preventDefault();
@@ -1913,6 +1949,7 @@ export default function App() {
                 onContinueFromInterrupt={handleContinueFromInterrupt}
                 findOpen={findOpen}
                 onFindOpenChange={setFindOpen}
+                platform={settings.platform}
                 onReplaceSource={(filename, code) => {
                   if (isTauriRuntime()) {
                     void (async () => {
@@ -1940,6 +1977,7 @@ export default function App() {
 
               <Composer
                 modeLabel={mode === 'chat' ? 'Чат' : 'Агент'}
+                platform={settings.platform}
                 providers={providers}
                 selectedProviderId={selectedProviderId}
                 selectedModel={selectedModel}

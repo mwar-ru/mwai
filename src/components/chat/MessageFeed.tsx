@@ -15,8 +15,9 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { MessageItem } from '../../types/mwai';
+import type { MessageItem, PlatformKind } from '../../types/mwai';
 import { matchGlobalHotkey } from '../../core/hotkeys';
+import { getFeedSearchAriaLabel } from '../../core/platformCopy';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface MessageFeedProps {
@@ -31,6 +32,7 @@ interface MessageFeedProps {
   onReplaceSource?: (filename: string, code: string) => void;
   findOpen?: boolean;
   onFindOpenChange?: (open: boolean) => void;
+  platform?: PlatformKind;
 }
 
 export function MessageFeed({
@@ -45,6 +47,7 @@ export function MessageFeed({
   onReplaceSource,
   findOpen: controlledFindOpen,
   onFindOpenChange,
+  platform = 'windows',
 }: MessageFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
@@ -429,7 +432,7 @@ export function MessageFeed({
         <button
           type="button"
           onClick={() => setFindOpen((v) => !v)}
-          aria-label="Поиск по ленте (Ctrl+F)"
+          aria-label={getFeedSearchAriaLabel(platform)}
           className="pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white/90 text-slate-600 shadow-sm hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-300 dark:hover:bg-slate-800"
         >
           <Search className="h-3.5 w-3.5" />

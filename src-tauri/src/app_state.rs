@@ -94,6 +94,7 @@ pub struct WorkspaceSnapshot {
     pub keep_awake_enabled: bool,
     pub keep_awake_active: bool,
     pub minimize_to_tray: bool,
+    pub autostart_enabled: bool,
     pub is_desktop: bool,
 }
 
@@ -101,6 +102,8 @@ pub struct WorkspaceSnapshot {
 struct PersistedDesktopPrefs {
     #[serde(default = "default_true")]
     minimize_to_tray: bool,
+    #[serde(default)]
+    autostart_enabled: bool,
 }
 
 fn default_true() -> bool {
@@ -118,6 +121,7 @@ pub struct AppState {
     pub concurrency: ConcurrencyManager,
     pub keep_awake: KeepAwakeCoordinator,
     pub minimize_to_tray: bool,
+    pub autostart_enabled: bool,
 }
 
 impl AppState {
@@ -189,7 +193,13 @@ impl AppState {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or(PersistedDesktopPrefs {
                 minimize_to_tray: true,
+                autostart_enabled: false,
             });
+        let autostart_enabled = if cfg!(not(target_os = "android")) {
+            crate::system::is_autostart_enabled()
+        } else {
+            false
+        };
 
         Self {
             mode: AppMode::Chat,
@@ -202,6 +212,7 @@ impl AppState {
             concurrency: ConcurrencyManager::new(),
             keep_awake: KeepAwakeCoordinator::new(true),
             minimize_to_tray: prefs.minimize_to_tray,
+            autostart_enabled,
         }
     }
 
@@ -410,10 +421,20 @@ impl AppState {
 
     pub fn set_minimize_to_tray(&mut self, enabled: bool) -> Result<(), String> {
         self.minimize_to_tray = enabled;
+        self.save_desktop_prefs()
+    }
+
+    pub fn set_autostart_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        self.autostart_enabled = enabled;
+        self.save_desktop_prefs()
+    }
+
+    fn save_desktop_prefs(&self) -> Result<(), String> {
         let _ = fs::create_dir_all(&self.data_dir);
         let path = self.data_dir.join("settings.json");
         let prefs = PersistedDesktopPrefs {
-            minimize_to_tray: enabled,
+            minimize_to_tray: self.minimize_to_tray,
+            autostart_enabled: self.autostart_enabled,
         };
         let serialized = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
         fs::write(&path, serialized).map_err(|e| e.to_string())
@@ -460,6 +481,7 @@ impl AppState {
             keep_awake_enabled: self.keep_awake.is_enabled(),
             keep_awake_active: self.keep_awake.is_active(),
             minimize_to_tray: self.minimize_to_tray,
+            autostart_enabled: self.autostart_enabled,
             is_desktop: cfg!(not(target_os = "android")),
         }
     }
