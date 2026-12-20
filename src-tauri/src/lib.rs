@@ -20,7 +20,8 @@ use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tokio::sync::RwLock;
 use updater::{
-    AppVersionInfo, InstallOutcome, UpdateCheckResult, UpdateProgress, UpdateProgressTracker,
+    AppVersionInfo, InstallOutcome, ReleaseHistoryItem, UpdateCheckResult, UpdateProgress,
+    UpdateProgressTracker,
 };
 use uuid::Uuid;
 
@@ -380,15 +381,28 @@ async fn check_for_updates(repo: Option<String>) -> Result<UpdateCheckResult, St
 }
 
 #[tauri::command]
+async fn list_releases_history(repo: Option<String>) -> Result<Vec<ReleaseHistoryItem>, String> {
+    updater::list_releases_history_remote(repo).await
+}
+
+#[tauri::command]
 async fn download_and_install_update(
     app: AppHandle,
     tracker: State<'_, SharedUpdater>,
     asset_url: String,
     asset_name: String,
     expected_sha256: Option<String>,
+    manual_mode: Option<bool>,
 ) -> Result<InstallOutcome, String> {
-    updater::download_and_install(&app, tracker.inner(), asset_url, asset_name, expected_sha256)
-        .await
+    updater::download_and_install(
+        &app,
+        tracker.inner(),
+        asset_url,
+        asset_name,
+        expected_sha256,
+        manual_mode.unwrap_or(false),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -440,6 +454,7 @@ pub fn run() {
             import_godot_config,
             get_app_version,
             check_for_updates,
+            list_releases_history,
             download_and_install_update,
             get_update_progress,
             open_external_url,

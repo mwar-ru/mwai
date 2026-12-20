@@ -10,11 +10,13 @@ import {
   Globe,
   History,
   KeyRound,
+  Maximize2,
   Palette,
   Plus,
   RefreshCw,
   Search,
   ShieldCheck,
+  Smartphone,
   Sun,
   Trash2,
   X,
@@ -29,6 +31,7 @@ import {
   type UpdateCheckResult,
   type UpdateProgress,
 } from '../../core/updater';
+import { MarkdownRenderer } from '../chat/MarkdownRenderer';
 import type {
   McpServerConfig,
   PlatformKind,
@@ -65,6 +68,8 @@ interface SettingsDrawerProps {
   updateInstalling: boolean;
   updateProgress: UpdateProgress | null;
   updateOutcome: InstallOutcome | null;
+  manualUpdateMode: boolean;
+  pendingAndroidApkPath: string | null;
   onClose: () => void;
   onOpenMigration: () => void;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
@@ -75,7 +80,10 @@ interface SettingsDrawerProps {
   onDeleteProvider: (providerId: string) => void;
   onToggleMcp: (mcpId: string) => void;
   onCheckUpdates: () => void;
-  onInstallUpdate: () => void;
+  onToggleManualUpdateMode: (manual: boolean) => void;
+  onInstallUpdate: (forceManual?: boolean) => void;
+  onRetryAndroidInstall: () => void;
+  onOpenFullReleaseNotes: () => void;
   onOpenExternalUrl: (url: string) => void;
   isTauri: boolean;
 }
@@ -95,6 +103,8 @@ export function SettingsDrawer({
   updateInstalling,
   updateProgress,
   updateOutcome,
+  manualUpdateMode,
+  pendingAndroidApkPath,
   onClose,
   onOpenMigration,
   onUpdateSettings,
@@ -105,7 +115,10 @@ export function SettingsDrawer({
   onDeleteProvider,
   onToggleMcp,
   onCheckUpdates,
+  onToggleManualUpdateMode,
   onInstallUpdate,
+  onRetryAndroidInstall,
+  onOpenFullReleaseNotes,
   onOpenExternalUrl,
   isTauri,
 }: SettingsDrawerProps) {
@@ -189,22 +202,22 @@ export function SettingsDrawer({
       aria-label="Настройки mwai"
       className="fixed inset-0 z-50 flex justify-end bg-slate-950/60 backdrop-blur-[2px]"
     >
-      <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950">
+      <div className="flex h-full w-full max-w-xl flex-col border-l border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 safe-area-shell overflow-hidden">
         {/* Drawer header */}
-        <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4 dark:border-slate-800">
-          <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-3.5 dark:border-slate-800 sm:px-5 sm:py-4">
+          <div className="flex min-w-0 items-center gap-2">
             {section !== 'hub' && (
               <button
                 type="button"
                 onClick={() => setSection('hub')}
                 aria-label="Назад к разделам настроек"
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-900"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-900"
               >
                 <ArrowLeft className="h-4 w-4" />
                 Назад
               </button>
             )}
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="truncate text-base font-semibold text-slate-900 dark:text-slate-100">
               {section === 'hub'
                 ? 'Настройки mwai'
                 : hubItems.find((i) => i.id === section)?.title}
@@ -214,14 +227,14 @@ export function SettingsDrawer({
             type="button"
             onClick={onClose}
             aria-label="Закрыть настройки"
-            className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Drawer body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-4 space-y-4 sm:p-5">
           {section === 'hub' && (
             <div className="space-y-2">
               {hubItems.map((item) => (
@@ -902,10 +915,25 @@ export function SettingsDrawer({
                             </span>
                           </div>
                         )}
+                        <label className="flex items-start gap-2 pt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                          <input
+                            type="checkbox"
+                            checked={manualUpdateMode}
+                            onChange={(e) => onToggleManualUpdateMode(e.target.checked)}
+                            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
+                          />
+                          <span>
+                            Ручной режим (открыть мастер установки).{' '}
+                            <span className="text-slate-500 dark:text-slate-400">
+                              По умолчанию на Windows обновление ставится тихо и само перезапускает mwai; также можно зажать Shift при клике.
+                            </span>
+                          </span>
+                        </label>
                         <button
                           type="button"
-                          onClick={onInstallUpdate}
+                          onClick={(e) => onInstallUpdate(e.shiftKey || manualUpdateMode)}
                           disabled={updateInstalling}
+                          title="Обычный клик: тихое обновление и перезапуск. Shift+клик: открыть мастер установки."
                           className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-500 disabled:opacity-60"
                         >
                           <Download className="h-3.5 w-3.5" />
@@ -913,14 +941,34 @@ export function SettingsDrawer({
                             ? updateProgress?.stage === 'verifying'
                               ? 'Проверка SHA-256…'
                               : updateProgress?.stage === 'installing'
-                                ? 'Запуск установщика…'
+                                ? 'Подготовка установки…'
                                 : `Скачивание ${Math.round(updateProgress?.percent ?? 0)}%`
-                            : 'Скачать и установить'}
+                            : manualUpdateMode
+                              ? 'Скачать и открыть мастер установки'
+                              : 'Скачать и установить'}
                         </button>
                       </div>
                     ) : (
                       <div className="text-[11px] text-amber-700 dark:text-amber-300">
                         Подходящий файл для платформы «{updateResult.platform_key}» не найден в релизе. Откройте страницу GitHub.
+                      </div>
+                    )}
+
+                    {pendingAndroidApkPath && (
+                      <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-[11px] text-amber-900 dark:text-amber-200">
+                        <div className="flex items-start gap-2">
+                          <Smartphone className="mt-0.5 h-4 w-4 shrink-0" />
+                          <div className="min-w-0 break-words">
+                            Разрешите установку из неизвестных источников для <strong>mwai</strong> в открывшемся системном окне Android, затем нажмите кнопку ниже.
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onRetryAndroidInstall}
+                          className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-500"
+                        >
+                          Повторить установку APK
+                        </button>
                       </div>
                     )}
 
@@ -943,8 +991,8 @@ export function SettingsDrawer({
                     )}
 
                     {updateOutcome && (
-                      <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200">
-                        <div className="font-semibold">{updateOutcome.message}</div>
+                      <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200 min-w-0">
+                        <div className="font-semibold break-words">{updateOutcome.message}</div>
                         <div className="mt-0.5 truncate font-mono text-[10px] opacity-80">
                           {updateOutcome.file_path}
                         </div>
@@ -952,34 +1000,54 @@ export function SettingsDrawer({
                     )}
 
                     {updateResult.notes && (
-                      <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-950 p-2.5 font-sans text-[11px] leading-relaxed text-slate-200 dark:border-slate-800">
-                        {updateResult.notes}
-                      </pre>
+                      <div className="max-h-56 overflow-y-auto overflow-x-hidden rounded-md border border-slate-200 bg-slate-50 p-3 dark:border-slate-800 dark:bg-slate-950 min-w-0 break-words">
+                        <MarkdownRenderer content={updateResult.notes} />
+                      </div>
                     )}
                   </div>
                 )}
 
                 {!updateResult?.has_update && updateResult?.notes && (
-                  <div className="space-y-1.5 border-t border-slate-200 pt-2.5 dark:border-slate-800">
-                    <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-                      Описание последнего релиза на GitHub ({updateResult.tag})
+                  <div className="space-y-1.5 border-t border-slate-200 pt-2.5 dark:border-slate-800 min-w-0">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                        Описание последнего релиза на GitHub ({updateResult.tag})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={onOpenFullReleaseNotes}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-0.5 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Maximize2 className="h-3 w-3" />
+                        На весь экран
+                      </button>
                     </div>
-                    <pre className="max-h-56 overflow-auto whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-950 p-3 font-sans text-[11px] leading-relaxed text-slate-200 dark:border-slate-800">
-                      {updateResult.notes}
-                    </pre>
+                    <div className="max-h-56 overflow-y-auto overflow-x-hidden rounded-md border border-slate-200 bg-white p-3 dark:border-slate-800 dark:bg-slate-950 min-w-0 break-words">
+                      <MarkdownRenderer content={updateResult.notes} />
+                    </div>
                   </div>
                 )}
               </div>
 
-              <div>
-                <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
-                  История изменений (Patch Notes)
+              <div className="min-w-0">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-800 dark:text-slate-200">
+                    История изменений (Patch Notes)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onOpenFullReleaseNotes}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-700 hover:bg-sky-500/15 dark:text-sky-300 whitespace-nowrap"
+                  >
+                    <Maximize2 className="h-3 w-3" />
+                    Вся история на весь экран
+                  </button>
                 </div>
                 <div className="space-y-2">
-                  {parseChangelogSections(changelogRaw).slice(0, 5).map((rel) => (
+                  {parseChangelogSections(changelogRaw).slice(0, 3).map((rel) => (
                     <div
                       key={rel.version}
-                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50"
+                      className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50 min-w-0 overflow-hidden"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -991,7 +1059,7 @@ export function SettingsDrawer({
                           </span>
                         )}
                       </div>
-                      <ul className="mt-1.5 space-y-1.5 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300 list-disc pl-4">
+                      <ul className="mt-1.5 space-y-1.5 text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-300 list-disc pl-4 break-words">
                         {rel.highlights.map((item, idx) => (
                           <li key={idx}>
                             {tokenizeInline(item).map((tok, ti) => {
@@ -999,7 +1067,7 @@ export function SettingsDrawer({
                                 return (
                                   <code
                                     key={ti}
-                                    className="rounded bg-slate-200/80 px-1 py-0.5 font-mono text-[10.5px] text-slate-900 dark:bg-slate-800 dark:text-sky-300"
+                                    className="rounded bg-slate-200/80 px-1 py-0.5 font-mono text-[10.5px] text-slate-900 dark:bg-slate-800 dark:text-sky-300 [overflow-wrap:anywhere]"
                                   >
                                     {tok.value}
                                   </code>
@@ -1032,27 +1100,34 @@ export function SettingsDrawer({
                 </div>
               </div>
 
-              <div>
+              <div className="min-w-0">
                 <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
                   Системный журнал (SystemLogView)
                 </div>
-                <div className="space-y-1.5 rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] text-slate-200 dark:border-slate-800">
+                <div className="w-full max-w-full space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] text-slate-200 dark:border-slate-800">
                   {logs.map((log) => (
-                    <div key={log.id} className="flex gap-2">
-                      <span className="shrink-0 text-slate-500 tabular-nums">{log.timestamp}</span>
-                      <span
-                        className={`shrink-0 uppercase ${
-                          log.level === 'error'
-                            ? 'text-rose-400'
-                            : log.level === 'warn'
-                              ? 'text-amber-400'
-                              : 'text-sky-400'
-                        }`}
-                      >
-                        {log.level}
+                    <div
+                      key={log.id}
+                      className="flex min-w-0 flex-col gap-0.5 border-b border-slate-800/70 pb-1.5 last:border-b-0 last:pb-0 sm:flex-row sm:items-start sm:gap-2"
+                    >
+                      <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="text-slate-500 tabular-nums">{log.timestamp}</span>
+                        <span
+                          className={`uppercase font-semibold ${
+                            log.level === 'error'
+                              ? 'text-rose-400'
+                              : log.level === 'warn'
+                                ? 'text-amber-400'
+                                : 'text-sky-400'
+                          }`}
+                        >
+                          {log.level}
+                        </span>
+                        <span className="text-slate-400 [overflow-wrap:anywhere] sm:break-normal">{log.module}</span>
+                      </div>
+                      <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] text-slate-200">
+                        {log.message}
                       </span>
-                      <span className="shrink-0 text-slate-400">{log.module}</span>
-                      <span className="break-words text-slate-200">{log.message}</span>
                     </div>
                   ))}
                 </div>

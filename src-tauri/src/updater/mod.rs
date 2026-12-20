@@ -75,6 +75,17 @@ pub struct InstallOutcome {
     pub message: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseHistoryItem {
+    pub version: String,
+    pub tag: String,
+    pub name: String,
+    pub published_at: String,
+    pub body: String,
+    pub html_url: String,
+    pub source: String,
+}
+
 pub struct UpdateProgressTracker {
     active: AtomicBool,
     downloaded: AtomicU64,
@@ -148,11 +159,15 @@ impl UpdateProgressTracker {
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
     tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
     html_url: String,
     #[serde(default)]
     published_at: String,
     #[serde(default)]
     body: String,
+    #[serde(default)]
+    draft: bool,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
@@ -449,14 +464,67 @@ pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<Update
     }
 }
 
+pub async fn list_releases_history_remote(
+    repo_opt: Option<String>,
+) -> Result<Vec<ReleaseHistoryItem>, String> {
+    let repo = sanitize_repo(repo_opt.as_deref());
+    let client = reqwest::Client::builder()
+        .user_agent(USER_AGENT)
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|e| format!("HTTP client init failed: {e}"))?;
+
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
+    let response = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(|e| format!("GitHub releases list unreachable: {e}"))?;
+
+    if !response.status().is_success() {
+        return Err(format!("GitHub API HTTP {}", response.status()));
+    }
+
+    let list: Vec<GitHubRelease> = response
+        .json()
+        .await
+        .map_err(|e| format!("GitHub releases JSON parse error: {e}"))?;
+
+    let items = list
+        .into_iter()
+        .filter(|r| !r.draft && !r.tag_name.trim().is_empty())
+        .map(|r| {
+            let tag = r.tag_name.trim().to_string();
+            let version = tag.trim_start_matches(['v', 'V']).to_string();
+            let title = r
+                .name
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| format!("mwai {tag}"));
+            ReleaseHistoryItem {
+                version,
+                tag,
+                name: title,
+                published_at: r.published_at,
+                body: r.body,
+                html_url: r.html_url,
+                source: "github".to_string(),
+            }
+        })
+        .collect();
+
+    Ok(items)
+}
+
 fn resolve_update_dir(app: &AppHandle) -> PathBuf {
     #[cfg(target_os = "android")]
     {
         use tauri::Manager;
-        if let Ok(dir) = app.path().download_dir() {
+        // Must match <cache-path name="mwai_updates" path="mwai-updates/" /> in FileProvider XML
+        if let Ok(dir) = app.path().app_cache_dir() {
             return dir.join("mwai-updates");
         }
-        if let Ok(dir) = app.path().app_cache_dir() {
+        if let Ok(dir) = app.path().app_data_dir() {
             return dir.join("mwai-updates");
         }
     }
@@ -470,6 +538,7 @@ pub async fn download_and_install(
     asset_url: String,
     asset_name: String,
     expected_sha256: Option<String>,
+    manual_mode: bool,
 ) -> Result<InstallOutcome, String> {
     if !is_trusted_download_url(&asset_url) {
         return Err("Untrusted download URL (must be GitHub Releases HTTPS)".to_string());
@@ -563,10 +632,15 @@ pub async fn download_and_install(
     tracker.finish("installing");
     let _ = app.emit("mwai://update-progress", tracker.snapshot());
 
-    let outcome = launch_installer(app, &dest_path, &safe_name, sha256_verified)?;
+    let outcome = launch_installer(app, &dest_path, &safe_name, sha256_verified, manual_mode)?;
     tracker.finish("done");
     let _ = app.emit("mwai://update-progress", tracker.snapshot());
     Ok(outcome)
+}
+
+#[cfg(target_os = "windows")]
+fn escape_ps_single_quoted(raw: &str) -> String {
+    raw.replace('\'', "''")
 }
 
 fn launch_installer(
@@ -574,12 +648,98 @@ fn launch_installer(
     dest_path: &Path,
     safe_name: &str,
     sha256_verified: bool,
+    manual_mode: bool,
 ) -> Result<InstallOutcome, String> {
     let path_str = dest_path.to_string_lossy().to_string();
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let lower = safe_name.to_ascii_lowercase();
+
+        if !manual_mode {
+            let pid = std::process::id();
+            let current_exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let script_path = dest_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("mwai-apply-update.ps1");
+
+            let install_cmd = if lower.ends_with(".msi") {
+                format!(
+                    "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '\"$InstallerPath\"', '/passive', '/norestart') -Wait"
+                )
+            } else {
+                format!(
+                    "Start-Process -FilePath $InstallerPath -ArgumentList '/S' -Wait"
+                )
+            };
+
+            let ps_script = format!(
+                "$ErrorActionPreference = 'SilentlyContinue'\n\
+                 $OldPid = {pid}\n\
+                 $InstallerPath = '{installer}'\n\
+                 $CurrentExe = '{current_exe}'\n\
+                 $SelfPath = '{self_path}'\n\
+                 for ($i = 0; $i -lt 60; $i++) {{\n\
+                   if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) {{ break }}\n\
+                   Start-Sleep -Milliseconds 250\n\
+                 }}\n\
+                 {install_cmd}\n\
+                 Start-Sleep -Milliseconds 400\n\
+                 $Candidates = @(\n\
+                   $CurrentExe,\n\
+                   (Join-Path $env:LOCALAPPDATA 'mwai\\mwai.exe'),\n\
+                   (Join-Path $env:LOCALAPPDATA 'Programs\\mwai\\mwai.exe'),\n\
+                   (Join-Path $env:ProgramFiles 'mwai\\mwai.exe')\n\
+                 ) | Where-Object {{ $_ -and (Test-Path $_) }}\n\
+                 $TargetExe = $Candidates | Select-Object -First 1\n\
+                 if ($TargetExe) {{ Start-Process -FilePath $TargetExe }}\n\
+                 Remove-Item -Path $InstallerPath -Force -ErrorAction SilentlyContinue\n\
+                 Remove-Item -Path $SelfPath -Force -ErrorAction SilentlyContinue\n",
+                pid = pid,
+                installer = escape_ps_single_quoted(&path_str),
+                current_exe = escape_ps_single_quoted(&current_exe),
+                self_path = escape_ps_single_quoted(&script_path.to_string_lossy()),
+                install_cmd = install_cmd,
+            );
+
+            if std::fs::write(&script_path, ps_script).is_ok() {
+                let spawn_silent = std::process::Command::new("powershell.exe")
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                    ])
+                    .arg(&script_path)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn();
+
+                if spawn_silent.is_ok() {
+                    let app_clone = app.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(450));
+                        app_clone.exit(0);
+                    });
+                    return Ok(InstallOutcome {
+                        status: "restarting_for_update".to_string(),
+                        file_path: path_str,
+                        sha256_verified,
+                        message: "Обновление проверено. mwai автоматически установится в тихом режиме и перезапустится…"
+                            .to_string(),
+                    });
+                }
+            }
+        }
+
         let spawn_res = if lower.ends_with(".msi") {
             std::process::Command::new("msiexec")
                 .args(["/i", &path_str])
@@ -593,7 +753,8 @@ fn launch_installer(
                     status: "launched_installer".to_string(),
                     file_path: path_str,
                     sha256_verified,
-                    message: "Установщик запущен. Закройте mwai, если мастер установки попросит.".to_string(),
+                    message: "Установщик запущен в ручном режиме. Закройте mwai, если мастер установки попросит."
+                        .to_string(),
                 });
             }
             Err(err) => {
@@ -602,7 +763,9 @@ fn launch_installer(
                     status: "downloaded".to_string(),
                     file_path: path_str,
                     sha256_verified,
-                    message: format!("Файл проверен, но автозапуск не удался ({err}). Запустите файл вручную."),
+                    message: format!(
+                        "Файл проверен, но автозапуск не удался ({err}). Запустите файл вручную."
+                    ),
                 });
             }
         }
@@ -617,6 +780,36 @@ fn launch_installer(
                 let mut perms = meta.permissions();
                 perms.set_mode(0o755);
                 let _ = std::fs::set_permissions(dest_path, perms);
+            }
+            if !manual_mode {
+                if let Ok(current_appimage) = std::env::var("APPIMAGE") {
+                    if !current_appimage.trim().is_empty() {
+                        let pid = std::process::id();
+                        let script = format!(
+                            "while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; cp -f \"{src}\" \"{dst}\" && chmod +x \"{dst}\" && nohup \"{dst}\" >/dev/null 2>&1 &",
+                            pid = pid,
+                            src = path_str.replace('"', "\\\""),
+                            dst = current_appimage.replace('"', "\\\""),
+                        );
+                        if std::process::Command::new("sh")
+                            .args(["-c", &script])
+                            .spawn()
+                            .is_ok()
+                        {
+                            let app_clone = app.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(Duration::from_millis(450));
+                                app_clone.exit(0);
+                            });
+                            return Ok(InstallOutcome {
+                                status: "restarting_for_update".to_string(),
+                                file_path: path_str,
+                                sha256_verified,
+                                message: "AppImage проверен. mwai обновится и перезапустится автоматически…".to_string(),
+                            });
+                        }
+                    }
+                }
             }
             match std::process::Command::new(dest_path).spawn() {
                 Ok(_) => {
@@ -633,7 +826,8 @@ fn launch_installer(
                         status: "downloaded".to_string(),
                         file_path: path_str,
                         sha256_verified,
-                        message: "AppImage скачан и отмечен исполняемым. Запустите его вручную.".to_string(),
+                        message: "AppImage скачан и отмечен исполняемым. Запустите его вручную."
+                            .to_string(),
                     });
                 }
             }
@@ -649,28 +843,21 @@ fn launch_installer(
 
     #[cfg(target_os = "android")]
     {
-        let _ = safe_name;
-        return match app.opener().open_path(path_str.as_str(), None::<&str>) {
-            Ok(_) => Ok(InstallOutcome {
-                status: "launched_installer".to_string(),
-                file_path: path_str,
-                sha256_verified,
-                message: "APK скачан, проверен и передан установщику Android.".to_string(),
-            }),
-            Err(err) => Ok(InstallOutcome {
-                status: "downloaded_open_fallback".to_string(),
-                file_path: path_str,
-                sha256_verified,
-                message: format!(
-                    "APK скачан и проверен по SHA-256. Android требует FileProvider для автозапуска ({err}) — откройте файл из Загрузок или скачайте через кнопку GitHub."
-                ),
-            }),
-        };
+        let _ = (app, safe_name, manual_mode);
+        // On Android, the MainActivity Kotlin bridge (window.MwaiAndroid.installApk) handles
+        // REQUEST_INSTALL_PACKAGES permission prompting and FileProvider content:// ACTION_VIEW.
+        return Ok(InstallOutcome {
+            status: "android_ready_to_install".to_string(),
+            file_path: path_str,
+            sha256_verified,
+            message: "APK скачан и проверен по SHA-256. Запуск системного установщика Android…"
+                .to_string(),
+        });
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "android")))]
     {
-        let _ = safe_name;
+        let _ = (safe_name, manual_mode);
         let _ = app.opener().open_path(path_str.as_str(), None::<&str>);
         Ok(InstallOutcome {
             status: "downloaded".to_string(),

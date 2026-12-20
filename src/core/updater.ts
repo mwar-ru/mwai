@@ -1,7 +1,8 @@
 import type { PlatformKind } from '../types/mwai';
+import type { ReleaseHistoryItem } from './patchNotes';
 
 export const DEFAULT_GITHUB_REPO = 'mwar-ru/mwai';
-export const FALLBACK_APP_VERSION = '0.1.8';
+export const FALLBACK_APP_VERSION = '0.1.9';
 
 export interface AppVersionInfo {
   version: string;
@@ -48,6 +49,8 @@ export interface InstallOutcome {
 
 interface GitHubReleasePayload {
   tag_name?: string;
+  name?: string;
+  draft?: boolean;
   html_url?: string;
   published_at?: string;
   body?: string;
@@ -56,6 +59,17 @@ interface GitHubReleasePayload {
     size?: number;
     browser_download_url?: string;
   }>;
+}
+
+interface MwaiAndroidBridge {
+  installApk?: (filePath: string) => string;
+  setSystemBarTheme?: (isDark: boolean) => void;
+}
+
+declare global {
+  interface Window {
+    MwaiAndroid?: MwaiAndroidBridge;
+  }
 }
 
 interface ReleaseManifestPayload {
@@ -200,4 +214,55 @@ export async function checkForUpdatesWeb(
   }
   const payload = (await res.json()) as GitHubReleasePayload;
   return parseGitHubReleaseCheck(payload, currentVersion, platformKindToKey(platform), null);
+}
+
+export async function fetchAllReleasesWeb(repo: string): Promise<ReleaseHistoryItem[]> {
+  const safeRepo = sanitizeRepo(repo);
+  const res = await fetch(`https://api.github.com/repos/${safeRepo}/releases?per_page=100`, {
+    headers: { Accept: 'application/vnd.github+json' },
+  });
+  if (!res.ok) {
+    throw new Error(`GitHub API HTTP ${res.status}`);
+  }
+  const list = (await res.json()) as GitHubReleasePayload[];
+  if (!Array.isArray(list)) return [];
+  return list
+    .filter((item) => !item.draft && item.tag_name)
+    .map((item) => {
+      const tag = String(item.tag_name ?? '').trim();
+      const version = tag.replace(/^[vV]+/, '');
+      return {
+        version,
+        tag,
+        name: String(item.name ?? tag),
+        published_at: String(item.published_at ?? ''),
+        body: String(item.body ?? ''),
+        html_url: String(item.html_url ?? `https://github.com/${safeRepo}/releases/tag/${tag}`),
+        source: 'github' as const,
+      };
+    });
+}
+
+export function installAndroidApk(
+  filePath: string,
+): 'launched' | 'needs_permission' | 'unavailable' | string {
+  const bridge = typeof window !== 'undefined' ? window.MwaiAndroid : undefined;
+  if (!bridge || typeof bridge.installApk !== 'function') {
+    return 'unavailable';
+  }
+  try {
+    return bridge.installApk(filePath) || 'launched';
+  } catch (err) {
+    return err instanceof Error ? `error:${err.message}` : 'error:unknown';
+  }
+}
+
+export function setNativeSystemBarTheme(isDark: boolean): void {
+  const bridge = typeof window !== 'undefined' ? window.MwaiAndroid : undefined;
+  if (!bridge || typeof bridge.setSystemBarTheme !== 'function') return;
+  try {
+    bridge.setSystemBarTheme(isDark);
+  } catch {
+    // Ignore on non-Android or older shell
+  }
 }

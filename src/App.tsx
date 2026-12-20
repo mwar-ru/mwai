@@ -61,22 +61,34 @@ import {
   type RustProjectEntry,
   type RustProjectFileEntry,
 } from './core/persistence';
+import changelogRaw from '../CHANGELOG.md?raw';
 import {
   checkForUpdatesWeb,
+  compareSemver,
   DEFAULT_GITHUB_REPO,
   FALLBACK_APP_VERSION,
+  fetchAllReleasesWeb,
+  installAndroidApk,
   isTrustedDownloadUrl,
+  setNativeSystemBarTheme,
   type AppVersionInfo,
   type InstallOutcome,
   type UpdateCheckResult,
   type UpdateProgress,
 } from './core/updater';
+import {
+  filterMissedReleases,
+  mergeReleaseHistory,
+  type ReleaseHistoryItem,
+} from './core/patchNotes';
 import { ChatMetaModal } from './components/modals/ChatMetaModal';
 import { MigrationModal } from './components/modals/MigrationModal';
 import { SettingsDrawer, type SettingsSection } from './components/modals/SettingsDrawer';
 import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
+import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
 
 const STORAGE_KEY = 'mwai_workspace_v1';
+const LAST_SEEN_VERSION_KEY = 'mwai_last_seen_version';
 
 interface PersistedWorkspace {
   mode: AppMode;
@@ -178,6 +190,16 @@ export default function App() {
   const [updateInstalling, setUpdateInstalling] = useState(false);
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateOutcome, setUpdateOutcome] = useState<InstallOutcome | null>(null);
+  const [manualUpdateMode, setManualUpdateMode] = useState(false);
+  const [pendingAndroidApkPath, setPendingAndroidApkPath] = useState<string | null>(null);
+  const [releaseNotesOpen, setReleaseNotesOpen] = useState(false);
+  const [releaseNotesMode, setReleaseNotesMode] = useState<ReleaseNotesModalMode>('full_history');
+  const [releaseHistory, setReleaseHistory] = useState<ReleaseHistoryItem[]>(() =>
+    mergeReleaseHistory([], changelogRaw),
+  );
+  const [releaseHistoryLoading, setReleaseHistoryLoading] = useState(false);
+  const [releaseHistoryError, setReleaseHistoryError] = useState<string | null>(null);
+  const [whatsNewFromVersion, setWhatsNewFromVersion] = useState<string | null>(null);
 
   const streamTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
   const previewKeysRef = useRef<Map<string, string>>(new Map());
@@ -219,13 +241,14 @@ export default function App() {
     settings,
   ]);
 
-  // Apply Dark/Light/System theme to <html>
+  // Apply Dark/Light/System theme to <html> and Android native system bars
   useEffect(() => {
     const root = document.documentElement;
     const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)').matches;
     const isDark =
       settings.theme === 'dark' || (settings.theme === 'system' && prefersDark);
     root.classList.toggle('dark', isDark);
+    setNativeSystemBarTheme(isDark);
   }, [settings.theme]);
 
   // Cleanup active timers on unmount
@@ -320,6 +343,26 @@ export default function App() {
     }
   };
 
+  const loadReleaseHistory = async (repoOverride?: string) => {
+    if (releaseHistoryLoading) return;
+    setReleaseHistoryLoading(true);
+    setReleaseHistoryError(null);
+    const repo = repoOverride || settings.updateRepo || DEFAULT_GITHUB_REPO;
+    try {
+      const remoteList = isTauriRuntime()
+        ? (await invokeBackend<ReleaseHistoryItem[]>('list_releases_history', { repo })) || []
+        : await fetchAllReleasesWeb(repo);
+      setReleaseHistory(mergeReleaseHistory(remoteList, changelogRaw));
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось загрузить историю релизов');
+      setReleaseHistoryError(msg);
+      setReleaseHistory((prev) => (prev.length > 0 ? prev : mergeReleaseHistory([], changelogRaw)));
+      appendLog('warn', 'updater', `История релизов: ${msg}`);
+    } finally {
+      setReleaseHistoryLoading(false);
+    }
+  };
+
   // Query compiled version in Tauri and perform optional startup auto-check
   useEffect(() => {
     if (autoCheckRanRef.current) return;
@@ -379,6 +422,21 @@ export default function App() {
           // Keep fallback version / local state
         }
       }
+      if (!cancelled) {
+        try {
+          const prevSeen = localStorage.getItem(LAST_SEEN_VERSION_KEY);
+          if (!prevSeen) {
+            localStorage.setItem(LAST_SEEN_VERSION_KEY, resolvedVersion);
+          } else if (compareSemver(resolvedVersion, prevSeen) === 1) {
+            setWhatsNewFromVersion(prevSeen);
+            setReleaseNotesMode('whats_new');
+            setReleaseNotesOpen(true);
+            void loadReleaseHistory(settings.updateRepo || DEFAULT_GITHUB_REPO);
+          }
+        } catch {
+          // Ignore localStorage unavailability
+        }
+      }
       if (!cancelled && settings.autoCheckUpdates) {
         const repo = settings.updateRepo || DEFAULT_GITHUB_REPO;
         try {
@@ -431,7 +489,7 @@ export default function App() {
     anchor.remove();
   };
 
-  const handleInstallUpdate = async () => {
+  const handleInstallUpdate = async (forceManual = false) => {
     const asset = updateResult?.matched_asset;
     if (!asset || updateInstalling) return;
     if (!isTrustedDownloadUrl(asset.download_url)) {
@@ -451,9 +509,11 @@ export default function App() {
       return;
     }
 
+    const useManual = Boolean(forceManual || manualUpdateMode);
     setUpdateInstalling(true);
     setUpdateError(null);
     setUpdateOutcome(null);
+    setPendingAndroidApkPath(null);
     setUpdateProgress({
       active: true,
       asset_name: asset.name,
@@ -477,11 +537,30 @@ export default function App() {
         assetUrl: asset.download_url,
         assetName: asset.name,
         expectedSha256: asset.sha256 || null,
+        manualMode: useManual,
       });
       if (outcome) {
         setUpdateOutcome(outcome);
-        appendLog('info', 'updater', outcome.message);
-        showToast(outcome.message);
+        if (outcome.status === 'android_ready_to_install' && outcome.file_path) {
+          const bridgeResult = installAndroidApk(outcome.file_path);
+          if (bridgeResult === 'needs_permission') {
+            setPendingAndroidApkPath(outcome.file_path);
+            const msg = 'Разрешите установку APK для mwai и нажмите «Повторить установку APK»';
+            appendLog('warn', 'updater::android', msg);
+            showToast(msg);
+          } else if (bridgeResult === 'launched') {
+            appendLog('info', 'updater::android', 'Запущен системный установщик Android APK');
+            showToast('Открыт системный установщик Android');
+          } else {
+            setPendingAndroidApkPath(outcome.file_path);
+            const msg = `Не удалось автоматически запустить установщик (${bridgeResult}). Попробуйте повторить.`;
+            appendLog('warn', 'updater::android', msg);
+            showToast(msg);
+          }
+        } else {
+          appendLog('info', 'updater', outcome.message);
+          showToast(outcome.message);
+        }
       }
     } catch (err) {
       const msg = formatError(err, 'Ошибка загрузки или установки обновления');
@@ -491,6 +570,20 @@ export default function App() {
     } finally {
       clearInterval(pollTimer);
       setUpdateInstalling(false);
+    }
+  };
+
+  const handleRetryAndroidInstall = () => {
+    if (!pendingAndroidApkPath) return;
+    const bridgeResult = installAndroidApk(pendingAndroidApkPath);
+    if (bridgeResult === 'launched') {
+      setPendingAndroidApkPath(null);
+      appendLog('info', 'updater::android', 'Системный установщик Android APK открыт повторно');
+      showToast('Открыт системный установщик Android');
+    } else if (bridgeResult === 'needs_permission') {
+      showToast('Разрешите установку из неизвестных источников для mwai');
+    } else {
+      showToast(`Ошибка запуска установщика: ${bridgeResult}`);
     }
   };
 
@@ -1291,7 +1384,7 @@ export default function App() {
   const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
 
   return (
-    <div className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+    <div className="flex h-dvh w-full flex-col overflow-hidden bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 safe-area-shell">
       <TopBar
         mode={mode}
         activeRequestCount={activeSlots.length}
@@ -1485,6 +1578,8 @@ export default function App() {
         updateInstalling={updateInstalling}
         updateProgress={updateProgress}
         updateOutcome={updateOutcome}
+        manualUpdateMode={manualUpdateMode}
+        pendingAndroidApkPath={pendingAndroidApkPath}
         onClose={() => setSettingsOpen(false)}
         onOpenMigration={() => setMigrationOpen(true)}
         onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
@@ -1503,8 +1598,15 @@ export default function App() {
         onCheckUpdates={() => {
           void runUpdateCheck(false);
         }}
-        onInstallUpdate={() => {
-          void handleInstallUpdate();
+        onToggleManualUpdateMode={setManualUpdateMode}
+        onInstallUpdate={(forceManual) => {
+          void handleInstallUpdate(forceManual);
+        }}
+        onRetryAndroidInstall={handleRetryAndroidInstall}
+        onOpenFullReleaseNotes={() => {
+          setReleaseNotesMode('full_history');
+          setReleaseNotesOpen(true);
+          void loadReleaseHistory();
         }}
         onOpenExternalUrl={(url) => {
           void handleOpenExternalUrl(url);
@@ -1512,12 +1614,55 @@ export default function App() {
         isTauri={isTauriRuntime()}
       />
 
+      <ReleaseNotesModal
+        open={releaseNotesOpen}
+        mode={releaseNotesMode}
+        currentVersion={currentVersion}
+        fromVersion={whatsNewFromVersion}
+        releases={
+          releaseNotesMode === 'whats_new' && whatsNewFromVersion
+            ? (() => {
+                const missed = filterMissedReleases(
+                  releaseHistory,
+                  whatsNewFromVersion,
+                  currentVersion,
+                );
+                return missed.length > 0 ? missed : releaseHistory.slice(0, 1);
+              })()
+            : releaseHistory
+        }
+        loading={releaseHistoryLoading}
+        error={releaseHistoryError}
+        onClose={() => {
+          setReleaseNotesOpen(false);
+          if (releaseNotesMode === 'whats_new') {
+            try {
+              localStorage.setItem(LAST_SEEN_VERSION_KEY, currentVersion);
+            } catch {
+              // Ignore storage errors
+            }
+          }
+        }}
+        onRefresh={() => {
+          void loadReleaseHistory();
+        }}
+        onOpenExternalUrl={(url) => {
+          void handleOpenExternalUrl(url);
+        }}
+        onSwitchMode={(nextMode) => {
+          setReleaseNotesMode(nextMode);
+          if (nextMode === 'full_history' && releaseHistory.length <= 1) {
+            void loadReleaseHistory();
+          }
+        }}
+      />
+
       {/* Non-intrusive toast feedback */}
       {toast && (
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800"
+          className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 max-w-[calc(100vw-2rem)] break-words rounded-lg border border-slate-700 bg-slate-900 px-4 py-2 text-center text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800"
         >
           {toast}
         </div>
