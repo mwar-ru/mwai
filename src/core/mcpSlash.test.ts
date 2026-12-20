@@ -1,0 +1,86 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildMcpPromptSection,
+  normalizeSlashCommandName,
+  parseMcpAgentToolName,
+  parseReasoningEffortArg,
+  resolveCustomSlashCommand,
+  simulatePreviewMcpProbe,
+  validateMcpServerDraft,
+  validateSlashCommandDraft,
+} from './mcpSlash';
+import type { McpServerConfig, SlashCommandConfig } from '../types/mwai';
+
+test('normalizeSlashCommandName prefixes slash and lowercases', () => {
+  assert.equal(normalizeSlashCommandName('Build Check'), '/build-check');
+  assert.equal(normalizeSlashCommandName('/Test_Run'), '/test_run');
+  assert.equal(normalizeSlashCommandName('   '), '');
+});
+
+test('validateMcpServerDraft validates HTTP URL and required fields', () => {
+  assert.ok(validateMcpServerDraft({ name: '', transport: 'http_sse', target: 'http://localhost:8787' }));
+  assert.ok(validateMcpServerDraft({ name: 'Docs', transport: 'http_sse', target: 'localhost:8787' }));
+  assert.equal(validateMcpServerDraft({ name: 'Docs', transport: 'http_sse', target: 'http://127.0.0.1:8787/mcp' }), null);
+  assert.equal(validateMcpServerDraft({ name: 'FS', transport: 'stdio', target: 'npx server-fs' }), null);
+});
+
+test('validateSlashCommandDraft rejects duplicates and invalid chars', () => {
+  const existing: SlashCommandConfig[] = [
+    { command: '/help', description: 'Help', category: 'builtin' },
+  ];
+  assert.ok(validateSlashCommandDraft({ command: '/help', description: 'Dup', script: 'echo 1' }, existing));
+  assert.ok(validateSlashCommandDraft({ command: '/bad cmd!', description: 'Bad', script: 'echo 1' }, existing));
+  assert.equal(validateSlashCommandDraft({ command: 'audit', description: 'Audit', script: 'Проверь код' }, existing), null);
+});
+
+test('resolveCustomSlashCommand distinguishes shell scripts and prompt templates', () => {
+  const cmds: SlashCommandConfig[] = [
+    { command: '/check', description: 'Cargo check', category: 'custom', script: 'cargo check {{args}}' },
+    { command: '/review', description: 'Code review', category: 'custom', script: 'Проведи ревью: {{input}}' },
+    { command: '/shrun', description: 'Custom shell', category: 'custom', script: 'sh: ls -la' },
+  ];
+
+  assert.deepEqual(resolveCustomSlashCommand('/check --all', cmds), {
+    kind: 'shell',
+    command: '/check',
+    script: 'cargo check --all',
+  });
+
+  assert.deepEqual(resolveCustomSlashCommand('/review src/App.tsx', cmds), {
+    kind: 'prompt',
+    command: '/review',
+    prompt: 'Проведи ревью: src/App.tsx',
+  });
+
+  assert.deepEqual(resolveCustomSlashCommand('/shrun', cmds), {
+    kind: 'shell',
+    command: '/shrun',
+    script: 'ls -la',
+  });
+});
+
+test('parseMcpAgentToolName and buildMcpPromptSection wire MCP tools for agent', () => {
+  assert.deepEqual(parseMcpAgentToolName('mcp::mcp-1::search_docs'), {
+    serverId: 'mcp-1',
+    mcpToolName: 'search_docs',
+  });
+  assert.equal(parseMcpAgentToolName('project_read_file'), null);
+
+  const servers: McpServerConfig[] = [
+    { id: 'mcp-1', name: 'Docs', transport: 'http_sse', target: 'http://127.0.0.1:8787/mcp', enabled: true, learnedNotes: 'Use carefully' },
+    { id: 'mcp-2', name: 'Off', transport: 'stdio', target: 'npx test', enabled: false },
+  ];
+  const probe = simulatePreviewMcpProbe(servers[0]);
+  assert.equal(probe.ok, true);
+  const prompt = buildMcpPromptSection(servers, { 'mcp-1': probe.tools });
+  assert.ok(prompt.includes('mcp::mcp-1::search_docs'));
+  assert.ok(prompt.includes('Use carefully'));
+  assert.ok(!prompt.includes('mcp-2'));
+});
+
+test('parseReasoningEffortArg validates allowed levels', () => {
+  assert.equal(parseReasoningEffortArg('HIGH'), 'high');
+  assert.equal(parseReasoningEffortArg('none'), 'none');
+  assert.equal(parseReasoningEffortArg('ultra'), null);
+});

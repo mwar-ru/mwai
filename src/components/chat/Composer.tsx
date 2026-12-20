@@ -9,6 +9,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { canAcquireProviderSlot, countActiveForProvider, getEffectiveConcurrencyLimit } from '../../core/concurrency';
+import { formatAttachmentSize, readBrowserFileAsAttachment } from '../../core/attachmentsSearch';
 import { getComposerPlaceholder } from '../../core/platformCopy';
 import type {
   ActiveRequestSlot,
@@ -95,19 +96,34 @@ export function Composer({
     setAttachments([]);
   };
 
-  const handleFilesSelected = (files: FileList | null) => {
-    if (!files) return;
-    const next: AttachmentItem[] = Array.from(files).map((file, idx) => ({
-      id: `att-${Date.now()}-${idx}`,
-      name: file.name,
-      sizeBytes: file.size,
-      kind: file.type.startsWith('image/')
-        ? 'image'
-        : /\.(ts|tsx|rs|py|json|toml|md|yml|yaml|js|css|html)$/i.test(file.name)
-          ? 'code'
-          : 'document',
-    }));
-    setAttachments((prev) => [...prev, ...next]);
+  const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+
+  const handleFilesSelected = async (files: FileList | File[] | null) => {
+    if (!files || files.length === 0) return;
+    const list = Array.from(files);
+    const loaded = await Promise.all(
+      list.map((file, idx) => readBrowserFileAsAttachment(file, idx)),
+    );
+    setAttachments((prev) => [...prev, ...loaded]);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const pastedFiles: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile();
+        if (f) pastedFiles.push(f);
+      }
+    }
+    if (pastedFiles.length > 0) {
+      e.preventDefault();
+      void handleFilesSelected(pastedFiles);
+    }
   };
 
   return (
@@ -264,20 +280,34 @@ export function Composer({
 
         {/* Attachments strip */}
         {attachments.length > 0 && (
-          <div className="mb-2 flex flex-wrap items-center gap-2">
+          <div data-testid="composer-attachments" className="mb-2 flex flex-wrap items-center gap-2">
             {attachments.map((att) => (
               <div
                 key={att.id}
-                className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300"
+                className="inline-flex items-center gap-2 rounded-lg border border-slate-300/80 bg-white/85 px-2 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
               >
-                <span className="max-w-[160px] truncate font-mono">{att.name}</span>
+                {att.kind === 'image' && att.dataUrl && (
+                  <img
+                    src={att.dataUrl}
+                    alt={att.name}
+                    className="h-7 w-7 rounded object-cover border border-black/10 dark:border-white/10"
+                  />
+                )}
+                <div className="min-w-0">
+                  <div className="max-w-[160px] truncate font-mono text-[11px] font-medium">
+                    {att.name}
+                  </div>
+                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                    {att.previewText || formatAttachmentSize(att.sizeBytes)}
+                  </div>
+                </div>
                 <button
                   type="button"
                   onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
                   aria-label={`Удалить вложение ${att.name}`}
                   className="text-slate-400 hover:text-rose-500"
                 >
-                  <X className="h-3 w-3" />
+                  <X className="h-3.5 w-3.5" />
                 </button>
               </div>
             ))}
@@ -285,18 +315,37 @@ export function Composer({
         )}
 
         {/* Input box */}
-        <div className="flex items-end gap-2 rounded-xl border border-slate-400/40 bg-[#eef3f8] p-2 mwai-focus-ring dark:border-slate-700 dark:bg-slate-900">
+        <div
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingFiles(true);
+          }}
+          onDragLeave={() => setIsDraggingFiles(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setIsDraggingFiles(false);
+            void handleFilesSelected(e.dataTransfer.files);
+          }}
+          className={`flex items-end gap-2 rounded-xl border p-2 mwai-focus-ring transition-colors ${
+            isDraggingFiles
+              ? 'border-sky-500 bg-sky-50/90 dark:border-sky-400 dark:bg-sky-950/35'
+              : 'border-slate-400/40 bg-[#eef3f8] dark:border-slate-700 dark:bg-slate-900'
+          }`}
+        >
           <input
             ref={fileInputRef}
             type="file"
             multiple
             className="hidden"
-            onChange={(e) => handleFilesSelected(e.target.files)}
+            onChange={(e) => {
+              void handleFilesSelected(e.target.files);
+            }}
           />
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
             aria-label="Прикрепить файлы"
+            title="Прикрепить изображения, код или документы (можно также вставить скриншот Ctrl+V или перетащить файл)"
             className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <Paperclip className="h-4 w-4" />
@@ -306,6 +355,7 @@ export function Composer({
             rows={2}
             value={text}
             onChange={(e) => setText(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();

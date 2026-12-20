@@ -293,6 +293,48 @@ pub async fn execute_project_tool_async(
     shell_approved: bool,
 ) -> AgentToolExecutionResult {
     let normalized = tool_name.trim();
+    if normalized == "web_search" {
+        let Some(query) = arg_str(args, &["query", "q", "text"]) else {
+            return AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: normalized.to_string(),
+                summary: "Не указан параметр query".to_string(),
+                output: "Ожидается {\"query\": \"поисковый запрос\"}".to_string(),
+            };
+        };
+        let max_results = args
+            .get("max_results")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(5);
+        return match crate::llm::search::search_web_live(query, max_results).await {
+            Ok(res) => {
+                let count = res.hits.len();
+                let body = if res.hits.is_empty() {
+                    format!("Совпадений для «{query}» не найдено.")
+                } else {
+                    res.hits
+                        .iter()
+                        .enumerate()
+                        .map(|(i, h)| format!("{}. {} ({})\n   {}", i + 1, h.title, h.url, h.snippet))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Веб-поиск ({}): найдено {count}", res.engine),
+                    output: truncate_output(body, 8000),
+                }
+            }
+            Err(err) => AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: normalized.to_string(),
+                summary: format!("Ошибка веб-поиска «{query}»"),
+                output: err,
+            },
+        };
+    }
     if normalized != "project_run_command" {
         return execute_project_tool(root_path, git_dir_override, policy, normalized, args);
     }

@@ -85,6 +85,17 @@ export function MessageFeed({
       )
     : messages;
 
+  const prevCountRef = useRef(messages.length);
+  useEffect(() => {
+    if (messages.length > prevCountRef.current && scrollRef.current) {
+      scrollRef.current.scrollTo({
+        top: scrollRef.current.scrollHeight,
+        behavior: 'smooth',
+      });
+    }
+    prevCountRef.current = messages.length;
+  }, [messages.length]);
+
   const scrollTo = (pos: 'top' | 'bottom') => {
     if (!scrollRef.current) return;
     scrollRef.current.scrollTo({
@@ -383,14 +394,28 @@ export function MessageFeed({
 
                       {/* Message attachments */}
                       {msg.attachments && msg.attachments.length > 0 && (
-                        <div className="mb-2 flex flex-wrap gap-2 text-xs text-slate-500 dark:text-slate-400">
+                        <div className="mb-2.5 flex flex-wrap gap-2 text-xs">
                           {msg.attachments.map((att) => (
-                            <span
+                            <div
                               key={att.id}
-                              className="font-mono text-[11.5px] underline decoration-slate-300 dark:decoration-slate-700"
+                              className="inline-flex items-center gap-2 rounded-lg border border-slate-400/35 bg-white/60 px-2.5 py-1.5 dark:border-slate-700/80 dark:bg-slate-950/55"
                             >
-                              {att.name} ({Math.max(1, Math.round(att.sizeBytes / 1024))} КБ)
-                            </span>
+                              {att.kind === 'image' && att.dataUrl && (
+                                <img
+                                  src={att.dataUrl}
+                                  alt={att.name}
+                                  className="h-12 w-12 rounded object-cover border border-black/10 dark:border-white/10"
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <div className="max-w-[200px] truncate font-mono text-[11.5px] font-medium text-slate-800 dark:text-slate-100">
+                                  {att.name}
+                                </div>
+                                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                                  {att.previewText || `${Math.max(1, Math.round(att.sizeBytes / 1024))} КБ`}
+                                </div>
+                              </div>
+                            </div>
                           ))}
                         </div>
                       )}

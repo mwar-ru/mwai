@@ -39,8 +39,18 @@ export function buildAgentSystemPrompt(params: {
   policy: AgentPolicy;
   filesSummary: string[];
   allowLocalShellTool?: boolean;
+  webSearchEnabled?: boolean;
+  mcpPromptSection?: string;
 }): string {
-  const { projectName, rootPath, policy, filesSummary, allowLocalShellTool } = params;
+  const {
+    projectName,
+    rootPath,
+    policy,
+    filesSummary,
+    allowLocalShellTool,
+    webSearchEnabled,
+    mcpPromptSection,
+  } = params;
   const policyDesc =
     policy === 'plan'
       ? 'PLAN (строго только чтение: НЕ вызывай project_write_file, project_edit_file, project_delete_file, project_run_command — описывай план действий словами).'
@@ -57,6 +67,10 @@ export function buildAgentSystemPrompt(params: {
     allowLocalShellTool && policy !== 'plan'
       ? `- project_run_command: {"command": "команда", "timeout_secs": 60} — выполнить shell-команду в корне проекта (опасные команды требуют подтверждения RepoBoundaryLock)`
       : `- project_run_command: отключён (либо активен режим Plan, либо не включён opt-in «Локальный shell» в настройках)`;
+
+  const searchLine = webSearchEnabled
+    ? `- web_search: {"query": "поисковый запрос", "max_results": 5} — выполнить живой поиск в интернете`
+    : `- web_search: выключен в переключателе «Веб-поиск»`;
 
   return [
     `Ты — автономный инженер-разработчик в рабочей станции mwai.`,
@@ -76,6 +90,8 @@ export function buildAgentSystemPrompt(params: {
     `- project_delete_file: {"path": "относительный/путь"} — удалить файл`,
     `- git_status: {} — проверить ветку и изменённые файлы`,
     shellLine,
+    searchLine,
+    ...(mcpPromptSection?.trim() ? [mcpPromptSection.trim()] : []),
     ``,
     `Правила:`,
     `1. Всегда опирайся на реальные данные из инструментов, не выдумывай содержимое файлов.`,

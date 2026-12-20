@@ -1,4 +1,5 @@
-import type { MessageItem, ProviderConfig } from '../types/mwai';
+import type { AttachmentItem, MessageItem, ProviderConfig } from '../types/mwai';
+import { mapAttachmentsToLlmPayloads, type LlmAttachmentPayload } from './attachmentsSearch';
 import {
   buildModelsRequestCandidates,
   formatProviderConnectionError,
@@ -9,6 +10,7 @@ import {
 export interface LlmMessageInput {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  attachments?: LlmAttachmentPayload[];
 }
 
 export interface StreamSnapshot {
@@ -84,12 +86,21 @@ export function buildOpenAiMessages(
   history: MessageItem[],
   userText: string,
   systemPrompt?: string,
-  options?: { noContext?: boolean; tempContext?: boolean },
+  options?: {
+    noContext?: boolean;
+    tempContext?: boolean;
+    attachments?: AttachmentItem[];
+    webSearchContext?: string;
+  },
 ): LlmMessageInput[] {
   const result: LlmMessageInput[] = [];
   const cleanSystem = systemPrompt?.trim();
   if (cleanSystem) {
     result.push({ role: 'system', content: cleanSystem });
+  }
+  const cleanSearch = options?.webSearchContext?.trim();
+  if (cleanSearch) {
+    result.push({ role: 'system', content: cleanSearch });
   }
 
   if (!options?.noContext) {
@@ -98,14 +109,24 @@ export function buildOpenAiMessages(
       if (!msg.inContext && !msg.temporaryContext) continue;
       if (msg.role === 'user' || msg.role === 'assistant') {
         const trimmed = msg.content.trim();
-        if (trimmed) {
-          result.push({ role: msg.role, content: trimmed });
+        const atts = mapAttachmentsToLlmPayloads(msg.attachments);
+        if (trimmed || atts.length > 0) {
+          result.push({
+            role: msg.role,
+            content: trimmed,
+            ...(atts.length > 0 ? { attachments: atts } : {}),
+          });
         }
       }
     }
   }
 
-  result.push({ role: 'user', content: userText });
+  const userAttachments = mapAttachmentsToLlmPayloads(options?.attachments);
+  result.push({
+    role: 'user',
+    content: userText,
+    ...(userAttachments.length > 0 ? { attachments: userAttachments } : {}),
+  });
   return result;
 }
 

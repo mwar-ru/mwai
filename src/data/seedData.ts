@@ -413,6 +413,8 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
   { command: '/plan', description: 'Режим агента Plan (запрет правок файлов)', category: 'builtin' },
   { command: '/build', description: 'Режим агента Build (полные права)', category: 'builtin' },
   { command: '/project', description: 'Переключить или открыть папку проекта', category: 'builtin' },
+  { command: '/search', description: 'Живой веб-поиск без API-ключей', category: 'builtin' },
+  { command: '/mcp', description: 'Показать подключённые MCP-серверы и инструменты', category: 'builtin' },
   { command: '/remote', description: 'Панель Remote Host / Client (LAN / Tailscale)', category: 'builtin' },
   {
     command: '/llama-up',
@@ -455,7 +457,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.1.13 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.1.14 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

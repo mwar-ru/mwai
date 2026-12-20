@@ -58,6 +58,10 @@ export interface AttachmentItem {
   name: string;
   sizeBytes: number;
   kind: 'image' | 'code' | 'document';
+  mimeType?: string;
+  dataUrl?: string;
+  dataBase64?: string;
+  textContent?: string;
   previewText?: string;
 }
 

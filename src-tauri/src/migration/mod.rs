@@ -1,5 +1,7 @@
 use crate::app_state::{AgentPolicy, AppState, ProjectEntry, ProviderConfig, ProviderStatus};
 use crate::llm::vendors::mask_api_key;
+use crate::mcp::{McpServerConfig, McpTransport};
+use crate::slash::SlashCommandDef;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -35,17 +37,52 @@ pub fn detect_mwai_godot_configs() -> Vec<GodotMigrationCandidate> {
     }
 
     for dir in search_roots {
-        let cfg = dir.join("settings.json");
-        if cfg.is_file() {
-            candidates.push(GodotMigrationCandidate {
-                path: cfg.to_string_lossy().into_owned(),
-                detected_items: 1,
-                source_label: "mwai_godot (app_userdata)".to_string(),
-            });
+        for filename in ["settings.json", "config.json"] {
+            let cfg = dir.join(filename);
+            if cfg.is_file() {
+                let detected_items = std::fs::read_to_string(&cfg)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .map(|val| {
+                        let v_cnt = val
+                            .get("vendors")
+                            .or_else(|| val.get("providers"))
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        let p_cnt = val
+                            .get("recent_projects")
+                            .or_else(|| val.get("projects"))
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.len())
+                            .unwrap_or(0);
+                        (v_cnt + p_cnt).max(1)
+                    })
+                    .unwrap_or(1);
+
+                candidates.push(GodotMigrationCandidate {
+                    path: cfg.to_string_lossy().into_owned(),
+                    detected_items,
+                    source_label: format!("mwai_godot ({filename})"),
+                });
+            }
         }
     }
 
     candidates
+}
+
+pub fn read_godot_config_file(path: &str) -> Result<String, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Путь к файлу конфигурации пуст".to_string());
+    }
+    let meta = std::fs::metadata(trimmed)
+        .map_err(|e| format!("Файл конфигурации не найден ({trimmed}): {e}"))?;
+    if meta.len() > 2 * 1024 * 1024 {
+        return Err("Файл конфигурации превышает 2 МБ".to_string());
+    }
+    std::fs::read_to_string(trimmed).map_err(|e| format!("Не удалось прочитать файл: {e}"))
 }
 
 /// Imports supported providers, projects, MCP endpoints, and slash commands from a legacy
@@ -68,10 +105,21 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
         );
     }
 
-    if let Some(vendors) = root.get("vendors").or_else(|| root.get("providers")).and_then(|v| v.as_array()) {
+    if let Some(vendors) = root
+        .get("vendors")
+        .or_else(|| root.get("providers"))
+        .and_then(|v| v.as_array())
+    {
         for item in vendors {
-            let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("Imported Provider");
-            let base_url = item.get("base_url").or_else(|| item.get("url")).and_then(|v| v.as_str()).unwrap_or("");
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Imported Provider");
+            let base_url = item
+                .get("base_url")
+                .or_else(|| item.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if base_url.is_empty() {
                 continue;
             }
@@ -85,11 +133,15 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
             let models: Vec<String> = item
                 .get("models")
                 .and_then(|v| v.as_array())
-                .map(|arr| arr.iter().filter_map(|m| m.as_str().map(ToString::to_string)).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.as_str().map(ToString::to_string))
+                        .collect()
+                })
                 .unwrap_or_default();
 
             let _ = state.upsert_provider(ProviderConfig {
-                id,
+                id: id.clone(),
                 name: name.to_string(),
                 base_url: base_url.to_string(),
                 is_online,
@@ -97,15 +149,30 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                 max_concurrent: if is_online { 1 } else { 4 },
                 api_key_masked: mask_api_key(api_key),
                 models,
-                context_length: item.get("context_length").and_then(|v| v.as_u64()).unwrap_or(32768) as usize,
-                reasoning_efforts: vec!["none".into(), "low".into(), "medium".into(), "high".into()],
+                context_length: item
+                    .get("context_length")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(32768) as usize,
+                reasoning_efforts: vec![
+                    "none".into(),
+                    "low".into(),
+                    "medium".into(),
+                    "high".into(),
+                ],
                 status: ProviderStatus::Ok,
             });
+            if !api_key.trim().is_empty() {
+                let _ = state.set_provider_api_key(&id, api_key);
+            }
             report.providers_imported += 1;
         }
     }
 
-    if let Some(projects) = root.get("recent_projects").or_else(|| root.get("projects")).and_then(|v| v.as_array()) {
+    if let Some(projects) = root
+        .get("recent_projects")
+        .or_else(|| root.get("projects"))
+        .and_then(|v| v.as_array())
+    {
         for item in projects {
             let path_str = item
                 .as_str()
@@ -128,20 +195,99 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                 id: format!("proj-{}", Uuid::new_v4()),
                 name,
                 root_path: path_str.to_string(),
-                git_dir_override: item.get("git_dir").and_then(|v| v.as_str()).map(ToString::to_string),
+                git_dir_override: item
+                    .get("git_dir")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
                 policy: AgentPolicy::Auto,
-                has_agents_md: false,
+                has_agents_md: std::path::Path::new(path_str).join("AGENTS.md").is_file(),
                 preview_running: false,
             });
             report.projects_imported += 1;
         }
+        if report.projects_imported > 0 {
+            let _ = state.save_projects();
+        }
     }
 
     if let Some(mcps) = root.get("mcp_servers").and_then(|v| v.as_array()) {
-        report.mcp_servers_imported = mcps.len();
+        for item in mcps {
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Imported MCP");
+            let target = item
+                .get("url")
+                .or_else(|| item.get("target"))
+                .or_else(|| item.get("command"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if target.trim().is_empty() {
+                continue;
+            }
+            let transport_raw = item
+                .get("transport")
+                .and_then(|v| v.as_str())
+                .unwrap_or("http_sse");
+            let transport = if transport_raw.eq_ignore_ascii_case("stdio") {
+                McpTransport::Stdio
+            } else {
+                McpTransport::HttpSse
+            };
+            let _ = state.upsert_mcp_server(McpServerConfig {
+                id: format!("mcp-imp-{}", Uuid::new_v4()),
+                name: name.to_string(),
+                transport,
+                target: target.trim().to_string(),
+                args: Vec::new(),
+                enabled: item.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                learned_notes: item
+                    .get("learned_notes")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            });
+            report.mcp_servers_imported += 1;
+        }
     }
+
     if let Some(cmds) = root.get("slash_commands").and_then(|v| v.as_array()) {
-        report.slash_commands_imported = cmds.len();
+        let mut next_cmds = state.slash_commands.clone();
+        for item in cmds {
+            let raw_cmd = item.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if raw_cmd.trim().is_empty() {
+                continue;
+            }
+            let cmd = if raw_cmd.starts_with('/') {
+                raw_cmd.trim().to_string()
+            } else {
+                format!("/{}", raw_cmd.trim())
+            };
+            if next_cmds.iter().any(|c| c.command.eq_ignore_ascii_case(&cmd)) {
+                continue;
+            }
+            next_cmds.push(SlashCommandDef {
+                command: cmd,
+                description: item
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Импортированная команда")
+                    .to_string(),
+                category: "custom".to_string(),
+                run_on_startup: item
+                    .get("run_on_startup")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                script: item
+                    .get("script")
+                    .or_else(|| item.get("shell_script"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+            });
+            report.slash_commands_imported += 1;
+        }
+        if report.slash_commands_imported > 0 {
+            let _ = state.save_slash_commands(next_cmds);
+        }
     }
 
     Ok(report)

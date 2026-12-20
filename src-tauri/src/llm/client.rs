@@ -18,9 +18,23 @@ pub struct ProviderDiscovery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LlmAttachmentInput {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub data_base64: Option<String>,
+    #[serde(default)]
+    pub text_content: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmMessageInput {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub attachments: Vec<LlmAttachmentInput>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -240,6 +254,59 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
     Some(delta)
 }
 
+fn compose_text_with_file_attachments(m: &LlmMessageInput) -> String {
+    let mut text = m.content.clone();
+    for att in &m.attachments {
+        if att.kind != "image" {
+            if let Some(body) = att.text_content.as_deref().filter(|s| !s.trim().is_empty()) {
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!("--- Вложенный файл: {} ---\n```\n{}\n```", att.name, body));
+            }
+        }
+    }
+    text
+}
+
+fn build_openai_messages_json(messages: &[LlmMessageInput]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|m| {
+            let combined_text = compose_text_with_file_attachments(m);
+            let images: Vec<&LlmAttachmentInput> = m
+                .attachments
+                .iter()
+                .filter(|a| a.kind == "image" && a.data_base64.as_deref().is_some_and(|s| !s.is_empty()))
+                .collect();
+
+            if images.is_empty() {
+                serde_json::json!({
+                    "role": m.role,
+                    "content": combined_text
+                })
+            } else {
+                let mut parts = Vec::new();
+                if !combined_text.trim().is_empty() {
+                    parts.push(serde_json::json!({ "type": "text", "text": combined_text }));
+                }
+                for img in images {
+                    let mime = img.mime_type.as_deref().unwrap_or("image/png");
+                    let b64 = img.data_base64.as_deref().unwrap_or("");
+                    parts.push(serde_json::json!({
+                        "type": "image_url",
+                        "image_url": { "url": format!("data:{mime};base64,{b64}") }
+                    }));
+                }
+                serde_json::json!({
+                    "role": m.role,
+                    "content": parts
+                })
+            }
+        })
+        .collect()
+}
+
 fn build_gemini_native_payload(
     messages: &[LlmMessageInput],
     reasoning_effort: Option<&str>,
@@ -254,9 +321,29 @@ fn build_gemini_native_payload(
             }
         } else {
             let role = if m.role == "assistant" { "model" } else { "user" };
+            let combined_text = compose_text_with_file_attachments(m);
+            let mut parts = Vec::new();
+            if !combined_text.trim().is_empty() {
+                parts.push(serde_json::json!({ "text": combined_text }));
+            }
+            for att in &m.attachments {
+                if att.kind == "image" {
+                    if let Some(b64) = att.data_base64.as_deref().filter(|s| !s.is_empty()) {
+                        parts.push(serde_json::json!({
+                            "inlineData": {
+                                "mimeType": att.mime_type.as_deref().unwrap_or("image/png"),
+                                "data": b64
+                            }
+                        }));
+                    }
+                }
+            }
+            if parts.is_empty() {
+                parts.push(serde_json::json!({ "text": "" }));
+            }
             contents.push(serde_json::json!({
                 "role": role,
-                "parts": [{ "text": m.content }]
+                "parts": parts
             }));
         }
     }
@@ -292,7 +379,31 @@ fn build_anthropic_payload(model: &str, messages: &[LlmMessageInput]) -> serde_j
             }
         } else {
             let role = if m.role == "assistant" { "assistant" } else { "user" };
-            chat_msgs.push(serde_json::json!({ "role": role, "content": m.content }));
+            let combined_text = compose_text_with_file_attachments(m);
+            let images: Vec<&LlmAttachmentInput> = m
+                .attachments
+                .iter()
+                .filter(|a| a.kind == "image" && a.data_base64.as_deref().is_some_and(|s| !s.is_empty()))
+                .collect();
+            if images.is_empty() {
+                chat_msgs.push(serde_json::json!({ "role": role, "content": combined_text }));
+            } else {
+                let mut blocks = Vec::new();
+                for img in images {
+                    blocks.push(serde_json::json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": img.mime_type.as_deref().unwrap_or("image/png"),
+                            "data": img.data_base64.as_deref().unwrap_or("")
+                        }
+                    }));
+                }
+                if !combined_text.trim().is_empty() {
+                    blocks.push(serde_json::json!({ "type": "text", "text": combined_text }));
+                }
+                chat_msgs.push(serde_json::json!({ "role": role, "content": blocks }));
+            }
         }
     }
     let mut payload = serde_json::json!({
@@ -522,7 +633,7 @@ impl LlmHttpClient {
             _ => {
                 let mut payload = serde_json::json!({
                     "model": clean_model,
-                    "messages": messages,
+                    "messages": build_openai_messages_json(messages),
                     "stream": true,
                 });
                 if let Some(effort) = reasoning_effort.map(str::trim) {

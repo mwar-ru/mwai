@@ -15,11 +15,15 @@ use app_state::{
     AgentPolicy, AppMode, AppState, ChatSession, ProjectEntry, ProviderConfig, WorkspaceSnapshot,
 };
 use llm::client::{LlmHttpClient, LlmMessageInput};
+use llm::search::WebSearchResponse;
 use llm::stream_registry::{StreamRegistry, StreamSnapshot};
+use mcp::{McpCallResult, McpProbeResult, McpServerConfig};
 use migration::{GodotImportReport, GodotMigrationCandidate};
 use project::pty::{PtyRegistry, PtySessionSnapshot, ShellCommandOutput};
 use project::{GitStatusSummary, ProjectFileEntry, ProjectSearchHit};
+use remote::{RemoteHostManager, RemoteHostStatus, RemoteProbeResult};
 use serde::Serialize;
+use slash::SlashCommandDef;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
@@ -34,6 +38,7 @@ pub type SharedState = Arc<RwLock<AppState>>;
 pub type SharedUpdater = Arc<UpdateProgressTracker>;
 pub type SharedStreams = Arc<StreamRegistry>;
 pub type SharedPty = Arc<PtyRegistry>;
+pub type SharedRemoteHost = Arc<RemoteHostManager>;
 pub type SharedMinimizeToTray = Arc<AtomicBool>;
 
 #[derive(Debug, Clone, Serialize)]
@@ -506,8 +511,114 @@ async fn run_project_shell_command(
 }
 
 #[tauri::command]
+async fn upsert_mcp_server(
+    state: State<'_, SharedState>,
+    server: McpServerConfig,
+) -> Result<Vec<McpServerConfig>, String> {
+    let mut guard = state.write().await;
+    guard.upsert_mcp_server(server)?;
+    Ok(guard.mcp_servers.clone())
+}
+
+#[tauri::command]
+async fn delete_mcp_server(
+    state: State<'_, SharedState>,
+    mcp_id: String,
+) -> Result<Vec<McpServerConfig>, String> {
+    let mut guard = state.write().await;
+    guard.delete_mcp_server(&mcp_id)?;
+    Ok(guard.mcp_servers.clone())
+}
+
+#[tauri::command]
+async fn probe_mcp_server(server: McpServerConfig) -> Result<McpProbeResult, String> {
+    Ok(mcp::probe_mcp_server(&server).await)
+}
+
+#[tauri::command]
+async fn call_mcp_tool(
+    state: State<'_, SharedState>,
+    server_id: String,
+    tool_name: String,
+    arguments: serde_json::Value,
+) -> Result<McpCallResult, String> {
+    let server = {
+        let guard = state.read().await;
+        guard
+            .mcp_servers
+            .iter()
+            .find(|m| m.id == server_id)
+            .cloned()
+            .ok_or_else(|| format!("MCP-сервер не найден: {server_id}"))?
+    };
+    Ok(mcp::call_mcp_tool(&server, &tool_name, arguments).await)
+}
+
+#[tauri::command]
+async fn save_slash_commands(
+    state: State<'_, SharedState>,
+    commands: Vec<SlashCommandDef>,
+) -> Result<Vec<SlashCommandDef>, String> {
+    let mut guard = state.write().await;
+    guard.save_slash_commands(commands)?;
+    Ok(guard.slash_commands.clone())
+}
+
+#[tauri::command]
+async fn web_search(query: String, max_results: Option<usize>) -> Result<WebSearchResponse, String> {
+    llm::search::search_web_live(&query, max_results.unwrap_or(5)).await
+}
+
+#[tauri::command]
+async fn get_remote_host_status(
+    remote_host: State<'_, SharedRemoteHost>,
+) -> Result<RemoteHostStatus, String> {
+    Ok(remote_host.status().await)
+}
+
+#[tauri::command]
+async fn start_remote_host(
+    state: State<'_, SharedState>,
+    remote_host: State<'_, SharedRemoteHost>,
+    bind_addr: Option<String>,
+    port: Option<u16>,
+    require_password: Option<bool>,
+    custom_token: Option<String>,
+) -> Result<RemoteHostStatus, String> {
+    remote_host
+        .start(
+            Arc::clone(state.inner()),
+            bind_addr,
+            port,
+            require_password.unwrap_or(true),
+            custom_token,
+        )
+        .await
+}
+
+#[tauri::command]
+async fn stop_remote_host(
+    remote_host: State<'_, SharedRemoteHost>,
+) -> Result<RemoteHostStatus, String> {
+    Ok(remote_host.stop().await)
+}
+
+#[tauri::command]
+async fn probe_remote_host(
+    target_url: String,
+    token: Option<String>,
+) -> Result<RemoteProbeResult, String> {
+    Ok(remote::probe_remote_host(&target_url, token.as_deref()).await)
+}
+
+#[tauri::command]
 async fn detect_godot_migration() -> Result<Vec<GodotMigrationCandidate>, String> {
     Ok(migration::detect_mwai_godot_configs())
+}
+
+#[tauri::command]
+async fn read_godot_config_file(path: String) -> Result<String, String> {
+    migration::read_godot_config_file(&path)
 }
 
 #[tauri::command]
@@ -573,6 +684,7 @@ pub fn run() {
     let updater_state: SharedUpdater = Arc::new(UpdateProgressTracker::default());
     let stream_state: SharedStreams = Arc::new(StreamRegistry::new());
     let pty_state: SharedPty = Arc::new(PtyRegistry::new());
+    let remote_state: SharedRemoteHost = Arc::new(RemoteHostManager::new());
     let tray_state: SharedMinimizeToTray = Arc::new(AtomicBool::new(initial_tray));
 
     let builder = tauri::Builder::default()
@@ -583,6 +695,7 @@ pub fn run() {
         .manage(updater_state)
         .manage(stream_state)
         .manage(pty_state)
+        .manage(remote_state)
         .manage(tray_state)
         .setup(|app| {
             #[cfg(not(target_os = "android"))]
@@ -665,6 +778,16 @@ pub fn run() {
             pty_stop_session,
             run_project_shell_command,
             get_project_git_status,
+            upsert_mcp_server,
+            delete_mcp_server,
+            probe_mcp_server,
+            call_mcp_tool,
+            save_slash_commands,
+            web_search,
+            get_remote_host_status,
+            start_remote_host,
+            stop_remote_host,
+            probe_remote_host,
             upsert_provider,
             set_provider_api_key,
             delete_provider,
@@ -677,6 +800,7 @@ pub fn run() {
             set_autostart_enabled,
             quit_app,
             detect_godot_migration,
+            read_godot_config_file,
             import_godot_config,
             get_app_version,
             check_for_updates,

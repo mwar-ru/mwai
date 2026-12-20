@@ -99,11 +99,49 @@ import {
 } from './core/platformCopy';
 import { ChatMetaModal } from './components/modals/ChatMetaModal';
 import { MigrationModal } from './components/modals/MigrationModal';
-import { SettingsDrawer, type SettingsSection } from './components/modals/SettingsDrawer';
+import {
+  SettingsDrawer,
+  type RemoteHostStatusUi,
+  type RemoteProbeResultUi,
+  type SettingsSection,
+} from './components/modals/SettingsDrawer';
 import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
 import { buildThemeCssVars } from './core/themeEngine';
 import { assessShellCommand, simulatePreviewShellCommand } from './core/shellGuard';
+import {
+  buildMcpPromptSection,
+  parseMcpAgentToolName,
+  parseReasoningEffortArg,
+  resolveCustomSlashCommand,
+  simulatePreviewMcpProbe,
+  type McpCallResult,
+  type McpProbeResult,
+  type McpToolInfo,
+} from './core/mcpSlash';
+import {
+  formatWebSearchContext,
+  simulatePreviewWebSearch,
+  type WebSearchResponse,
+} from './core/attachmentsSearch';
+import { dispatchDesktopNotification, playUiSound } from './core/soundEffects';
+
+interface RustMcpServerConfig {
+  id: string;
+  name: string;
+  transport: 'http_sse' | 'stdio';
+  target: string;
+  enabled: boolean;
+  learned_notes?: string | null;
+}
+
+interface RustSlashCommandDef {
+  command: string;
+  description: string;
+  category: 'builtin' | 'custom';
+  run_on_startup: boolean;
+  script?: string | null;
+}
 
 interface PtySessionSnapshot {
   project_id: string;
@@ -241,9 +279,13 @@ export default function App() {
   const previewKeysRef = useRef<Map<string, string>>(new Map());
   const ptyCursorRef = useRef<Map<string, number>>(new Map());
   const autoCheckRanRef = useRef(false);
+  const startupSlashRanRef = useRef(false);
   const [ptySessions, setPtySessions] = useState<
     Record<string, { running: boolean; shellName: string }>
   >({});
+  const [mcpProbes, setMcpProbes] = useState<Record<string, McpProbeResult>>({});
+  const [remoteHostStatus, setRemoteHostStatus] = useState<RemoteHostStatusUi | null>(null);
+  const [remoteProbeStatus, setRemoteProbeStatus] = useState<RemoteProbeResultUi | null>(null);
 
   // Persist workspace to localStorage
   useEffect(() => {
@@ -453,6 +495,8 @@ export default function App() {
             providers?: RustProviderConfig[];
             chats?: RustChatSession[];
             projects?: RustProjectEntry[];
+            mcp_servers?: RustMcpServerConfig[];
+            slash_commands?: RustSlashCommandDef[];
             minimize_to_tray?: boolean;
             autostart_enabled?: boolean;
             is_desktop?: boolean;
@@ -509,6 +553,40 @@ export default function App() {
               mappedProjects.some((p) => p.id === prev) ? prev : mappedProjects[0].id,
             );
             void hydrateProjectDetails(mappedProjects[0].id);
+          }
+          if (!cancelled && Array.isArray(snap?.mcp_servers) && snap.mcp_servers.length > 0) {
+            setMcpServers(
+              snap.mcp_servers.map((m) => ({
+                id: m.id,
+                name: m.name,
+                transport: m.transport,
+                target: m.target,
+                enabled: m.enabled,
+                learnedNotes: m.learned_notes || undefined,
+              })),
+            );
+          }
+          if (!cancelled && Array.isArray(snap?.slash_commands) && snap.slash_commands.length > 0) {
+            setSlashCommands(
+              snap.slash_commands.map((c) => ({
+                command: c.command,
+                description: c.description,
+                category: c.category,
+                runOnStartup: c.run_on_startup,
+                script: c.script || undefined,
+              })),
+            );
+          }
+          const remoteStat = await invokeBackend<RemoteHostStatusUi>('get_remote_host_status').catch(
+            () => null,
+          );
+          if (!cancelled && remoteStat) {
+            setRemoteHostStatus(remoteStat);
+            setSettings((prev) => ({
+              ...prev,
+              remoteHostEnabled: remoteStat.running,
+              remoteHostPort: remoteStat.port || prev.remoteHostPort,
+            }));
           }
         } catch {
           // Keep fallback version / local state
@@ -1110,21 +1188,344 @@ export default function App() {
     showToast('Чат удалён из локальной папки');
   };
 
-  const handleSlashCommand = (rawText: string): boolean => {
-    const [cmd] = rawText.trim().split(/\s+/);
+  const mapUiMcpToRust = (srv: McpServerConfig): RustMcpServerConfig => ({
+    id: srv.id,
+    name: srv.name,
+    transport: srv.transport,
+    target: srv.target,
+    enabled: srv.enabled,
+    learned_notes: srv.learnedNotes || null,
+  });
+
+  const persistSlashCommandsToRust = (nextCommands: SlashCommandConfig[]) => {
+    if (!isTauriRuntime()) return;
+    const payload: RustSlashCommandDef[] = nextCommands.map((c) => ({
+      command: c.command,
+      description: c.description,
+      category: c.category,
+      run_on_startup: Boolean(c.runOnStartup),
+      script: c.script || null,
+    }));
+    void invokeBackend('save_slash_commands', { commands: payload }).catch((err) => {
+      appendLog('warn', 'slash', formatError(err, 'Не удалось сохранить слэш-команды'));
+    });
+  };
+
+  const handleToggleMcp = (mcpId: string) => {
+    setMcpServers((prev) => {
+      const next = prev.map((m) => (m.id === mcpId ? { ...m, enabled: !m.enabled } : m));
+      const updated = next.find((m) => m.id === mcpId);
+      if (updated && isTauriRuntime()) {
+        void invokeBackend('upsert_mcp_server', { server: mapUiMcpToRust(updated) }).catch(() => {});
+      }
+      return next;
+    });
+  };
+
+  const handleAddMcp = (server: McpServerConfig) => {
+    setMcpServers((prev) => [...prev, server]);
+    if (isTauriRuntime()) {
+      void invokeBackend('upsert_mcp_server', { server: mapUiMcpToRust(server) }).catch((err) => {
+        appendLog('warn', 'mcp', formatError(err, 'Не удалось сохранить MCP-сервер'));
+      });
+    }
+    appendLog('info', 'mcp', `Добавлен MCP-сервер «${server.name}» (${server.transport})`);
+    showToast(`MCP-сервер «${server.name}» добавлен`);
+  };
+
+  const handleDeleteMcp = (mcpId: string) => {
+    setMcpServers((prev) => prev.filter((m) => m.id !== mcpId));
+    setMcpProbes((prev) => {
+      const next = { ...prev };
+      delete next[mcpId];
+      return next;
+    });
+    if (isTauriRuntime()) {
+      void invokeBackend('delete_mcp_server', { mcpId }).catch(() => {});
+    }
+    showToast('MCP-сервер удалён');
+  };
+
+  const handleProbeMcp = async (mcpId: string): Promise<McpProbeResult> => {
+    const server = mcpServers.find((m) => m.id === mcpId);
+    if (!server) {
+      return {
+        server_id: mcpId,
+        ok: false,
+        server_name: null,
+        protocol_version: null,
+        tools: [],
+        error: 'MCP-сервер не найден',
+      };
+    }
+    try {
+      const result = isTauriRuntime()
+        ? (await invokeBackend<McpProbeResult>('probe_mcp_server', {
+            server: mapUiMcpToRust(server),
+          })) || {
+            server_id: mcpId,
+            ok: false,
+            server_name: null,
+            protocol_version: null,
+            tools: [],
+            error: 'Backend не вернул ответ MCP',
+          }
+        : simulatePreviewMcpProbe(server);
+      setMcpProbes((prev) => ({ ...prev, [mcpId]: result }));
+      appendLog(
+        result.ok ? 'info' : 'warn',
+        'mcp::probe',
+        result.ok
+          ? `${server.name}: найдено инструментов ${result.tools.length}`
+          : `${server.name}: ${result.error || 'ошибка проверки'}`,
+      );
+      showToast(
+        result.ok
+          ? `MCP «${server.name}»: найдено ${result.tools.length} инструментов`
+          : `MCP «${server.name}»: ${result.error || 'недоступен'}`,
+      );
+      return result;
+    } catch (err) {
+      const msg = formatError(err, 'Ошибка проверки MCP');
+      const fallback: McpProbeResult = {
+        server_id: mcpId,
+        ok: false,
+        server_name: null,
+        protocol_version: null,
+        tools: [],
+        error: msg,
+      };
+      setMcpProbes((prev) => ({ ...prev, [mcpId]: fallback }));
+      appendLog('warn', 'mcp::probe', `${server.name}: ${msg}`);
+      return fallback;
+    }
+  };
+
+  const handleAddSlashCommand = (cmd: SlashCommandConfig) => {
+    setSlashCommands((prev) => {
+      const next = [...prev, cmd];
+      persistSlashCommandsToRust(next);
+      return next;
+    });
+    appendLog('info', 'slash', `Добавлена пользовательская команда ${cmd.command}`);
+    showToast(`Команда ${cmd.command} добавлена`);
+  };
+
+  const handleDeleteSlashCommand = (commandName: string) => {
+    setSlashCommands((prev) => {
+      const next = prev.filter((c) => c.command !== commandName);
+      persistSlashCommandsToRust(next);
+      return next;
+    });
+    showToast(`Команда ${commandName} удалена`);
+  };
+
+  const handleToggleRemoteHost = async (
+    enabled: boolean,
+    port: number,
+    requirePassword: boolean,
+  ) => {
+    if (isTauriRuntime()) {
+      try {
+        const status = enabled
+          ? await invokeBackend<RemoteHostStatusUi>('start_remote_host', {
+              bindAddr: '0.0.0.0',
+              port,
+              requirePassword,
+              customToken: null,
+            })
+          : await invokeBackend<RemoteHostStatusUi>('stop_remote_host');
+        if (status) {
+          setRemoteHostStatus(status);
+          setSettings((prev) => ({
+            ...prev,
+            remoteHostEnabled: status.running,
+            remoteHostPort: status.port || port,
+          }));
+          appendLog(
+            'info',
+            'remote::host',
+            status.running
+              ? `Remote Host запущен на ${status.bind_addr}:${status.port}`
+              : 'Remote Host остановлен',
+          );
+          showToast(
+            status.running
+              ? `Remote Host запущен (порт ${status.port})`
+              : 'Remote Host остановлен',
+          );
+        }
+      } catch (err) {
+        const msg = formatError(err, 'Ошибка запуска Remote Host');
+        setRemoteHostStatus((prev) => ({
+          running: false,
+          bind_addr: prev?.bind_addr || '0.0.0.0',
+          port,
+          require_password: requirePassword,
+          access_token: null,
+          connected_clients: 0,
+          lan_urls: prev?.lan_urls || [`http://127.0.0.1:${port}`],
+          last_error: msg,
+        }));
+        setSettings((prev) => ({ ...prev, remoteHostEnabled: false }));
+        appendLog('error', 'remote::host', msg);
+        showToast(msg);
+      }
+      return;
+    }
+
+    // Interactive browser preview simulation
+    if (enabled) {
+      const previewToken = `mwai-${Math.random().toString(36).slice(2, 10)}`;
+      setRemoteHostStatus({
+        running: true,
+        bind_addr: '0.0.0.0',
+        port,
+        require_password: requirePassword,
+        access_token: requirePassword ? previewToken : null,
+        connected_clients: 0,
+        lan_urls: [`http://192.168.1.42:${port}`, `http://127.0.0.1:${port}`],
+        last_error: null,
+      });
+      setSettings((prev) => ({ ...prev, remoteHostEnabled: true, remoteHostPort: port }));
+      appendLog('info', 'remote::host', `Remote Host активирован (превью, порт ${port})`);
+      showToast(`Remote Host запущен на порту ${port}`);
+    } else {
+      setRemoteHostStatus({
+        running: false,
+        bind_addr: '0.0.0.0',
+        port,
+        require_password: requirePassword,
+        access_token: null,
+        connected_clients: 0,
+        lan_urls: [`http://127.0.0.1:${port}`],
+        last_error: null,
+      });
+      setSettings((prev) => ({ ...prev, remoteHostEnabled: false }));
+      showToast('Remote Host остановлен');
+    }
+  };
+
+  const handleConnectRemoteHost = async (target: string, token?: string) => {
+    const cleaned = target.trim();
+    if (!cleaned) return;
+
+    if (isTauriRuntime()) {
+      try {
+        const res = await invokeBackend<RemoteProbeResultUi>('probe_remote_host', {
+          targetUrl: cleaned,
+          token: token || null,
+        });
+        if (res) {
+          setRemoteProbeStatus(res);
+          if (res.ok) {
+            setSettings((prev) => ({ ...prev, remoteConnectedHost: res.endpoint }));
+            appendLog('info', 'remote::client', `Подключено к ${res.endpoint}`);
+            showToast(`Подключено к ${res.endpoint}`);
+          } else {
+            appendLog('warn', 'remote::client', res.error || 'Не удалось подключиться');
+            showToast(res.error || 'Не удалось подключиться к хосту');
+          }
+        }
+      } catch (err) {
+        const msg = formatError(err, 'Сбой подключения к удалённому хосту');
+        setRemoteProbeStatus({
+          ok: false,
+          endpoint: cleaned,
+          app_version: null,
+          require_password: false,
+          chats_count: null,
+          providers_count: null,
+          error: msg,
+        });
+        showToast(msg);
+      }
+      return;
+    }
+
+    const endpoint = /^https?:\/\//i.test(cleaned) ? cleaned : `http://${cleaned}`;
+    setRemoteProbeStatus({
+      ok: true,
+      endpoint,
+      app_version: currentVersion,
+      require_password: Boolean(token),
+      chats_count: chats.length,
+      providers_count: providers.length,
+      error: null,
+    });
+    setSettings((prev) => ({ ...prev, remoteConnectedHost: cleaned }));
+    appendLog('info', 'remote::client', `Подключено к хосту ${endpoint} (превью)`);
+    showToast(`Подключено к ${endpoint}`);
+  };
+
+  // Run custom slash commands marked with runOnStartup once on launch
+  useEffect(() => {
+    if (startupSlashRanRef.current) return;
+    startupSlashRanRef.current = true;
+    const startupCmds = slashCommands.filter(
+      (c) => c.category === 'custom' && c.runOnStartup && c.script?.trim(),
+    );
+    if (startupCmds.length === 0) return;
+    for (const cmd of startupCmds) {
+      const action = resolveCustomSlashCommand(cmd.command, slashCommands);
+      if (action?.kind === 'shell') {
+        appendLog('info', 'slash::startup', `Автозапуск ${cmd.command} → ${action.script}`);
+        if (activeProject) {
+          executeShellCommandForProject(activeProject.id, action.script);
+        }
+      } else if (action?.kind === 'prompt') {
+        appendLog('info', 'slash::startup', `Готова стартовая команда ${cmd.command}`);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const postSystemAssistantMessage = (content: string) => {
+    updateMessagesForScope(mode, currentScopeId, (prev) => [
+      ...prev,
+      {
+        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        role: 'assistant',
+        model: 'mwai-system',
+        createdAt: formatTime(),
+        inContext: false,
+        temporaryContext: false,
+        content,
+      },
+    ]);
+  };
+
+  const runLiveWebSearch = async (query: string): Promise<WebSearchResponse> => {
+    if (isTauriRuntime()) {
+      const res = await invokeBackend<WebSearchResponse>('web_search', {
+        query,
+        maxResults: 6,
+      });
+      if (res) return res;
+    }
+    return simulatePreviewWebSearch(query);
+  };
+
+  const handleSlashCommand = (
+    rawText: string,
+  ): { handled: boolean; expandedPrompt?: string } => {
+    const trimmed = rawText.trim();
+    const firstSpace = trimmed.indexOf(' ');
+    const cmd = firstSpace === -1 ? trimmed : trimmed.slice(0, firstSpace);
+    const arg = firstSpace === -1 ? '' : trimmed.slice(firstSpace + 1).trim();
     const lower = cmd.toLowerCase();
 
     if (lower === '/clear') {
       updateMessagesForScope(mode, currentScopeId, () => []);
       showToast('Лента очищена');
-      return true;
+      return { handled: true };
     }
     if (lower === '/compact') {
       updateMessagesForScope(mode, currentScopeId, (msgs) =>
         msgs.map((m, i) => ({ ...m, inContext: i >= msgs.length - 4 })),
       );
       showToast('Контекст сжат до последних 4 сообщений');
-      return true;
+      return { handled: true };
     }
     if (lower === '/auto' || lower === '/plan' || lower === '/build') {
       const nextPol = lower.slice(1) as AgentPolicy;
@@ -1133,38 +1534,115 @@ export default function App() {
       );
       setMode('agent');
       showToast(`Политика агента переключена на ${nextPol.toUpperCase()}`);
-      return true;
+      return { handled: true };
+    }
+    if (lower === '/model') {
+      if (!arg) {
+        const list = providers
+          .map((p) => `- **${p.name}**: ${p.models.slice(0, 6).map((m) => `\`${m}\``).join(', ')}`)
+          .join('\n');
+        postSystemAssistantMessage(
+          `### Текущая модель: \`${selectedModel}\`\n\nИспользуйте \`/model <имя>\` для быстрого переключения.\n\n${list}`,
+        );
+        return { handled: true };
+      }
+      const q = arg.toLowerCase();
+      for (const p of providers) {
+        const exact = p.models.find((m) => m.toLowerCase() === q);
+        const partial = exact || p.models.find((m) => m.toLowerCase().includes(q));
+        if (partial) {
+          setSelectedProviderId(p.id);
+          setSelectedModel(partial);
+          showToast(`Выбрана модель ${partial} (${p.name})`);
+          return { handled: true };
+        }
+      }
+      showToast(`Модель «${arg}» не найдена среди настроенных провайдеров`);
+      return { handled: true };
+    }
+    if (lower === '/think') {
+      const parsedEffort = parseReasoningEffortArg(arg);
+      if (parsedEffort) {
+        setReasoningEffort(parsedEffort);
+        showToast(`Уровень размышлений: ${parsedEffort}`);
+      } else {
+        postSystemAssistantMessage(
+          `### Текущий уровень размышлений: \`${reasoningEffort}\`\n\nДоступно: \`/think none | minimal | low | medium | high | xhigh\`.`,
+        );
+      }
+      return { handled: true };
+    }
+    if (lower === '/search') {
+      if (!arg) {
+        showToast('Укажите запрос после /search, например: /search Tauri v2');
+        return { handled: true };
+      }
+      void (async () => {
+        try {
+          const result = await runLiveWebSearch(arg);
+          postSystemAssistantMessage(formatWebSearchContext(result));
+          appendLog('info', 'web::search', `Поиск «${arg}»: найдено ${result.hits.length}`);
+        } catch (err) {
+          const msg = formatError(err, 'Ошибка веб-поиска');
+          postSystemAssistantMessage(`**Ошибка веб-поиска:** ${msg}`);
+          appendLog('warn', 'web::search', msg);
+        }
+      })();
+      return { handled: true };
+    }
+    if (lower === '/mcp') {
+      const rows = mcpServers.map((s) => {
+        const probe = mcpProbes[s.id];
+        const statusText = probe
+          ? probe.ok
+            ? `подключён, инструментов: ${probe.tools.length}`
+            : `ошибка: ${probe.error}`
+          : s.enabled
+            ? 'включён (нажмите «Проверить» в настройках)'
+            : 'выключен';
+        return `- **${s.name}** (\`${s.transport}\`, \`${s.target}\`) — ${statusText}`;
+      });
+      postSystemAssistantMessage(
+        `### MCP-серверы (${mcpServers.length})\n\n${rows.length > 0 ? rows.join('\n') : 'Список пуст.'}`,
+      );
+      return { handled: true };
     }
     if (lower === '/remote') {
+      setSettingsSection('remote');
       setSettingsOpen(true);
-      return true;
+      return { handled: true };
     }
     if (lower === '/project') {
       setProjectPickerOpen(true);
-      return true;
+      return { handled: true };
     }
     if (lower === '/status' || lower === '/help') {
       const helpContent =
         lower === '/help'
-          ? `### Встроенные слэш-команды\n\n${slashCommands
-              .map((c) => `- \`${c.command}\` — ${c.description}`)
+          ? `### Встроенные и пользовательские слэш-команды\n\n${slashCommands
+              .map((c) => `- \`${c.command}\` — ${c.description}${c.runOnStartup ? ' *(автостарт)*' : ''}`)
               .join('\n')}`
-          : `### Статус рабочей станции mwai\n\n- **Активных параллельных запросов:** ${activeSlots.length}\n- **Desktop Keep-Awake:** ${keepAwakeActive ? 'Активен (экран не погаснет)' : settings.keepAwakeDesktop ? 'Ожидание (включится при запросе)' : 'Отключён'}\n- **Платформа:** ${settings.platform}\n- **Папка чатов:** \`${settings.chatsFolder}\``;
-      updateMessagesForScope(mode, currentScopeId, (prev) => [
-        ...prev,
-        {
-          id: `sys-${Date.now()}`,
-          role: 'assistant',
-          model: 'mwai-system',
-          createdAt: formatTime(),
-          inContext: false,
-          temporaryContext: false,
-          content: helpContent,
-        },
-      ]);
-      return true;
+          : `### Статус рабочей станции mwai\n\n- **Активных параллельных запросов:** ${activeSlots.length}\n- **Веб-поиск:** ${settings.webSearchEnabled ? 'Включён' : 'Выключен'}\n- **MCP-серверы:** ${mcpServers.filter((m) => m.enabled).length}/${mcpServers.length} активны\n- **Remote Host:** ${remoteHostStatus?.running ? `Активен (:${remoteHostStatus.port})` : 'Остановлен'}\n- **Desktop Keep-Awake:** ${keepAwakeActive ? 'Активен (экран не погаснет)' : settings.keepAwakeDesktop ? 'Ожидание (включится при запросе)' : 'Отключён'}\n- **Платформа:** ${settings.platform}\n- **Папка чатов:** \`${settings.chatsFolder}\``;
+      postSystemAssistantMessage(helpContent);
+      return { handled: true };
     }
-    return false;
+
+    // Custom slash commands (shell or prompt template)
+    const customAction = resolveCustomSlashCommand(trimmed, slashCommands);
+    if (customAction) {
+      if (customAction.kind === 'shell') {
+        setMode('agent');
+        setAgentSideTab('terminal');
+        handleRunPtyCommand(customAction.script);
+        postSystemAssistantMessage(
+          `Выполнена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` (результат в терминале проекта **${activeProject.name}**).`,
+        );
+        return { handled: true };
+      }
+      return { handled: false, expandedPrompt: customAction.prompt };
+    }
+
+    return { handled: false };
   };
 
   const handleSendMessage = (payload: {
@@ -1174,8 +1652,13 @@ export default function App() {
     attachments: AttachmentItem[];
     interrupt?: boolean;
   }) => {
-    if (payload.text.startsWith('/') && handleSlashCommand(payload.text)) {
-      return;
+    let effectiveText = payload.text;
+    if (effectiveText.startsWith('/')) {
+      const slashRes = handleSlashCommand(effectiveText);
+      if (slashRes.handled) return;
+      if (slashRes.expandedPrompt) {
+        effectiveText = slashRes.expandedPrompt;
+      }
     }
 
     if (payload.interrupt && currentScopeSlot) {
@@ -1198,7 +1681,7 @@ export default function App() {
 
     // Auto-title new chat on first prompt
     if (scopeType === 'chat' && activeChat.autoTitled && activeChat.messages.length === 0) {
-      const nextTitle = autoGenerateChatTitle(payload.text);
+      const nextTitle = autoGenerateChatTitle(effectiveText || payload.attachments[0]?.name || 'Новый чат');
       setChats((prev) =>
         prev.map((c) => (c.id === scopeId ? { ...c, title: nextTitle, autoTitled: false } : c)),
       );
@@ -1207,7 +1690,7 @@ export default function App() {
     const userMsg: MessageItem = {
       id: userMsgId,
       role: 'user',
-      content: payload.text,
+      content: effectiveText,
       createdAt: formatTime(),
       inContext: !payload.noContext && !payload.tempContext,
       temporaryContext: payload.tempContext,
@@ -1217,21 +1700,32 @@ export default function App() {
     const isAgentPlanBlocked =
       scopeType === 'agent' &&
       activeProject.policy === 'plan' &&
-      /(исправ|запиш|удал|edit|write|commit|push|создай файл)/i.test(payload.text);
+      /(исправ|запиш|удал|edit|write|commit|push|создай файл)/i.test(effectiveText);
 
     const plannedTool = isAgentPlanBlocked ? 'project_edit_file' : 'project_read_file';
     const toolAllowed = isAgentToolAllowed(activeProject.policy, plannedTool);
 
+    const previewWebNote =
+      settings.webSearchEnabled && effectiveText.trim()
+        ? `\n\n${formatWebSearchContext(simulatePreviewWebSearch(effectiveText))}`
+        : '';
+    const previewAttNote =
+      payload.attachments.length > 0
+        ? `\n\nПолучены вложения (${payload.attachments.length}): ${payload.attachments
+            .map((a) => `\`${a.name}\``)
+            .join(', ')}.`
+        : '';
+
     const fullResponseText =
       scopeType === 'chat'
-        ? `Ответ сформирован моделью **${selectedModel}** (${provider.name}, reasoning: \`${reasoningEffort}\`).\n\nВы запросили: *«${payload.text}»*.\n\n${
+        ? `Ответ сформирован моделью **${selectedModel}** (${provider.name}, reasoning: \`${reasoningEffort}\`).\n\nВы запросили: *«${effectiveText || 'анализ вложений'}»*.${previewAttNote}${previewWebNote}\n\n${
             activeChat.systemPrompt
               ? `Учтён внутренний системный промпт этого чата.\n\n`
               : ''
           }Этот поток выполняется независимо: вы можете прямо сейчас переключиться в другой чат или в режим **Агент** и запустить параллельную задачу.`
         : !toolAllowed
           ? `Режим **Plan** активно заблокировал мутирующий вызов \`${plannedTool}\`.\n\n### Предложенный план действий\n1. Проанализировать затронутые модули проекта \`${activeProject.name}\`.\n2. После переключения политики в **Auto** или **Build** применить правки с последующей проверкой \`cargo check\`.`
-          : `Шаг выполнен в проекте **${activeProject.name}** (политика \`${activeProject.policy}\`).\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${activeProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
+          : `Шаг выполнен в проекте **${activeProject.name}** (политика \`${activeProject.policy}\`).${previewAttNote}${previewWebNote}\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${activeProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
 
     const isNativeChatStream = isTauriRuntime() && scopeType === 'chat';
     const isNativeAgentLoop = isTauriRuntime() && scopeType === 'agent';
@@ -1240,18 +1734,28 @@ export default function App() {
       const targetProject = activeProject;
       const baseStep = targetProject.messages.length;
       const filesSummary = targetProject.files.map((f) => f.path);
+      const toolsByServer: Record<string, McpToolInfo[]> = {};
+      for (const [sid, probe] of Object.entries(mcpProbes)) {
+        if (probe.ok) toolsByServer[sid] = probe.tools;
+      }
       const agentSystemPrompt = buildAgentSystemPrompt({
         projectName: targetProject.name,
         rootPath: targetProject.rootPath,
         policy: targetProject.policy,
         filesSummary,
         allowLocalShellTool: settings.allowLocalShellTool,
+        webSearchEnabled: settings.webSearchEnabled,
+        mcpPromptSection: buildMcpPromptSection(mcpServers, toolsByServer),
       });
       const conversation = buildOpenAiMessages(
         targetProject.messages,
-        payload.text,
+        effectiveText,
         agentSystemPrompt,
-        { noContext: payload.noContext, tempContext: payload.tempContext },
+        {
+          noContext: payload.noContext,
+          tempContext: payload.tempContext,
+          attachments: payload.attachments,
+        },
       );
 
       updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, userMsg]);
@@ -1358,6 +1862,7 @@ export default function App() {
               ),
             );
             appendLog('error', 'agent::loop', msg);
+            playUiSound('error', settings.soundsEnabled);
             showToast(msg);
             break;
           }
@@ -1368,6 +1873,7 @@ export default function App() {
           }
           if (snap.status === 'error') {
             appendLog('error', 'agent::loop', snap.error || 'Ошибка LLM');
+            playUiSound('error', settings.soundsEnabled);
             break;
           }
 
@@ -1425,6 +1931,12 @@ export default function App() {
                   ? { ...m, thinking: parsed.thinking || m.thinking, content: cleanVisible }
                   : m,
               ),
+            );
+            playUiSound('response_done', settings.soundsEnabled);
+            dispatchDesktopNotification(
+              `mwai · ${targetProject.name}`,
+              'Агент завершил задачу',
+              settings.notificationsEnabled,
             );
             break;
           }
@@ -1501,6 +2013,12 @@ export default function App() {
                   summary: `Ожидается подтверждение пользователя (${assessment.title})`,
                   output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения RepoBoundaryLock. Дождитесь одобрения пользователя.`,
                 };
+                playUiSound('approval_needed', settings.soundsEnabled);
+                dispatchDesktopNotification(
+                  `mwai · Требуется подтверждение`,
+                  assessment.normalizedCommand,
+                  settings.notificationsEnabled,
+                );
               } else {
                 try {
                   const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
@@ -1527,28 +2045,61 @@ export default function App() {
                 }
               }
             } else {
-              try {
-                const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                  projectId: targetProject.id,
-                  policy: targetProject.policy,
-                  toolName: tc.name,
-                  args: tc.args,
-                  allowLocalShell: settings.allowLocalShellTool,
-                  shellApproved: false,
-                });
-                execResult = res || {
-                  status: 'error',
-                  tool_name: tc.name,
-                  summary: 'Пустой ответ от диспетчера инструментов',
-                  output: '',
-                };
-              } catch (err) {
-                execResult = {
-                  status: 'error',
-                  tool_name: tc.name,
-                  summary: `Ошибка выполнения ${tc.name}`,
-                  output: formatError(err, 'unknown error'),
-                };
+              const mcpParsed = parseMcpAgentToolName(tc.name);
+              if (mcpParsed) {
+                try {
+                  const mcpRes = await invokeBackend<McpCallResult>('call_mcp_tool', {
+                    serverId: mcpParsed.serverId,
+                    toolName: mcpParsed.mcpToolName,
+                    arguments: tc.args,
+                  });
+                  execResult = mcpRes
+                    ? {
+                        status: mcpRes.ok && !mcpRes.is_error ? 'ok' : 'error',
+                        tool_name: tc.name,
+                        summary: mcpRes.ok
+                          ? `MCP ${mcpParsed.mcpToolName} выполнен`
+                          : `Ошибка MCP ${mcpParsed.mcpToolName}`,
+                        output: mcpRes.output,
+                      }
+                    : {
+                        status: 'error',
+                        tool_name: tc.name,
+                        summary: 'Пустой ответ MCP-сервера',
+                        output: '',
+                      };
+                } catch (err) {
+                  execResult = {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: `Ошибка MCP ${mcpParsed.mcpToolName}`,
+                    output: formatError(err, 'unknown MCP error'),
+                  };
+                }
+              } else {
+                try {
+                  const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                    projectId: targetProject.id,
+                    policy: targetProject.policy,
+                    toolName: tc.name,
+                    args: tc.args,
+                    allowLocalShell: settings.allowLocalShellTool,
+                    shellApproved: false,
+                  });
+                  execResult = res || {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: 'Пустой ответ от диспетчера инструментов',
+                    output: '',
+                  };
+                } catch (err) {
+                  execResult = {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: `Ошибка выполнения ${tc.name}`,
+                    output: formatError(err, 'unknown error'),
+                  };
+                }
               }
             }
 
@@ -1630,15 +2181,41 @@ export default function App() {
 
     // Real OpenAI-compatible SSE streaming in native Tauri runtime (Chat mode)
     if (isTauriRuntime() && scopeType === 'chat') {
-      const openAiMessages = buildOpenAiMessages(
-        activeChat.messages,
-        payload.text,
-        activeChat.systemPrompt,
-        { noContext: payload.noContext, tempContext: payload.tempContext },
-      );
-
       void (async () => {
         try {
+          let webSearchContext: string | undefined;
+          if (settings.webSearchEnabled && effectiveText.trim()) {
+            try {
+              const searchRes = await runLiveWebSearch(effectiveText);
+              if (searchRes.hits.length > 0) {
+                webSearchContext = formatWebSearchContext(searchRes);
+                appendLog(
+                  'info',
+                  'web::search',
+                  `Веб-поиск добавил ${searchRes.hits.length} источников (${searchRes.engine})`,
+                );
+              }
+            } catch (searchErr) {
+              appendLog(
+                'warn',
+                'web::search',
+                `Поиск пропущен: ${formatError(searchErr, 'offline')}`,
+              );
+            }
+          }
+
+          const openAiMessages = buildOpenAiMessages(
+            activeChat.messages,
+            effectiveText,
+            activeChat.systemPrompt,
+            {
+              noContext: payload.noContext,
+              tempContext: payload.tempContext,
+              attachments: payload.attachments,
+              webSearchContext,
+            },
+          );
+
           const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
             providerId: provider.id,
             model: selectedModel,
@@ -1703,7 +2280,15 @@ export default function App() {
                 });
                 if (snap.status === 'error' && snap.error) {
                   appendLog('error', 'llm::stream', snap.error);
+                  playUiSound('error', settings.soundsEnabled);
                   showToast(`Ошибка LLM: ${snap.error}`);
+                } else if (snap.status === 'done') {
+                  playUiSound('response_done', settings.soundsEnabled);
+                  dispatchDesktopNotification(
+                    `mwai · ${scopeTitle}`,
+                    'Ответ модели готов',
+                    settings.notificationsEnabled,
+                  );
                 }
               }
             } catch {
@@ -1722,6 +2307,7 @@ export default function App() {
             ),
           );
           appendLog('error', 'llm::stream', msg);
+          playUiSound('error', settings.soundsEnabled);
           showToast(msg);
         }
       })();
@@ -1775,6 +2361,7 @@ export default function App() {
         clearInterval(timer);
         streamTimersRef.current.delete(requestId);
         setActiveSlots((prev) => prev.filter((s) => s.requestId !== requestId));
+        playUiSound('response_done', settings.soundsEnabled);
       }
     }, 90);
 
@@ -2086,6 +2673,7 @@ export default function App() {
         'git::boundary',
         `Ожидает подтверждения (${assessment.title}): ${assessment.normalizedCommand}`,
       );
+      playUiSound('approval_needed', settings.soundsEnabled);
       showToast(`${assessment.title} — подтвердите в панели проекта`);
       return;
     }
@@ -2101,9 +2689,9 @@ export default function App() {
     });
   };
 
-  const handleGodotImport = (
+  const handleGodotImport = async (
     rawJson: string,
-  ): { ok: true; report: GodotImportReport } | { ok: false; error: string } => {
+  ): Promise<{ ok: true; report: GodotImportReport } | { ok: false; error: string }> => {
     try {
       const migrated = parseMwaiGodotMigration(rawJson, {
         providers,
@@ -2115,6 +2703,17 @@ export default function App() {
       setProjects(migrated.projects);
       setMcpServers(migrated.mcpServers);
       setSlashCommands(migrated.slashCommands);
+      if (isTauriRuntime()) {
+        try {
+          await invokeBackend('import_godot_config', { rawJson });
+        } catch (nativeErr) {
+          appendLog(
+            'warn',
+            'migration::godot',
+            `Локальная запись в Rust пропущена: ${formatError(nativeErr, 'error')}`,
+          );
+        }
+      }
       appendLog(
         'info',
         'migration::godot',
@@ -2414,6 +3013,7 @@ export default function App() {
         settings={settings}
         providers={providers}
         mcpServers={mcpServers}
+        mcpProbes={mcpProbes}
         slashCommands={slashCommands}
         logs={logs}
         updateResult={updateResult}
@@ -2426,6 +3026,8 @@ export default function App() {
         previousInstalledVersion={whatsNewFromVersion}
         manualUpdateMode={manualUpdateMode}
         pendingAndroidApkPath={pendingAndroidApkPath}
+        remoteHostStatus={remoteHostStatus}
+        remoteProbeStatus={remoteProbeStatus}
         onClose={() => setSettingsOpen(false)}
         onOpenMigration={() => setMigrationOpen(true)}
         onUpdateSettings={handleUpdateSettings}
@@ -2437,11 +3039,27 @@ export default function App() {
         onSaveProviderApiKey={handleSaveProviderApiKey}
         onRefreshProviderModels={handleRefreshProviderModels}
         onDeleteProvider={handleDeleteProvider}
-        onToggleMcp={(mcpId) =>
-          setMcpServers((prev) =>
-            prev.map((m) => (m.id === mcpId ? { ...m, enabled: !m.enabled } : m)),
-          )
-        }
+        onToggleMcp={handleToggleMcp}
+        onAddMcp={handleAddMcp}
+        onDeleteMcp={handleDeleteMcp}
+        onProbeMcp={handleProbeMcp}
+        onAddSlashCommand={handleAddSlashCommand}
+        onDeleteSlashCommand={handleDeleteSlashCommand}
+        onRunSlashCommand={(cmdName) => {
+          setSettingsOpen(false);
+          handleSendMessage({
+            text: cmdName,
+            noContext: false,
+            tempContext: false,
+            attachments: [],
+          });
+        }}
+        onToggleRemoteHost={handleToggleRemoteHost}
+        onConnectRemoteHost={handleConnectRemoteHost}
+        onTestSound={() => {
+          const played = playUiSound('response_done', true, true);
+          showToast(played ? 'Звуковой сигнал воспроизведён' : 'Аудиоконтекст браузера недоступен');
+        }}
         onCheckUpdates={() => {
           void runUpdateCheck(false);
         }}

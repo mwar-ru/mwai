@@ -1,25 +1,35 @@
 use serde::{Deserialize, Serialize};
 
+fn default_category() -> String {
+    "custom".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlashCommandDef {
     pub command: String,
     pub description: String,
+    #[serde(default = "default_category")]
+    pub category: String,
+    #[serde(default)]
     pub run_on_startup: bool,
-    pub shell_script: Option<String>,
+    #[serde(default, alias = "shell_script")]
+    pub script: Option<String>,
 }
 
 pub fn builtin_slash_commands() -> Vec<SlashCommandDef> {
     vec![
-        SlashCommandDef { command: "/help".into(), description: "Показать список доступных команд".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/compact".into(), description: "Сжать контекст текущего диалога".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/clear".into(), description: "Очистить активную ленту".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/status".into(), description: "Показать статус провайдеров, параллельных слотов и Keep-Awake".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/model".into(), description: "Переключить активную модель".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/think".into(), description: "Задать уровень reasoning_effort".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/auto".into(), description: "Режим агента Auto".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/plan".into(), description: "Режим агента Plan (только чтение)".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/build".into(), description: "Режим агента Build (полные права)".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/project".into(), description: "Выбрать или переключить папку проекта".into(), run_on_startup: false, shell_script: None },
-        SlashCommandDef { command: "/remote".into(), description: "Управление Remote Host / Client".into(), run_on_startup: false, shell_script: None },
+        SlashCommandDef { command: "/help".into(), description: "Показать список доступных команд".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/compact".into(), description: "Сжать контекст текущего диалога".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/clear".into(), description: "Очистить активную ленту".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/status".into(), description: "Показать статус провайдеров, параллельных слотов и Keep-Awake".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/model".into(), description: "Переключить активную модель (/model <имя>)".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/think".into(), description: "Задать уровень reasoning_effort (/think low|medium|high)".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/search".into(), description: "Выполнить живой веб-поиск (/search <запрос>)".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/mcp".into(), description: "Показать активные MCP-серверы и их инструменты".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/auto".into(), description: "Режим агента Auto".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/plan".into(), description: "Режим агента Plan (только чтение)".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/build".into(), description: "Режим агента Build (полные права)".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/project".into(), description: "Выбрать или переключить папку проекта".into(), category: "builtin".into(), run_on_startup: false, script: None },
+        SlashCommandDef { command: "/remote".into(), description: "Управление Remote Host / Client".into(), category: "builtin".into(), run_on_startup: false, script: None },
     ]
 }

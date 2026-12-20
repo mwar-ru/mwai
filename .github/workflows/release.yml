@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.13)'
+        description: 'Release tag (e.g. v0.1.14)'
         required: true
         type: string
 
@@ -56,18 +56,33 @@ jobs:
             platform: linux-x64
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 24
+
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-${{ runner.os }}-${{ hashFiles('package.json', 'package-lock.json') }}
+          restore-keys: |
+            npm-${{ runner.os }}-
 
       - name: Setup Rust toolchain
         uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
           target: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          prefix-key: "v1-rust-${{ matrix.platform }}"
+          shared-key: "mwai-${{ matrix.platform }}"
 
       - name: Install Linux system libraries
         if: runner.os == 'Linux'
@@ -88,7 +103,7 @@ jobs:
             exit "$EXIT_CODE"
           fi
 
-      - name: Install frontend dependencies, type-check & build
+      - name: Install frontend dependencies & type-check
         run: |
           mkdir -p "$RUNNER_TEMP/ci-logs"
           set +e
@@ -100,12 +115,11 @@ jobs:
               npm install --no-audit --no-fund
             fi
             npm run lint
-            npm run build
           ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/frontend.log"
           EXIT_CODE=${PIPESTATUS[0]}
           set -e
           if [ "$EXIT_CODE" -ne 0 ]; then
-            echo "FAILED_STEP=Install frontend dependencies, type-check & build" >> "$GITHUB_ENV"
+            echo "FAILED_STEP=Install frontend dependencies & type-check" >> "$GITHUB_ENV"
             echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/frontend.log" >> "$GITHUB_ENV"
             echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
             exit "$EXIT_CODE"
@@ -179,19 +193,18 @@ jobs:
             exit "$EXIT_CODE"
           fi
 
-      - name: Check Rust workspace & build Tauri desktop bundle
+      - name: Build Tauri desktop bundle
         run: |
           mkdir -p "$RUNNER_TEMP/ci-logs"
           set +e
           (
             set -e
-            cargo check --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
             node node_modules/@tauri-apps/cli/tauri.js build --target ${{ matrix.target }} --ci
           ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/tauri-desktop.log"
           EXIT_CODE=${PIPESTATUS[0]}
           set -e
           if [ "$EXIT_CODE" -ne 0 ]; then
-            echo "FAILED_STEP=Check Rust workspace & build Tauri desktop bundle" >> "$GITHUB_ENV"
+            echo "FAILED_STEP=Build Tauri desktop bundle" >> "$GITHUB_ENV"
             echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/tauri-desktop.log" >> "$GITHUB_ENV"
             echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
             exit "$EXIT_CODE"
@@ -207,7 +220,7 @@ jobs:
           done
           ls -la artifacts
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: desktop-${{ matrix.platform }}
           path: artifacts/*
@@ -266,18 +279,36 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v6
         with:
           node-version: 24
 
+      - name: Cache npm packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.npm
+          key: npm-android-${{ hashFiles('package.json', 'package-lock.json') }}
+          restore-keys: |
+            npm-android-
+
       - name: Setup Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: 17
+
+      - name: Cache Gradle dependencies & wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-android-${{ hashFiles('src-tauri/Cargo.toml', 'package.json') }}
+          restore-keys: |
+            gradle-android-
 
       - name: Setup Android SDK & NDK (preinstalled sdkmanager)
         run: |
@@ -286,17 +317,23 @@ jobs:
           (
             set -e
             SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-            SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1)
-            if [ -z "$SDKMANAGER" ]; then
-              echo "error: sdkmanager not found under $SDK_ROOT"
-              exit 1
+            MISSING_PKGS=""
+            [ -d "$SDK_ROOT/platform-tools" ] || MISSING_PKGS="$MISSING_PKGS platform-tools"
+            [ -d "$SDK_ROOT/platforms/android-35" ] || MISSING_PKGS="$MISSING_PKGS platforms;android-35"
+            [ -d "$SDK_ROOT/build-tools/35.0.0" ] || MISSING_PKGS="$MISSING_PKGS build-tools;35.0.0"
+            [ -d "$SDK_ROOT/ndk/27.2.12479018" ] || MISSING_PKGS="$MISSING_PKGS ndk;27.2.12479018"
+            if [ -n "$MISSING_PKGS" ]; then
+              SDKMANAGER=$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null | sort -V | tail -n 1)
+              if [ -z "$SDKMANAGER" ]; then
+                echo "error: sdkmanager not found under $SDK_ROOT"
+                exit 1
+              fi
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+              # shellcheck disable=SC2086
+              "$SDKMANAGER" --sdk_root="$SDK_ROOT" $MISSING_PKGS
+            else
+              echo "All required Android SDK/NDK components already preinstalled."
             fi
-            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
-            "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
-              "platform-tools" \
-              "platforms;android-35" \
-              "build-tools;35.0.0" \
-              "ndk;27.2.12479018"
             echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
             echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
             echo "NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
@@ -318,7 +355,14 @@ jobs:
           toolchain: stable
           target: aarch64-linux-android,armv7-linux-androideabi
 
-      - name: Install frontend dependencies & build web bundle
+      - name: Cache Rust dependencies & Android target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          prefix-key: "v1-rust-android"
+          shared-key: "mwai-android"
+
+      - name: Install frontend dependencies
         run: |
           mkdir -p "$RUNNER_TEMP/ci-logs"
           set +e
@@ -329,12 +373,11 @@ jobs:
             else
               npm install --no-audit --no-fund
             fi
-            npm run build
           ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/android-frontend.log"
           EXIT_CODE=${PIPESTATUS[0]}
           set -e
           if [ "$EXIT_CODE" -ne 0 ]; then
-            echo "FAILED_STEP=Install frontend dependencies & build web bundle" >> "$GITHUB_ENV"
+            echo "FAILED_STEP=Install frontend dependencies" >> "$GITHUB_ENV"
             echo "FAILED_LOG=$RUNNER_TEMP/ci-logs/android-frontend.log" >> "$GITHUB_ENV"
             echo "FAILED_CODE=$EXIT_CODE" >> "$GITHUB_ENV"
             exit "$EXIT_CODE"
@@ -769,7 +812,7 @@ jobs:
             exit "$EXIT_CODE"
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: android-apk
           path: artifacts/*
@@ -826,9 +869,9 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v6
         with:
           path: release-assets
           merge-multiple: true

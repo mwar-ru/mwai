@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   Bell,
   CheckCircle2,
+  Copy,
   Cpu,
   Download,
   ExternalLink,
@@ -12,6 +13,7 @@ import {
   KeyRound,
   Maximize2,
   Palette,
+  Play,
   Plus,
   Power,
   RefreshCw,
@@ -20,8 +22,15 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
+import {
+  normalizeSlashCommandName,
+  validateMcpServerDraft,
+  validateSlashCommandDraft,
+  type McpProbeResult,
+} from '../../core/mcpSlash';
 import { formatError } from '../../api/transport';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import {
@@ -69,6 +78,27 @@ export type SettingsSection =
   | 'remote'
   | 'updates_logs';
 
+export interface RemoteHostStatusUi {
+  running: boolean;
+  bind_addr: string;
+  port: number;
+  require_password: boolean;
+  access_token: string | null;
+  connected_clients: number;
+  lan_urls: string[];
+  last_error: string | null;
+}
+
+export interface RemoteProbeResultUi {
+  ok: boolean;
+  endpoint: string;
+  app_version: string | null;
+  require_password: boolean;
+  chats_count: number | null;
+  providers_count: number | null;
+  error: string | null;
+}
+
 interface SettingsDrawerProps {
   open: boolean;
   initialSection?: SettingsSection;
@@ -78,6 +108,7 @@ interface SettingsDrawerProps {
   settings: SettingsState;
   providers: ProviderConfig[];
   mcpServers: McpServerConfig[];
+  mcpProbes: Record<string, McpProbeResult>;
   slashCommands: SlashCommandConfig[];
   logs: SystemLogEntry[];
   updateResult: UpdateCheckResult | null;
@@ -90,6 +121,8 @@ interface SettingsDrawerProps {
   previousInstalledVersion?: string | null;
   manualUpdateMode: boolean;
   pendingAndroidApkPath: string | null;
+  remoteHostStatus: RemoteHostStatusUi | null;
+  remoteProbeStatus: RemoteProbeResultUi | null;
   onClose: () => void;
   onOpenMigration: () => void;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
@@ -103,6 +136,15 @@ interface SettingsDrawerProps {
   ) => Promise<string>;
   onDeleteProvider: (providerId: string) => void;
   onToggleMcp: (mcpId: string) => void;
+  onAddMcp: (server: McpServerConfig) => void;
+  onDeleteMcp: (mcpId: string) => void;
+  onProbeMcp: (mcpId: string) => Promise<McpProbeResult>;
+  onAddSlashCommand: (cmd: SlashCommandConfig) => void;
+  onDeleteSlashCommand: (commandName: string) => void;
+  onRunSlashCommand: (commandName: string) => void;
+  onToggleRemoteHost: (enabled: boolean, port: number, requirePassword: boolean) => Promise<void>;
+  onConnectRemoteHost: (target: string, token?: string) => Promise<void>;
+  onTestSound: () => void;
   onCheckUpdates: () => void;
   onToggleManualUpdateMode: (manual: boolean) => void;
   onInstallUpdate: (forceManual?: boolean) => void;
@@ -122,6 +164,7 @@ export function SettingsDrawer({
   settings,
   providers,
   mcpServers,
+  mcpProbes,
   slashCommands,
   logs,
   updateResult,
@@ -134,6 +177,8 @@ export function SettingsDrawer({
   previousInstalledVersion,
   manualUpdateMode,
   pendingAndroidApkPath,
+  remoteHostStatus,
+  remoteProbeStatus,
   onClose,
   onOpenMigration,
   onUpdateSettings,
@@ -143,6 +188,15 @@ export function SettingsDrawer({
   onRefreshProviderModels,
   onDeleteProvider,
   onToggleMcp,
+  onAddMcp,
+  onDeleteMcp,
+  onProbeMcp,
+  onAddSlashCommand,
+  onDeleteSlashCommand,
+  onRunSlashCommand,
+  onToggleRemoteHost,
+  onConnectRemoteHost,
+  onTestSound,
   onCheckUpdates,
   onToggleManualUpdateMode,
   onInstallUpdate,
@@ -175,7 +229,30 @@ export function SettingsDrawer({
   const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
   const [refreshingProvId, setRefreshingProvId] = useState<string | null>(null);
   const [provStatus, setProvStatus] = useState<Record<string, { ok: boolean; text: string }>>({});
-  const [remoteTarget, setRemoteTarget] = useState('192.168.1.42:18480');
+
+  // MCP form state
+  const [newMcpName, setNewMcpName] = useState('');
+  const [newMcpTransport, setNewMcpTransport] = useState<'http_sse' | 'stdio'>('http_sse');
+  const [newMcpTarget, setNewMcpTarget] = useState('http://127.0.0.1:8090/mcp');
+  const [newMcpNotes, setNewMcpNotes] = useState('');
+  const [newMcpError, setNewMcpError] = useState<string | null>(null);
+  const [probingMcpId, setProbingMcpId] = useState<string | null>(null);
+
+  // Custom slash command form state
+  const [newSlashName, setNewSlashName] = useState('');
+  const [newSlashDesc, setNewSlashDesc] = useState('');
+  const [newSlashScript, setNewSlashScript] = useState('');
+  const [newSlashStartup, setNewSlashStartup] = useState(false);
+  const [newSlashError, setNewSlashError] = useState<string | null>(null);
+
+  // Remote host / client state
+  const [remoteTarget, setRemoteTarget] = useState(settings.remoteConnectedHost || '192.168.1.42:18480');
+  const [remoteTokenInput, setRemoteTokenInput] = useState('');
+  const [remoteRequirePass, setRemoteRequirePass] = useState(true);
+  const [remotePortInput, setRemotePortInput] = useState(settings.remoteHostPort || 18480);
+  const [remoteHostBusy, setRemoteHostBusy] = useState(false);
+  const [remoteConnecting, setRemoteConnecting] = useState(false);
+  const [tokenCopied, setTokenCopied] = useState(false);
 
   const applyPresetToNewForm = (preset: ProviderPreset) => {
     setNewProvName(preset.name);
@@ -683,52 +760,348 @@ export function SettingsDrawer({
           )}
 
           {section === 'search_mcp' && (
-            <div className="space-y-4">
-              <div className="space-y-2">
-                <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  MCP-серверы (HTTP/SSE и локальный stdio в Rust)
-                </h3>
-                {mcpServers.map((mcp) => (
-                  <div
-                    key={mcp.id}
-                    className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-800"
-                  >
-                    <div className="min-w-0">
-                      <div className="text-sm font-medium text-slate-900 dark:text-slate-100">
-                        {mcp.name}
+            <div className="space-y-5 text-xs">
+              {/* MCP Servers */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold text-slate-800 dark:text-slate-200">
+                    MCP-серверы (HTTP/SSE и локальный stdio в Rust)
+                  </h3>
+                  <span className="font-mono text-[10.5px] text-slate-500">
+                    {mcpServers.filter((m) => m.enabled).length}/{mcpServers.length} вкл.
+                  </span>
+                </div>
+
+                {mcpServers.map((mcp) => {
+                  const probe = mcpProbes[mcp.id];
+                  const isProbing = probingMcpId === mcp.id;
+                  return (
+                    <div
+                      key={mcp.id}
+                      data-testid={`mcp-card-${mcp.id}`}
+                      className="space-y-2 rounded-xl border border-slate-200 bg-white/75 p-3 dark:border-slate-800 dark:bg-slate-900/60"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                              {mcp.name}
+                            </span>
+                            <span className="rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:text-slate-300">
+                              {mcp.transport === 'http_sse' ? 'HTTP/SSE' : 'stdio'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            {mcp.target}
+                          </div>
+                          {mcp.learnedNotes && (
+                            <div className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
+                              {mcp.learnedNotes}
+                            </div>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={isProbing}
+                            onClick={async () => {
+                              setProbingMcpId(mcp.id);
+                              try {
+                                await onProbeMcp(mcp.id);
+                              } finally {
+                                setProbingMcpId(null);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
+                            Проверить
+                          </button>
+                          <input
+                            type="checkbox"
+                            checked={mcp.enabled}
+                            onChange={() => onToggleMcp(mcp.id)}
+                            aria-label={`Включить MCP ${mcp.name}`}
+                            className="h-4 w-4 mwai-accent-checkbox"
+                          />
+                          <button
+                            type="button"
+                            aria-label={`Удалить MCP ${mcp.name}`}
+                            onClick={() => onDeleteMcp(mcp.id)}
+                            className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
                       </div>
-                      <div className="truncate font-mono text-[11px] text-slate-500">
-                        {mcp.transport} · {mcp.target}
-                      </div>
+
+                      {probe && (
+                        <div
+                          className={`rounded-lg px-2.5 py-2 text-[11px] ${
+                            probe.ok
+                              ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                              : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                          }`}
+                        >
+                          {probe.ok ? (
+                            <div className="space-y-1">
+                              <div className="font-semibold">
+                                Подключено ({probe.server_name || mcp.name}
+                                {probe.protocol_version ? ` · v${probe.protocol_version}` : ''}) — инструментов: {probe.tools.length}
+                              </div>
+                              {probe.tools.length > 0 && (
+                                <div className="flex flex-wrap gap-1 pt-0.5">
+                                  {probe.tools.slice(0, 8).map((t) => (
+                                    <span
+                                      key={t.name}
+                                      title={t.description}
+                                      className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
+                                    >
+                                      {t.name}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          ) : (
+                            <div>Ошибка проверки: {probe.error || 'сервер недоступен'}</div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={mcp.enabled}
-                      onChange={() => onToggleMcp(mcp.id)}
-                      aria-label={`Включить MCP ${mcp.name}`}
-                      className="h-4 w-4 accent-sky-600"
-                    />
+                  );
+                })}
+
+                {/* Add MCP Server Form */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const err = validateMcpServerDraft({
+                      name: newMcpName,
+                      transport: newMcpTransport,
+                      target: newMcpTarget,
+                    });
+                    if (err) {
+                      setNewMcpError(err);
+                      return;
+                    }
+                    setNewMcpError(null);
+                    onAddMcp({
+                      id: `mcp-${Date.now()}`,
+                      name: newMcpName.trim(),
+                      transport: newMcpTransport,
+                      target: newMcpTarget.trim(),
+                      enabled: true,
+                      learnedNotes: newMcpNotes.trim() || undefined,
+                    });
+                    setNewMcpName('');
+                    setNewMcpNotes('');
+                  }}
+                  className="space-y-2 rounded-xl border border-dashed border-slate-300 p-3 dark:border-slate-700"
+                >
+                  <div className="font-semibold text-slate-800 dark:text-slate-200">
+                    Добавить MCP-сервер
                   </div>
-                ))}
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      value={newMcpName}
+                      onChange={(e) => setNewMcpName(e.target.value)}
+                      placeholder="Название (напр. Docs MCP)"
+                      aria-label="Название MCP-сервера"
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs sm:col-span-2 dark:border-slate-700 dark:bg-slate-900"
+                    />
+                    <select
+                      value={newMcpTransport}
+                      onChange={(e) => {
+                        const next = e.target.value as 'http_sse' | 'stdio';
+                        setNewMcpTransport(next);
+                        setNewMcpTarget(
+                          next === 'http_sse'
+                            ? 'http://127.0.0.1:8090/mcp'
+                            : 'npx -y @modelcontextprotocol/server-filesystem .',
+                        );
+                      }}
+                      aria-label="Транспорт MCP"
+                      className="rounded-lg border border-slate-300 bg-white px-2 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    >
+                      <option value="http_sse">HTTP / SSE</option>
+                      {isDesktop && <option value="stdio">stdio (ПК)</option>}
+                    </select>
+                  </div>
+                  <input
+                    type="text"
+                    value={newMcpTarget}
+                    onChange={(e) => setNewMcpTarget(e.target.value)}
+                    placeholder={
+                      newMcpTransport === 'http_sse'
+                        ? 'http://127.0.0.1:8090/mcp'
+                        : 'npx -y @modelcontextprotocol/server-filesystem .'
+                    }
+                    aria-label="Адрес или команда MCP"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <input
+                    type="text"
+                    value={newMcpNotes}
+                    onChange={(e) => setNewMcpNotes(e.target.value)}
+                    placeholder="Подсказка агенту (опционально)"
+                    aria-label="Заметка для MCP"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  {newMcpError && (
+                    <div className="text-[11px] text-rose-600 dark:text-rose-400">{newMcpError}</div>
+                  )}
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Добавить MCP
+                  </button>
+                </form>
               </div>
 
-              <div className="space-y-1.5">
-                <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+              {/* Slash Commands */}
+              <div className="space-y-2.5">
+                <h3 className="font-semibold text-slate-800 dark:text-slate-200">
                   Слэш-команды ({slashCommands.length})
                 </h3>
-                <div className="divide-y divide-slate-100 rounded-xl border border-slate-200 dark:divide-slate-800 dark:border-slate-800">
+                <div className="divide-y divide-slate-200/80 rounded-xl border border-slate-200 bg-white/75 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/60">
                   {slashCommands.map((cmd) => (
-                    <div key={cmd.command} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
-                      <span className="font-mono font-semibold text-sky-600 dark:text-sky-400">
-                        {cmd.command}
-                      </span>
-                      <span className="truncate text-slate-500 dark:text-slate-400">
-                        {cmd.description}
-                        {cmd.runOnStartup ? ' · автостарт' : ''}
-                      </span>
+                    <div
+                      key={cmd.command}
+                      className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+                            {cmd.command}
+                          </span>
+                          {cmd.category === 'custom' && (
+                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                              пользовательская
+                            </span>
+                          )}
+                          {cmd.runOnStartup && (
+                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              автостарт
+                            </span>
+                          )}
+                        </div>
+                        <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                          {cmd.description}
+                          {cmd.script ? ` · ${cmd.script}` : ''}
+                        </div>
+                      </div>
+                      {cmd.category === 'custom' && (
+                        <div className="flex shrink-0 items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onRunSlashCommand(cmd.command)}
+                            title={`Выполнить ${cmd.command}`}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <Play className="h-3 w-3" />
+                            Запуск
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Удалить команду ${cmd.command}`}
+                            onClick={() => onDeleteSlashCommand(cmd.command)}
+                            className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
+
+                {/* Add Custom Slash Command Form */}
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const err = validateSlashCommandDraft(
+                      {
+                        command: newSlashName,
+                        description: newSlashDesc,
+                        script: newSlashScript,
+                      },
+                      slashCommands,
+                    );
+                    if (err) {
+                      setNewSlashError(err);
+                      return;
+                    }
+                    setNewSlashError(null);
+                    const normalized = normalizeSlashCommandName(newSlashName);
+                    onAddSlashCommand({
+                      command: normalized,
+                      description: newSlashDesc.trim() || 'Пользовательская команда',
+                      category: 'custom',
+                      runOnStartup: newSlashStartup,
+                      script: newSlashScript.trim(),
+                    });
+                    setNewSlashName('');
+                    setNewSlashDesc('');
+                    setNewSlashScript('');
+                    setNewSlashStartup(false);
+                  }}
+                  className="space-y-2 rounded-xl border border-dashed border-slate-300 p-3 dark:border-slate-700"
+                >
+                  <div className="font-semibold text-slate-800 dark:text-slate-200">
+                    Новая пользовательская /-команда
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <input
+                      type="text"
+                      value={newSlashName}
+                      onChange={(e) => setNewSlashName(e.target.value)}
+                      placeholder="/buildinfo"
+                      aria-label="Имя новой слэш-команды"
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                    <input
+                      type="text"
+                      value={newSlashDesc}
+                      onChange={(e) => setNewSlashDesc(e.target.value)}
+                      placeholder="Краткое описание"
+                      aria-label="Описание слэш-команды"
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={newSlashScript}
+                    onChange={(e) => setNewSlashScript(e.target.value)}
+                    placeholder="sh:git status  или  Шаблон промпта ({{args}})"
+                    aria-label="Действие или шаблон слэш-команды"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={newSlashStartup}
+                      onChange={(e) => setNewSlashStartup(e.target.checked)}
+                      className="h-4 w-4 mwai-accent-checkbox"
+                    />
+                    Выполнять автоматически при запуске (run_on_startup)
+                  </label>
+                  {newSlashError && (
+                    <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                      {newSlashError}
+                    </div>
+                  )}
+                  <button
+                    type="submit"
+                    className="inline-flex items-center gap-1 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Добавить команду
+                  </button>
+                </form>
               </div>
             </div>
           )}
@@ -1019,17 +1392,27 @@ export function SettingsDrawer({
                 </div>
               )}
 
-              <label className="flex items-center justify-between rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                <span className="font-medium text-slate-800 dark:text-slate-200">
-                  Звуковые сигналы завершения ответа и одобрений
-                </span>
-                <input
-                  type="checkbox"
-                  checked={settings.soundsEnabled}
-                  onChange={(e) => onUpdateSettings({ soundsEnabled: e.target.checked })}
-                  className="h-4 w-4 accent-sky-600"
-                />
-              </label>
+              <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                <label className="flex flex-1 items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settings.soundsEnabled}
+                    onChange={(e) => onUpdateSettings({ soundsEnabled: e.target.checked })}
+                    className="h-4 w-4 mwai-accent-checkbox"
+                  />
+                  <span className="font-medium text-slate-800 dark:text-slate-200">
+                    Звуковые сигналы завершения ответа и одобрений
+                  </span>
+                </label>
+                <button
+                  type="button"
+                  onClick={onTestSound}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <Volume2 className="h-3.5 w-3.5" />
+                  Проверить звук
+                </button>
+              </div>
 
               <label className="flex items-center justify-between rounded-xl border border-slate-200 p-3 dark:border-slate-800">
                 <span className="font-medium text-slate-800 dark:text-slate-200">
@@ -1156,43 +1539,186 @@ export function SettingsDrawer({
 
           {section === 'remote' && (
             <div className="space-y-4 text-xs">
-              <label className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
-                <div>
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">
-                    Включить Remote Host (0.0.0.0:{settings.remoteHostPort} + UDP 18481)
+              <div className="space-y-3 rounded-xl border border-slate-200 bg-white/75 p-3.5 dark:border-slate-800 dark:bg-slate-900/60">
+                <label className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Включить Remote Host (Axum HTTP + WebSocket)
+                    </div>
+                    <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                      Позволяет подключаться с телефона (Tauri Android или браузер PWA) по LAN /
+                      Tailscale без передачи API-ключей.
+                    </div>
                   </div>
-                  <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                    Позволяет подключаться с телефона (Tauri Android или браузер PWA) без передачи API-ключей.
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={settings.remoteHostEnabled}
-                  onChange={(e) => onUpdateSettings({ remoteHostEnabled: e.target.checked })}
-                  className="mt-1 h-4 w-4 accent-sky-600"
-                />
-              </label>
+                  <input
+                    type="checkbox"
+                    disabled={remoteHostBusy}
+                    checked={Boolean(remoteHostStatus?.running ?? settings.remoteHostEnabled)}
+                    onChange={async (e) => {
+                      const nextEnabled = e.target.checked;
+                      setRemoteHostBusy(true);
+                      try {
+                        await onToggleRemoteHost(nextEnabled, remotePortInput, remoteRequirePass);
+                      } finally {
+                        setRemoteHostBusy(false);
+                      }
+                    }}
+                    aria-label="Включить Remote Host"
+                    className="mt-1 h-4 w-4 mwai-accent-checkbox"
+                  />
+                </label>
 
-              <div className="space-y-2 rounded-xl border border-slate-200 p-3.5 dark:border-slate-800">
+                <div className="grid grid-cols-1 gap-2 border-t border-slate-200/80 pt-2.5 sm:grid-cols-2 dark:border-slate-800">
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="text-slate-600 dark:text-slate-400">Порт сервера:</span>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={remotePortInput}
+                      onChange={(e) => {
+                        const p = Math.max(1024, Math.min(65535, Number(e.target.value) || 18480));
+                        setRemotePortInput(p);
+                        onUpdateSettings({ remoteHostPort: p });
+                      }}
+                      aria-label="Порт Remote Host"
+                      className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                    />
+                  </label>
+                  <label className="flex items-center justify-between gap-2">
+                    <span className="text-slate-600 dark:text-slate-400">Защита токеном:</span>
+                    <input
+                      type="checkbox"
+                      checked={remoteRequirePass}
+                      onChange={(e) => setRemoteRequirePass(e.target.checked)}
+                      className="h-4 w-4 mwai-accent-checkbox"
+                    />
+                  </label>
+                </div>
+
+                {remoteHostStatus?.running && (
+                  <div
+                    data-testid="remote-host-running-card"
+                    className="space-y-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3 text-[11px] text-emerald-950 dark:text-emerald-100"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        Сервер активен · {remoteHostStatus.bind_addr}:{remoteHostStatus.port}
+                      </span>
+                      <span className="font-mono text-[10.5px] tabular-nums">
+                        Клиентов WS: {remoteHostStatus.connected_clients}
+                      </span>
+                    </div>
+
+                    {remoteHostStatus.access_token && (
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-white/80 px-2.5 py-1.5 font-mono text-[11px] dark:bg-slate-950/70">
+                        <span className="truncate">
+                          Токен: <strong>{remoteHostStatus.access_token}</strong>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (remoteHostStatus.access_token) {
+                              void navigator.clipboard?.writeText(remoteHostStatus.access_token);
+                              setTokenCopied(true);
+                              setTimeout(() => setTokenCopied(false), 1600);
+                            }
+                          }}
+                          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                        >
+                          <Copy className="h-3 w-3" />
+                          {tokenCopied ? 'Скопировано' : 'Копировать'}
+                        </button>
+                      </div>
+                    )}
+
+                    {remoteHostStatus.lan_urls.length > 0 && (
+                      <div className="space-y-1">
+                        <div className="text-[10.5px] opacity-80">Адреса для браузера / телефона (LAN / PWA):</div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {remoteHostStatus.lan_urls.map((u) => (
+                            <span
+                              key={u}
+                              className="rounded bg-white/80 px-2 py-0.5 font-mono text-[10.5px] text-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
+                            >
+                              {u}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {remoteHostStatus?.last_error && (
+                  <div className="rounded-lg bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                    {remoteHostStatus.last_error}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white/75 p-3.5 dark:border-slate-800 dark:bg-slate-900/60">
                 <div className="font-semibold text-slate-900 dark:text-slate-100">
                   Подключиться к удалённому хосту (LAN / Tailscale)
                 </div>
+                <input
+                  type="text"
+                  value={remoteTarget}
+                  onChange={(e) => setRemoteTarget(e.target.value)}
+                  placeholder="192.168.1.42:18480 или http://100.x.y.z:18480"
+                  aria-label="Адрес удалённого хоста"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                />
                 <div className="flex gap-2">
                   <input
-                    type="text"
-                    value={remoteTarget}
-                    onChange={(e) => setRemoteTarget(e.target.value)}
-                    placeholder="192.168.1.42:18480"
-                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                    type="password"
+                    value={remoteTokenInput}
+                    onChange={(e) => setRemoteTokenInput(e.target.value)}
+                    placeholder="Токен доступа (X-Mwai-Token, опционально)"
+                    aria-label="Токен удалённого хоста"
+                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
                   <button
                     type="button"
-                    onClick={() => onUpdateSettings({ remoteConnectedHost: remoteTarget.trim() || null })}
-                    className="rounded-lg bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-500 whitespace-nowrap"
+                    disabled={remoteConnecting || !remoteTarget.trim()}
+                    onClick={async () => {
+                      setRemoteConnecting(true);
+                      try {
+                        await onConnectRemoteHost(
+                          remoteTarget.trim(),
+                          remoteTokenInput.trim() || undefined,
+                        );
+                      } finally {
+                        setRemoteConnecting(false);
+                      }
+                    }}
+                    className="rounded-lg mwai-accent-btn px-3 py-1.5 font-semibold whitespace-nowrap disabled:opacity-50"
                   >
-                    Подключить
+                    {remoteConnecting ? 'Проверка…' : 'Подключить'}
                   </button>
                 </div>
+
+                {remoteProbeStatus && (
+                  <div
+                    className={`rounded-lg px-3 py-2 text-[11px] ${
+                      remoteProbeStatus.ok
+                        ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                        : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                    }`}
+                  >
+                    {remoteProbeStatus.ok ? (
+                      <span>
+                        Подключено к <strong>{remoteProbeStatus.endpoint}</strong>
+                        {remoteProbeStatus.app_version ? ` (v${remoteProbeStatus.app_version})` : ''}
+                        {typeof remoteProbeStatus.chats_count === 'number'
+                          ? ` · чатов: ${remoteProbeStatus.chats_count}, провайдеров: ${remoteProbeStatus.providers_count ?? 0}`
+                          : ''}
+                      </span>
+                    ) : (
+                      <span>{remoteProbeStatus.error || 'Не удалось подключиться к хосту'}</span>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}

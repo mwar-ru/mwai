@@ -1,5 +1,7 @@
 use crate::llm::concurrency::ConcurrencyManager;
 use crate::llm::vendors::{default_providers, mask_api_key};
+use crate::mcp::{default_mcp_servers, McpServerConfig};
+use crate::slash::{builtin_slash_commands, SlashCommandDef};
 use crate::system::KeepAwakeCoordinator;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -90,6 +92,8 @@ pub struct WorkspaceSnapshot {
     pub chats: Vec<ChatSession>,
     pub projects: Vec<ProjectEntry>,
     pub providers: Vec<ProviderConfig>,
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub slash_commands: Vec<SlashCommandDef>,
     pub active_requests: usize,
     pub keep_awake_enabled: bool,
     pub keep_awake_active: bool,
@@ -117,6 +121,8 @@ pub struct AppState {
     pub chats: Vec<ChatSession>,
     pub projects: Vec<ProjectEntry>,
     pub providers: Vec<ProviderConfig>,
+    pub mcp_servers: Vec<McpServerConfig>,
+    pub slash_commands: Vec<SlashCommandDef>,
     secrets: HashMap<String, String>,
     pub concurrency: ConcurrencyManager,
     pub keep_awake: KeepAwakeCoordinator,
@@ -187,6 +193,19 @@ impl AppState {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let mcp_path = base_dir.join("mcp_servers.json");
+        let mcp_servers: Vec<McpServerConfig> = fs::read_to_string(&mcp_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(default_mcp_servers);
+
+        let slash_path = base_dir.join("slash_commands.json");
+        let slash_commands: Vec<SlashCommandDef> = fs::read_to_string(&slash_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .filter(|v: &Vec<SlashCommandDef>| !v.is_empty())
+            .unwrap_or_else(builtin_slash_commands);
+
         let prefs_path = base_dir.join("settings.json");
         let prefs: PersistedDesktopPrefs = fs::read_to_string(&prefs_path)
             .ok()
@@ -208,6 +227,8 @@ impl AppState {
             chats,
             projects,
             providers,
+            mcp_servers,
+            slash_commands,
             secrets,
             concurrency: ConcurrencyManager::new(),
             keep_awake: KeepAwakeCoordinator::new(true),
@@ -464,6 +485,35 @@ impl AppState {
         Ok(())
     }
 
+    pub fn upsert_mcp_server(&mut self, server: McpServerConfig) -> Result<(), String> {
+        if let Some(existing) = self.mcp_servers.iter_mut().find(|m| m.id == server.id) {
+            *existing = server;
+        } else {
+            self.mcp_servers.push(server);
+        }
+        self.save_mcp_servers()
+    }
+
+    pub fn delete_mcp_server(&mut self, mcp_id: &str) -> Result<(), String> {
+        self.mcp_servers.retain(|m| m.id != mcp_id);
+        self.save_mcp_servers()
+    }
+
+    pub fn save_mcp_servers(&self) -> Result<(), String> {
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("mcp_servers.json");
+        let serialized = serde_json::to_string_pretty(&self.mcp_servers).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())
+    }
+
+    pub fn save_slash_commands(&mut self, commands: Vec<SlashCommandDef>) -> Result<(), String> {
+        self.slash_commands = commands;
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("slash_commands.json");
+        let serialized = serde_json::to_string_pretty(&self.slash_commands).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())
+    }
+
     fn persist_chat(&self, chat: &ChatSession) -> Result<(), String> {
         let _ = fs::create_dir_all(&self.chats_dir);
         let serialized = serde_json::to_string_pretty(chat).map_err(|e| e.to_string())?;
@@ -477,6 +527,8 @@ impl AppState {
             chats: self.chats.clone(),
             projects: self.projects.clone(),
             providers: self.providers.clone(),
+            mcp_servers: self.mcp_servers.clone(),
+            slash_commands: self.slash_commands.clone(),
             active_requests: self.concurrency.total_active(),
             keep_awake_enabled: self.keep_awake.is_enabled(),
             keep_awake_active: self.keep_awake.is_active(),
