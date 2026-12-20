@@ -1,6 +1,49 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, Copy, Save } from 'lucide-react';
 import { parseMarkdownBlocks, tokenizeInline, type MarkdownBlock } from '../../core/parser';
+import {
+  resolveSyntaxLanguage,
+  tokenizeCodeLines,
+  tokenizeSingleDiffBody,
+  type SyntaxToken,
+  type SyntaxTokenKind,
+} from '../../core/syntaxHighlight';
+
+const TOKEN_CLASS_MAP: Record<SyntaxTokenKind, string> = {
+  plain: '',
+  keyword: 'mwai-tok-keyword',
+  control: 'mwai-tok-control',
+  type: 'mwai-tok-type',
+  function: 'mwai-tok-function',
+  string: 'mwai-tok-string',
+  number: 'mwai-tok-number',
+  comment: 'mwai-tok-comment',
+  operator: 'mwai-tok-operator',
+  property: 'mwai-tok-property',
+  decorator: 'mwai-tok-decorator',
+  variable: 'mwai-tok-variable',
+  punctuation: 'mwai-tok-punctuation',
+  tag: 'mwai-tok-tag',
+  attribute: 'mwai-tok-attribute',
+};
+
+export function HighlightedTokenList({ tokens }: { tokens: SyntaxToken[] }) {
+  if (tokens.length === 0) return <> </>;
+  return (
+    <>
+      {tokens.map((tok, i) => {
+        const cls = TOKEN_CLASS_MAP[tok.kind];
+        return cls ? (
+          <span key={i} className={cls}>
+            {tok.value}
+          </span>
+        ) : (
+          <React.Fragment key={i}>{tok.value}</React.Fragment>
+        );
+      })}
+    </>
+  );
+}
 
 interface MarkdownRendererProps {
   content: string;
@@ -60,7 +103,15 @@ function CodeBlockView({
 }) {
   const [copied, setCopied] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
-  const lines = block.code.split('\n');
+  const lines = useMemo(() => block.code.split('\n'), [block.code]);
+  const resolvedLang = useMemo(
+    () => resolveSyntaxLanguage(block.language, block.filename),
+    [block.language, block.filename],
+  );
+  const highlightedLines = useMemo(() => {
+    if (block.isDiff) return null;
+    return tokenizeCodeLines(block.code, block.language, block.filename).lines;
+  }, [block.code, block.language, block.filename, block.isDiff]);
 
   const handleCopy = () => {
     navigator.clipboard?.writeText(block.code).catch(() => {});
@@ -68,11 +119,18 @@ function CodeBlockView({
     setTimeout(() => setCopied(false), 1600);
   };
 
+  const displayLang =
+    block.language && block.language !== 'text'
+      ? block.language
+      : resolvedLang !== 'plaintext'
+        ? resolvedLang
+        : 'text';
+
   const toolbar = (
     <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-200/60 px-2.5 py-1 text-[11px] text-slate-600 dark:bg-slate-900/72 dark:text-slate-400">
       <div className="flex items-center gap-2 min-w-0">
         <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
-          {block.language || 'text'}
+          {displayLang}
         </span>
         {block.filename && (
           <>
@@ -119,28 +177,68 @@ function CodeBlockView({
   );
 
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-slate-300/60 bg-slate-50/75 dark:border-slate-700/70 dark:bg-slate-950/72">
+    <div
+      data-testid="mwai-code-block"
+      data-language={resolvedLang}
+      className="my-2 overflow-hidden rounded-lg border border-slate-300/60 bg-slate-50/85 dark:border-slate-700/70 dark:bg-slate-950/80"
+    >
       {toolbar}
       {!collapsed && (
         <div className="overflow-x-auto">
           <pre className="py-1.5 text-[12px] leading-[1.5] font-mono">
             {lines.map((line, index) => {
               let rowClass = 'text-slate-800 dark:text-slate-200';
+              let lineContent: React.ReactNode = null;
+
               if (block.isDiff) {
-                if (line.startsWith('+') && !line.startsWith('+++')) {
-                  rowClass = 'bg-emerald-500/12 text-emerald-800 dark:text-emerald-200';
-                } else if (line.startsWith('-') && !line.startsWith('---')) {
-                  rowClass = 'bg-rose-500/12 text-rose-800 dark:text-rose-200';
-                } else if (line.startsWith('@@')) {
+                const isAdd = line.startsWith('+') && !line.startsWith('+++');
+                const isDel = line.startsWith('-') && !line.startsWith('---');
+                const isHunk = line.startsWith('@@');
+                const isFileHdr = line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git');
+
+                if (isAdd) {
+                  rowClass = 'bg-emerald-500/12 text-emerald-900 dark:text-emerald-200';
+                } else if (isDel) {
+                  rowClass = 'bg-rose-500/12 text-rose-900 dark:text-rose-200';
+                } else if (isHunk || isFileHdr) {
                   rowClass = 'bg-sky-500/12 text-sky-700 dark:text-sky-300';
                 }
+
+                if ((isAdd || isDel || line.startsWith(' ')) && !isHunk && !isFileHdr && block.filename) {
+                  const prefix = line[0];
+                  const bodyTokens = tokenizeSingleDiffBody(line.slice(1), block.language, block.filename);
+                  lineContent = (
+                    <>
+                      <span
+                        className={
+                          isAdd
+                            ? 'text-emerald-600 dark:text-emerald-400 font-semibold'
+                            : isDel
+                              ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                              : 'text-slate-400'
+                        }
+                      >
+                        {prefix}
+                      </span>
+                      <HighlightedTokenList tokens={bodyTokens} />
+                    </>
+                  );
+                } else {
+                  lineContent = line || ' ';
+                }
+              } else {
+                const rowTokens = highlightedLines?.[index];
+                lineContent = rowTokens ? <HighlightedTokenList tokens={rowTokens} /> : line || ' ';
               }
+
               return (
                 <div key={index} className={`flex px-3 ${rowClass}`}>
                   <span className="mr-3 w-8 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
                     {index + 1}
                   </span>
-                  <span className="whitespace-pre-wrap break-words flex-1 min-w-0">{line || ' '}</span>
+                  <span className="whitespace-pre-wrap break-words flex-1 min-w-0">
+                    {lineContent}
+                  </span>
                 </div>
               );
             })}

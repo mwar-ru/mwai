@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -24,6 +24,8 @@ import type {
   SettingsState,
 } from '../../types/mwai';
 import { isDesktopPlatform } from '../../core/platformCopy';
+import { tokenizeCodeLines } from '../../core/syntaxHighlight';
+import { HighlightedTokenList } from '../chat/MarkdownRenderer';
 
 export type AgentSidePanelTab = 'none' | 'files' | 'terminal' | 'preview';
 
@@ -331,6 +333,11 @@ export function AgentSidePanel({
   const [loadedContent, setLoadedContent] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const fileText = loadedContent ?? selectedFile?.content ?? '// Пустой файл';
+  const highlightedFileLines = useMemo(() => {
+    if (!selectedFile) return [];
+    return tokenizeCodeLines(fileText, selectedFile.language, selectedFile.path).lines;
+  }, [fileText, selectedFile]);
   const [ptyInput, setPtyInput] = useState('');
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
@@ -449,8 +456,17 @@ export function AgentSidePanel({
                 ) : fileError ? (
                   <p className="text-xs text-rose-600 dark:text-rose-400">{fileError}</p>
                 ) : (
-                  <pre className="rounded-lg border border-slate-300/80 bg-[#edf2f7] p-3 font-mono text-xs leading-relaxed text-slate-800 whitespace-pre-wrap dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200">
-                    {loadedContent ?? selectedFile.content ?? '// Пустой файл'}
+                  <pre className="rounded-lg border border-slate-300/80 bg-[#edf2f7] py-2 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto">
+                    {highlightedFileLines.map((rowTokens, idx) => (
+                      <div key={idx} className="flex px-3">
+                        <span className="mr-3 w-7 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
+                          {idx + 1}
+                        </span>
+                        <span className="whitespace-pre-wrap break-words flex-1 min-w-0">
+                          <HighlightedTokenList tokens={rowTokens} />
+                        </span>
+                      </div>
+                    ))}
                   </pre>
                 )}
               </div>

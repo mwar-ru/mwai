@@ -148,6 +148,11 @@ export const SEED_CHATS: ChatSession[] = [
      }
 \`\`\`
 
+\`\`\`typescript
+const canStartParallel = (provider: ProviderConfig, activeCount: number): boolean =>
+  provider.allowParallel ? activeCount < Math.max(1, provider.maxConcurrent) : activeCount === 0;
+\`\`\`
+
 Подробная документация Tauri v2 доступна на [tauri.app](https://v2.tauri.app/).`,
       },
     ],
@@ -500,7 +505,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.1.16 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.1.17 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

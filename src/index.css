@@ -390,6 +390,97 @@ html:not(.dark) .mwai-app-shell {
   background: rgba(var(--mwai-accent-rgb), 0.58);
 }
 
+/* Syntax highlighting tokens (light & dark themes) */
+.mwai-tok-keyword {
+  color: #7e22ce;
+  font-weight: 500;
+}
+.mwai-tok-control {
+  color: #be185d;
+  font-weight: 500;
+}
+.mwai-tok-type {
+  color: #0f766e;
+}
+.mwai-tok-function {
+  color: #1d4ed8;
+}
+.mwai-tok-string {
+  color: #15803d;
+}
+.mwai-tok-number {
+  color: #c2410c;
+}
+.mwai-tok-comment {
+  color: #64748b;
+  font-style: italic;
+}
+.mwai-tok-operator {
+  color: #0284c7;
+}
+.mwai-tok-property {
+  color: #0369a1;
+}
+.mwai-tok-decorator {
+  color: #b45309;
+}
+.mwai-tok-variable {
+  color: #b91c1c;
+}
+.mwai-tok-punctuation {
+  color: #64748b;
+}
+.mwai-tok-tag {
+  color: #1d4ed8;
+  font-weight: 500;
+}
+.mwai-tok-attribute {
+  color: #7c3aed;
+}
+
+.dark .mwai-tok-keyword {
+  color: #c084fc;
+}
+.dark .mwai-tok-control {
+  color: #f472b6;
+}
+.dark .mwai-tok-type {
+  color: #2dd4bf;
+}
+.dark .mwai-tok-function {
+  color: #60a5fa;
+}
+.dark .mwai-tok-string {
+  color: #86efac;
+}
+.dark .mwai-tok-number {
+  color: #fb923c;
+}
+.dark .mwai-tok-comment {
+  color: #7c8ba1;
+}
+.dark .mwai-tok-operator {
+  color: #38bdf8;
+}
+.dark .mwai-tok-property {
+  color: #7dd3fc;
+}
+.dark .mwai-tok-decorator {
+  color: #facc15;
+}
+.dark .mwai-tok-variable {
+  color: #fda4af;
+}
+.dark .mwai-tok-punctuation {
+  color: #94a3b8;
+}
+.dark .mwai-tok-tag {
+  color: #38bdf8;
+}
+.dark .mwai-tok-attribute {
+  color: #c4b5fd;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
