@@ -2,6 +2,18 @@
 
 Все заметные изменения в проекте `mwai` фиксируются в этом файле.
 
+## [0.1.3] - 2026-12-20
+
+### Исправлено
+- В `.github/workflows/release.yml` все вызовы Tauri CLI (Desktop и Android) переведены на прямой запуск `node node_modules/@tauri-apps/cli/tauri.js`.
+- Задача Gradle `:app:rustBuildArm64Release` теперь гарантированно запускает `node ../node_modules/@tauri-apps/cli/tauri.js` вместо `npm run -- tauri`, полностью исключая ошибку `Missing script: "tauri"`.
+
+## [0.1.2] - 2026-12-20
+
+### Исправлено
+- Добавлен `@tauri-apps/cli` в `devDependencies` и скрипт `"tauri": "tauri"` в `package.json`, чтобы задача Gradle `:app:rustBuildArm64Release` корректно запускала сборку Rust под Android.
+- В `.github/workflows/release.yml` все вызовы Tauri переведены на локальный `npx tauri` с флагом `--ci` и защитой от повторного запуска `android init`.
+
 ## [0.1.1] - 2026-12-20
 
 ### Исправлено и улучшено

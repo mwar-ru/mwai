@@ -10,15 +10,15 @@ export interface ReleaseScriptOptions {
 }
 
 export const DEFAULT_RELEASE_SCRIPT_OPTIONS: ReleaseScriptOptions = {
-  version: '0.1.1',
+  version: '0.1.3',
   repoUrl: 'https://github.com/mwar-ru/mwai.git',
   workingDir: 'C:\\Users\\mwarr\\OneDrive\\Documents\\My_Docs\\Code\\Opencode\\mwai',
   separateGitDir: 'C:\\Other\\AI\\Builds\\GitRepos\\mwai.git',
   gitUserName: 'mwar_ru',
   gitUserEmail: 'megawar06ru@gmail.com',
-  commitSubject: 'fix(ci): resolve Android SDK, esbuild peer conflict, Windows shell, and add CI Error Digest',
+  commitSubject: 'fix(ci): invoke Tauri CLI directly via node to bypass npm in Android Gradle',
   commitBody:
-    'Fix npm ERESOLVE (esbuild ^0.28.0), enforce bash shell on Windows runners, configure Android SDK/NDK directly with apksigner, add Send+Sync worker for Desktop Keep-Awake, and emit compact CI Error Digest summaries.',
+    'Generate Android project via node node_modules/@tauri-apps/cli/tauri.js and enforce node execution inside BuildTask.kt so Gradle never runs npm run tauri during :app:rustBuildArm64Release.',
 };
 
 function toCrLfWithBom(content: string): string {

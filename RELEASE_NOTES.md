@@ -1,10 +1,7 @@
-# mwai v0.1.1
+# mwai v0.1.3
 
-Исправление пайплайна GitHub Actions CI/CD для сборок Windows, Linux и Android + компактная выжимка ошибок в Actions Summary.
+Обход вызова `npm run tauri` внутри Gradle при сборке Android APK (`:app:rustBuildArm64Release`).
 
 ## Изменения
-- Исправлен конфликт зависимостей `npm ERESOLVE` (`esbuild` обновлён до `^0.28.0` для совместимости с Vite 8).
-- Задан явный `shell: bash` для всех джобов CI (исправляет `ParserError` на `windows-latest`).
-- Убран устаревший `android-actions/setup-android@v3` (ошибка `Failed to find package 'tools'`): Android SDK/NDK настраиваются напрямую через `sdkmanager`, сборка APK подписывается через `zipalign` + `apksigner`.
-- Добавлена автоматическая генерация иконок Tauri из корневого `icon.png` и потокобезопасный воркер `KeepAwakeCoordinator` для Windows/Linux.
-- В GitHub Actions добавлен шаг **CI Error Digest (Copy-Paste Summary)**, формирующий короткую выжимку ошибок прямо в Summary запуска.
+- В `.github/workflows/release.yml` генерация и сборка переведены на прямой запуск `node node_modules/@tauri-apps/cli/tauri.js` (минуя `npx`/`npm`), чтобы `BuildTask.kt` напрямую вызывал `node ../node_modules/@tauri-apps/cli/tauri.js android android-studio-script`.
+- Добавлена автоматическая проверка и фиксация `executable = "node"` в `BuildTask.kt` перед запуском сборки APK, а также вывод версий Node/npm и найденного скрипта `tauri` в лог CI.

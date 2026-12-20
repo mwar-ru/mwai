@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.1)'
+        description: 'Release tag (e.g. v0.1.3)'
         required: true
         type: string
 
@@ -162,7 +162,7 @@ jobs:
               '
               SOURCE_ICON="src-tauri/icons/icon.png"
             fi
-            npx --yes @tauri-apps/cli@2 icon "$SOURCE_ICON"
+            node node_modules/@tauri-apps/cli/tauri.js icon "$SOURCE_ICON"
           ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/icons.log"
           EXIT_CODE=${PIPESTATUS[0]}
           set -e
@@ -180,7 +180,7 @@ jobs:
           (
             set -e
             cargo check --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }}
-            npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }}
+            node node_modules/@tauri-apps/cli/tauri.js build --target ${{ matrix.target }} --ci
           ) 2>&1 | tee "$RUNNER_TEMP/ci-logs/tauri-desktop.log"
           EXIT_CODE=${PIPESTATUS[0]}
           set -e
@@ -370,10 +370,12 @@ jobs:
           set +e
           (
             set -e
+            TAURI_JS="node_modules/@tauri-apps/cli/tauri.js"
+            echo "Node $(node -v) | npm $(npm -v) | tauri script: $(node -p "require('./package.json').scripts?.tauri || 'MISSING'")"
             if [ -f icon.png ]; then
-              npx --yes @tauri-apps/cli@2 icon icon.png
+              node "$TAURI_JS" icon icon.png
             elif [ -f src-tauri/icons/icon.png ]; then
-              npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+              node "$TAURI_JS" icon src-tauri/icons/icon.png
             else
               node -e '
                 const fs = require("fs");
@@ -413,13 +415,33 @@ jobs:
                 ]);
                 fs.writeFileSync("src-tauri/icons/icon.png", png);
               '
-              npx --yes @tauri-apps/cli@2 icon src-tauri/icons/icon.png
+              node "$TAURI_JS" icon src-tauri/icons/icon.png
             fi
 
-            npx --yes @tauri-apps/cli@2 android init --ci || true
-            npx --yes @tauri-apps/cli@2 android build --apk --target aarch64
+            rm -rf src-tauri/gen/android
+            node "$TAURI_JS" android init --ci
+
+            # Ensure Gradle BuildTask.kt invokes node + local tauri.js directly (never npm run tauri)
+            BUILD_TASK=$(find src-tauri/gen/android -name "BuildTask.kt" | head -n 1)
+            if [ -n "$BUILD_TASK" ]; then
+              node -e '
+                const fs = require("fs");
+                const file = process.argv[1];
+                let src = fs.readFileSync(file, "utf8");
+                if (src.includes("val executable = \"\"\"npm\"\"\"")) {
+                  src = src.replace("val executable = \"\"\"npm\"\"\"", "val executable = \"\"\"node\"\"\"");
+                  src = src.replace(/val args = listOf\([^\)]*\);/, "val args = listOf(\"../node_modules/@tauri-apps/cli/tauri.js\", \"android\", \"android-studio-script\");");
+                  fs.writeFileSync(file, src, "utf8");
+                }
+              ' "$BUILD_TASK"
+              echo "Verified BuildTask.kt:"
+              grep -n -E 'val executable|val args|workingDir' "$BUILD_TASK" || true
+            fi
+
+            node "$TAURI_JS" android build --apk --target aarch64 --ci
 
             VER="${{ needs.prepare.outputs.version }}"
+            find src-tauri/gen/android/app/build/outputs/apk -type f || true
             RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)
             if [ -z "$RAW_APK" ]; then
               RAW_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" | head -n 1)
