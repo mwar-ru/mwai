@@ -431,6 +431,7 @@ export const SEED_SETTINGS: SettingsState = {
   chatsFolder: '<AppData>/mwai/chats',
   projectsContextFolder: '<Downloads>/mwai/.mwai_project_default',
   keepAwakeDesktop: true,
+  minimizeToTray: true,
   allowLocalShellTool: false,
   webSearchEnabled: true,
   soundsEnabled: true,
@@ -449,7 +450,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.1.9 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.1.10 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

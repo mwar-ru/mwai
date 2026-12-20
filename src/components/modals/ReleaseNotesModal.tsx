@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
 import { ExternalLink, RefreshCw, Sparkles, History, X } from 'lucide-react';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
+import { compareSemver } from '../../core/updater';
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
 
 export type ReleaseNotesModalMode = 'whats_new' | 'full_history';
@@ -117,26 +118,42 @@ export function ReleaseNotesModal({
             </div>
           ) : (
             releases.map((rel) => {
+              const isNewUpdate = compareSemver(rel.version, currentVersion) === 1;
               const isCurrent = rel.version === currentVersion;
+              const isSincePrev =
+                !isNewUpdate &&
+                Boolean(fromVersion) &&
+                compareSemver(currentVersion, fromVersion!) === 1 &&
+                compareSemver(rel.version, fromVersion!) === 1 &&
+                compareSemver(rel.version, currentVersion) <= 0;
               const dateLabel = rel.published_at ? rel.published_at.slice(0, 10) : '';
               return (
                 <article
                   key={rel.tag || rel.version}
-                  className="rounded-2xl border border-slate-200 bg-white p-4 shadow-sm dark:border-slate-800 dark:bg-slate-900/60 sm:p-6 min-w-0 overflow-hidden"
+                  className={`rounded-2xl border p-4 shadow-sm sm:p-6 min-w-0 overflow-hidden ${
+                    isNewUpdate || isSincePrev
+                      ? 'border-sky-500/50 bg-sky-50/60 dark:border-sky-500/40 dark:bg-sky-950/25'
+                      : 'border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900/60'
+                  }`}
                 >
                   <div className="mb-3 flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
                     <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <span className="font-mono text-base font-bold text-slate-900 dark:text-slate-50">
                         v{rel.version}
                       </span>
-                      {isCurrent && (
-                        <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                          Текущая
+                      {isNewUpdate && (
+                        <span className="rounded-md bg-sky-600 px-2 py-0.5 text-[11px] font-semibold text-white">
+                          Новое
                         </span>
                       )}
-                      {rel.source === 'github' && (
-                        <span className="rounded-md bg-sky-500/12 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300">
-                          GitHub Releases
+                      {isSincePrev && (
+                        <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          Новое после v{fromVersion}
+                        </span>
+                      )}
+                      {isCurrent && (
+                        <span className="rounded-md bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                          Текущая
                         </span>
                       )}
                       {dateLabel && (

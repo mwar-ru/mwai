@@ -93,7 +93,18 @@ pub struct WorkspaceSnapshot {
     pub active_requests: usize,
     pub keep_awake_enabled: bool,
     pub keep_awake_active: bool,
+    pub minimize_to_tray: bool,
     pub is_desktop: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedDesktopPrefs {
+    #[serde(default = "default_true")]
+    minimize_to_tray: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 pub struct AppState {
@@ -106,6 +117,7 @@ pub struct AppState {
     secrets: HashMap<String, String>,
     pub concurrency: ConcurrencyManager,
     pub keep_awake: KeepAwakeCoordinator,
+    pub minimize_to_tray: bool,
 }
 
 impl AppState {
@@ -171,6 +183,14 @@ impl AppState {
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
 
+        let prefs_path = base_dir.join("settings.json");
+        let prefs: PersistedDesktopPrefs = fs::read_to_string(&prefs_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(PersistedDesktopPrefs {
+                minimize_to_tray: true,
+            });
+
         Self {
             mode: AppMode::Chat,
             data_dir: base_dir,
@@ -181,6 +201,7 @@ impl AppState {
             secrets,
             concurrency: ConcurrencyManager::new(),
             keep_awake: KeepAwakeCoordinator::new(true),
+            minimize_to_tray: prefs.minimize_to_tray,
         }
     }
 
@@ -387,6 +408,17 @@ impl AppState {
             .set_enabled(enabled, self.concurrency.total_active());
     }
 
+    pub fn set_minimize_to_tray(&mut self, enabled: bool) -> Result<(), String> {
+        self.minimize_to_tray = enabled;
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("settings.json");
+        let prefs = PersistedDesktopPrefs {
+            minimize_to_tray: enabled,
+        };
+        let serialized = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())
+    }
+
     pub fn save_providers(&self) -> Result<(), String> {
         let _ = fs::create_dir_all(&self.data_dir);
         let path = self.data_dir.join("providers.json");
@@ -427,6 +459,7 @@ impl AppState {
             active_requests: self.concurrency.total_active(),
             keep_awake_enabled: self.keep_awake.is_enabled(),
             keep_awake_active: self.keep_awake.is_active(),
+            minimize_to_tray: self.minimize_to_tray,
             is_desktop: cfg!(not(target_os = "android")),
         }
     }

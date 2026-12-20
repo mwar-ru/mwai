@@ -20,6 +20,13 @@ pub struct GitStatusSummary {
     pub raw: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectSearchHit {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+
 const SKIPPED_DIRS: &[&str] = &[
     ".git",
     "node_modules",
@@ -143,6 +150,116 @@ pub fn write_project_file_sandboxed(
     fs::write(&target, content).map_err(|e| format!("Ошибка записи файла: {e}"))
 }
 
+pub fn edit_project_file_sandboxed(
+    root_path: &str,
+    relative_path: &str,
+    old_text: &str,
+    new_text: &str,
+) -> Result<String, String> {
+    if old_text.is_empty() {
+        return Err("old_text не должен быть пустым".to_string());
+    }
+    let current = read_project_file_sandboxed(root_path, relative_path)?;
+    let normalized_current = current.replace("\r\n", "\n");
+    let normalized_old = old_text.replace("\r\n", "\n");
+    let normalized_new = new_text.replace("\r\n", "\n");
+    let count = normalized_current.matches(&normalized_old).count();
+    if count == 0 {
+        return Err(format!("Фрагмент old_text не найден в {relative_path}"));
+    }
+    if count > 1 {
+        return Err(format!(
+            "Фрагмент old_text найден {count} раза в {relative_path}; уточните контекст замены"
+        ));
+    }
+    let updated = normalized_current.replacen(&normalized_old, &normalized_new, 1);
+    let final_text = if current.contains("\r\n") && !new_text.contains("\r\n") {
+        updated.replace('\n', "\r\n")
+    } else {
+        updated
+    };
+    write_project_file_sandboxed(root_path, relative_path, &final_text)?;
+    Ok(format!("Обновлён файл {relative_path} (1 замена)"))
+}
+
+pub fn delete_project_file_sandboxed(root_path: &str, relative_path: &str) -> Result<(), String> {
+    let target = resolve_sandboxed_path(Path::new(root_path), relative_path)?;
+    let meta = fs::metadata(&target).map_err(|e| format!("Файл не найден: {e}"))?;
+    if !meta.is_file() {
+        return Err("Удаление каталогов запрещено".to_string());
+    }
+    fs::remove_file(&target).map_err(|e| format!("Ошибка удаления файла: {e}"))
+}
+
+pub fn search_project_text_sandboxed(
+    root_path: &str,
+    query: &str,
+    max_results: usize,
+) -> Result<Vec<ProjectSearchHit>, String> {
+    let needle = query.trim();
+    if needle.is_empty() {
+        return Err("Поисковый запрос не должен быть пустым".to_string());
+    }
+    let root = Path::new(root_path);
+    if !root.is_dir() {
+        return Err(format!("Папка проекта не найдена: {root_path}"));
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Не удалось открыть папку проекта: {e}"))?;
+    let needle_lower = needle.to_lowercase();
+    let limit = max_results.clamp(1, 200);
+    let mut hits = Vec::new();
+
+    let walker = WalkDir::new(&canonical_root)
+        .min_depth(1)
+        .max_depth(8)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !(entry.file_type().is_dir() && SKIPPED_DIRS.iter().any(|s| *s == name))
+        });
+
+    for entry in walker.flatten() {
+        if hits.len() >= limit {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() > MAX_READ_BYTES {
+            continue;
+        }
+        let content = match fs::read_to_string(entry.path()) {
+            Ok(c) => c,
+            Err(_) => continue, // Skip binary/non-UTF-8 files
+        };
+        let rel = match entry.path().strip_prefix(&canonical_root) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        for (idx, line) in content.lines().enumerate() {
+            if line.to_lowercase().contains(&needle_lower) {
+                let preview: String = line.trim().chars().take(240).collect();
+                hits.push(ProjectSearchHit {
+                    path: rel.clone(),
+                    line: idx + 1,
+                    text: preview,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
 pub fn get_git_status_summary(
     root_path: &str,
     git_dir_override: Option<&str>,
@@ -205,5 +322,29 @@ mod tests {
         let root = std::env::temp_dir();
         assert!(resolve_sandboxed_path(&root, "../secret.txt").is_err());
         assert!(resolve_sandboxed_path(&root, "a/../../secret.txt").is_err());
+    }
+
+    #[test]
+    fn test_search_edit_delete_in_temp_sandbox() {
+        let base = std::env::temp_dir().join(format!("mwai_proj_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let root_str = base.to_string_lossy().to_string();
+
+        write_project_file_sandboxed(&root_str, "notes.txt", "hello world\nsecond line\n").unwrap();
+        let hits = search_project_text_sandboxed(&root_str, "WORLD", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "notes.txt");
+        assert_eq!(hits[0].line, 1);
+
+        let edit_msg = edit_project_file_sandboxed(&root_str, "notes.txt", "world", "mwai").unwrap();
+        assert!(edit_msg.contains("notes.txt"));
+        assert_eq!(
+            read_project_file_sandboxed(&root_str, "notes.txt").unwrap(),
+            "hello mwai\nsecond line\n"
+        );
+
+        delete_project_file_sandboxed(&root_str, "notes.txt").unwrap();
+        assert!(!base.join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

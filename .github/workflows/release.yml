@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.9)'
+        description: 'Release tag (e.g. v0.1.10)'
         required: true
         type: string
 
@@ -117,10 +117,10 @@ jobs:
           set +e
           (
             set -e
-            if [ -f icon.png ]; then
-              SOURCE_ICON="icon.png"
-            elif [ -f src-tauri/icons/icon.png ]; then
+            if [ -f src-tauri/icons/icon.png ]; then
               SOURCE_ICON="src-tauri/icons/icon.png"
+            elif [ -f icon.png ]; then
+              SOURCE_ICON="icon.png"
             else
               node -e '
                 const fs = require("fs");
@@ -372,10 +372,10 @@ jobs:
             set -e
             TAURI_JS="node_modules/@tauri-apps/cli/tauri.js"
             echo "Node $(node -v) | npm $(npm -v) | tauri script: $(node -p "require('./package.json').scripts?.tauri || 'MISSING'")"
-            if [ -f icon.png ]; then
-              node "$TAURI_JS" icon icon.png
-            elif [ -f src-tauri/icons/icon.png ]; then
+            if [ -f src-tauri/icons/icon.png ]; then
               node "$TAURI_JS" icon src-tauri/icons/icon.png
+            elif [ -f icon.png ]; then
+              node "$TAURI_JS" icon icon.png
             else
               node -e '
                 const fs = require("fs");
@@ -422,10 +422,10 @@ jobs:
             node "$TAURI_JS" android init --ci
 
             # Run tauri icon AFTER android init so Android mipmap/adaptive launcher icons are overwritten with the real app icon
-            if [ -f icon.png ]; then
-              SOURCE_ICON="icon.png"
-            elif [ -f src-tauri/icons/icon.png ]; then
+            if [ -f src-tauri/icons/icon.png ]; then
               SOURCE_ICON="src-tauri/icons/icon.png"
+            elif [ -f icon.png ]; then
+              SOURCE_ICON="icon.png"
             else
               echo "error: no icon.png or src-tauri/icons/icon.png found"
               exit 1
@@ -617,6 +617,59 @@ jobs:
               } else {
                 console.log("WARNING: MainActivity.kt not found!");
               }
+
+              // Replace Tauri default opaque white Android adaptive icon background with dark navy matching the app icon
+              const resDir = "src-tauri/gen/android/app/src/main/res";
+              const bgHex = "#080D1A";
+              const bgColorFile = path.join(resDir, "values", "ic_launcher_background.xml");
+              fs.mkdirSync(path.dirname(bgColorFile), { recursive: true });
+              fs.writeFileSync(
+                bgColorFile,
+                [
+                  "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+                  "<resources>",
+                  `    <color name=\"ic_launcher_background\">${bgHex}</color>`,
+                  "</resources>",
+                  ""
+                ].join("\n"),
+                "utf8"
+              );
+              const colorsFile = path.join(resDir, "values", "colors.xml");
+              if (fs.existsSync(colorsFile)) {
+                let colorsXml = fs.readFileSync(colorsFile, "utf8");
+                if (colorsXml.includes("ic_launcher_background")) {
+                  colorsXml = colorsXml.replace(
+                    /<color\s+name="ic_launcher_background">[^<]*<\/color>/g,
+                    `<color name="ic_launcher_background">${bgHex}</color>`
+                  );
+                  fs.writeFileSync(colorsFile, colorsXml, "utf8");
+                }
+              }
+              const anydpiDir = path.join(resDir, "mipmap-anydpi-v26");
+              if (fs.existsSync(anydpiDir)) {
+                for (const name of ["ic_launcher.xml", "ic_launcher_round.xml"]) {
+                  const p = path.join(anydpiDir, name);
+                  if (!fs.existsSync(p)) continue;
+                  let xml = fs.readFileSync(p, "utf8");
+                  xml = xml.replace(
+                    /<background\s+android:drawable="[^"]*"\s*\/>/g,
+                    "<background android:drawable=\"@color/ic_launcher_background\" />"
+                  );
+                  fs.writeFileSync(p, xml, "utf8");
+                  console.log("Patched adaptive icon background:", p);
+                }
+              }
+              for (const sub of ["drawable", "drawable-v24"]) {
+                const d = path.join(resDir, sub, "ic_launcher_background.xml");
+                if (fs.existsSync(d)) {
+                  let vxml = fs.readFileSync(d, "utf8");
+                  vxml = vxml.replace(/android:fillColor="#(?:[fF]{3}|[fF]{6}|[fF]{8})"/g, `android:fillColor="${bgHex}"`);
+                  vxml = vxml.replace(/android:color="#(?:[fF]{3}|[fF]{6}|[fF]{8})"/g, `android:color="${bgHex}"`);
+                  fs.writeFileSync(d, vxml, "utf8");
+                  console.log("Patched drawable icon background:", d);
+                }
+              }
+              console.log("Set Android adaptive icon background to", bgHex);
             '
 
             # Ensure Gradle BuildTask.kt invokes node + local tauri.js directly (never npm run tauri)

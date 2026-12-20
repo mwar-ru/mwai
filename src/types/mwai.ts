@@ -150,6 +150,7 @@ export interface SettingsState {
   chatsFolder: string;
   projectsContextFolder: string;
   keepAwakeDesktop: boolean;
+  minimizeToTray: boolean;
   allowLocalShellTool: boolean;
   webSearchEnabled: boolean;
   soundsEnabled: boolean;

@@ -10,12 +10,16 @@ pub mod slash;
 pub mod system;
 pub mod updater;
 
-use app_state::{AppMode, AppState, ChatSession, ProjectEntry, ProviderConfig, WorkspaceSnapshot};
+use agent::AgentToolExecutionResult;
+use app_state::{
+    AgentPolicy, AppMode, AppState, ChatSession, ProjectEntry, ProviderConfig, WorkspaceSnapshot,
+};
 use llm::client::{LlmHttpClient, LlmMessageInput};
 use llm::stream_registry::{StreamRegistry, StreamSnapshot};
 use migration::{GodotImportReport, GodotMigrationCandidate};
-use project::{GitStatusSummary, ProjectFileEntry};
+use project::{GitStatusSummary, ProjectFileEntry, ProjectSearchHit};
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tokio::sync::RwLock;
@@ -28,6 +32,7 @@ use uuid::Uuid;
 pub type SharedState = Arc<RwLock<AppState>>;
 pub type SharedUpdater = Arc<UpdateProgressTracker>;
 pub type SharedStreams = Arc<StreamRegistry>;
+pub type SharedMinimizeToTray = Arc<AtomicBool>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StartStreamResponse {
@@ -260,6 +265,23 @@ async fn set_keep_awake_enabled(
 }
 
 #[tauri::command]
+async fn set_minimize_to_tray(
+    state: State<'_, SharedState>,
+    tray_flag: State<'_, SharedMinimizeToTray>,
+    enabled: bool,
+) -> Result<bool, String> {
+    tray_flag.store(enabled, Ordering::Relaxed);
+    let mut guard = state.write().await;
+    guard.set_minimize_to_tray(enabled)?;
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+#[tauri::command]
 async fn save_chat_session(
     state: State<'_, SharedState>,
     chat: ChatSession,
@@ -357,6 +379,51 @@ async fn get_project_git_status(
 }
 
 #[tauri::command]
+async fn search_project_text(
+    state: State<'_, SharedState>,
+    project_id: String,
+    query: String,
+    max_results: Option<usize>,
+) -> Result<Vec<ProjectSearchHit>, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::search_project_text_sandboxed(&root_path, &query, max_results.unwrap_or(50))
+}
+
+#[tauri::command]
+async fn execute_agent_tool(
+    state: State<'_, SharedState>,
+    project_id: String,
+    policy: AgentPolicy,
+    tool_name: String,
+    args: serde_json::Value,
+) -> Result<AgentToolExecutionResult, String> {
+    let (root_path, git_dir_override) = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| (p.root_path.clone(), p.git_dir_override.clone()))
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    Ok(agent::execute_project_tool(
+        &root_path,
+        git_dir_override.as_deref(),
+        policy,
+        &tool_name,
+        &args,
+    ))
+}
+
+#[tauri::command]
 async fn detect_godot_migration() -> Result<Vec<GodotMigrationCandidate>, String> {
     Ok(migration::detect_mwai_godot_configs())
 }
@@ -418,17 +485,82 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init_tracing();
-    let app_state = Arc::new(RwLock::new(AppState::load_or_default()));
+    let initial_state = AppState::load_or_default();
+    let initial_tray = initial_state.minimize_to_tray;
+    let app_state = Arc::new(RwLock::new(initial_state));
     let updater_state: SharedUpdater = Arc::new(UpdateProgressTracker::default());
     let stream_state: SharedStreams = Arc::new(StreamRegistry::new());
+    let tray_state: SharedMinimizeToTray = Arc::new(AtomicBool::new(initial_tray));
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .manage(app_state)
         .manage(updater_state)
         .manage(stream_state)
+        .manage(tray_state)
+        .setup(|app| {
+            #[cfg(not(target_os = "android"))]
+            {
+                use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+                use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+                use tauri::Manager;
+
+                let show_item =
+                    MenuItem::with_id(app, "show", "Открыть mwai", true, None::<&str>)?;
+                let sep = PredefinedMenuItem::separator(app)?;
+                let quit_item =
+                    MenuItem::with_id(app, "quit", "Выход (Ctrl+Q)", true, None::<&str>)?;
+                let menu = Menu::with_items(app, &[&show_item, &sep, &quit_item])?;
+
+                let mut tray_builder = TrayIconBuilder::with_id("mwai-tray")
+                    .tooltip("mwai")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app_handle, event| match event.id().as_ref() {
+                        "show" => {
+                            if let Some(window) = app_handle.get_webview_window("main") {
+                                let _ = window.unminimize();
+                                let _ = window.show();
+                                let _ = window.set_focus();
+                            }
+                        }
+                        "quit" => {
+                            app_handle.exit(0);
+                        }
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            let app_handle = tray.app_handle();
+                            if let Some(window) = app_handle.get_webview_window("main") {
+                                if window.is_visible().unwrap_or(false)
+                                    && !window.is_minimized().unwrap_or(false)
+                                {
+                                    let _ = window.hide();
+                                } else {
+                                    let _ = window.unminimize();
+                                    let _ = window.show();
+                                    let _ = window.set_focus();
+                                }
+                            }
+                        }
+                    });
+
+                if let Some(icon) = app.default_window_icon() {
+                    tray_builder = tray_builder.icon(icon.clone());
+                }
+                let _ = tray_builder.build(app)?;
+            }
+            let _ = app;
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_workspace_snapshot,
             set_app_mode,
@@ -441,6 +573,8 @@ pub fn run() {
             list_project_files,
             read_project_file,
             write_project_file,
+            search_project_text,
+            execute_agent_tool,
             get_project_git_status,
             upsert_provider,
             set_provider_api_key,
@@ -450,6 +584,8 @@ pub fn run() {
             poll_llm_stream,
             stop_llm_request,
             set_keep_awake_enabled,
+            set_minimize_to_tray,
+            quit_app,
             detect_godot_migration,
             import_godot_config,
             get_app_version,
@@ -458,7 +594,22 @@ pub fn run() {
             download_and_install_update,
             get_update_progress,
             open_external_url,
-        ])
+        ]);
+
+    #[cfg(not(target_os = "android"))]
+    let builder = builder.on_window_event(|window, event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            use tauri::Manager;
+            if let Some(flag) = window.try_state::<SharedMinimizeToTray>() {
+                if flag.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        }
+    });
+
+    builder
         .run(tauri::generate_context!())
         .expect("error while running mwai tauri application");
 }

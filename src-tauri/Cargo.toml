@@ -1,6 +1,6 @@
 [package]
 name = "mwai"
-version = "0.1.9"
+version = "0.1.10"
 description = "Cross-platform AI client, autonomous engineering agent, and local/cloud LLM workstation"
 authors = ["mwar_ru"]
 edition = "2021"
@@ -40,3 +40,4 @@ base64 = "0.22"
 [target.'cfg(not(target_os = "android"))'.dependencies]
 portable-pty = "0.8"
 keepawake = "0.5"
+tauri = { version = "2", features = ["tray-icon"] }

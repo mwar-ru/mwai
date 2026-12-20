@@ -42,6 +42,15 @@ import {
 } from './components/agent/AgentWorkspaceBar';
 import { formatError, invokeBackend, isTauriRuntime } from './api/transport';
 import {
+  buildAgentSystemPrompt,
+  extractAgentToolCalls,
+  formatToolResultMessage,
+  hasMutatingFileTool,
+  MAX_AGENT_LOOP_STEPS,
+  MAX_TRUNCATED_RETRIES,
+  type AgentToolExecutionResult,
+} from './core/agentLoop';
+import {
   buildOpenAiMessages,
   fetchProviderModelsWeb,
   mapRustProviderToUi,
@@ -320,6 +329,7 @@ export default function App() {
         result = await checkForUpdatesWeb(repo, currentVersion, settings.platform);
       }
       setUpdateResult(result);
+      void loadReleaseHistory(repo);
       if (result.has_update) {
         appendLog('info', 'updater', `Доступно обновление ${result.tag} (текущая v${result.current_version})`);
         if (silent) {
@@ -383,9 +393,17 @@ export default function App() {
             providers?: RustProviderConfig[];
             chats?: RustChatSession[];
             projects?: RustProjectEntry[];
+            minimize_to_tray?: boolean;
           }>('get_workspace_snapshot');
-          if (!cancelled && snap?.chats_dir) {
-            setSettings((prev) => ({ ...prev, chatsFolder: snap.chats_dir || prev.chatsFolder }));
+          if (!cancelled && (snap?.chats_dir || typeof snap?.minimize_to_tray === 'boolean')) {
+            setSettings((prev) => ({
+              ...prev,
+              chatsFolder: snap.chats_dir || prev.chatsFolder,
+              minimizeToTray:
+                typeof snap.minimize_to_tray === 'boolean'
+                  ? snap.minimize_to_tray
+                  : prev.minimizeToTray,
+            }));
           }
           if (!cancelled && Array.isArray(snap?.providers) && snap.providers.length > 0) {
             const mapped = snap.providers.map(mapRustProviderToUi);
@@ -446,6 +464,7 @@ export default function App() {
           if (!cancelled && result) {
             setUpdateResult(result);
             if (result.has_update) {
+              void loadReleaseHistory(repo);
               appendLog(
                 'info',
                 'updater',
@@ -806,6 +825,55 @@ export default function App() {
     appendLog('info', 'chats::manager', `Создан новый чат (${nextChat.storageFile})`);
   };
 
+  const handleQuitApp = () => {
+    if (isTauriRuntime()) {
+      void invokeBackend('quit_app').catch((err) => {
+        showToast(`Не удалось закрыть приложение: ${formatError(err, 'ошибка выхода')}`);
+      });
+      return;
+    }
+    showToast('Горячая клавиша Ctrl+Q полностью завершает mwai в десктоп-версии (Windows / Linux / macOS).');
+  };
+
+  const handleUpdateSettings = (patch: Partial<SettingsState>) => {
+    setSettings((prev) => ({ ...prev, ...patch }));
+    if (isTauriRuntime() && typeof patch.minimizeToTray === 'boolean') {
+      void invokeBackend('set_minimize_to_tray', { enabled: patch.minimizeToTray }).catch((err) => {
+        showToast(`Не удалось сохранить настройку трея: ${formatError(err, 'ошибка записи')}`);
+      });
+    }
+    if (isTauriRuntime() && typeof patch.keepAwakeDesktop === 'boolean') {
+      void invokeBackend('set_keep_awake_enabled', { enabled: patch.keepAwakeDesktop }).catch(() => {
+        // Non-fatal on Android or headless builds
+      });
+    }
+  };
+
+  // Global desktop hotkeys (Ctrl+Q quit, Ctrl+N new chat, Ctrl+, settings, Ctrl+Shift+M mode switch)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      if (!mod || e.altKey) return;
+      const key = e.key.toLowerCase();
+
+      if (key === 'q' && !e.shiftKey) {
+        e.preventDefault();
+        handleQuitApp();
+      } else if (key === 'n' && !e.shiftKey) {
+        e.preventDefault();
+        handleCreateChat();
+      } else if (e.key === ',' && !e.shiftKey) {
+        e.preventDefault();
+        setSettingsOpen((prev) => !prev);
+      } else if (key === 'm' && e.shiftKey) {
+        e.preventDefault();
+        setMode((prev) => (prev === 'chat' ? 'agent' : 'chat'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  });
+
   const handleSaveChatMeta = (chatId: string, title: string, systemPrompt: string) => {
     setChats((prev) =>
       prev.map((c) => {
@@ -959,6 +1027,291 @@ export default function App() {
           : `Шаг выполнен в проекте **${activeProject.name}** (политика \`${activeProject.policy}\`).\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${activeProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
 
     const isNativeChatStream = isTauriRuntime() && scopeType === 'chat';
+    const isNativeAgentLoop = isTauriRuntime() && scopeType === 'agent';
+
+    if (isNativeAgentLoop) {
+      const targetProject = activeProject;
+      const baseStep = targetProject.messages.length;
+      const filesSummary = targetProject.files.map((f) => f.path);
+      const agentSystemPrompt = buildAgentSystemPrompt({
+        projectName: targetProject.name,
+        rootPath: targetProject.rootPath,
+        policy: targetProject.policy,
+        filesSummary,
+      });
+      const conversation = buildOpenAiMessages(
+        targetProject.messages,
+        payload.text,
+        agentSystemPrompt,
+        { noContext: payload.noContext, tempContext: payload.tempContext },
+      );
+
+      updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, userMsg]);
+
+      void (async () => {
+        let truncatedRetries = 0;
+        let stoppedByUser = false;
+
+        for (let stepIdx = 0; stepIdx < MAX_AGENT_LOOP_STEPS; stepIdx++) {
+          if (stoppedByUser) break;
+          const stepMsgId = `a-${Date.now()}-${stepIdx}`;
+          const stepNumber = baseStep + stepIdx + 1;
+
+          const stepMsg: MessageItem = {
+            id: stepMsgId,
+            role: 'assistant',
+            model: selectedModel,
+            providerId: provider.id,
+            createdAt: formatTime(),
+            inContext: !payload.noContext,
+            temporaryContext: payload.tempContext,
+            stepNumber,
+            content: '',
+          };
+          updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, stepMsg]);
+
+          let snap: StreamSnapshot | null = null;
+          let nativeReqId = '';
+          try {
+            const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
+              providerId: provider.id,
+              model: selectedModel,
+              messages: conversation,
+              reasoningEffort,
+              scopeId,
+            });
+            if (!started) throw new Error('Не удалось запустить поток LLM для агента');
+
+            nativeReqId = started.request_id;
+            setActiveSlots((prev) => [
+              ...prev,
+              {
+                requestId: nativeReqId,
+                providerId: provider.id,
+                model: selectedModel,
+                scopeType,
+                scopeId,
+                scopeTitle,
+                startedAt: Date.now(),
+              },
+            ]);
+            appendLog(
+              'info',
+              'agent::loop',
+              `Шаг ${stepNumber}: ${selectedModel} (${targetProject.name}, policy=${targetProject.policy})`,
+            );
+
+            snap = await new Promise<StreamSnapshot | null>((resolve) => {
+              const pollTimer = setInterval(async () => {
+                try {
+                  const cur = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+                    requestId: nativeReqId,
+                  });
+                  if (!cur) return;
+                  updateMessagesForScope(scopeType, scopeId, (prev) =>
+                    prev.map((m) =>
+                      m.id === stepMsgId
+                        ? {
+                            ...m,
+                            content:
+                              cur.status === 'error'
+                                ? `${cur.content}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
+                                : cur.content,
+                            thinking: cur.reasoning || m.thinking,
+                            interrupted: cur.status === 'stopped',
+                            tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
+                            tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
+                          }
+                        : m,
+                    ),
+                  );
+                  if (cur.status !== 'streaming') {
+                    clearInterval(pollTimer);
+                    streamTimersRef.current.delete(nativeReqId);
+                    setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+                    resolve(cur);
+                  }
+                } catch {
+                  // Ignore transient poll error
+                }
+              }, 120);
+              streamTimersRef.current.set(nativeReqId, pollTimer);
+            });
+          } catch (err) {
+            const msg = formatError(err, 'Ошибка запуска шага агента');
+            if (nativeReqId) {
+              setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+            }
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              prev.map((m) =>
+                m.id === stepMsgId
+                  ? { ...m, content: `**Ошибка запуска агента:** ${msg}` }
+                  : m,
+              ),
+            );
+            appendLog('error', 'agent::loop', msg);
+            showToast(msg);
+            break;
+          }
+
+          if (!snap || snap.status === 'stopped') {
+            stoppedByUser = true;
+            break;
+          }
+          if (snap.status === 'error') {
+            appendLog('error', 'agent::loop', snap.error || 'Ошибка LLM');
+            break;
+          }
+
+          const parsed = extractAgentToolCalls(snap.content);
+          const cleanVisible = parsed.visibleText.trim() || (parsed.toolCalls.length > 0 ? '' : snap.content);
+
+          // Guardrail #1: truncated tool call detection & retry
+          if (parsed.hasTruncatedToolCall && parsed.toolCalls.length === 0) {
+            truncatedRetries += 1;
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              prev.map((m) =>
+                m.id === stepMsgId
+                  ? {
+                      ...m,
+                      inContext: false,
+                      stepIssueLabel: 'truncated tool call — сохранено для прозрачности',
+                      thinking: parsed.thinking || m.thinking,
+                      content: cleanVisible || 'Вызов инструмента оборвался до закрытия тега </tool_call>.',
+                    }
+                  : m,
+              ),
+            );
+            appendLog(
+              'warn',
+              'agent::guard',
+              `Сработала защита #${truncatedRetries} (truncated tool call) на шаге ${stepNumber}`,
+            );
+            if (truncatedRetries <= MAX_TRUNCATED_RETRIES) {
+              const triggerText = `Системный триггер #${truncatedRetries} (truncated tool call): предыдущий вызов инструмента был оборван. Повтори корректный <tool_call>{"name": "...", "args": {...}}</tool_call> полностью.`;
+              updateMessagesForScope(scopeType, scopeId, (prev) => [
+                ...prev,
+                {
+                  id: `sys-tr-${Date.now()}-${stepIdx}`,
+                  role: 'user',
+                  isSystemTrigger: true,
+                  systemTriggerSummary: '⚙️ Система: Обнаружен оборванный вызов инструмента — запрошен повторный валидный вызов',
+                  content: triggerText,
+                  createdAt: formatTime(),
+                  inContext: false,
+                  temporaryContext: false,
+                },
+              ]);
+              conversation.push({ role: 'user', content: triggerText });
+              continue;
+            }
+            break;
+          }
+
+          truncatedRetries = 0;
+
+          if (parsed.toolCalls.length === 0) {
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              prev.map((m) =>
+                m.id === stepMsgId
+                  ? { ...m, thinking: parsed.thinking || m.thinking, content: cleanVisible }
+                  : m,
+              ),
+            );
+            break;
+          }
+
+          // Display pending tool cards immediately
+          const toolCards = parsed.toolCalls.map((tc, tIdx) => ({
+            id: `tc-${Date.now()}-${stepIdx}-${tIdx}`,
+            toolName: tc.name,
+            timestamp: formatFullTime(),
+            status: 'running' as const,
+            summary: `Выполняется ${tc.name}…`,
+            argsPreview: JSON.stringify(tc.args).slice(0, 260),
+          }));
+
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            prev.map((m) =>
+              m.id === stepMsgId
+                ? {
+                    ...m,
+                    thinking: parsed.thinking || m.thinking,
+                    content: cleanVisible,
+                    toolCalls: toolCards,
+                  }
+                : m,
+            ),
+          );
+
+          const observations: string[] = [];
+          const completedCards: Array<{ toolName: string; status: string }> = [];
+
+          for (let tIdx = 0; tIdx < parsed.toolCalls.length; tIdx++) {
+            const tc = parsed.toolCalls[tIdx];
+            const cardId = toolCards[tIdx].id;
+            let execResult: AgentToolExecutionResult;
+            try {
+              const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                projectId: targetProject.id,
+                policy: targetProject.policy,
+                toolName: tc.name,
+                args: tc.args,
+              });
+              execResult = res || {
+                status: 'error',
+                tool_name: tc.name,
+                summary: 'Пустой ответ от диспетчера инструментов',
+                output: '',
+              };
+            } catch (err) {
+              execResult = {
+                status: 'error',
+                tool_name: tc.name,
+                summary: `Ошибка выполнения ${tc.name}`,
+                output: formatError(err, 'unknown error'),
+              };
+            }
+
+            completedCards.push({ toolName: tc.name, status: execResult.status });
+            observations.push(formatToolResultMessage(execResult));
+            appendLog(
+              execResult.status === 'ok' ? 'info' : 'warn',
+              'agent::tool',
+              `${tc.name} → ${execResult.status}: ${execResult.summary}`,
+            );
+
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              prev.map((m) =>
+                m.id === stepMsgId
+                  ? {
+                      ...m,
+                      toolCalls: (m.toolCalls || []).map((c) =>
+                        c.id === cardId
+                          ? {
+                              ...c,
+                              status: execResult.status,
+                              summary: execResult.summary,
+                              argsPreview: `${JSON.stringify(tc.args).slice(0, 160)}\n→ ${execResult.output.slice(0, 220)}`,
+                            }
+                          : c,
+                      ),
+                    }
+                  : m,
+              ),
+            );
+          }
+
+          if (hasMutatingFileTool(completedCards)) {
+            void hydrateProjectDetails(targetProject.id);
+          }
+
+          conversation.push({ role: 'assistant', content: snap.content });
+          conversation.push({ role: 'user', content: observations.join('\n\n') });
+        }
+      })();
+      return;
+    }
 
     const thinkingText = isNativeChatStream || reasoningEffort === 'none'
       ? undefined
@@ -1494,9 +1847,28 @@ export default function App() {
                 onToggleContext={handleToggleContext}
                 onDeleteMessage={handleDeleteMessage}
                 onContinueFromInterrupt={handleContinueFromInterrupt}
-                onReplaceSource={(filename) => {
+                onReplaceSource={(filename, code) => {
+                  if (isTauriRuntime()) {
+                    void (async () => {
+                      try {
+                        await invokeBackend('write_project_file', {
+                          projectId: activeProject.id,
+                          relativePath: filename,
+                          content: code,
+                        });
+                        void hydrateProjectDetails(activeProject.id);
+                        appendLog('info', 'chat::replace', `Записан файл ${filename} в проекте ${activeProject.name}`);
+                        showToast(`Файл «${filename}» записан на диск`);
+                      } catch (err) {
+                        const msg = formatError(err, `Не удалось записать ${filename}`);
+                        appendLog('error', 'chat::replace', msg);
+                        showToast(msg);
+                      }
+                    })();
+                    return;
+                  }
                   appendLog('info', 'chat::replace', `Применён код в файл ${filename}`);
-                  showToast(`Файл «${filename}» обновлён из блока кода`);
+                  showToast(`Файл «${filename}» обновлён из блока кода (превью)`);
                 }}
               />
 
@@ -1578,11 +1950,14 @@ export default function App() {
         updateInstalling={updateInstalling}
         updateProgress={updateProgress}
         updateOutcome={updateOutcome}
+        releaseHistory={releaseHistory}
+        previousInstalledVersion={whatsNewFromVersion}
         manualUpdateMode={manualUpdateMode}
         pendingAndroidApkPath={pendingAndroidApkPath}
         onClose={() => setSettingsOpen(false)}
         onOpenMigration={() => setMigrationOpen(true)}
-        onUpdateSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+        onUpdateSettings={handleUpdateSettings}
+        onQuitApp={handleQuitApp}
         onUpdateProvider={handleUpdateProvider}
         onAddCustomProvider={(prov, apiKey) => {
           void handleAddCustomProvider(prov, apiKey);
