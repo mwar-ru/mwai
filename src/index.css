@@ -185,9 +185,11 @@ html:not(.dark) .mwai-app-shell {
   transition: opacity 160ms ease;
 }
 
-.mwai-wallpaper-host > :where(:not(.fixed)) {
-  position: relative;
-  z-index: 1;
+@layer components {
+  .mwai-wallpaper-host > :where(:not(.fixed)) {
+    position: relative;
+    z-index: 1;
+  }
 }
 
 /* Miniature wallpaper swatch previews inside Settings */

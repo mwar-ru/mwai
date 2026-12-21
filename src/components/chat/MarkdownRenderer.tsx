@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, Copy, Save } from 'lucide-react';
 import { parseMarkdownBlocks, tokenizeInline, type MarkdownBlock } from '../../core/parser';
+import { splitTextBySearchQuery } from '../../core/feedSearch';
 import {
   resolveSyntaxLanguage,
   tokenizeCodeLines,
@@ -49,9 +50,46 @@ interface MarkdownRendererProps {
   content: string;
   showReplaceSourceAction?: boolean;
   onReplaceSource?: (filename: string, code: string) => void;
+  highlightQuery?: string;
+  activeHighlightOccurrence?: number | null;
 }
 
-function InlineTokens({ text }: { text: string }) {
+interface HighlightCursor {
+  query: string;
+  activeOccurrence: number | null;
+  nextOrdinal: number;
+}
+
+export function renderHighlightedPlainText(
+  text: string,
+  cursor?: HighlightCursor | null,
+): React.ReactNode {
+  if (!cursor || !cursor.query) return text;
+  const { segments, matchCount } = splitTextBySearchQuery(text, cursor.query, cursor.nextOrdinal);
+  if (matchCount === 0) return text;
+  cursor.nextOrdinal += matchCount;
+  return segments.map((seg, i) => {
+    if (!seg.isMatch) return <React.Fragment key={i}>{seg.text}</React.Fragment>;
+    const isActive =
+      cursor.activeOccurrence !== null && seg.matchOrdinal === cursor.activeOccurrence;
+    return (
+      <mark
+        key={i}
+        data-search-match="true"
+        data-search-match-active={isActive ? 'true' : 'false'}
+        className={
+          isActive
+            ? 'rounded-xs bg-sky-500 px-0.5 text-white ring-2 ring-sky-400/70 dark:bg-sky-400 dark:text-slate-950'
+            : 'rounded-xs bg-amber-300/70 px-0.5 text-slate-950 dark:bg-amber-400/35 dark:text-amber-100'
+        }
+      >
+        {seg.text}
+      </mark>
+    );
+  });
+}
+
+function InlineTokens({ text, cursor }: { text: string; cursor?: HighlightCursor | null }) {
   const tokens = tokenizeInline(text);
   return (
     <>
@@ -62,14 +100,14 @@ function InlineTokens({ text }: { text: string }) {
               key={idx}
               className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[0.78125rem] text-slate-800 dark:bg-slate-800 dark:text-sky-200"
             >
-              {tok.value}
+              {renderHighlightedPlainText(tok.value, cursor)}
             </code>
           );
         }
         if (tok.type === 'bold') {
           return (
             <strong key={idx} className="font-semibold text-slate-900 dark:text-slate-50">
-              {tok.value}
+              {renderHighlightedPlainText(tok.value, cursor)}
             </strong>
           );
         }
@@ -82,11 +120,11 @@ function InlineTokens({ text }: { text: string }) {
               rel="noopener noreferrer"
               className="text-sky-600 underline decoration-sky-500/40 underline-offset-2 hover:text-sky-500 dark:text-sky-400 break-all"
             >
-              {tok.label}
+              {renderHighlightedPlainText(tok.label, cursor)}
             </a>
           );
         }
-        return <React.Fragment key={idx}>{tok.value}</React.Fragment>;
+        return <React.Fragment key={idx}>{renderHighlightedPlainText(tok.value, cursor)}</React.Fragment>;
       })}
     </>
   );
@@ -96,10 +134,12 @@ function CodeBlockView({
   block,
   showReplaceSourceAction,
   onReplaceSource,
+  cursor,
 }: {
   block: Extract<MarkdownBlock, { type: 'code' }>;
   showReplaceSourceAction?: boolean;
   onReplaceSource?: (filename: string, code: string) => void;
+  cursor?: HighlightCursor | null;
 }) {
   const [copied, setCopied] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
@@ -227,8 +267,12 @@ function CodeBlockView({
                   lineContent = line || ' ';
                 }
               } else {
-                const rowTokens = highlightedLines?.[index];
-                lineContent = rowTokens ? <HighlightedTokenList tokens={rowTokens} /> : line || ' ';
+                if (cursor?.query && line.toLowerCase().includes(cursor.query.toLowerCase())) {
+                  lineContent = renderHighlightedPlainText(line, cursor);
+                } else {
+                  const rowTokens = highlightedLines?.[index];
+                  lineContent = rowTokens ? <HighlightedTokenList tokens={rowTokens} /> : line || ' ';
+                }
               }
 
               return (
@@ -252,7 +296,13 @@ function CodeBlockView({
   );
 }
 
-function TableBlockView({ block }: { block: Extract<MarkdownBlock, { type: 'table' }> }) {
+function TableBlockView({
+  block,
+  cursor,
+}: {
+  block: Extract<MarkdownBlock, { type: 'table' }>;
+  cursor?: HighlightCursor | null;
+}) {
   const [copied, setCopied] = useState(false);
 
   const handleCopyTable = () => {
@@ -281,7 +331,7 @@ function TableBlockView({ block }: { block: Extract<MarkdownBlock, { type: 'tabl
             <tr className="border-b border-slate-300/50 bg-slate-100/65 text-slate-700 dark:border-slate-800/80 dark:bg-slate-900/55 dark:text-slate-200">
               {block.headers.map((header, idx) => (
                 <th key={idx} className="px-2.5 py-1.5 font-semibold whitespace-nowrap">
-                  <InlineTokens text={header} />
+                  <InlineTokens text={header} cursor={cursor} />
                 </th>
               ))}
             </tr>
@@ -294,7 +344,7 @@ function TableBlockView({ block }: { block: Extract<MarkdownBlock, { type: 'tabl
               >
                 {row.map((cell, cIdx) => (
                   <td key={cIdx} className="px-2.5 py-1.5 align-top text-slate-700 dark:text-slate-300">
-                    <InlineTokens text={cell} />
+                    <InlineTokens text={cell} cursor={cursor} />
                   </td>
                 ))}
               </tr>
@@ -310,8 +360,14 @@ export function MarkdownRenderer({
   content,
   showReplaceSourceAction,
   onReplaceSource,
+  highlightQuery,
+  activeHighlightOccurrence = null,
 }: MarkdownRendererProps) {
   const blocks = parseMarkdownBlocks(content);
+  const cleanQuery = highlightQuery?.trim() ?? '';
+  const cursor: HighlightCursor | null = cleanQuery
+    ? { query: cleanQuery, activeOccurrence: activeHighlightOccurrence, nextOrdinal: 0 }
+    : null;
 
   return (
     <div className="space-y-2 text-[0.84375rem] leading-[1.55] text-slate-800 dark:text-slate-200 break-words">
@@ -325,7 +381,7 @@ export function MarkdownRenderer({
           ];
           return (
             <h3 key={idx} className={sizes[Math.min(block.level - 1, 3)]}>
-              <InlineTokens text={block.text} />
+              <InlineTokens text={block.text} cursor={cursor} />
             </h3>
           );
         }
@@ -336,11 +392,12 @@ export function MarkdownRenderer({
               block={block}
               showReplaceSourceAction={showReplaceSourceAction}
               onReplaceSource={onReplaceSource}
+              cursor={cursor}
             />
           );
         }
         if (block.type === 'table') {
-          return <TableBlockView key={idx} block={block} />;
+          return <TableBlockView key={idx} block={block} cursor={cursor} />;
         }
         if (block.type === 'list') {
           const ListTag = block.ordered ? 'ol' : 'ul';
@@ -351,7 +408,7 @@ export function MarkdownRenderer({
             >
               {block.items.map((item, iIdx) => (
                 <li key={iIdx}>
-                  <InlineTokens text={item} />
+                  <InlineTokens text={item} cursor={cursor} />
                 </li>
               ))}
             </ListTag>
@@ -359,7 +416,7 @@ export function MarkdownRenderer({
         }
         return (
           <p key={idx} className="whitespace-pre-wrap">
-            <InlineTokens text={block.text} />
+            <InlineTokens text={block.text} cursor={cursor} />
           </p>
         );
       })}

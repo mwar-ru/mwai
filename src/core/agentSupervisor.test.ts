@@ -82,3 +82,44 @@ test('detectRepeatedToolLoop and detectReasoningTextLoop identify stuck loops', 
   assert.equal(isRetryableStreamError('Invalid API key 401'), false);
   assert.equal(computeRetryDelayMs(2), 2400);
 });
+
+test('evaluateStreamCompleteness detects stream_eof, length, and mid-word cutoff while respecting clean stops', async () => {
+  const { evaluateStreamCompleteness } = await import('./agentSupervisor');
+
+  const eofRes = evaluateStreamCompleteness({
+    content: 'Шаг 3 закрыт. Вношу исправления — сначала чистая функция выб',
+    finishReason: 'stream_eof',
+    hasToolCalls: false,
+  });
+  assert.equal(eofRes.isIncomplete, true);
+  assert.equal(eofRes.reason, 'stream_eof');
+
+  const midWordRes = evaluateStreamCompleteness({
+    content: 'Вношу исправления в updater.dart — выбираю самый свежий тег вместо н',
+    finishReason: undefined,
+    hasToolCalls: false,
+  });
+  assert.equal(midWordRes.isIncomplete, true);
+  assert.equal(midWordRes.reason, 'mid_word_cutoff');
+
+  const cleanStop = evaluateStreamCompleteness({
+    content: 'Готово',
+    finishReason: 'stop',
+    hasToolCalls: false,
+  });
+  assert.equal(cleanStop.isIncomplete, false);
+
+  const highTotalBudgetOk = evaluateNoToolResponse({
+    visibleText: 'Продолжаю работу над открытым планом.',
+    policy: 'auto',
+    plan: createProjectPlan({ title: 'Релиз', steps: ['Правки', 'Тесты'] }),
+    history: [],
+    allowLocalShellTool: true,
+    nudgesUsed: 1,
+    maxNudges: 4,
+    totalNudgesUsed: 8,
+    maxTotalNudges: 24,
+  });
+  assert.equal(highTotalBudgetOk.shouldContinue, true);
+});
+

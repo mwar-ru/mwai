@@ -10,7 +10,7 @@ import {
   formatSelfLearningRulesForPrompt,
   renderPromptTemplate,
 } from './promptMemory';
-import { parseAssistantPayload, stripToolCallMarkup } from './parser';
+import { extractBulletToolCalls, parseAssistantPayload, stripToolCallMarkup } from './parser';
 
 export interface AgentToolCallSpec {
   name: string;
@@ -85,18 +85,32 @@ export function buildAgentToolsSpec(params: {
     customCommandsPromptSection,
   } = params;
 
+  const isReadOnly = policy === 'plan' || policy === 'watch';
   const shellLine =
-    allowLocalShellTool && policy !== 'plan'
+    allowLocalShellTool && !isReadOnly
       ? `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду в корне проекта (сборка, тесты, скрипты)`
-      : `- project_run_command: отключён (либо активен режим Plan, либо не включён opt-in «Локальный shell» в настройках)`;
+      : `- project_run_command: отключён (либо активен режим Plan/Watch, либо не включён opt-in «Локальный shell» в настройках)`;
 
   const searchLine = webSearchEnabled
     ? `- web_search: {"query": "поисковый запрос", "max_results": 5} — выполнить живой поиск в интернете`
     : `- web_search: выключен в переключателе «Веб-поиск»`;
 
-  const gitPushHint = trustedAutoRelease
-    ? 'автономно разрешён (Доверенный авто-релиз)'
-    : 'требует одобрения RepoBoundaryLock';
+  const gitPushHint =
+    policy === 'watch'
+      ? 'ЗАБЛОКИРОВАНО в режиме Watch'
+      : trustedAutoRelease
+        ? 'автономно разрешён (Доверенный авто-релиз)'
+        : 'требует одобрения RepoBoundaryLock';
+
+  const watchToolsBlock =
+    policy === 'watch'
+      ? [
+          ``,
+          `Режим Watch (Слежение и база знаний проекта):`,
+          `- watch_update_digest: {"overview": "архитектура/факты", "recent_changes": "новые изменения", "alerts": "риски/ошибки CI", "ci_status": "статус CI", "file": "OVERVIEW.md"} — обновить структурированную .md-сводку проекта в папке знаний (не изменяя сам проект)`,
+          `- watch_emit_trigger: {"kind": "watch_alert|ci_failed|ci_passed", "title": "краткий заголовок", "summary": "суть события", "details_md": "опциональная .md-выжимка для вложения в Telegram"} — отправить триггер-уведомление пользователю`,
+        ]
+      : [];
 
   const memoryLines = autoSelfLearn
     ? [
@@ -111,8 +125,9 @@ export function buildAgentToolsSpec(params: {
     ``,
     `Планирование и контроль задачи:`,
     `- plan_create: {"title": "Название", "goal": "Цель", "steps": [{"title": "Шаг 1"}, ...]} — создать структурированный план (вызывай первым шагом!)`,
-    `- plan_update_step: {"step_id": "step-1", "status": "pending|in_progress|done|blocked|skipped", "note": "краткая заметка"} — обновить статус шага`,
+    `- plan_update_step: {"step_id": "step-1", "status": "pending|in_progress|done|blocked|skipped", "note": "краткая заметка"} — обновить статус шага (объединяй в том же ответе со следующим рабочим tool_call)`,
     `- plan_add_comment: {"step_id": "step-1", "text": "заметка или вопрос"} — оставить комментарий ИИ в панели «План»`,
+    ...watchToolsBlock,
     ``,
     `Файлы и поиск кода:`,
     `- project_list_files: {} — получить список файлов и папок проекта`,
@@ -120,23 +135,31 @@ export function buildAgentToolsSpec(params: {
     `- project_read_file: {"path": "относительный/путь", "offset": 1, "limit": 200} — прочитать файл (или диапазон строк с нумерацией)`,
     `- project_grep: {"pattern": "regex", "glob": "*.rs", "context_lines": 2, "max_results": 50} — regex-поиск по коду с контекстом`,
     `- project_search_text: {"query": "текст", "max_results": 40} — быстрый текстовый поиск`,
-    `- project_write_file: {"path": "относительный/путь", "content": "полный текст"} — создать или перезаписать файл`,
-    `- project_edit_file: {"path": "относительный/путь", "old_text": "точный фрагмент", "new_text": "новый фрагмент"} — точечная замена (1 совпадение)`,
-    `- project_multi_edit: {"path": "относительный/путь", "edits": [{"old_text": "...", "new_text": "..."}]} — атомарная серия замен в файле`,
-    `- project_delete_file: {"path": "относительный/путь"} — удалить файл`,
-    `- project_generate_svg: {"path": "assets/logo.svg", "svg": "<svg ...>...</svg>"} — создать векторный SVG-ассет`,
-    `- project_generate_icon / project_generate_image: {"path": "assets/icon.png | icon.ico", "width": 256, "shape": "squircle|circle|rect|diamond|ring", "background": "#0ea5e9", "gradient_to": "#2563eb", "foreground": "#ffffff", "symbol": "MW", "shapes": [...]} — сгенерировать PNG или мульти-размерный ICO (также принимает base64)`,
-    `- project_generate_audio: {"path": "assets/notify.wav", "preset": "chime|success|error|click|notification|levelup|beep", "notes": [{"freq": 523.25, "duration_ms": 140, "wave": "sine|triangle|square|sawtooth", "gain": 0.45}]} — сгенерировать WAV-звук`,
+    ...(isReadOnly
+      ? []
+      : [
+          `- project_write_file: {"path": "относительный/путь", "content": "полный текст"} — создать или перезаписать файл`,
+          `- project_edit_file: {"path": "относительный/путь", "old_text": "точный фрагмент", "new_text": "новый фрагмент"} — точечная замена (1 совпадение)`,
+          `- project_multi_edit: {"path": "относительный/путь", "edits": [{"old_text": "...", "new_text": "..."}]} — атомарная серия замен в файле`,
+          `- project_delete_file: {"path": "относительный/путь"} — удалить файл`,
+          `- project_generate_svg: {"path": "assets/logo.svg", "svg": "<svg ...>...</svg>"} — создать векторный SVG-ассет`,
+          `- project_generate_icon / project_generate_image: {"path": "assets/icon.png | icon.ico", "width": 256, "shape": "squircle|circle|rect|diamond|ring", "background": "#0ea5e9", "gradient_to": "#2563eb", "foreground": "#ffffff", "symbol": "MW", "shapes": [...]} — сгенерировать PNG или мульти-размерный ICO (также принимает base64)`,
+          `- project_generate_audio: {"path": "assets/notify.wav", "preset": "chime|success|error|click|notification|levelup|beep", "notes": [{"freq": 523.25, "duration_ms": 140, "wave": "sine|triangle|square|sawtooth", "gain": 0.45}]} — сгенерировать WAV-звук`,
+        ]),
     ``,
     `Git и выпуск релизов:`,
     `- git_status: {} — ветка и изменённые файлы`,
     `- git_diff: {"staged": false, "path": "опционально"} — просмотреть diff`,
     `- git_log: {"limit": 10} — последние коммиты`,
-    `- git_commit: {"message": "feat: ...", "add_all": true} — зафиксировать изменения`,
-    `- git_tag: {"name": "v0.1.18", "message": "Release v0.1.18"} — создать аннотированный тег`,
-    `- git_push: {"remote": "origin", "branch": "main", "tags": true} — отправить коммиты/теги (${gitPushHint})`,
-    `- git_restore: {"path": "относительный/путь"} — откатить незафиксированные правки файла`,
-    `- git_repair_state: {"action": "abort_merge|abort_rebase|status"} — безопасно починить состояние git`,
+    ...(isReadOnly
+      ? []
+      : [
+          `- git_commit: {"message": "feat: ...", "add_all": true} — зафиксировать изменения`,
+          `- git_tag: {"name": "v0.1.18", "message": "Release v0.1.18"} — создать аннотированный тег`,
+          `- git_push: {"remote": "origin", "branch": "main", "tags": true} — отправить коммиты/теги (${gitPushHint})`,
+          `- git_restore: {"path": "относительный/путь"} — откатить незафиксированные правки файла`,
+          `- git_repair_state: {"action": "abort_merge|abort_rebase|status"} — безопасно починить состояние git`,
+        ]),
     `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5, "run_id": 0, "branch": "main"} — проверить текущий статус CI (GitHub / GitLab / Gitea / Bitbucket)`,
     `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — повесить фоновую задачу ожидания CI: если сборка ещё идёт (queued/in_progress), агент ставит задачу на паузу, освобождает слот и автоматически продолжит работу сразу после успеха или падения CI`,
     ``,
@@ -268,6 +291,10 @@ export function detectTruncatedToolCall(rawText: string): boolean {
     /<(function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*>[\s\S]*?<\/\1>/gi,
     '',
   );
+
+  if (extractBulletToolCalls(cleaned, (v) => v).hasTruncated) {
+    return true;
+  }
 
   // Any remaining opening tool/function/invoke tag means a truncated call!
   return /<(?:tool_call|mcp_call|api_call)\b[^>]*>|<(?:function|invoke)(?:\s*=|\s+name\s*=)[^>]*>/i.test(

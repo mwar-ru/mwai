@@ -24,6 +24,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Search,
   ShieldAlert,
   Square,
   Terminal,
@@ -55,6 +56,7 @@ import {
   validateSlashCommandDraft,
 } from '../../core/mcpSlash';
 import { isDesktopPlatform } from '../../core/platformCopy';
+import { parsePtyDisplayLine } from '../../core/ptyFormat';
 import { tokenizeCodeLines } from '../../core/syntaxHighlight';
 import { HighlightedTokenList } from '../chat/MarkdownRenderer';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
@@ -92,6 +94,11 @@ interface AgentWorkspaceBarProps {
   onTogglePinFiles: () => void;
   onResolveApproval: (approvalId: string, decision: 'approved' | 'rejected') => void;
   onSwitchProjectPrompt: () => void;
+  onOpenSearch?: () => void;
+  onToggleWatchRunning?: (running: boolean) => void;
+  onRunWatchCheckNow?: () => void;
+  onUpdateWatchInterval?: (intervalSec: number) => void;
+  onOpenWatchDigest?: () => void;
   onCheckCiWatchNow?: () => void;
   onCancelCiWatch?: () => void;
   onOpenExternalUrl?: (url: string) => void;
@@ -115,6 +122,11 @@ export function AgentWorkspaceBar({
   onTogglePinFiles,
   onResolveApproval,
   onSwitchProjectPrompt,
+  onOpenSearch,
+  onToggleWatchRunning,
+  onRunWatchCheckNow,
+  onUpdateWatchInterval,
+  onOpenWatchDigest,
   onCheckCiWatchNow,
   onCancelCiWatch,
   onOpenExternalUrl,
@@ -133,7 +145,7 @@ export function AgentWorkspaceBar({
 
   return (
     <div className="mwai-chrome shrink-0 border-b">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 sm:px-6">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 sm:px-4">
         <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
           <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[180px]">
             {project.name}
@@ -181,27 +193,30 @@ export function AgentWorkspaceBar({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {/* Segmented Agent Policy [Auto | Plan | Build] */}
+          {/* Segmented Agent Policy [Auto | Plan | Build | Watch] */}
           <div
             role="group"
             aria-label="Политика режима Агент"
             className="flex items-center gap-0.5 rounded-lg bg-slate-200/80 p-0.5 dark:bg-slate-900"
           >
-            {(['auto', 'plan', 'build'] as AgentPolicy[]).map((pol) => (
+            {(['auto', 'plan', 'build', 'watch'] as AgentPolicy[]).map((pol) => (
               <button
                 key={pol}
                 type="button"
+                data-testid={`agent-policy-${pol}`}
                 onClick={() => onChangePolicy(pol)}
                 aria-pressed={project.policy === pol}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
+                className={`rounded-md px-2 py-0.5 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
                   project.policy === pol
                     ? pol === 'plan'
                       ? 'bg-amber-500 text-slate-950'
-                      : 'mwai-accent-soft shadow-xs'
+                      : pol === 'watch'
+                        ? 'bg-teal-600 text-white'
+                        : 'mwai-accent-soft shadow-xs'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
-                {pol}
+                {pol === 'watch' ? 'Watch' : pol}
               </button>
             ))}
           </div>
@@ -341,6 +356,19 @@ export function AgentWorkspaceBar({
             </button>
           )}
 
+          {onOpenSearch && (
+            <button
+              type="button"
+              data-testid="agent-feed-search-button"
+              onClick={onOpenSearch}
+              aria-label="Поиск по сообщениям проекта"
+              title="Поиск по сообщениям (Ctrl+F)"
+              className="rounded-md border border-slate-300/80 p-1.5 text-slate-600 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900"
+            >
+              <Search className="h-3.5 w-3.5" />
+            </button>
+          )}
+
           <button
             type="button"
             onClick={onSwitchProjectPrompt}
@@ -356,6 +384,106 @@ export function AgentWorkspaceBar({
         <div className="border-t border-amber-300/70 bg-amber-50/90 px-4 py-1.5 text-xs text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200 sm:px-6">
           Режим <strong>Plan</strong>: мутирующие операции с файлами, Git-запись и локальный shell
           строго заблокированы.
+        </div>
+      )}
+
+      {/* Watch / Слежение persistent read-only monitoring banner */}
+      {project.policy === 'watch' && (
+        <div
+          data-testid="agent-watch-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-teal-300/80 bg-teal-50/90 px-4 py-2 text-xs text-teal-950 dark:border-teal-500/35 dark:bg-teal-950/35 dark:text-teal-100 sm:px-6"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <Eye
+              className={`mt-0.5 h-4 w-4 shrink-0 ${
+                project.watchState?.running
+                  ? 'text-teal-600 dark:text-teal-400 animate-pulse'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            />
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5 font-semibold">
+                <span>
+                  Режим Watch (Слежение · только чтение):{' '}
+                  {project.watchState?.running ? 'активен' : 'на паузе'}
+                </span>
+                {project.remoteRepo && (
+                  <span className="font-mono font-normal opacity-80">· {project.remoteRepo}</span>
+                )}
+                {!project.rootPath && (
+                  <span className="font-normal opacity-75">· без локальной папки</span>
+                )}
+              </div>
+              <div className="mt-0.5 text-[0.71875rem] opacity-85">
+                {project.watchState?.lastSummary
+                  ? `${project.watchState.lastSummary} · проверок: ${project.watchState.checkCount}`
+                  : `Постоянное наблюдение за проектом/Git/CI (без пушей и правок кода) · проверок: ${project.watchState?.checkCount ?? 0}`}
+                {project.watchState?.lastCheckAt ? ` · ${project.watchState.lastCheckAt}` : ''}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            {onUpdateWatchInterval && (
+              <select
+                aria-label="Интервал проверки Watch"
+                data-testid="watch-interval-select"
+                value={project.watchConfig?.intervalSec ?? 60}
+                onChange={(e) => onUpdateWatchInterval(Number(e.target.value))}
+                className="rounded-md border border-teal-300/80 bg-white/90 px-2 py-1 text-[0.71875rem] font-medium text-teal-950 outline-none dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-100"
+              >
+                <option value={30}>30с</option>
+                <option value={60}>1 мин</option>
+                <option value={180}>3 мин</option>
+                <option value={300}>5 мин</option>
+              </select>
+            )}
+            {onOpenWatchDigest && (
+              <button
+                type="button"
+                data-testid="watch-open-digest-btn"
+                onClick={onOpenWatchDigest}
+                className="inline-flex items-center gap-1 rounded-md border border-teal-300 bg-white/90 px-2.5 py-1 font-medium text-teal-900 hover:bg-teal-100 dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/60 whitespace-nowrap"
+              >
+                Сводка (.md)
+              </button>
+            )}
+            {onRunWatchCheckNow && (
+              <button
+                type="button"
+                data-testid="watch-check-now-btn"
+                onClick={onRunWatchCheckNow}
+                className="inline-flex items-center gap-1 rounded-md border border-teal-300 bg-white/90 px-2.5 py-1 font-medium text-teal-900 hover:bg-teal-100 dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/60 whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Проверить сейчас
+              </button>
+            )}
+            {onToggleWatchRunning && (
+              <button
+                type="button"
+                data-testid="watch-toggle-running-btn"
+                onClick={() => onToggleWatchRunning(!project.watchState?.running)}
+                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold whitespace-nowrap ${
+                  project.watchState?.running
+                    ? 'bg-rose-600 text-white hover:bg-rose-500'
+                    : 'bg-teal-600 text-white hover:bg-teal-500'
+                }`}
+              >
+                {project.watchState?.running ? (
+                  <>
+                    <Square className="h-3 w-3" />
+                    Остановить
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-3 w-3" />
+                    Запустить Watch
+                  </>
+                )}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1536,24 +1664,29 @@ export function AgentSidePanel({
                     Буфер пуст. Введите команду ниже (например, <span className="text-slate-300">git status</span> или <span className="text-slate-300">help</span>).
                   </div>
                 ) : (
-                  project.ptyLines.map((line, i) => (
-                    <div
-                      key={i}
-                      className={`whitespace-pre-wrap break-words ${
-                        line.startsWith('$')
-                          ? 'mwai-accent-text font-medium'
-                          : line.startsWith('✓') || line.includes('Finished')
-                            ? 'text-emerald-400'
-                            : line.startsWith('⚠') || line.startsWith('[PTY]')
-                              ? 'text-amber-300'
-                              : line.startsWith('Ошибка') || line.startsWith('✗')
-                                ? 'text-rose-400'
-                                : 'text-slate-300'
-                      }`}
-                    >
-                      {line}
-                    </div>
-                  ))
+                  project.ptyLines.map((line, i) => {
+                    const parsed = parsePtyDisplayLine(line);
+                    const body = parsed.body;
+                    const toneClass = body.startsWith('$')
+                      ? 'mwai-accent-text font-medium'
+                      : body.startsWith('✓') || body.includes('Finished')
+                        ? 'text-emerald-400'
+                        : body.startsWith('⚠') || body.startsWith('[PTY]')
+                          ? 'text-amber-300'
+                          : body.startsWith('Ошибка') || body.startsWith('✗')
+                            ? 'text-rose-400'
+                            : 'text-slate-300';
+                    return (
+                      <div key={i} className={`whitespace-pre-wrap break-words ${toneClass}`}>
+                        {parsed.timestamp && (
+                          <span className="mr-2 select-none text-[0.6875rem] text-slate-500 tabular-nums">
+                            [{parsed.timestamp}]
+                          </span>
+                        )}
+                        <span>{body}</span>
+                      </div>
+                    );
+                  })
                 )}
                 <div ref={terminalEndRef} />
               </div>

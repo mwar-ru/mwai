@@ -129,6 +129,12 @@ export function stripSecretsFromSettings(settings: SettingsState): Partial<Setti
   delete copy.settingsSyncEnabled;
   delete copy.settingsSyncLastSyncedAt;
   delete copy.remoteConnectedHost;
+  if (copy.telegramConfig) {
+    copy.telegramConfig = {
+      ...copy.telegramConfig,
+      botToken: undefined,
+    };
+  }
   return copy;
 }
 
@@ -216,10 +222,20 @@ export function parseAndMergePortableSettings(
   const incomingSettings =
     obj.settings && typeof obj.settings === 'object' ? obj.settings : {};
 
+  const mergedTelegram =
+    incomingSettings.telegramConfig || current.settings.telegramConfig
+      ? {
+          ...(current.settings.telegramConfig ?? incomingSettings.telegramConfig!),
+          ...(incomingSettings.telegramConfig ?? {}),
+          botToken: current.settings.telegramConfig?.botToken,
+        }
+      : undefined;
+
   // Merge settings while strictly preserving device-local tokens and sync config
   const mergedSettings: SettingsState = {
     ...current.settings,
     ...incomingSettings,
+    ...(mergedTelegram ? { telegramConfig: mergedTelegram } : {}),
     gitServiceToken: current.settings.gitServiceToken,
     settingsSyncEnabled: current.settings.settingsSyncEnabled,
     settingsSyncFilePath: current.settings.settingsSyncFilePath,

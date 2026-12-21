@@ -622,6 +622,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
                                 let policy = match policy_raw {
                                     "plan" => AgentPolicy::Plan,
                                     "build" => AgentPolicy::Build,
+                                    "watch" => AgentPolicy::Watch,
                                     _ => AgentPolicy::Auto,
                                 };
                                 let res = {

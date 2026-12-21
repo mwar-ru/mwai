@@ -23,6 +23,7 @@ pub enum AgentPolicy {
     Auto,
     Plan,
     Build,
+    Watch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +110,8 @@ pub struct ProjectEntry {
     pub id: String,
     pub name: String,
     pub root_path: String,
+    #[serde(default)]
+    pub remote_repo: Option<String>,
     pub git_dir_override: Option<String>,
     pub policy: AgentPolicy,
     pub has_agents_md: bool,
@@ -427,29 +430,64 @@ impl AppState {
         name: String,
         root_path: String,
         git_dir_override: Option<String>,
+        remote_repo: Option<String>,
+        initial_policy: Option<AgentPolicy>,
     ) -> Result<ProjectEntry, String> {
         let trimmed_root = root_path.trim().to_string();
-        if trimmed_root.is_empty() {
-            return Err("Путь к папке проекта не может быть пустым".to_string());
+        let trimmed_remote = remote_repo
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        if trimmed_root.is_empty() && trimmed_remote.is_none() {
+            return Err("Укажите папку проекта или удалённый репозиторий (для режима Watch).".to_string());
         }
-        if let Some(existing) = self.projects.iter().find(|p| p.root_path == trimmed_root) {
-            return Ok(existing.clone());
+        if !trimmed_root.is_empty() {
+            if let Some(existing) = self.projects.iter().find(|p| p.root_path == trimmed_root) {
+                return Ok(existing.clone());
+            }
+        } else if let Some(ref rem) = trimmed_remote {
+            if let Some(existing) = self
+                .projects
+                .iter()
+                .find(|p| p.root_path.is_empty() && p.remote_repo.as_deref() == Some(rem.as_str()))
+            {
+                return Ok(existing.clone());
+            }
         }
-        let has_agents_md = std::path::Path::new(&trimmed_root).join("AGENTS.md").is_file();
+
+        let has_agents_md = !trimmed_root.is_empty()
+            && std::path::Path::new(&trimmed_root).join("AGENTS.md").is_file();
         let clean_name = if name.trim().is_empty() {
-            PathBuf::from(&trimmed_root)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Project".to_string())
+            if !trimmed_root.is_empty() {
+                PathBuf::from(&trimmed_root)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "Project".to_string())
+            } else {
+                trimmed_remote
+                    .as_deref()
+                    .and_then(|r| r.rsplit('/').next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Watch Project")
+                    .to_string()
+            }
         } else {
             name.trim().to_string()
         };
+        let policy = initial_policy.unwrap_or_else(|| {
+            if trimmed_root.is_empty() {
+                AgentPolicy::Watch
+            } else {
+                AgentPolicy::Auto
+            }
+        });
         let entry = ProjectEntry {
             id: format!("proj-{}", Uuid::new_v4()),
             name: clean_name,
             root_path: trimmed_root,
+            remote_repo: trimmed_remote,
             git_dir_override: git_dir_override.filter(|s| !s.trim().is_empty()),
-            policy: AgentPolicy::Auto,
+            policy,
             has_agents_md,
             preview_running: false,
             messages: Vec::new(),

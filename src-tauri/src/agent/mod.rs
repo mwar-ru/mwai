@@ -30,10 +30,10 @@ pub struct AgentToolExecutionResult {
     pub output: String,
 }
 
-/// Enforces `Auto` / `Plan` / `Build` policy rules:
-/// in `Plan` mode, mutating file, git write, and shell commands are strictly blocked.
+/// Enforces `Auto` / `Plan` / `Build` / `Watch` policy rules:
+/// in `Plan` and `Watch` modes, mutating file, git write, and shell commands are strictly blocked.
 pub fn is_tool_allowed(policy: AgentPolicy, tool_name: &str) -> bool {
-    if policy != AgentPolicy::Plan {
+    if policy != AgentPolicy::Plan && policy != AgentPolicy::Watch {
         return true;
     }
 
@@ -97,11 +97,16 @@ pub fn execute_project_tool_with_trust(
 ) -> AgentToolExecutionResult {
     let normalized = tool_name.trim();
     if !is_tool_allowed(policy, normalized) {
+        let mode_label = if policy == AgentPolicy::Watch {
+            "Watch (Слежение — только чтение)"
+        } else {
+            "Plan (только чтение)"
+        };
         return AgentToolExecutionResult {
             status: "blocked".to_string(),
             tool_name: normalized.to_string(),
-            summary: format!("Заблокировано политикой Plan (только чтение): {normalized}"),
-            output: "Переключите политику агента в Auto или Build, чтобы выполнять изменения файлов.".to_string(),
+            summary: format!("Заблокировано политикой {mode_label}: {normalized}"),
+            output: "Переключите политику агента в Auto или Build, чтобы выполнять изменения файлов, Git-запись или shell-команды.".to_string(),
         };
     }
 
@@ -1447,10 +1452,15 @@ pub async fn execute_project_tool_async(
     }
 
     if !is_tool_allowed(policy, normalized) {
+        let mode_label = if policy == AgentPolicy::Watch {
+            "Watch (Слежение — только чтение)"
+        } else {
+            "Plan (только чтение)"
+        };
         return AgentToolExecutionResult {
             status: "blocked".to_string(),
             tool_name: normalized.to_string(),
-            summary: "Заблокировано политикой Plan (только чтение): project_run_command".to_string(),
+            summary: format!("Заблокировано политикой {mode_label}: project_run_command"),
             output: "Переключите политику агента в Auto или Build, чтобы выполнять shell-команды.".to_string(),
         };
     }

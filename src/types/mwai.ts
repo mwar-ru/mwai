@@ -1,5 +1,5 @@
 export type AppMode = 'chat' | 'agent';
-export type AgentPolicy = 'auto' | 'plan' | 'build';
+export type AgentPolicy = 'auto' | 'plan' | 'build' | 'watch';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 export type ProviderStatus = 'ok' | 'limit' | 'unavailable';
 export type ThemeMode = 'dark' | 'light' | 'system';
@@ -222,10 +222,33 @@ export interface PreviewServerStatus {
   error?: string | null;
 }
 
+export interface ProjectWatchConfig {
+  enabled: boolean;
+  intervalSec: number;
+  watchCi: boolean;
+  watchGit: boolean;
+  watchFiles: boolean;
+  autoUpdateDigest: boolean;
+  customFocus?: string;
+}
+
+export interface ProjectWatchState {
+  running: boolean;
+  lastCheckAt?: string;
+  lastDigestAt?: string;
+  lastDigestPath?: string;
+  lastSummary?: string;
+  checkCount: number;
+  lastError?: string | null;
+  lastCiFingerprint?: string;
+  lastGitFingerprint?: string;
+}
+
 export interface ProjectSession {
   id: string;
   name: string;
   rootPath: string;
+  remoteRepo?: string;
   gitBranch: string;
   gitDirOverride?: string;
   policy: AgentPolicy;
@@ -242,6 +265,8 @@ export interface ProjectSession {
   ptyLines: string[];
   plan?: ProjectTaskPlan | null;
   ciWatch?: import('../core/ciWatcher').ProjectCiWatch | null;
+  watchConfig?: ProjectWatchConfig;
+  watchState?: ProjectWatchState;
 }
 
 export interface ActiveRequestSlot {
@@ -286,6 +311,32 @@ export interface SystemLogEntry {
 
 export type GitServiceKind = 'github' | 'gitlab' | 'gitea' | 'bitbucket' | 'custom';
 
+export type TriggerEventKind =
+  | 'ci_failed'
+  | 'ci_passed'
+  | 'watch_alert'
+  | 'agent_finished'
+  | 'agent_approval_needed'
+  | 'agent_error';
+
+export interface TelegramBotProfileDraft {
+  name: string;
+  shortDescription: string;
+  description: string;
+}
+
+export interface TelegramTriggerConfig {
+  enabled: boolean;
+  botToken?: string;
+  botUsername?: string;
+  targetChatId: string;
+  attachMarkdownDigest: boolean;
+  interactivePollingEnabled: boolean;
+  pollIntervalSec: number;
+  events: Record<TriggerEventKind, boolean>;
+  profile?: TelegramBotProfileDraft;
+}
+
 export interface SettingsState {
   theme: ThemeMode;
   wallpaper: WallpaperStyle;
@@ -300,6 +351,10 @@ export interface SettingsState {
   uiScalePortrait: number;
   chatsFolder: string;
   projectsContextFolder: string;
+  watchKnowledgeFolder?: string;
+  watchDigestTemplate?: string;
+  syncPlansToKnowledgeFolder?: boolean;
+  telegramConfig?: TelegramTriggerConfig;
   gitAuthorName?: string;
   gitAuthorEmail?: string;
   gitService?: GitServiceKind;

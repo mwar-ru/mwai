@@ -190,14 +190,15 @@ export function assessShellCommand(
     };
   }
 
-  // Agent calls obey Plan mode and explicit Local Shell opt-in first
+  // Agent calls obey Plan/Watch read-only mode and explicit Local Shell opt-in first
   if (options.source === 'agent') {
-    if (options.policy === 'plan') {
+    if (options.policy === 'plan' || options.policy === 'watch') {
+      const modeName = options.policy === 'watch' ? 'Watch (Слежение)' : 'Plan';
       return {
         decision: 'block',
         severity: 'amber',
-        title: 'Заблокировано политикой Plan',
-        reason: 'Режим Plan (только чтение) запрещает выполнение shell-команд агентом.',
+        title: `Заблокировано политикой ${modeName}`,
+        reason: `Режим ${modeName} (только чтение) запрещает выполнение shell-команд агентом.`,
         normalizedCommand,
       };
     }

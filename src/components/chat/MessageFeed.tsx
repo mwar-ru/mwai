@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Cog,
   Copy,
@@ -23,17 +24,29 @@ import {
   type FeedMessageBounds,
   type FeedNavState,
 } from '../../core/feedNavigation';
+import {
+  getFeedScrollPosition,
+  resolveRestoredScrollTop,
+  saveFeedScrollPosition,
+} from '../../core/feedScrollMemory';
+import {
+  findFeedSearchMatches,
+  stepFeedSearchIndex,
+} from '../../core/feedSearch';
 import { matchGlobalHotkey } from '../../core/hotkeys';
 import { getFeedSearchAriaLabel } from '../../core/platformCopy';
 import { shouldCollapseShellOutput } from '../../core/shellGuard';
 import { buildRawAssistantMessageText, stripToolCallMarkup } from '../../core/parser';
-import { MarkdownRenderer } from './MarkdownRenderer';
+import { formatElapsedCompact } from '../../core/telemetryAnalytics';
+import { MarkdownRenderer, renderHighlightedPlainText } from './MarkdownRenderer';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 
 interface MessageFeedProps {
+  scopeKey: string;
   messages: MessageItem[];
   isChatMode: boolean;
   isStreaming: boolean;
+  activeRequestStartedAt?: number | null;
   emptyTitle: string;
   emptyDescription: string;
   onToggleContext: (msgId: string, kind: 'permanent' | 'temporary') => void;
@@ -106,9 +119,11 @@ function buildUsageGridItems(msg: MessageItem): Array<{ label: string; value: st
 }
 
 export function MessageFeed({
+  scopeKey,
   messages,
   isChatMode,
   isStreaming,
+  activeRequestStartedAt = null,
   emptyTitle,
   emptyDescription,
   onToggleContext,
@@ -123,7 +138,11 @@ export function MessageFeed({
 }: MessageFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const isPinnedToBottomRef = useRef(true);
+  const restoringScopeRef = useRef(true);
+  const activeScopeKeyRef = useRef(scopeKey);
+  const saveScrollTimerRef = useRef<number | null>(null);
   const programmaticScrollUntilRef = useRef(0);
   const lastProgrammaticTopRef = useRef(0);
   const userScrollCooldownUntilRef = useRef(0);
@@ -139,35 +158,110 @@ export function MessageFeed({
   const [copiedToolPart, setCopiedToolPart] = useState<string | null>(null);
   const [internalFindOpen, setInternalFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
+  const [activeMatchIdx, setActiveMatchIdx] = useState<number>(-1);
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!isStreaming || !activeRequestStartedAt) return;
+    setLiveNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setLiveNowMs(Date.now());
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [isStreaming, activeRequestStartedAt]);
 
   const findOpen = controlledFindOpen ?? internalFindOpen;
-  const setFindOpen = (next: boolean | ((prev: boolean) => boolean)) => {
-    const value = typeof next === 'function' ? next(findOpen) : next;
-    if (onFindOpenChange) onFindOpenChange(value);
-    else setInternalFindOpen(value);
-    if (!value) setFindQuery('');
-  };
+  const setFindOpen = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      const value = typeof next === 'function' ? next(findOpen) : next;
+      if (onFindOpenChange) onFindOpenChange(value);
+      else setInternalFindOpen(value);
+      if (!value) {
+        setFindQuery('');
+        setActiveMatchIdx(-1);
+      }
+    },
+    [findOpen, onFindOpenChange],
+  );
+
+  useEffect(() => {
+    if (findOpen) {
+      requestAnimationFrame(() => searchInputRef.current?.focus());
+    }
+  }, [findOpen]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (matchGlobalHotkey(e) === 'open_find') {
         e.preventDefault();
         setFindOpen(true);
+        requestAnimationFrame(() => searchInputRef.current?.focus());
       } else if (e.key === 'Escape' && findOpen && !onFindOpenChange) {
         setFindOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [findOpen, onFindOpenChange]);
+  }, [findOpen, onFindOpenChange, setFindOpen]);
 
-  const filteredMessages = findQuery.trim()
-    ? messages.filter(
-        (m) =>
-          m.content.toLowerCase().includes(findQuery.toLowerCase()) ||
-          (m.thinking?.toLowerCase().includes(findQuery.toLowerCase()) ?? false),
-      )
-    : messages;
+  // In-context search: NEVER filter out messages; highlight and jump across matches instead.
+  const searchMatches = useMemo(
+    () => findFeedSearchMatches(messages, findQuery),
+    [messages, findQuery],
+  );
+
+  useEffect(() => {
+    if (!findQuery.trim() || searchMatches.length === 0) {
+      setActiveMatchIdx(-1);
+    } else {
+      setActiveMatchIdx((prev) =>
+        prev >= 0 && prev < searchMatches.length ? prev : 0,
+      );
+    }
+  }, [findQuery, searchMatches.length]);
+
+  const activeMatch =
+    activeMatchIdx >= 0 && activeMatchIdx < searchMatches.length
+      ? searchMatches[activeMatchIdx]
+      : null;
+
+  const stepSearchMatch = useCallback(
+    (direction: 'next' | 'prev') => {
+      if (searchMatches.length === 0) return;
+      setActiveMatchIdx((prev) => stepFeedSearchIndex(prev, searchMatches.length, direction));
+    },
+    [searchMatches.length],
+  );
+
+  // Auto-expand <think> block and scroll smoothly to the active highlighted match.
+  useEffect(() => {
+    if (!activeMatch) return;
+    if (activeMatch.field === 'thinking') {
+      setExpandedThink((prev) =>
+        prev[activeMatch.messageId] ? prev : { ...prev, [activeMatch.messageId]: true },
+      );
+    }
+    const timer = window.setTimeout(() => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const targetMark =
+        container.querySelector<HTMLElement>('[data-search-match-active="true"]') ??
+        container.querySelector<HTMLElement>(
+          `[data-feed-msg-id="${CSS.escape(activeMatch.messageId)}"]`,
+        );
+      if (!targetMark) return;
+      isPinnedToBottomRef.current = false;
+      programmaticScrollUntilRef.current = Date.now() + 450;
+      const cRect = container.getBoundingClientRect();
+      const mRect = targetMark.getBoundingClientRect();
+      const targetTop = Math.max(
+        0,
+        mRect.top - cRect.top + container.scrollTop - Math.max(60, container.clientHeight * 0.3),
+      );
+      container.scrollTo({ top: targetTop, behavior: 'smooth' });
+    }, activeMatch.field === 'thinking' ? 65 : 15);
+    return () => window.clearTimeout(timer);
+  }, [activeMatch]);
 
   const bindContextMenu = useContextMenuBinder();
   const [navState, setNavState] = useState<FeedNavState>({
@@ -198,6 +292,47 @@ export function MessageFeed({
     return items;
   }, []);
 
+  const persistCurrentScrollPosition = useCallback((targetScope: string) => {
+    const el = scrollRef.current;
+    if (!el || !targetScope || restoringScopeRef.current) return;
+    const distanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
+    const atBottom = distanceFromBottom <= 28;
+    let anchorMessageId: string | undefined;
+    let anchorOffsetPx: number | undefined;
+    if (!atBottom) {
+      const scrollRect = el.getBoundingClientRect();
+      const nodes = el.querySelectorAll<HTMLElement>('[data-feed-msg-id]');
+      for (const node of nodes) {
+        const r = node.getBoundingClientRect();
+        if (r.bottom > scrollRect.top + 8) {
+          anchorMessageId = node.dataset.feedMsgId;
+          anchorOffsetPx = r.top - scrollRect.top;
+          break;
+        }
+      }
+    }
+    saveFeedScrollPosition(targetScope, {
+      scrollTop: el.scrollTop,
+      atBottom,
+      anchorMessageId,
+      anchorOffsetPx,
+    });
+  }, []);
+
+  const schedulePersistScroll = useCallback(
+    (targetScope: string) => {
+      if (restoringScopeRef.current) return;
+      if (saveScrollTimerRef.current !== null) {
+        window.clearTimeout(saveScrollTimerRef.current);
+      }
+      saveScrollTimerRef.current = window.setTimeout(() => {
+        saveScrollTimerRef.current = null;
+        persistCurrentScrollPosition(targetScope);
+      }, 120);
+    },
+    [persistCurrentScrollPosition],
+  );
+
   const updateScrollState = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
@@ -216,6 +351,9 @@ export function MessageFeed({
     } else if (distanceFromBottom <= 8) {
       isPinnedToBottomRef.current = true;
     }
+    if (!restoringScopeRef.current) {
+      schedulePersistScroll(activeScopeKeyRef.current);
+    }
     const items = collectMessageBounds();
     setNavState(
       computeFeedNavState({
@@ -225,7 +363,75 @@ export function MessageFeed({
         items,
       }),
     );
-  }, [collectMessageBounds]);
+  }, [collectMessageBounds, schedulePersistScroll]);
+
+  // Restore exact saved scroll position whenever switching chat / project / mode or reopening app.
+  useEffect(() => {
+    const prevScope = activeScopeKeyRef.current;
+    if (prevScope && prevScope !== scopeKey) {
+      persistCurrentScrollPosition(prevScope);
+    }
+    activeScopeKeyRef.current = scopeKey;
+    restoringScopeRef.current = true;
+    lastUserMsgIdRef.current =
+      [...messages].reverse().find((m) => m.role === 'user')?.id ?? null;
+
+    let raf1 = 0;
+    let raf2 = 0;
+    const restore = () => {
+      const el = scrollRef.current;
+      if (!el) {
+        restoringScopeRef.current = false;
+        return;
+      }
+      const saved = getFeedScrollPosition(scopeKey);
+      let anchorTopPx: number | null = null;
+      if (saved && !saved.atBottom && saved.anchorMessageId) {
+        const node = el.querySelector<HTMLElement>(
+          `[data-feed-msg-id="${CSS.escape(saved.anchorMessageId)}"]`,
+        );
+        if (node) {
+          const scrollRect = el.getBoundingClientRect();
+          const nodeRect = node.getBoundingClientRect();
+          anchorTopPx = nodeRect.top - scrollRect.top + el.scrollTop;
+        }
+      }
+      const resolved = resolveRestoredScrollTop({
+        saved,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        anchorTopPx,
+      });
+      isPinnedToBottomRef.current = resolved.pinnedToBottom;
+      lastProgrammaticTopRef.current = resolved.scrollTop;
+      programmaticScrollUntilRef.current = Date.now() + 180;
+      el.scrollTop = resolved.scrollTop;
+      restoringScopeRef.current = false;
+      updateScrollState();
+    };
+
+    raf1 = requestAnimationFrame(() => {
+      raf2 = requestAnimationFrame(restore);
+    });
+
+    const flushOnHide = () => persistCurrentScrollPosition(scopeKey);
+    window.addEventListener('pagehide', flushOnHide);
+    window.addEventListener('beforeunload', flushOnHide);
+
+    return () => {
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      if (saveScrollTimerRef.current !== null) {
+        window.clearTimeout(saveScrollTimerRef.current);
+        saveScrollTimerRef.current = null;
+      }
+      persistCurrentScrollPosition(scopeKey);
+      window.removeEventListener('pagehide', flushOnHide);
+      window.removeEventListener('beforeunload', flushOnHide);
+    };
+    // Intentionally keyed on scopeKey so switching chats/projects restores once cleanly
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scopeKey]);
 
   const handleUserWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
     if (e.deltaY < 0) {
@@ -322,7 +528,7 @@ export function MessageFeed({
       ro?.disconnect();
       window.removeEventListener('resize', updateScrollState);
     };
-  }, [filteredMessages.length, findOpen, updateScrollState]);
+  }, [messages.length, findOpen, updateScrollState]);
 
   // Auto-scroll on outgoing user messages, incoming assistant messages, and live streaming updates
   const prevCountRef = useRef(messages.length);
@@ -402,25 +608,69 @@ export function MessageFeed({
   return (
     <div className="relative flex flex-1 flex-col min-h-0 min-w-0">
       {findOpen && (
-        <div className="flex items-center gap-2 border-b mwai-chrome px-3.5 py-1.5 text-xs mwai-anim-pop-down-in">
+        <div
+          data-testid="feed-search-bar"
+          className="flex items-center gap-1.5 border-b mwai-chrome px-3 py-1.5 text-xs mwai-anim-pop-down-in"
+        >
           <Search className="h-3.5 w-3.5 text-slate-400 shrink-0" />
           <input
+            ref={searchInputRef}
             type="text"
+            data-testid="feed-search-input"
             value={findQuery}
-            onChange={(e) => setFindQuery(e.target.value)}
-            placeholder="Поиск по ленте сообщений…"
+            onChange={(e) => {
+              setFindQuery(e.target.value);
+              setActiveMatchIdx(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                stepSearchMatch(e.shiftKey ? 'prev' : 'next');
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                setFindOpen(false);
+              }
+            }}
+            placeholder="Поиск по ленте (Enter — далее, Shift+Enter — назад)…"
             aria-label={getFeedSearchAriaLabel(platform)}
             autoFocus
-            className="flex-1 bg-transparent text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
+            className="flex-1 min-w-0 bg-transparent text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
           />
-          <span className="text-slate-500 tabular-nums">
-            {filteredMessages.length} / {messages.length}
+          <span
+            data-testid="feed-search-counter"
+            className="text-slate-500 tabular-nums whitespace-nowrap px-1"
+          >
+            {findQuery.trim()
+              ? `${searchMatches.length > 0 && activeMatchIdx >= 0 ? activeMatchIdx + 1 : 0} / ${searchMatches.length}`
+              : `${messages.length} сообщ.`}
           </span>
           <button
             type="button"
+            data-testid="feed-search-prev"
+            disabled={searchMatches.length === 0}
+            onClick={() => stepSearchMatch('prev')}
+            aria-label="Предыдущее совпадение (Shift+Enter)"
+            title="Предыдущее совпадение (Shift+Enter)"
+            className="rounded p-1 text-slate-600 hover:bg-slate-200/70 disabled:opacity-35 dark:text-slate-300 dark:hover:bg-slate-800/70"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            data-testid="feed-search-next"
+            disabled={searchMatches.length === 0}
+            onClick={() => stepSearchMatch('next')}
+            aria-label="Следующее совпадение (Enter)"
+            title="Следующее совпадение (Enter)"
+            className="rounded p-1 text-slate-600 hover:bg-slate-200/70 disabled:opacity-35 dark:text-slate-300 dark:hover:bg-slate-800/70"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            data-testid="feed-search-close"
             onClick={() => {
               setFindOpen(false);
-              setFindQuery('');
             }}
             aria-label="Закрыть поиск"
             className="rounded p-1 text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70"
@@ -480,19 +730,17 @@ export function MessageFeed({
         data-testid="message-feed"
       >
         <div ref={contentRef} className="mx-auto max-w-4xl space-y-2.5">
-          {filteredMessages.length === 0 ? (
+          {messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-400/50 mwai-glass-card px-5 py-10 text-center dark:border-slate-700/80">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {findQuery ? 'Совпадений не найдено' : emptyTitle}
+                {emptyTitle}
               </h2>
               <p className="mt-1 max-w-md text-xs text-slate-500 dark:text-slate-400">
-                {findQuery
-                  ? 'Попробуйте изменить запрос или очистите фильтр поиска.'
-                  : emptyDescription}
+                {emptyDescription}
               </p>
             </div>
           ) : (
-            filteredMessages.map((msg, idx) => {
+            messages.map((msg, idx) => {
               const isUser = msg.role === 'user';
               const hasIssue = Boolean(msg.stepIssueLabel);
               const isTrigger = Boolean(msg.isSystemTrigger);
@@ -503,6 +751,7 @@ export function MessageFeed({
               const hasUsageStats = usageItems.length > 0;
               const summaryTokens = msg.usage?.totalTokens ?? msg.tokensUsed;
               const summarySpeed = msg.usage?.tokPerSec ?? msg.tokPerSec;
+              const isActiveMatchMsg = activeMatch?.messageId === msg.id;
 
               let cardClasses =
                 'rounded-xl border transition-colors px-3 py-2.5 sm:px-3.5 sm:py-3 min-w-0 mwai-anim-msg-enter';
@@ -517,11 +766,15 @@ export function MessageFeed({
               } else {
                 cardClasses += ' mwai-msg-ai';
               }
+              if (isActiveMatchMsg) {
+                cardClasses += ' ring-2 ring-sky-500/75';
+              }
 
               return (
                 <article
                   key={msg.id}
                   data-feed-msg-index={idx}
+                  data-feed-msg-id={msg.id}
                   data-role={isTrigger ? 'trigger' : isUser ? 'user' : 'assistant'}
                   className={cardClasses}
                   {...bindContextMenu(() => {
@@ -616,6 +869,36 @@ export function MessageFeed({
                       )}
                       <span aria-hidden="true">·</span>
                       <span className="tabular-nums">{msg.createdAt}</span>
+                      {isStreaming &&
+                      idx === messages.length - 1 &&
+                      !isUser &&
+                      !isTrigger &&
+                      activeRequestStartedAt ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            data-testid="live-response-timer"
+                            className="inline-flex items-center gap-1 font-mono font-medium tabular-nums mwai-accent-text"
+                            title="Живой таймер текущей генерации ответа"
+                          >
+                            <Clock className="h-3 w-3 animate-pulse" />
+                            {formatElapsedCompact(Math.max(0, liveNowMs - activeRequestStartedAt))}
+                          </span>
+                        </>
+                      ) : !isUser &&
+                        !isTrigger &&
+                        typeof msg.usage?.totalDurationMs === 'number' &&
+                        msg.usage.totalDurationMs > 0 ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className="font-mono tabular-nums text-slate-500 dark:text-slate-400"
+                            title="Время выполнения этого ответа"
+                          >
+                            {formatElapsedCompact(msg.usage.totalDurationMs)}
+                          </span>
+                        </>
+                      ) : null}
                       {hasUsageStats && (
                         <>
                           <span aria-hidden="true">·</span>
@@ -813,7 +1096,17 @@ export function MessageFeed({
                           <div className="mwai-collapse" data-open={isThinkOpen ? 'true' : 'false'}>
                             <div>
                               <div className="border-t border-slate-200/70 px-3 py-2.5 text-xs leading-relaxed text-slate-600 whitespace-pre-wrap dark:border-slate-800 dark:text-slate-400">
-                                {msg.thinking}
+                                {findQuery.trim()
+                                  ? renderHighlightedPlainText(msg.thinking, {
+                                      query: findQuery.trim(),
+                                      activeOccurrence:
+                                        activeMatch?.messageId === msg.id &&
+                                        activeMatch.field === 'thinking'
+                                          ? activeMatch.occurrenceInField
+                                          : null,
+                                      nextOrdinal: 0,
+                                    })
+                                  : msg.thinking}
                               </div>
                             </div>
                           </div>
@@ -1003,6 +1296,12 @@ export function MessageFeed({
                             content={displayContent}
                             showReplaceSourceAction={isChatMode && !isUser}
                             onReplaceSource={onReplaceSource}
+                            highlightQuery={findQuery.trim() || undefined}
+                            activeHighlightOccurrence={
+                              activeMatch?.messageId === msg.id && activeMatch.field === 'content'
+                                ? activeMatch.occurrenceInField
+                                : null
+                            }
                           />
                         );
                       })()}
@@ -1132,9 +1431,9 @@ export function MessageFeed({
                       })()}
 
                       {msg.interrupted && (
-                        <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-200 pt-2.5 text-xs dark:border-slate-800">
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2.5 text-xs dark:border-slate-800">
                           <span className="text-amber-600 dark:text-amber-400">
-                            Генерация прервана пользователем или обрывом потока.
+                            Генерация прервана. Отправьте новое сообщение (продолжит с места обрыва) или нажмите:
                           </span>
                           <button
                             type="button"

@@ -26,11 +26,28 @@ export function estimateContextTokens(messages: MessageItem[], extraSystemChars 
   for (const m of messages) {
     if (!m.inContext && !m.temporaryContext) continue;
     total += estimateTextTokens(m.content);
+    if (m.thinking) {
+      total += Math.round(estimateTextTokens(m.thinking) * 0.4);
+    }
     if (m.toolCalls?.length) {
       for (const tc of m.toolCalls) {
         total += estimateTextTokens(tc.summary);
+        const detailChars = (tc.argsText?.length ?? tc.argsPreview.length) + (tc.outputText?.length ?? 0);
+        if (detailChars > 0) {
+          total += Math.min(2200, Math.ceil(detailChars / 3.4));
+        }
       }
     }
+  }
+  return total;
+}
+
+export function estimateConversationTokens(
+  conversation: Array<{ role: string; content: string }>,
+): number {
+  let total = 0;
+  for (const entry of conversation) {
+    total += estimateTextTokens(entry.content) + 8;
   }
   return total;
 }
@@ -40,12 +57,19 @@ export function shouldTriggerAutoCompact(params: {
   contextLength: number;
   thresholdPct?: number;
   extraSystemChars?: number;
+  observedPromptTokens?: number;
+  conversationTokensEstimate?: number;
 }): boolean {
   const ctxLimit = Math.max(4096, params.contextLength || 32768);
   const pct = Math.max(50, Math.min(95, params.thresholdPct ?? 78));
-  const used = estimateContextTokens(params.messages, params.extraSystemChars ?? 2500);
+  const thresholdTokens = Math.round((ctxLimit * pct) / 100);
+  const estimated = estimateContextTokens(params.messages, params.extraSystemChars ?? 2500);
+  const observed = Math.max(0, params.observedPromptTokens ?? 0);
+  const convEst = Math.max(0, params.conversationTokensEstimate ?? 0);
+  const used = Math.max(estimated, observed, convEst);
   const activeCount = params.messages.filter((m) => m.inContext || m.temporaryContext).length;
-  return activeCount >= 10 && used >= Math.round((ctxLimit * pct) / 100);
+  const minMessages = observed >= thresholdTokens || convEst >= thresholdTokens ? 4 : 10;
+  return activeCount >= minMessages && used >= thresholdTokens;
 }
 
 export function extractCompactionCandidates(

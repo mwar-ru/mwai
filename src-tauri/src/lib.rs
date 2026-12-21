@@ -1,5 +1,6 @@
 pub mod agent;
 pub mod app_state;
+pub mod knowledge;
 pub mod llm;
 pub mod logging;
 pub mod mcp;
@@ -8,6 +9,7 @@ pub mod project;
 pub mod remote;
 pub mod slash;
 pub mod system;
+pub mod telegram;
 pub mod updater;
 
 use agent::AgentToolExecutionResult;
@@ -341,9 +343,11 @@ async fn add_project(
     name: String,
     root_path: String,
     git_dir_override: Option<String>,
+    remote_repo: Option<String>,
+    initial_policy: Option<AgentPolicy>,
 ) -> Result<ProjectEntry, String> {
     let mut guard = state.write().await;
-    guard.add_project(name, root_path, git_dir_override)
+    guard.add_project(name, root_path, git_dir_override, remote_repo, initial_policy)
 }
 
 #[tauri::command]
@@ -1481,6 +1485,123 @@ async fn apply_git_identity(
     }
 }
 
+#[tauri::command]
+async fn save_project_knowledge_doc(
+    base_folder: Option<String>,
+    project_slug: String,
+    relative_file: String,
+    content: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        knowledge::save_project_knowledge_doc(
+            base_folder.as_deref(),
+            &project_slug,
+            &relative_file,
+            &content,
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка записи документа знаний: {e}"))?
+}
+
+#[tauri::command]
+async fn read_project_knowledge_doc(
+    base_folder: Option<String>,
+    project_slug: String,
+    relative_file: String,
+) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        knowledge::read_project_knowledge_doc(
+            base_folder.as_deref(),
+            &project_slug,
+            &relative_file,
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения документа знаний: {e}"))?
+}
+
+#[tauri::command]
+async fn list_project_knowledge_files(
+    base_folder: Option<String>,
+    project_slug: String,
+) -> Result<Vec<knowledge::KnowledgeFileInfo>, String> {
+    tokio::task::spawn_blocking(move || {
+        knowledge::list_project_knowledge_files(base_folder.as_deref(), &project_slug)
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения списка файлов знаний: {e}"))?
+}
+
+#[tauri::command]
+async fn save_project_plan_files(
+    base_folder: Option<String>,
+    project_slug: String,
+    plan_json: String,
+    plan_markdown: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        knowledge::save_project_plan_files(
+            base_folder.as_deref(),
+            &project_slug,
+            &plan_json,
+            &plan_markdown,
+        )
+    })
+    .await
+    .map_err(|e| format!("Ошибка сохранения плана в папку знаний: {e}"))?
+}
+
+#[tauri::command]
+async fn telegram_get_me(bot_token: String) -> Result<telegram::TelegramBotInfo, String> {
+    telegram::get_me(&bot_token).await
+}
+
+#[tauri::command]
+async fn telegram_update_profile(
+    bot_token: String,
+    name: Option<String>,
+    short_description: Option<String>,
+    description: Option<String>,
+) -> Result<String, String> {
+    telegram::update_profile(
+        &bot_token,
+        name.as_deref(),
+        short_description.as_deref(),
+        description.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn telegram_send_message(
+    bot_token: String,
+    chat_id: String,
+    text: String,
+) -> Result<i64, String> {
+    telegram::send_message(&bot_token, &chat_id, &text).await
+}
+
+#[tauri::command]
+async fn telegram_send_document(
+    bot_token: String,
+    chat_id: String,
+    filename: String,
+    content: String,
+    caption: Option<String>,
+) -> Result<i64, String> {
+    telegram::send_document(&bot_token, &chat_id, &filename, &content, caption.as_deref()).await
+}
+
+#[tauri::command]
+async fn telegram_poll_updates(
+    bot_token: String,
+    offset: Option<i64>,
+    timeout_secs: Option<u64>,
+) -> Result<telegram::TelegramPollResult, String> {
+    telegram::poll_updates(&bot_token, offset, timeout_secs).await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init_tracing();
@@ -1638,6 +1759,15 @@ pub fn run() {
             read_text_file_abs,
             write_text_file_abs,
             apply_git_identity,
+            save_project_knowledge_doc,
+            read_project_knowledge_doc,
+            list_project_knowledge_files,
+            save_project_plan_files,
+            telegram_get_me,
+            telegram_update_profile,
+            telegram_send_message,
+            telegram_send_document,
+            telegram_poll_updates,
         ]);
 
     #[cfg(not(target_os = "android"))]

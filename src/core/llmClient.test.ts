@@ -5,6 +5,7 @@ import {
   maskApiKey,
   normalizeBaseUrl,
   parseModelsPayload,
+  parseModelsPayloadDetailed,
 } from './llmClient';
 import type { MessageItem } from '../types/mwai';
 
@@ -81,3 +82,54 @@ test('buildOpenAiMessages includes system prompt, respects context flags, and sk
     { role: 'user', content: 'isolated' },
   ]);
 });
+
+test('parseModelsPayloadDetailed reads llama-swap metadata context_length and reasoning_mode', () => {
+  const res = parseModelsPayloadDetailed({
+    data: [
+      {
+        id: 'qwen4',
+        metadata: {
+          context_length: 524288,
+          max_output_tokens: 32768,
+          reasoning_mode: 'always',
+        },
+      },
+    ],
+  });
+  assert.equal(res.contextLength, 524288);
+  assert.equal(res.modelDetails[0].context_length, 524288);
+  assert.equal(res.modelDetails[0].supports_thinking, true);
+  assert.deepEqual(res.modelDetails[0].supported_levels, ['low', 'medium', 'high']);
+});
+
+test('buildOpenAiMessages preserves compact tool_call/tool_result examples across compaction & resume', () => {
+  const history: MessageItem[] = [
+    {
+      id: 'a1',
+      role: 'assistant',
+      content: 'Шаг 5. Проверяю версию.',
+      createdAt: '21:14',
+      inContext: true,
+      temporaryContext: false,
+      toolCalls: [
+        {
+          id: 'tc1',
+          toolName: 'project_grep',
+          timestamp: '21:14:18',
+          status: 'ok',
+          summary: 'Regex «^version:»: найдено 1',
+          argsPreview: '{"pattern":"^version:"}',
+          argsText: '{\n  "pattern": "^version:"\n}',
+        },
+      ],
+    },
+  ];
+  const msgs = buildOpenAiMessages(history, 'Продолжай шаг 6', 'sys');
+  assert.equal(msgs.length, 4);
+  assert.equal(msgs[1].role, 'assistant');
+  assert.ok(msgs[1].content.includes('<tool_call>{"name": "project_grep"'));
+  assert.equal(msgs[2].role, 'user');
+  assert.ok(msgs[2].content.includes('<tool_result name="project_grep" status="ok">'));
+  assert.equal(msgs[3].content, 'Продолжай шаг 6');
+});
+

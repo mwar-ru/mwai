@@ -7,6 +7,11 @@ import type {
   SlashCommandConfig,
   SystemLogEntry,
 } from '../types/mwai';
+import {
+  DEFAULT_WATCH_DIGEST_TEMPLATE,
+  DEFAULT_WATCH_KNOWLEDGE_FOLDER,
+} from '../core/watchKnowledge';
+import { createDefaultTelegramTriggerConfig } from '../core/triggersTelegram';
 
 export const SEED_PROVIDERS: ProviderConfig[] = [
   {
@@ -422,7 +427,7 @@ export const SEED_PROJECTS: ProjectSession[] = [
             summary: 'Прочитан src-tauri/tauri.conf.json (identifier: mwar.ru.mwai)',
             argsPreview: '{"path": "src-tauri/tauri.conf.json"}',
             argsText: '{\n  "path": "src-tauri/tauri.conf.json"\n}',
-            outputText: '{\n  "productName": "mwai",\n  "version": "0.2.5",\n  "identifier": "mwar.ru.mwai"\n}',
+            outputText: '{\n  "productName": "mwai",\n  "version": "0.3.0",\n  "identifier": "mwar.ru.mwai"\n}',
             durationMs: 11,
           },
           {
@@ -560,6 +565,7 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
   { command: '/auto', description: 'Режим агента Auto', category: 'builtin' },
   { command: '/plan', description: 'Режим агента Plan (запрет правок файлов)', category: 'builtin' },
   { command: '/build', description: 'Режим агента Build (полные права)', category: 'builtin' },
+  { command: '/watch', description: 'Режим агента Watch (перманентное слежение, только чтение)', category: 'builtin' },
   { command: '/project', description: 'Переключить или открыть папку проекта', category: 'builtin' },
   { command: '/search', description: 'Живой веб-поиск без API-ключей', category: 'builtin' },
   { command: '/mcp', description: 'Показать подключённые MCP-серверы и инструменты', category: 'builtin' },
@@ -625,6 +631,10 @@ export const SEED_SETTINGS: SettingsState = {
   platform: 'windows',
   autoCheckUpdates: true,
   updateRepo: 'mwar-ru/mwai',
+  watchKnowledgeFolder: DEFAULT_WATCH_KNOWLEDGE_FOLDER,
+  watchDigestTemplate: DEFAULT_WATCH_DIGEST_TEMPLATE,
+  syncPlansToKnowledgeFolder: true,
+  telegramConfig: createDefaultTelegramTriggerConfig(),
 };
 
 export const SEED_LOGS: SystemLogEntry[] = [
@@ -633,7 +643,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.2.5 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.3.0 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

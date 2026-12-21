@@ -55,6 +55,7 @@ export interface RustProjectEntry {
   name: string;
   root_path: string;
   git_dir_override: string | null;
+  remote_repo?: string | null;
   policy: AgentPolicy;
   has_agents_md: boolean;
   preview_running: boolean;
@@ -209,13 +210,15 @@ export function inferLanguageFromPath(filePath: string): string | undefined {
 }
 
 export function mapRustProjectToUi(rust: RustProjectEntry): ProjectSession {
+  const hasRoot = Boolean(rust.root_path && rust.root_path.trim().length > 0);
   return {
     id: rust.id,
     name: rust.name,
     rootPath: rust.root_path,
+    remoteRepo: rust.remote_repo ?? undefined,
     gitBranch: 'main',
     gitDirOverride: rust.git_dir_override ?? undefined,
-    policy: rust.policy || 'auto',
+    policy: rust.policy || (hasRoot ? 'auto' : 'watch'),
     hasAgentsMd: Boolean(rust.has_agents_md),
     agentsFilesCount: rust.has_agents_md ? 1 : 0,
     previewRunning: Boolean(rust.preview_running),
@@ -223,7 +226,12 @@ export function mapRustProjectToUi(rust: RustProjectEntry): ProjectSession {
     files: [],
     messages: mapRustMessagesToUi(rust.messages),
     approvals: [],
-    ptyLines: [`$ cd "${rust.root_path}"`, 'Подключена реальная папка проекта (Tauri)'],
+    ptyLines: hasRoot
+      ? [`$ cd "${rust.root_path}"`, 'Подключена реальная папка проекта (Tauri)']
+      : [
+          `Watch-проект без локальной папки${rust.remote_repo ? ` (${rust.remote_repo})` : ''}`,
+          'Режим «Только чтение»: локальные правки и shell отключены.',
+        ],
   };
 }
 
@@ -242,6 +250,9 @@ export function mergeProjectsOnHydration(
     if (!localMatch) return remote;
     return {
       ...remote,
+      remoteRepo: remote.remoteRepo ?? localMatch.remoteRepo,
+      watchConfig: localMatch.watchConfig,
+      watchState: localMatch.watchState,
       messages: remote.messages.length > 0 ? remote.messages : localMatch.messages,
       files: remote.files.length > 0 ? remote.files : localMatch.files,
       approvals: localMatch.approvals.length > 0 ? localMatch.approvals : remote.approvals,

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { X } from 'lucide-react';
 import type { ChatSession } from '../../types/mwai';
+import { useSafeBackdropClose } from '../../core/modalBackdrop';
 
 interface ChatMetaModalProps {
   chat: ChatSession | null;
@@ -30,6 +31,7 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
     }
   }, [chat, renderedChat]);
 
+  const backdropClose = useSafeBackdropClose(onClose);
   const activeChat = chat || renderedChat;
   if (!activeChat) return null;
 
@@ -38,12 +40,7 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
       role="dialog"
       aria-modal="true"
       aria-label="Настройки чата"
-      onPointerDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      {...backdropClose}
       className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] ${
         closing ? 'mwai-anim-backdrop-out' : 'mwai-anim-backdrop-in'
       }`}

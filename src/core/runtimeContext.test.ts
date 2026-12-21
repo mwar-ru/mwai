@@ -11,7 +11,7 @@ test('buildRuntimeContextSummary formats local date, time, device, and capabilit
     viewportWidth: 1920,
     viewportHeight: 1080,
     mode: 'chat',
-    appVersion: '0.2.5',
+    appVersion: '0.3.0',
     webSearchEnabled: true,
     allowLocalShellTool: true,
     mcpServers: [
@@ -42,7 +42,7 @@ test('buildRuntimeContextSummary formats local date, time, device, and capabilit
   assert.match(summary.currentDateTime, /UTC[+-]\d{2}:\d{2}/);
   assert.match(summary.deviceInfo, /Windows \(Desktop\)/);
   assert.match(summary.deviceInfo, /1920×1080/);
-  assert.match(summary.deviceInfo, /mwai v0\.2\.5/);
+  assert.match(summary.deviceInfo, /mwai v0\.3\.0/);
   assert.match(summary.envCapabilities, /веб-поиск: включён/);
   assert.match(summary.envCapabilities, /Tasky \(1 инстр\.\)/);
   assert.doesNotMatch(summary.envCapabilities, /DisabledMCP/);

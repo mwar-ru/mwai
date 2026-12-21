@@ -110,5 +110,20 @@ test('Stage 2 LLM compaction prompt extracts older turns and preserves Stage 3 p
   assert.match(compacted.summaryMessage!.content, /ИИ-сводка 3-этапной компактификации/);
   assert.match(compacted.summaryMessage!.content, /Осталось проверить CI/);
   assert.match(compacted.summaryMessage!.content, /якорь плана/i);
+
+  const smallMsgs = Array.from({ length: 5 }, (_, i) => ({
+    ...makeMsg(i + 1),
+    content: 'Короткий шаг',
+  }));
+  assert.equal(
+    shouldTriggerAutoCompact({
+      messages: smallMsgs,
+      contextLength: 100000,
+      thresholdPct: 70,
+      observedPromptTokens: 70729,
+    }),
+    true,
+  );
 });
+
 

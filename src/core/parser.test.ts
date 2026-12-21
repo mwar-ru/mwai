@@ -193,3 +193,43 @@ test('URL safety blocks javascript: links in inline tokens', () => {
     assert.equal(links[0].href, 'https://github.com/mwar-ru/mwai');
   }
 });
+
+test('parseAssistantPayload parses ► / ▶ / ▸ bullet tool calls from post-compaction drift without breaking prose bullets', () => {
+  const realTrace = `Проверяю фактическое состояние репозитория и файлы перед коммитом.
+
+► project_read_file
+{
+  "path": "pubspec.yaml"
+}
+
+► project_grep
+{
+  "pattern": "kAppVersion|kReleasesListUri",
+  "glob": "lib/*.dart",
+  "context_lines": 2,
+  "max_results": 40
+}
+
+► git_status
+{}`;
+
+  const parsed = parseAssistantPayload(realTrace);
+  assert.equal(parsed.toolCalls.length, 3);
+  assert.equal(parsed.toolCalls[0].name, 'project_read_file');
+  assert.deepEqual(parsed.toolCalls[0].arguments, { path: 'pubspec.yaml' });
+  assert.equal(parsed.toolCalls[1].name, 'project_grep');
+  assert.equal(parsed.toolCalls[1].arguments.context_lines, 2);
+  assert.equal(parsed.toolCalls[2].name, 'git_status');
+  assert.deepEqual(parsed.toolCalls[2].arguments, {});
+  assert.equal(
+    parsed.visibleText,
+    'Проверяю фактическое состояние репозитория и файлы перед коммитом.',
+  );
+
+  // Regular UI/list prose with triangle arrow without snake_case tool + JSON stays intact
+  const prose = '▶ Обычный пункт списка без JSON.\n\nКонец.';
+  const proseParsed = parseAssistantPayload(prose);
+  assert.equal(proseParsed.toolCalls.length, 0);
+  assert.equal(proseParsed.visibleText, prose);
+});
+

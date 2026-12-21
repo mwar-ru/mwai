@@ -110,6 +110,74 @@ export function detectReasoningTextLoop(reasoning?: string | null): boolean {
   return false;
 }
 
+export interface StreamCompletenessDecision {
+  isIncomplete: boolean;
+  reason?: 'length' | 'stream_eof' | 'unclosed_think' | 'mid_word_cutoff';
+  summary?: string;
+  nudgePrompt?: string;
+}
+
+export function evaluateStreamCompleteness(params: {
+  content: string;
+  reasoning?: string | null;
+  finishReason?: string | null;
+  hasToolCalls: boolean;
+}): StreamCompletenessDecision {
+  if (params.hasToolCalls) {
+    return { isIncomplete: false };
+  }
+  const fr = (params.finishReason ?? '').trim().toLowerCase();
+  const trimmed = params.content.trim();
+
+  if (fr === 'length' || fr === 'max_tokens') {
+    return {
+      isIncomplete: true,
+      reason: 'length',
+      summary: '⚙️ Система: Ответ модели оборвался по лимиту max_tokens — запрошено продолжение',
+      nudgePrompt:
+        'Системный супервизор (StreamContinuation): твой предыдущий вывод оборвался по лимиту токенов. Продолжи строго с места обрыва, заверши мысль или вызови нужный <tool_call>.',
+    };
+  }
+
+  if (fr === 'stream_eof') {
+    return {
+      isIncomplete: true,
+      reason: 'stream_eof',
+      summary: '⚙️ Система: Поток LLM оборвался без завершающего маркера — запрошено продолжение',
+      nudgePrompt:
+        'Системный супервизор (StreamContinuation): поток ответа внезапно прервался на сервере модели. Продолжи строго с места обрыва и выполни следующий шаг через <tool_call>.',
+    };
+  }
+
+  if (/<think>/i.test(trimmed) && !/<\/think>/i.test(trimmed)) {
+    return {
+      isIncomplete: true,
+      reason: 'unclosed_think',
+      summary: '⚙️ Система: Блок рассуждений <think> не был закрыт — запрошено завершение шага',
+      nudgePrompt:
+        'Системный супервизор (StreamContinuation): блок размышлений не завершился действием. Закрой рассуждения и сразу выполни следующий шаг через <tool_call>.',
+    };
+  }
+
+  // If no explicit stop/end_turn reason was reported and output ends mid-word / mid-phrase
+  const isCleanStopReason = fr === 'stop' || fr === 'end_turn' || fr === 'stop_sequence';
+  if (!isCleanStopReason && trimmed.length >= 12) {
+    const endsWithPunctuation = /[.!?…)"'»\]`*}>:;\n]$/.test(trimmed);
+    const endsWithAlphaOrComma = /[а-яёa-z0-9,\-—–(«\[]$/i.test(trimmed);
+    if (!endsWithPunctuation && endsWithAlphaOrComma) {
+      return {
+        isIncomplete: true,
+        reason: 'mid_word_cutoff',
+        summary: '⚙️ Система: Обнаружен обрыв ответа на полуслове — запрошено продолжение',
+        nudgePrompt:
+          'Системный супервизор (StreamContinuation): ответ оборвался на полуслове без завершающей пунктуации или вызова инструмента. Продолжи ровно с места обрыва и вызови нужный <tool_call>.',
+      };
+    }
+  }
+
+  return { isIncomplete: false };
+}
+
 export function evaluateNoToolResponse(params: {
   visibleText: string;
   reasoning?: string | null;
@@ -119,6 +187,8 @@ export function evaluateNoToolResponse(params: {
   allowLocalShellTool: boolean;
   nudgesUsed: number;
   maxNudges?: number;
+  totalNudgesUsed?: number;
+  maxTotalNudges?: number;
 }): SupervisorNudgeDecision {
   const {
     visibleText,
@@ -129,6 +199,8 @@ export function evaluateNoToolResponse(params: {
     allowLocalShellTool,
     nudgesUsed,
     maxNudges = 6,
+    totalNudgesUsed = 0,
+    maxTotalNudges = 24,
   } = params;
 
   const trimmed = visibleText.trim();
@@ -136,7 +208,7 @@ export function evaluateNoToolResponse(params: {
   const anyVerification = history.some((h) => h.hadVerificationCommand);
   const planSummary = summarizePlanProgress(plan);
 
-  if (nudgesUsed >= maxNudges) {
+  if (nudgesUsed >= maxNudges || totalNudgesUsed >= maxTotalNudges) {
     return {
       shouldContinue: false,
       escalatedStop: true,

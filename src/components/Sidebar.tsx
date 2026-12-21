@@ -400,8 +400,9 @@ export function Sidebar({
             className={`fixed inset-0 bg-slate-950/50 backdrop-blur-[1px] ${
               openMobile ? 'mwai-anim-backdrop-in' : 'mwai-anim-backdrop-out pointer-events-none'
             }`}
-            onPointerDown={onCloseMobile}
-            onClick={onCloseMobile}
+            onClick={(e) => {
+              if (e.target === e.currentTarget) onCloseMobile();
+            }}
             aria-hidden="true"
           />
           <div

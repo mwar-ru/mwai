@@ -124,10 +124,27 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
   let supportedLevels: string[] = [];
   let contextLength: number | null = null;
 
+  const metaObj =
+    rec.metadata && typeof rec.metadata === 'object' && !Array.isArray(rec.metadata)
+      ? (rec.metadata as Record<string, unknown>)
+      : null;
+  const llamaMetaObj =
+    rec.meta && typeof rec.meta === 'object' && !Array.isArray(rec.meta)
+      ? (rec.meta as Record<string, unknown>)
+      : null;
+
+  const pickPositiveNum = (v: unknown): number | null =>
+    typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+
   const ctx =
-    (typeof rec.context_length === 'number' && rec.context_length > 0 ? rec.context_length : null) ??
-    (typeof rec.inputTokenLimit === 'number' && rec.inputTokenLimit > 0 ? rec.inputTokenLimit : null) ??
-    (typeof rec.max_context_length === 'number' && rec.max_context_length > 0 ? rec.max_context_length : null);
+    pickPositiveNum(rec.context_length) ??
+    pickPositiveNum(rec.inputTokenLimit) ??
+    pickPositiveNum(rec.max_context_length) ??
+    pickPositiveNum(rec.n_ctx_train) ??
+    pickPositiveNum(metaObj?.context_length) ??
+    pickPositiveNum(metaObj?.max_context_length) ??
+    pickPositiveNum(llamaMetaObj?.n_ctx_train) ??
+    pickPositiveNum(llamaMetaObj?.context_length);
   if (ctx) contextLength = ctx;
 
   // OpenRouter supported_parameters
@@ -150,6 +167,16 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
   if (typeof rec.thinking === 'boolean') {
     supportsThinking = rec.thinking;
     supportedLevels = rec.thinking ? ['none', 'low', 'medium', 'high'] : ['none'];
+  }
+
+  // llama-swap metadata reasoning_mode / reasoning_effort
+  const rawReasoningMode = typeof metaObj?.reasoning_mode === 'string' ? metaObj.reasoning_mode.toLowerCase() : '';
+  if (rawReasoningMode === 'always') {
+    supportsThinking = true;
+    supportedLevels = ['low', 'medium', 'high'];
+  } else if (rawReasoningMode === 'optional' || rawReasoningMode === 'enabled') {
+    supportsThinking = true;
+    supportedLevels = ['none', 'low', 'medium', 'high'];
   }
 
   // Ollama / generic capabilities array
@@ -266,6 +293,36 @@ export function buildOpenAiMessages(
       if (msg.role === 'user' || msg.role === 'assistant') {
         const trimmed = msg.content.trim();
         const atts = mapAttachmentsToLlmPayloads(msg.attachments);
+        const hasToolTrace =
+          msg.role === 'assistant' && Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0;
+        if (hasToolTrace && msg.toolCalls) {
+          const alreadyHasMarkup = /<(?:tool_call|mcp_call|function=|invoke\s)/i.test(trimmed);
+          const recentCalls = msg.toolCalls.slice(0, 6);
+          const callLines = recentCalls.map((tc) => {
+            const rawArgs = (tc.argsText || tc.argsPreview || '{}').trim();
+            const compactArgs = rawArgs.length > 400 ? '{}' : rawArgs;
+            return `<tool_call>{"name": ${JSON.stringify(tc.toolName)}, "args": ${compactArgs}}</tool_call>`;
+          });
+          const assistantContent = alreadyHasMarkup
+            ? trimmed
+            : [trimmed, callLines.join('\n')].filter(Boolean).join('\n\n');
+          if (assistantContent || atts.length > 0) {
+            result.push({
+              role: 'assistant',
+              content: assistantContent,
+              ...(atts.length > 0 ? { attachments: atts } : {}),
+            });
+            const obsLines = recentCalls.map(
+              (tc) =>
+                `<tool_result name="${tc.toolName}" status="${tc.status}">\n${tc.summary.slice(0, 220)}\n</tool_result>`,
+            );
+            result.push({
+              role: 'user',
+              content: obsLines.join('\n'),
+            });
+          }
+          continue;
+        }
         if (trimmed || atts.length > 0) {
           result.push({
             role: msg.role,

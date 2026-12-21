@@ -1,4 +1,4 @@
-import type { ActiveRequestSlot, PlatformKind, ProviderConfig } from '../types/mwai';
+import type { ActiveRequestSlot, AgentPolicy, PlatformKind, ProviderConfig } from '../types/mwai';
 
 export interface ConcurrencyCheckResult {
   allowed: boolean;
@@ -98,12 +98,16 @@ export function autoGenerateChatTitle(prompt: string): string {
   return `${base.trim()}…`;
 }
 
-export function isAgentToolAllowed(policy: 'auto' | 'plan' | 'build', toolName: string): boolean {
-  if (policy !== 'plan') return true;
+export function isAgentToolAllowed(policy: AgentPolicy, toolName: string): boolean {
+  if (policy !== 'plan' && policy !== 'watch') return true;
   const mutatingTools = new Set([
     'project_write_file',
     'project_edit_file',
     'project_delete_file',
+    'project_generate_svg',
+    'project_generate_image',
+    'project_generate_icon',
+    'project_generate_audio',
     'project_run_command',
     'git_commit',
     'git_push',

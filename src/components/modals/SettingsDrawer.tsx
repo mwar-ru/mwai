@@ -85,6 +85,8 @@ import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
 import { PathPickerInput } from '../ui/PathPickerInput';
 import { McpToolsInspector } from './McpToolsInspector';
 import { PromptMemoryPanel } from './PromptMemoryPanel';
+import { WatchTelegramSettingsPanel } from './WatchTelegramSettingsPanel';
+import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type {
   BubbleSurfaceMode,
   GitServiceKind,
@@ -108,6 +110,7 @@ export type SettingsSection =
   | 'prompts_memory'
   | 'search_mcp'
   | 'agent_git'
+  | 'watch_telegram'
   | 'data_sync'
   | 'appearance'
   | 'sounds_power'
@@ -158,6 +161,7 @@ interface SettingsDrawerProps {
   releaseHistory: ReleaseHistoryItem[];
   previousInstalledVersion?: string | null;
   manualUpdateMode: boolean;
+  onTestTelegramTrigger?: () => Promise<string>;
   pendingAndroidApkPath: string | null;
   remoteHostStatus: RemoteHostStatusUi | null;
   remoteProbeStatus: RemoteProbeResultUi | null;
@@ -244,6 +248,7 @@ export function SettingsDrawer({
   releaseHistory,
   previousInstalledVersion,
   manualUpdateMode,
+  onTestTelegramTrigger,
   pendingAndroidApkPath,
   remoteHostStatus,
   remoteProbeStatus,
@@ -457,6 +462,8 @@ export function SettingsDrawer({
     };
   }, [open, systemLogFocusSeq, section]);
 
+  const backdropClose = useSafeBackdropClose(onClose);
+
   if (!rendered) return null;
 
   const isDesktop = isDesktopPlatform(settings.platform);
@@ -497,6 +504,14 @@ export function SettingsDrawer({
         ? 'Без лимита шагов · Git · параметры LLM'
         : `До ${clampAgentMaxSteps(settings.maxAgentSteps)} шагов · Git · параметры LLM`,
       icon: <FolderGit2 className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
+    },
+    {
+      id: 'watch_telegram',
+      title: 'Слежение (Watch), триггеры и Telegram',
+      subtitle: settings.telegramConfig?.enabled
+        ? `База знаний · Telegram активен${settings.telegramConfig.botUsername ? ` (@${settings.telegramConfig.botUsername.replace(/^@/, '')})` : ''}`
+        : 'Папка знаний, шаблоны сводок и Telegram-бот без сервера',
+      icon: <Eye className="h-4 w-4 text-teal-600 dark:text-teal-400" />,
     },
     {
       id: 'data_sync',
@@ -553,12 +568,7 @@ export function SettingsDrawer({
       role="dialog"
       aria-modal="true"
       aria-label="Настройки mwai"
-      onPointerDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      {...backdropClose}
       className={`fixed inset-0 z-50 flex items-start justify-end sm:p-3 lg:items-center lg:justify-center lg:p-6 bg-slate-950/60 backdrop-blur-[2px] ${
         open ? 'mwai-anim-backdrop-in' : 'mwai-anim-backdrop-out pointer-events-none'
       }`}
@@ -3931,6 +3941,13 @@ export function SettingsDrawer({
                 </div>
               </div>
             </div>
+          )}
+          {section === 'watch_telegram' && (
+            <WatchTelegramSettingsPanel
+              settings={settings}
+              onUpdateSettings={onUpdateSettings}
+              onTestTelegramTrigger={onTestTelegramTrigger}
+            />
           )}
           </div>
         </div>

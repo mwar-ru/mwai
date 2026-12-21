@@ -1,7 +1,7 @@
 export interface ExtractedToolCall {
   name: string;
   arguments: Record<string, unknown>;
-  rawFormat: 'xml' | 'bbcode' | 'fence';
+  rawFormat: 'xml' | 'bbcode' | 'fence' | 'bullet';
 }
 
 export interface ParsedAssistantPayload {
@@ -230,10 +230,98 @@ export function stripToolCallMarkup(raw: string): string {
   text = text.replace(/<\/(?:mcp_call|tool_call|api_call|function|invoke|parameter)>/gi, '');
   text = text.replace(/<details>\s*(?:<summary>[\s\S]*?<\/summary>)?\s*<\/details>/gi, '');
 
+  // Strip standalone ► / ▶ / ▸ bullet tool-call blocks (complete or truncated mid-JSON)
+  text = stripBulletToolCalls(text).cleaned;
+
   // Restore masked code spans/blocks
   text = restore(text);
 
   return text.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+const BULLET_TOOL_HEADER_RE =
+  /(^|\n)([ \t]*(?:►|▶|▸)[ \t]*([a-z][a-z0-9_]*_[a-z0-9_]+|mcp__[a-zA-Z0-9_.-]+)[ \t]*(?:\r?\n[ \t]*|[ \t]+))(?=\{)/g;
+
+function scanBalancedJsonSpan(text: string, braceStart: number): { endIdx: number; truncated: boolean } {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = braceStart; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        return { endIdx: i, truncated: false };
+      }
+    }
+  }
+  return { endIdx: -1, truncated: depth > 0 };
+}
+
+export function extractBulletToolCalls(
+  maskedText: string,
+  restore: (val: string) => string,
+): { calls: ExtractedToolCall[]; remaining: string; hasTruncated: boolean } {
+  const calls: ExtractedToolCall[] = [];
+  let hasTruncated = false;
+  let out = '';
+  let cursor = 0;
+
+  BULLET_TOOL_HEADER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = BULLET_TOOL_HEADER_RE.exec(maskedText)) !== null) {
+    const matchStart = m.index;
+    const prefixNewline = m[1];
+    const lineStart = matchStart + prefixNewline.length;
+    if (lineStart < cursor) continue;
+
+    const toolName = m[3].trim();
+    const braceStart = matchStart + m[0].length;
+    const span = scanBalancedJsonSpan(maskedText, braceStart);
+
+    if (span.endIdx !== -1) {
+      const jsonRaw = restore(maskedText.slice(braceStart, span.endIdx + 1));
+      const parsedArgs = recoverJsonObject(jsonRaw);
+      if (parsedArgs) {
+        calls.push({
+          name: toolName,
+          arguments: parsedArgs,
+          rawFormat: 'bullet',
+        });
+        out += maskedText.slice(cursor, lineStart);
+        cursor = span.endIdx + 1;
+        BULLET_TOOL_HEADER_RE.lastIndex = cursor;
+        continue;
+      }
+    } else if (span.truncated) {
+      hasTruncated = true;
+      out += maskedText.slice(cursor, lineStart);
+      cursor = maskedText.length;
+      break;
+    }
+  }
+
+  out += maskedText.slice(cursor);
+  return { calls, remaining: out, hasTruncated };
+}
+
+function stripBulletToolCalls(maskedText: string): { cleaned: string; hasTruncated: boolean } {
+  const res = extractBulletToolCalls(maskedText, (v) => v);
+  return { cleaned: res.remaining, hasTruncated: res.hasTruncated };
 }
 
 /**
@@ -304,6 +392,13 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
   if (standaloneXml.calls.length > 0) {
     toolCalls.push(...standaloneXml.calls);
     text = standaloneXml.remaining;
+  }
+
+  // Fallback: extract ► / ▶ / ▸ tool_name { ...json... } blocks emitted after context drift/compaction
+  const bulletRes = extractBulletToolCalls(text, restore);
+  if (bulletRes.calls.length > 0) {
+    toolCalls.push(...bulletRes.calls);
+    text = bulletRes.remaining;
   }
 
   return {

@@ -382,10 +382,26 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
                 delta.usage_tokens = Some(out_tok as usize);
                 has_usage = true;
             }
+        } else if ev_type == "message_stop" {
+            if usage.finish_reason.is_none() {
+                usage.finish_reason = Some("end_turn".to_string());
+                delta.finish_reason = Some("end_turn".to_string());
+                has_usage = true;
+            }
         }
     }
 
     // 7. Ollama NDJSON chat chunk shape
+    if json.get("done").and_then(|v| v.as_bool()) == Some(true) {
+        let reason = json
+            .get("done_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("stop");
+        delta.finish_reason = Some(reason.to_string());
+        usage.finish_reason = Some(reason.to_string());
+        has_usage = true;
+    }
     if let Some(msg) = json.get("message").and_then(|v| v.as_object()) {
         if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
             delta.content.push_str(c);
@@ -688,6 +704,7 @@ impl LlmHttpClient {
             .pointer("/default_generation_settings/n_ctx")
             .and_then(|v| v.as_u64())
             .or_else(|| body.pointer("/meta/context_length").and_then(|v| v.as_u64()))
+            .or_else(|| body.pointer("/slots/0/n_ctx").and_then(|v| v.as_u64()))
             .map(|v| v as usize);
 
         let efforts = body
@@ -997,9 +1014,11 @@ impl LlmHttpClient {
         let mut stream = resp.bytes_stream();
         let mut raw_buf: Vec<u8> = Vec::with_capacity(4096);
         let mut final_usage: Option<StreamUsageDetails> = None;
+        let mut saw_done_marker = false;
 
         let handle_line = |raw_line: &str,
                            final_usage: &mut Option<StreamUsageDetails>,
+                           saw_done_marker: &mut bool,
                            on_delta: &mut F|
          -> bool {
             let line = raw_line.trim();
@@ -1015,6 +1034,7 @@ impl LlmHttpClient {
                 return false;
             };
             if payload == "[DONE]" {
+                *saw_done_marker = true;
                 return true;
             }
             if let Some(delta) = parse_sse_chunk(payload) {
@@ -1056,7 +1076,7 @@ impl LlmHttpClient {
                             while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                                 let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
                                 let line_str = String::from_utf8_lossy(&line_bytes);
-                                if handle_line(&line_str, &mut final_usage, &mut on_delta) {
+                                if handle_line(&line_str, &mut final_usage, &mut saw_done_marker, &mut on_delta) {
                                     return Ok((false, final_usage));
                                 }
                             }
@@ -1072,11 +1092,32 @@ impl LlmHttpClient {
 
         if !raw_buf.is_empty() {
             let tail = String::from_utf8_lossy(&raw_buf);
-            let _ = handle_line(&tail, &mut final_usage, &mut on_delta);
+            let _ = handle_line(&tail, &mut final_usage, &mut saw_done_marker, &mut on_delta);
         }
 
-        Ok((false, final_usage))
+        Ok((false, finalize_sse_eof_usage(saw_done_marker, final_usage)))
     }
+}
+
+pub fn finalize_sse_eof_usage(
+    saw_done_marker: bool,
+    final_usage: Option<StreamUsageDetails>,
+) -> Option<StreamUsageDetails> {
+    if saw_done_marker {
+        return final_usage;
+    }
+    let has_finish_reason = final_usage
+        .as_ref()
+        .and_then(|u| u.finish_reason.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some();
+    if has_finish_reason {
+        return final_usage;
+    }
+    let mut updated = final_usage.unwrap_or_default();
+    updated.finish_reason = Some("stream_eof".to_string());
+    Some(updated)
 }
 
 #[cfg(test)]
@@ -1141,5 +1182,24 @@ mod tests {
         assert_eq!(a.content, "Hi Claude");
 
         assert!(parse_sse_chunk("[DONE]").is_none());
+    }
+
+    #[test]
+    fn test_finalize_sse_eof_usage_flags_premature_drop() {
+        let dropped = finalize_sse_eof_usage(false, None).expect("usage");
+        assert_eq!(dropped.finish_reason.as_deref(), Some("stream_eof"));
+
+        let clean_done = finalize_sse_eof_usage(true, None);
+        assert!(clean_done.is_none());
+
+        let clean_reason = finalize_sse_eof_usage(
+            false,
+            Some(StreamUsageDetails {
+                finish_reason: Some("stop".to_string()),
+                ..Default::default()
+            }),
+        )
+        .expect("usage");
+        assert_eq!(clean_reason.finish_reason.as_deref(), Some("stop"));
     }
 }

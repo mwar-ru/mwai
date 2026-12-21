@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, FileJson, FolderSearch, Upload, X } from 'lucide-react';
 import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
+import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import { SAMPLE_MWAI_GODOT_CONFIG } from '../../core/migration';
 import type { GodotImportReport } from '../../types/mwai';
 
@@ -68,6 +69,8 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
     }
   }, [open, mounted]);
 
+  const backdropClose = useSafeBackdropClose(onClose);
+
   if (!mounted) return null;
 
   const handleLoadCandidate = async (path: string) => {
@@ -120,12 +123,7 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
       role="dialog"
       aria-modal="true"
       aria-label="Миграция из mwai_godot"
-      onPointerDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+      {...backdropClose}
       className={`fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] ${
         closing ? 'mwai-anim-backdrop-out' : 'mwai-anim-backdrop-in'
       }`}
