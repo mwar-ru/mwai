@@ -1,0 +1,343 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Maximize2, Minimize2, ZoomIn, ZoomOut } from 'lucide-react';
+import {
+  clampPreviewZoom,
+  computeFitZoom,
+  computePinchTransform,
+  computeWheelNextZoom,
+  computeZoomAtPoint,
+  MAX_PREVIEW_ZOOM,
+  MIN_PREVIEW_ZOOM,
+  type PreviewTransformState,
+} from '../../core/assetPreview';
+
+interface AssetImageViewportProps {
+  src: string;
+  alt: string;
+  testId: string;
+  onNaturalDimensions?: (dims: { w: number; h: number }) => void;
+  onImageError?: () => void;
+}
+
+interface PointerPoint {
+  x: number;
+  y: number;
+}
+
+export function AssetImageViewport({
+  src,
+  alt,
+  testId,
+  onNaturalDimensions,
+  onImageError,
+}: AssetImageViewportProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [transform, setTransform] = useState<PreviewTransformState>({
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+  });
+  const transformRef = useRef<PreviewTransformState>(transform);
+  transformRef.current = transform;
+
+  const [naturalDims, setNaturalDims] = useState<{ w: number; h: number } | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+
+  const activePointersRef = useRef<Map<number, PointerPoint>>(new Map());
+  const dragStartRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startPanX: number;
+    startPanY: number;
+  } | null>(null);
+  const pinchStartRef = useRef<{
+    startState: PreviewTransformState;
+    startDistance: number;
+    startMidOffsetX: number;
+    startMidOffsetY: number;
+  } | null>(null);
+
+  const fitToViewport = useCallback(
+    (dims?: { w: number; h: number } | null) => {
+      const box = containerRef.current?.getBoundingClientRect();
+      const targetDims = dims ?? naturalDims;
+      if (box && targetDims && targetDims.w > 0 && targetDims.h > 0) {
+        const fit = computeFitZoom(box.width, box.height, targetDims.w, targetDims.h, 24);
+        setTransform({ zoom: fit, panX: 0, panY: 0 });
+      } else {
+        setTransform({ zoom: 1, panX: 0, panY: 0 });
+      }
+    },
+    [naturalDims],
+  );
+
+  // Reset transform whenever asset source changes
+  useEffect(() => {
+    setNaturalDims(null);
+    setTransform({ zoom: 1, panX: 0, panY: 0 });
+    activePointersRef.current.clear();
+    dragStartRef.current = null;
+    pinchStartRef.current = null;
+    setIsDragging(false);
+  }, [src]);
+
+  // Non-passive wheel listener so Ctrl+Wheel / trackpad pinch zooms the preview without zooming the whole window
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = el.getBoundingClientRect();
+      const focalX = e.clientX - (rect.left + rect.width / 2);
+      const focalY = e.clientY - (rect.top + rect.height / 2);
+      const nextZoom = computeWheelNextZoom(transformRef.current.zoom, e.deltaY);
+      setTransform((cur) => computeZoomAtPoint(cur, nextZoom, focalX, focalY));
+    };
+    el.addEventListener('wheel', handleWheel, { passive: false });
+    return () => el.removeEventListener('wheel', handleWheel);
+  }, []);
+
+  const getTwoPointerGeometry = () => {
+    const pts = Array.from(activePointersRef.current.values());
+    if (pts.length < 2) return null;
+    const [a, b] = pts;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const distance = Math.hypot(dx, dy);
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+    const rect = containerRef.current?.getBoundingClientRect();
+    const midOffsetX = rect ? midX - (rect.left + rect.width / 2) : 0;
+    const midOffsetY = rect ? midY - (rect.top + rect.height / 2) : 0;
+    return { distance, midOffsetX, midOffsetY };
+  };
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer events in tests
+    }
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointersRef.current.size === 1) {
+      dragStartRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        startPanX: transformRef.current.panX,
+        startPanY: transformRef.current.panY,
+      };
+      pinchStartRef.current = null;
+      setIsDragging(true);
+    } else if (activePointersRef.current.size >= 2) {
+      dragStartRef.current = null;
+      const geom = getTwoPointerGeometry();
+      if (geom) {
+        pinchStartRef.current = {
+          startState: transformRef.current,
+          startDistance: Math.max(2, geom.distance),
+          startMidOffsetX: geom.midOffsetX,
+          startMidOffsetY: geom.midOffsetY,
+        };
+      }
+      setIsDragging(true);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!activePointersRef.current.has(e.pointerId)) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      activePointersRef.current.delete(e.pointerId);
+      dragStartRef.current = null;
+      pinchStartRef.current = null;
+      setIsDragging(false);
+      return;
+    }
+    activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointersRef.current.size >= 2 && pinchStartRef.current) {
+      const geom = getTwoPointerGeometry();
+      if (!geom) return;
+      const next = computePinchTransform({
+        startState: pinchStartRef.current.startState,
+        startDistance: pinchStartRef.current.startDistance,
+        currentDistance: geom.distance,
+        startMidOffsetX: pinchStartRef.current.startMidOffsetX,
+        startMidOffsetY: pinchStartRef.current.startMidOffsetY,
+        currentMidOffsetX: geom.midOffsetX,
+        currentMidOffsetY: geom.midOffsetY,
+      });
+      setTransform(next);
+      return;
+    }
+
+    if (dragStartRef.current && dragStartRef.current.pointerId === e.pointerId) {
+      const dx = e.clientX - dragStartRef.current.startX;
+      const dy = e.clientY - dragStartRef.current.startY;
+      setTransform((cur) => ({
+        ...cur,
+        panX: Math.round((dragStartRef.current!.startPanX + dx) * 100) / 100,
+        panY: Math.round((dragStartRef.current!.startPanY + dy) * 100) / 100,
+      }));
+    }
+  };
+
+  const handlePointerEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(e.pointerId);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore synthetic events
+    }
+
+    if (activePointersRef.current.size === 1) {
+      const [remainingId, pt] = Array.from(activePointersRef.current.entries())[0];
+      pinchStartRef.current = null;
+      dragStartRef.current = {
+        pointerId: remainingId,
+        startX: pt.x,
+        startY: pt.y,
+        startPanX: transformRef.current.panX,
+        startPanY: transformRef.current.panY,
+      };
+      setIsDragging(true);
+    } else if (activePointersRef.current.size === 0) {
+      dragStartRef.current = null;
+      pinchStartRef.current = null;
+      setIsDragging(false);
+    }
+  };
+
+  const zoomPercent = Math.round(transform.zoom * 100);
+
+  const stepZoom = (factor: number) => {
+    setTransform((cur) => computeZoomAtPoint(cur, clampPreviewZoom(cur.zoom * factor), 0, 0));
+  };
+
+  return (
+    <div className="space-y-2">
+      {/* Zoom controls bar */}
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-300/80 bg-slate-100/80 px-2 py-1 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-900/75">
+        <button
+          type="button"
+          data-testid="asset-zoom-out"
+          onClick={() => stepZoom(0.8)}
+          aria-label="Уменьшить масштаб"
+          title="Уменьшить масштаб"
+          className="rounded p-1 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          <ZoomOut className="h-3.5 w-3.5" />
+        </button>
+
+        <input
+          type="range"
+          data-testid="asset-zoom-slider"
+          aria-label="Масштаб изображения"
+          min={Math.round(MIN_PREVIEW_ZOOM * 100)}
+          max={Math.round(MAX_PREVIEW_ZOOM * 100)}
+          step={5}
+          value={zoomPercent}
+          onChange={(e) => {
+            const pct = Number(e.target.value);
+            if (Number.isFinite(pct)) {
+              setTransform((cur) => computeZoomAtPoint(cur, pct / 100, 0, 0));
+            }
+          }}
+          className="h-1.5 min-w-[84px] flex-1 cursor-pointer accent-sky-500"
+        />
+
+        <button
+          type="button"
+          data-testid="asset-zoom-in"
+          onClick={() => stepZoom(1.25)}
+          aria-label="Увеличить масштаб"
+          title="Увеличить масштаб"
+          className="rounded p-1 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          <ZoomIn className="h-3.5 w-3.5" />
+        </button>
+
+        <span
+          data-testid="asset-zoom-percent"
+          className="w-11 text-right font-mono font-medium text-slate-700 dark:text-slate-200 tabular-nums"
+        >
+          {zoomPercent}%
+        </span>
+
+        <button
+          type="button"
+          data-testid="asset-zoom-fit"
+          onClick={() => fitToViewport()}
+          title="Вписать в область просмотра (двойной клик по картинке)"
+          className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 font-medium text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          <Minimize2 className="h-3 w-3" />
+          Вписать
+        </button>
+
+        <button
+          type="button"
+          data-testid="asset-zoom-actual"
+          onClick={() => setTransform({ zoom: 1, panX: 0, panY: 0 })}
+          title="Масштаб 1:1 (100%)"
+          className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 font-medium text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+        >
+          <Maximize2 className="h-3 w-3" />
+          1:1
+        </button>
+      </div>
+
+      {/* Interactive pan/zoom canvas */}
+      <div
+        ref={containerRef}
+        data-testid="asset-pan-zoom-viewport"
+        data-zoom={String(transform.zoom)}
+        data-pan-x={String(transform.panX)}
+        data-pan-y={String(transform.panY)}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerEnd}
+        onPointerCancel={handlePointerEnd}
+        onDoubleClick={() => fitToViewport()}
+        title="Перетаскивайте ЛКМ или пальцем · Ctrl+колёсико или сведение двумя пальцами — масштаб · Двойной клик — вписать"
+        className={`relative flex h-[300px] min-h-[220px] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-300/80 select-none touch-none dark:border-slate-800 bg-[length:16px_16px] bg-[image:linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16)),linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16))] bg-[position:0_0,8px_8px] ${
+          isDragging ? 'cursor-grabbing' : 'cursor-grab'
+        }`}
+      >
+        <img
+          src={src}
+          alt={alt}
+          draggable={false}
+          data-testid={testId}
+          onLoad={(e) => {
+            const img = e.currentTarget;
+            if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+              const dims = { w: img.naturalWidth, h: img.naturalHeight };
+              setNaturalDims(dims);
+              onNaturalDimensions?.(dims);
+              fitToViewport(dims);
+            }
+          }}
+          onError={() => onImageError?.()}
+          style={{
+            transform: `translate3d(${transform.panX}px, ${transform.panY}px, 0) scale(${transform.zoom})`,
+            transformOrigin: 'center center',
+          }}
+          className="max-w-none pointer-events-none select-none drop-shadow-sm will-change-transform"
+        />
+
+        <span className="pointer-events-none absolute bottom-1.5 right-2 rounded bg-slate-900/60 px-1.5 py-0.5 text-[0.625rem] text-slate-200 backdrop-blur-xs">
+          ЛКМ / палец — сдвиг · Ctrl+колесо / щипок — зум
+        </span>
+      </div>
+    </div>
+  );
+}

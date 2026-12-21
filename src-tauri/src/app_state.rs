@@ -69,6 +69,8 @@ pub struct ChatMessage {
     pub id: String,
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub raw_content: Option<String>,
     pub thinking: Option<String>,
     pub in_context: bool,
     pub temporary_context: bool,

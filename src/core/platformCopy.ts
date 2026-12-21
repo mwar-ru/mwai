@@ -142,9 +142,31 @@ export function getSettingsPowerCopy(
   };
 }
 
-export function getComposerPlaceholder(modeLabel: string, platform: PlatformKind): string {
-  if (platform === 'android') {
-    return `Сообщение для режима «${modeLabel}» (/ — команды)…`;
+export function getComposerPlaceholder(
+  modeLabel: string,
+  platform: PlatformKind,
+  availableWidthPx?: number,
+  isInterruptMode = false,
+): string {
+  const width = typeof availableWidthPx === 'number' && Number.isFinite(availableWidthPx)
+    ? availableWidthPx
+    : 640;
+
+  if (isInterruptMode) {
+    if (width < 220) return 'Вклиниться…';
+    if (width < 380) return 'Вклиниться в задачу…';
+    if (width < 540) return 'Новое сообщение вклинится в задачу…';
+    return 'Новое сообщение вклинится в текущую задачу (Enter — вклиниться)…';
+  }
+
+  if (width < 200) {
+    return 'Сообщение…';
+  }
+  if (width < 320) {
+    return `Сообщение (${modeLabel})…`;
+  }
+  if (width < 480 || platform === 'android') {
+    return `Сообщение · ${modeLabel} (/ — команды)…`;
   }
   return `Сообщение для режима «${modeLabel}» (Enter — отправить, / — команды)…`;
 }

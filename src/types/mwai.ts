@@ -91,6 +91,7 @@ export interface MessageItem {
   id: string;
   role: 'user' | 'assistant';
   content: string;
+  rawContent?: string;
   thinking?: string;
   createdAt: string;
   model?: string;

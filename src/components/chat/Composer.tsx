@@ -37,6 +37,8 @@ interface ComposerProps {
   reasoningEffort: ReasoningEffort;
   activeSlots: ActiveRequestSlot[];
   isCurrentScopeStreaming: boolean;
+  busyLabel?: string;
+  interruptNotice?: string;
   queuedCount: number;
   webSearchEnabled: boolean;
   slashCommands: SlashCommandConfig[];
@@ -68,6 +70,8 @@ export function Composer({
   reasoningEffort,
   activeSlots,
   isCurrentScopeStreaming,
+  busyLabel,
+  interruptNotice,
   queuedCount,
   webSearchEnabled,
   slashCommands,
@@ -90,6 +94,31 @@ export function Composer({
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [textareaWidthPx, setTextareaWidthPx] = useState<number>(640);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const updateWidth = () => {
+      const next = Math.round(el.clientWidth);
+      if (next > 0) setTextareaWidthPx(next);
+    };
+    updateWidth();
+    const ro = new ResizeObserver(updateWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const minH = 38;
+    const maxH = 240;
+    el.style.height = 'auto';
+    const nextH = text.length === 0 ? minH : Math.min(maxH, Math.max(minH, el.scrollHeight));
+    el.style.height = `${nextH}px`;
+    el.style.overflowY = el.scrollHeight > maxH ? 'auto' : 'hidden';
+  }, [text, textareaWidthPx]);
 
   useEffect(() => {
     if (!insertMention?.text) return;
@@ -212,6 +241,17 @@ export function Composer({
               <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
               <span className="break-words">{concurrencyCheck.reason}</span>
             </div>
+          </div>
+        )}
+
+        {/* Active task / CI-wait interrupt hint */}
+        {isCurrentScopeStreaming && interruptNotice && (
+          <div
+            data-testid="composer-interrupt-notice"
+            className="mb-2 flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[0.71875rem] text-amber-800 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200"
+          >
+            <Zap className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span className="min-w-0 break-words">{interruptNotice}</span>
           </div>
         )}
 
@@ -413,6 +453,7 @@ export function Composer({
 
           <textarea
             ref={textareaRef}
+            data-testid="composer-textarea"
             rows={1}
             value={text}
             onChange={(e) => {
@@ -423,22 +464,37 @@ export function Composer({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                handleSubmit(false);
+                handleSubmit(isCurrentScopeStreaming);
               }
             }}
-            placeholder={getComposerPlaceholder(modeLabel, platform)}
+            placeholder={getComposerPlaceholder(
+              modeLabel,
+              platform,
+              textareaWidthPx,
+              isCurrentScopeStreaming,
+            )}
             aria-label={`Поле ввода для режима ${modeLabel}`}
-            className="max-h-36 min-h-[40px] sm:min-h-[36px] flex-1 resize-none bg-transparent py-1.5 text-[0.84375rem] leading-snug text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
+            className="min-h-[38px] max-h-[240px] min-w-0 flex-1 resize-none bg-transparent py-1.5 text-[0.84375rem] leading-snug text-slate-900 outline-none placeholder:truncate placeholder:text-slate-400 dark:text-slate-100"
           />
 
           <div className="flex items-center gap-1.5 shrink-0">
             {isCurrentScopeStreaming ? (
               <>
+                {busyLabel && (
+                  <span
+                    data-testid="composer-busy-label"
+                    title={busyLabel}
+                    className="hidden sm:inline-flex max-w-[180px] items-center gap-1.5 rounded-lg bg-slate-200/70 px-2 py-1 text-[0.6875rem] font-medium text-slate-600 dark:bg-slate-800/80 dark:text-slate-300 truncate"
+                  >
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500 animate-pulse" />
+                    <span className="truncate">{busyLabel}</span>
+                  </span>
+                )}
                 <button
                   type="button"
                   onClick={() => handleSubmit(true)}
-                  disabled={!text.trim()}
-                  title="Прервать текущий шаг и вклиниться с уточнением"
+                  disabled={!text.trim() && attachments.length === 0}
+                  title="Прервать текущий шаг или ожидание и вклиниться с новым сообщением"
                   className="inline-flex h-9 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-40 dark:text-amber-300 whitespace-nowrap"
                 >
                   <Zap className="h-3.5 w-3.5" />
@@ -448,6 +504,7 @@ export function Composer({
                   type="button"
                   onClick={onStopCurrentScope}
                   aria-label="Остановить генерацию"
+                  title={busyLabel || 'Остановить генерацию, инструменты или ожидание CI'}
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-500 whitespace-nowrap"
                 >
                   <Square className="h-3.5 w-3.5 fill-current" />

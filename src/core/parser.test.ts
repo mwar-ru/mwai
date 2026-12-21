@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildRawAssistantMessageText,
   isSafeHttpUrl,
   parseAssistantPayload,
   parseMarkdownBlocks,
   recoverJsonObject,
+  stripToolCallMarkup,
   tokenizeInline,
 } from './parser';
 
@@ -37,6 +39,120 @@ test('parseAssistantPayload extracts <think>, XML/BBCode tool calls, and strips 
   assert.equal(multiParsed.toolCalls.length, 2);
   assert.deepEqual(multiParsed.toolCalls[0].arguments, { path: 'a.dart' });
   assert.deepEqual(multiParsed.toolCalls[1].arguments, { path: 'b.dart' });
+});
+
+test('parseAssistantPayload parses <function=...><parameter=...> and <invoke name=...> formats', () => {
+  const raw = `Понял: с Steam видит контроллер, но input не проходит. Читаю код, где теряются события.
+<function=plan_create>
+<parameter=title>
+Починить поток событий геймпада (Steam видит, но не реагирует)
+</parameter>
+<parameter=goal>
+Найти в коде причину потери событий и выпустить 0.7.4
+</parameter>
+<parameter=steps>
+[{"title": "Прочитать lib/gamepad_source.dart целиком"}, {"title": "Проверить main.dart"}]
+</parameter>
+<parameter=max_results>
+15
+</parameter>
+<parameter=enabled>
+true
+</parameter>
+</function>`;
+
+  const parsed = parseAssistantPayload(raw);
+  assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].name, 'plan_create');
+  assert.equal(
+    parsed.toolCalls[0].arguments.title,
+    'Починить поток событий геймпада (Steam видит, но не реагирует)',
+  );
+  assert.ok(Array.isArray(parsed.toolCalls[0].arguments.steps));
+  assert.equal((parsed.toolCalls[0].arguments.steps as unknown[]).length, 2);
+  assert.equal(parsed.toolCalls[0].arguments.max_results, 15);
+  assert.equal(parsed.toolCalls[0].arguments.enabled, true);
+  assert.equal(
+    parsed.visibleText,
+    'Понял: с Steam видит контроллер, но input не проходит. Читаю код, где теряются события.',
+  );
+
+  const wrapped = `<tool_call><function=project_grep><parameter=pattern>gp\\.Gamepads</parameter><parameter=context_lines>3</parameter></function></tool_call>
+<invoke name="git_status"></invoke>`;
+  const wrappedParsed = parseAssistantPayload(wrapped);
+  assert.equal(wrappedParsed.toolCalls.length, 2);
+  assert.equal(wrappedParsed.toolCalls[0].name, 'project_grep');
+  assert.equal(wrappedParsed.toolCalls[0].arguments.context_lines, 3);
+  assert.equal(wrappedParsed.toolCalls[1].name, 'git_status');
+  assert.equal(wrappedParsed.visibleText, '');
+
+  const fenced = 'Проверяю:\n```tool_call\n{"name":"project_glob","args":{"pattern":"**/*.dart"}}\n```';
+  const fencedParsed = parseAssistantPayload(fenced);
+  assert.equal(fencedParsed.toolCalls.length, 1);
+  assert.equal(fencedParsed.toolCalls[0].name, 'project_glob');
+  assert.equal(fencedParsed.visibleText, 'Проверяю:');
+});
+
+test('stripToolCallMarkup removes raw/truncated tool tags while preserving prose and inline code', () => {
+  const dirty = `UI-логика чистая. Используй \`<tool_call>\` для отладки.
+<tool_call id="1">{"name":"project_grep","args":{"glob":"lib/main.dart"}}</tool_call>
+<tool_call>{"name":"project_glob","args":{"pattern":"/mwtt`;
+  assert.equal(
+    stripToolCallMarkup(dirty),
+    'UI-логика чистая. Используй `<tool_call>` для отладки.',
+  );
+  assert.equal(stripToolCallMarkup('Готово\n<function=plan_create><parameter=title>abc'), 'Готово');
+
+  // Exact real-world sample: valid nested <tool_call><function=git_status></function></tool_call>
+  // followed immediately by a truncated second <tool_call><function=git_log><parameter=limit>\n3\n</par
+  const realWorldMixed = `Принял — проверю фактическое состояние и добью публикацию одним заходом.<tool_call>
+<function=git_status>
+</function>
+</tool_call><tool_call>
+<function=git_log>
+<parameter=limit>
+3
+</par`;
+  const mixedParsed = parseAssistantPayload(realWorldMixed);
+  assert.equal(mixedParsed.toolCalls.length, 1);
+  assert.equal(mixedParsed.toolCalls[0].name, 'git_status');
+  assert.deepEqual(mixedParsed.toolCalls[0].arguments, {});
+  assert.equal(
+    mixedParsed.visibleText,
+    'Принял — проверю фактическое состояние и добью публикацию одним заходом.',
+  );
+
+  // Self-closing & omitted </function> inside closed </tool_call>
+  const relaxed = `<tool_call><function=git_status/></tool_call><tool_call><function=git_log><parameter=limit>5</parameter></tool_call>`;
+  const relaxedParsed = parseAssistantPayload(relaxed);
+  assert.equal(relaxedParsed.toolCalls.length, 2);
+  assert.equal(relaxedParsed.toolCalls[0].name, 'git_status');
+  assert.equal(relaxedParsed.toolCalls[1].name, 'git_log');
+  assert.equal(relaxedParsed.toolCalls[1].arguments.limit, 5);
+
+  // Multiline parameter preserves exact leading code indentation
+  const indentedEdit = `<tool_call><function=project_edit_file><parameter=old_text>
+    const x = 1;
+    return x;
+</parameter></function></tool_call>`;
+  const indentedParsed = parseAssistantPayload(indentedEdit);
+  assert.equal(indentedParsed.toolCalls[0].arguments.old_text, '    const x = 1;\n    return x;');
+
+  // Fenced code blocks mentioning <tool_call> are never executed or stripped
+  const proseWithExample = 'Пример формата:\n```xml\n<tool_call><function=git_status></function></tool_call>\n```\nГотово.';
+  const exampleParsed = parseAssistantPayload(proseWithExample);
+  assert.equal(exampleParsed.toolCalls.length, 0);
+  assert.ok(exampleParsed.visibleText.includes('<function=git_status>'));
+
+  // Raw copy builder preserves verbatim rawContent & thinking
+  const rawCopy = buildRawAssistantMessageText({
+    content: 'Принял',
+    rawContent: realWorldMixed,
+    thinking: 'Проверю git status',
+  });
+  assert.ok(rawCopy.includes('<think>\nПроверю git status\n</think>'));
+  assert.ok(rawCopy.includes('<function=git_status>'));
+  assert.ok(rawCopy.includes('</par'));
 });
 
 test('parseMarkdownBlocks parses GFM tables and diff code blocks safely', () => {

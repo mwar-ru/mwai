@@ -12,12 +12,14 @@ import {
   DEFAULT_AGENT_PANEL_ORDER,
   DEFAULT_COLUMN_WIDTHS_BY_TIER,
   DEFAULT_DESKTOP_COLUMN_WIDTHS,
+  DEFAULT_GRID2X2_RATIO,
   MIN_GRID_TOTAL_WIDTH_PX,
   MIN_HEALTHY_FEED_WIDTH_PX,
   UI_COLUMNS_PROFILES_STORAGE_KEY,
   UI_COLUMNS_STORAGE_KEY,
   UI_NAV_STATE_STORAGE_KEY,
   clampDesktopColumnWidths,
+  clampGrid2x2Ratio,
   getActiveDesktopPanelTabs,
   getViewportLayoutTier,
   getWidthsForTier,
@@ -27,6 +29,7 @@ import {
   parsePersistedUiNavState,
   reorderAgentPanelOrder,
   resolveAgentPanelLayout,
+  resolveGrid2x2Geometry,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
   sanitizeAgentPanelOrder,
@@ -80,9 +83,11 @@ import {
   type AgentSidePanelTab,
 } from './components/agent/AgentWorkspaceBar';
 import {
+  buildSafeSvgDataUrl,
   normalizeAssetPreviewFromRaw,
   type ProjectFilePreviewData,
 } from './core/assetPreview';
+import { stripToolCallMarkup } from './core/parser';
 import {
   buildCiResumePrompt,
   parseCiToolOutcome,
@@ -310,6 +315,10 @@ interface PersistedWorkspace {
   agentSideTabDesktop?: AgentSidePanelTab;
   agentDesktopPanels?: AgentDesktopPanels;
   agentPanelOrder?: AgentPanelKey[];
+  preferGrid2x2?: boolean;
+  grid2x2ColRatio?: number;
+  grid2x2RowRatio?: number;
+  grid2x2ExpandedPanel?: AgentPanelKey | null;
   providers: ProviderConfig[];
   selectedProviderId: string;
   selectedModel: string;
@@ -378,6 +387,13 @@ function loadWorkspace(): PersistedWorkspace {
           agentPanelOrder: sanitizeAgentPanelOrder(
             nav.agentPanelOrder ?? parsed.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER,
           ),
+          preferGrid2x2: nav.preferGrid2x2 ?? Boolean(parsed.preferGrid2x2),
+          grid2x2ColRatio: clampGrid2x2Ratio(nav.grid2x2ColRatio ?? parsed.grid2x2ColRatio),
+          grid2x2RowRatio: clampGrid2x2Ratio(nav.grid2x2RowRatio ?? parsed.grid2x2RowRatio),
+          grid2x2ExpandedPanel:
+            nav.grid2x2ExpandedPanel !== undefined
+              ? nav.grid2x2ExpandedPanel
+              : parsed.grid2x2ExpandedPanel ?? null,
           providers: finalProviders,
           selectedProviderId: nextSelectedProviderId,
           selectedModel: nextSelectedModel,
@@ -408,6 +424,10 @@ function loadWorkspace(): PersistedWorkspace {
     agentDesktopPanels:
       nav.agentDesktopPanels ?? resolveInitialDesktopPanels(undefined, nav.agentSideTabDesktop),
     agentPanelOrder: sanitizeAgentPanelOrder(nav.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER),
+    preferGrid2x2: Boolean(nav.preferGrid2x2),
+    grid2x2ColRatio: clampGrid2x2Ratio(nav.grid2x2ColRatio),
+    grid2x2RowRatio: clampGrid2x2Ratio(nav.grid2x2RowRatio),
+    grid2x2ExpandedPanel: nav.grid2x2ExpandedPanel ?? null,
     providers: seeded.providers,
     selectedProviderId: POLLINATIONS_PROVIDER_ID,
     selectedModel: POLLINATIONS_DEFAULT_MODEL,
@@ -496,6 +516,36 @@ export default function App() {
   const [activeSlots, setActiveSlots] = useState<ActiveRequestSlot[]>([]);
   const activeSlotsRef = useRef<ActiveRequestSlot[]>(activeSlots);
   activeSlotsRef.current = activeSlots;
+  const [activeScopeRuns, setActiveScopeRuns] = useState<
+    Record<string, { cancelled: boolean; label: string }>
+  >({});
+  const activeScopeRunsRef = useRef<Record<string, { cancelled: boolean; label: string }>>({});
+  const getScopeRunKey = (st: AppMode, sid: string) => `${st}:${sid}`;
+  const markScopeRun = (st: AppMode, sid: string, label: string) => {
+    const key = getScopeRunKey(st, sid);
+    const existing = activeScopeRunsRef.current[key];
+    const next = { cancelled: existing?.cancelled ?? false, label };
+    activeScopeRunsRef.current = { ...activeScopeRunsRef.current, [key]: next };
+    setActiveScopeRuns(activeScopeRunsRef.current);
+  };
+  const clearScopeRun = (st: AppMode, sid: string) => {
+    const key = getScopeRunKey(st, sid);
+    if (!activeScopeRunsRef.current[key]) return;
+    const copy = { ...activeScopeRunsRef.current };
+    delete copy[key];
+    activeScopeRunsRef.current = copy;
+    setActiveScopeRuns(copy);
+  };
+  const cancelScopeRun = (st: AppMode, sid: string) => {
+    const key = getScopeRunKey(st, sid);
+    const existing = activeScopeRunsRef.current[key];
+    if (!existing) return;
+    const next = { ...existing, cancelled: true, label: 'Остановка…' };
+    activeScopeRunsRef.current = { ...activeScopeRunsRef.current, [key]: next };
+    setActiveScopeRuns(activeScopeRunsRef.current);
+  };
+  const isScopeRunCancelled = (st: AppMode, sid: string) =>
+    Boolean(activeScopeRunsRef.current[getScopeRunKey(st, sid)]?.cancelled);
   const providersRef = useRef<ProviderConfig[]>(providers);
   providersRef.current = providers;
   const ciPollingInFlightRef = useRef<Set<string>>(new Set());
@@ -510,6 +560,17 @@ export default function App() {
   const [agentPanelOrder, setAgentPanelOrder] = useState<AgentPanelKey[]>(() =>
     sanitizeAgentPanelOrder(initial.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER),
   );
+  const [preferGrid2x2, setPreferGrid2x2] = useState<boolean>(() => Boolean(initial.preferGrid2x2));
+  const [grid2x2ColRatio, setGrid2x2ColRatio] = useState<number>(() =>
+    clampGrid2x2Ratio(initial.grid2x2ColRatio),
+  );
+  const [grid2x2RowRatio, setGrid2x2RowRatio] = useState<number>(() =>
+    clampGrid2x2Ratio(initial.grid2x2RowRatio),
+  );
+  const [grid2x2ExpandedPanel, setGrid2x2ExpandedPanel] = useState<AgentPanelKey | null>(
+    () => initial.grid2x2ExpandedPanel ?? null,
+  );
+  const grid2x2ContainerRef = useRef<HTMLDivElement | null>(null);
   const [agentSideTab, setAgentSideTab] = useState<AgentSidePanelTab>(() =>
     resolveInitialAgentSideTab(initial.agentSideTabDesktop, initialVertical),
   );
@@ -757,13 +818,28 @@ export default function App() {
         agentSideTabDesktop,
         agentDesktopPanels,
         agentPanelOrder,
+        preferGrid2x2,
+        grid2x2ColRatio,
+        grid2x2RowRatio,
+        grid2x2ExpandedPanel,
       });
       latestUiNavJsonRef.current = uiNavJson;
       localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, uiNavJson);
     } catch {
       // Ignore storage quota issues
     }
-  }, [mode, activeChatId, activeProjectId, agentSideTabDesktop, agentDesktopPanels, agentPanelOrder]);
+  }, [
+    mode,
+    activeChatId,
+    activeProjectId,
+    agentSideTabDesktop,
+    agentDesktopPanels,
+    agentPanelOrder,
+    preferGrid2x2,
+    grid2x2ColRatio,
+    grid2x2RowRatio,
+    grid2x2ExpandedPanel,
+  ]);
 
   // Persist full workspace to localStorage (+ synchronous pagehide flush)
   useEffect(() => {
@@ -777,6 +853,10 @@ export default function App() {
         agentSideTabDesktop,
         agentDesktopPanels,
         agentPanelOrder,
+        preferGrid2x2,
+        grid2x2ColRatio,
+        grid2x2RowRatio,
+        grid2x2ExpandedPanel,
         providers,
         selectedProviderId,
         selectedModel,
@@ -800,6 +880,10 @@ export default function App() {
     agentSideTabDesktop,
     agentDesktopPanels,
     agentPanelOrder,
+    preferGrid2x2,
+    grid2x2ColRatio,
+    grid2x2RowRatio,
+    grid2x2ExpandedPanel,
     providers,
     selectedProviderId,
     selectedModel,
@@ -1879,6 +1963,38 @@ export default function App() {
   const currentScopeId = mode === 'chat' ? activeChat.id : activeProject.id;
   const currentScopeSlot = activeSlots.find(
     (s) => s.scopeType === mode && s.scopeId === currentScopeId,
+  );
+  const currentScopeRun = activeScopeRuns[getScopeRunKey(mode, currentScopeId)];
+  const currentProjectCiWatch =
+    mode === 'agent' && activeProject.ciWatch?.phase === 'pending'
+      ? activeProject.ciWatch
+      : null;
+  const isCurrentScopeBusy = Boolean(currentScopeSlot) || Boolean(currentScopeRun);
+  const isCurrentScopeTaskActive = isCurrentScopeBusy || Boolean(currentProjectCiWatch);
+  const currentScopeBusyLabel =
+    currentScopeRun?.label ||
+    (currentProjectCiWatch
+      ? `Ожидание CI${currentProjectCiWatch.runId ? ` #${currentProjectCiWatch.runId}` : ''}…`
+      : undefined);
+  const currentScopeInterruptNotice = currentProjectCiWatch
+    ? 'Идёт фоновое ожидание CI — новое сообщение вклинится в текущую задачу и отменит ожидание, либо нажмите «Стоп».'
+    : isCurrentScopeBusy
+      ? 'Задача выполняется — новое сообщение вклинится в текущий шаг, либо нажмите «Стоп».'
+      : undefined;
+  const desktopOpenAgentTabs = useMemo(
+    () => getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder),
+    [agentDesktopPanels, agentPanelOrder],
+  );
+  const desktopAgentLayout = useMemo(
+    () =>
+      resolveAgentPanelLayout({
+        viewportWidth: viewportSize.width,
+        viewportHeight: viewportSize.height,
+        openTabs: desktopOpenAgentTabs,
+        widths: columnWidths,
+        preferGrid2x2,
+      }),
+    [viewportSize.width, viewportSize.height, desktopOpenAgentTabs, columnWidths, preferGrid2x2],
   );
   const keepAwakeActive = shouldKeepAwake(
     settings.keepAwakeDesktop,
@@ -3496,10 +3612,16 @@ export default function App() {
     const runToolOutcomes: string[] = [];
     const runErrorsAndGuardrails: string[] = [];
 
+    markScopeRun(scopeType, scopeId, 'Подготовка шага агента…');
+    try {
     for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
-      if (stoppedByUser) break;
+      if (stoppedByUser || isScopeRunCancelled(scopeType, scopeId)) {
+        stoppedByUser = true;
+        break;
+      }
       const stepMsgId = `a-${Date.now()}-${stepIdx}`;
       const stepNumber = baseStep + stepIdx + 1;
+      markScopeRun(scopeType, scopeId, `Шаг ${stepNumber}: ожидание ответа…`);
 
       // Sync latest project state (plan, unread user comments, AGENTS.md, trustedAutoRelease)
       const latestProj =
@@ -3645,8 +3767,9 @@ export default function App() {
                         ...m,
                         content:
                           cur.status === 'error'
-                            ? `${cur.content}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
-                            : cur.content,
+                            ? `${stripToolCallMarkup(cur.content)}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
+                            : stripToolCallMarkup(cur.content),
+                        rawContent: cur.content || m.rawContent,
                         thinking: cur.reasoning || m.thinking,
                         interrupted: cur.status === 'stopped',
                         tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
@@ -3709,8 +3832,13 @@ export default function App() {
           if (streamAttempt < maxStreamRetries && isRetryableStreamError(msg)) {
             streamAttempt += 1;
             const delayMs = computeRetryDelayMs(streamAttempt);
+            markScopeRun(scopeType, scopeId, `Повтор #${streamAttempt} через ${Math.ceil(delayMs / 1000)}с…`);
             appendLog('warn', 'agent::retry', `Временный сбой потока (${msg}) — повтор #${streamAttempt} через ${delayMs} мс`);
             await new Promise((r) => setTimeout(r, delayMs));
+            if (isScopeRunCancelled(scopeType, scopeId)) {
+              stoppedByUser = true;
+              break;
+            }
             continue;
           }
           updateMessagesForScope(scopeType, scopeId, (prev) =>
@@ -3734,19 +3862,24 @@ export default function App() {
         ) {
           streamAttempt += 1;
           const delayMs = computeRetryDelayMs(streamAttempt);
+          markScopeRun(scopeType, scopeId, `Повтор #${streamAttempt} через ${Math.ceil(delayMs / 1000)}с…`);
           appendLog(
             'warn',
             'agent::retry',
             `Сетевая ошибка LLM (${snap.error}) — автоповтор #${streamAttempt} через ${delayMs} мс`,
           );
           await new Promise((r) => setTimeout(r, delayMs));
+          if (isScopeRunCancelled(scopeType, scopeId)) {
+            stoppedByUser = true;
+            break;
+          }
           continue;
         }
         break;
       }
 
       if (hadFatalError) break;
-      if (!snap || snap.status === 'stopped') {
+      if (!snap || snap.status === 'stopped' || isScopeRunCancelled(scopeType, scopeId)) {
         stoppedByUser = true;
         break;
       }
@@ -3758,7 +3891,9 @@ export default function App() {
       }
 
       const parsed = extractAgentToolCalls(snap.content);
-      const cleanVisible = parsed.visibleText.trim() || (parsed.toolCalls.length > 0 ? '' : snap.content);
+      const cleanVisible = stripToolCallMarkup(
+        parsed.visibleText.trim() || (parsed.toolCalls.length > 0 ? '' : snap.content),
+      );
 
       // Guardrail #1: truncated tool call detection & retry
       if (parsed.hasTruncatedToolCall && parsed.toolCalls.length === 0) {
@@ -3770,6 +3905,7 @@ export default function App() {
                   ...m,
                   inContext: false,
                   stepIssueLabel: 'truncated tool call — сохранено для прозрачности',
+                  rawContent: snap.content || m.rawContent,
                   thinking: parsed.thinking || m.thinking,
                   content: cleanVisible || 'Вызов инструмента оборвался до закрытия тега </tool_call>.',
                 }
@@ -3782,7 +3918,7 @@ export default function App() {
           `Сработала защита #${truncatedRetries} (truncated tool call) на шаге ${stepNumber}`,
         );
         if (truncatedRetries <= MAX_TRUNCATED_RETRIES) {
-          const triggerText = `Системный триггер #${truncatedRetries} (truncated tool call): предыдущий вызов инструмента был оборван. Повтори корректный <tool_call>{"name": "...", "args": {...}}</tool_call> полностью.`;
+          const triggerText = `Системный триггер #${truncatedRetries} (truncated tool call): предыдущий вызов инструмента был оборван. Повтори корректный <tool_call>{"name": "...", "args": {...}}</tool_call> (или <function=name><parameter=...>...</parameter></function>) полностью.`;
           updateMessagesForScope(scopeType, scopeId, (prev) => [
             ...prev,
             {
@@ -3825,6 +3961,7 @@ export default function App() {
               ? {
                   ...m,
                   thinking: parsed.thinking || m.thinking,
+                  rawContent: snap.content || m.rawContent,
                   content: cleanVisible,
                   stepIssueLabel: nudge.shouldContinue ? nudge.issueLabel : m.stepIssueLabel,
                 }
@@ -3887,7 +4024,11 @@ export default function App() {
             ? {
                 ...m,
                 thinking: parsed.thinking || m.thinking,
+                rawContent: snap.content || m.rawContent,
                 content: cleanVisible,
+                stepIssueLabel: parsed.hasTruncatedToolCall
+                  ? 'последний вызов инструмента оборван — выполненные выше учтены'
+                  : m.stepIssueLabel,
                 toolCalls: toolCards,
               }
             : m,
@@ -3902,7 +4043,12 @@ export default function App() {
       let stepErrorSig: string | undefined;
 
       for (let tIdx = 0; tIdx < parsed.toolCalls.length; tIdx++) {
+        if (isScopeRunCancelled(scopeType, scopeId)) {
+          stoppedByUser = true;
+          break;
+        }
         const tc = parsed.toolCalls[tIdx];
+        markScopeRun(scopeType, scopeId, `Выполняется ${tc.name}…`);
         const cardId = toolCards[tIdx].id;
         const tcStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
         stepToolSignatures.push(buildToolCallSignature(tc.name, tc.args));
@@ -4245,7 +4391,8 @@ export default function App() {
         }
       }
 
-      if (completedCleanly) {
+      if (completedCleanly || stoppedByUser || isScopeRunCancelled(scopeType, scopeId)) {
+        if (isScopeRunCancelled(scopeType, scopeId)) stoppedByUser = true;
         break;
       }
 
@@ -4270,6 +4417,12 @@ export default function App() {
         errorSignature: stepErrorSig,
       });
 
+      if (parsed.hasTruncatedToolCall) {
+        observations.push(
+          '[СИСТЕМНОЕ ПРИМЕЧАНИЕ]: Последний вызов инструмента в твоём предыдущем ответе был оборван до закрытия тега и НЕ выполнился. Все завершённые вызовы выше выполнены. Если оборванный вызов всё ещё нужен — повтори его полностью.',
+        );
+      }
+
       conversation.push({ role: 'assistant', content: snap.content });
 
       if (loopCheck.isLoop && loopBreaksUsed < 3) {
@@ -4281,6 +4434,9 @@ export default function App() {
       } else {
         conversation.push({ role: 'user', content: observations.join('\n\n') });
       }
+    }
+    } finally {
+      clearScopeRun(scopeType, scopeId);
     }
 
     if (
@@ -4340,7 +4496,7 @@ export default function App() {
 
   const handleContinueAgentTask = () => {
     if (mode !== 'agent') return;
-    if (currentScopeSlot) {
+    if (currentScopeSlot || currentScopeRun) {
       showToast('Агент уже выполняет задачу');
       return;
     }
@@ -4643,8 +4799,21 @@ export default function App() {
       }
     }
 
-    if (payload.interrupt && currentScopeSlot) {
-      stopRequest(currentScopeSlot.requestId);
+    if (payload.interrupt) {
+      cancelScopeRun(mode, currentScopeId);
+      if (currentScopeSlot) {
+        stopRequest(currentScopeSlot.requestId);
+      }
+    }
+    if (mode === 'agent' && activeProject.ciWatch) {
+      setProjects((prev) =>
+        prev.map((p) => (p.id === activeProject.id ? { ...p, ciWatch: null } : p)),
+      );
+      appendLog(
+        'info',
+        'agent::ci_watch',
+        'Фоновое ожидание CI прервано — вклинено новое сообщение пользователя',
+      );
     }
 
     const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
@@ -4923,13 +5092,17 @@ export default function App() {
           const hasAnyChatTool = chatToolsParts.length > 0;
           const recordedToolCalls: NonNullable<MessageItem['toolCalls']> = [];
 
-          const stripCompleteToolCallTags = (text: string) =>
-            text
-              .replace(/<(?:tool_call|mcp_call|api_call)>[\s\S]*?<\/(?:tool_call|mcp_call|api_call)>/gi, '')
-              .replace(/<(?:tool_call|mcp_call|api_call)>[\s\S]*$/i, '')
-              .trim();
+          const stripCompleteToolCallTags = (text: string) => stripToolCallMarkup(text);
 
+          markScopeRun(scopeType, scopeId, 'Генерация ответа…');
+          try {
           for (let step = 0; step < MAX_CHAT_TOOL_STEPS; step++) {
+            if (isScopeRunCancelled(scopeType, scopeId)) break;
+            markScopeRun(
+              scopeType,
+              scopeId,
+              step === 0 ? 'Генерация ответа…' : `Обработка результата (шаг ${step + 1})…`,
+            );
             const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
               providerId: provider.id,
               model: selectedModel,
@@ -4984,6 +5157,7 @@ export default function App() {
                             snap.status === 'error'
                               ? `${liveVisible}\n\n**Ошибка LLM:** ${snap.error || 'неизвестный сбой'}`.trim()
                               : liveVisible,
+                          rawContent: snap.content || m.rawContent,
                           thinking: snap.reasoning || m.thinking,
                           interrupted: snap.status === 'stopped',
                           tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
@@ -5063,13 +5237,16 @@ export default function App() {
               : { toolCalls: [], visibleText: finalSnap.content, thinking: '', hasTruncatedToolCall: false };
 
             if (parsedStep.toolCalls.length === 0 || step === MAX_CHAT_TOOL_STEPS - 1) {
-              const finalText = parsedStep.visibleText || finalSnap.content;
+              const finalText = hasAnyChatTool
+                ? stripToolCallMarkup(parsedStep.visibleText || finalSnap.content)
+                : parsedStep.visibleText || finalSnap.content;
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
                   m.id === assistantMsgId
                     ? {
                         ...m,
                         content: finalText,
+                        rawContent: finalSnap.content || m.rawContent,
                         thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
                         toolCalls:
                           recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
@@ -5104,6 +5281,8 @@ export default function App() {
             // Execute requested MCP / web_search tool calls and feed results back to the model
             const resultBlocks: string[] = [];
             for (const tc of parsedStep.toolCalls) {
+              if (isScopeRunCancelled(scopeType, scopeId)) break;
+              markScopeRun(scopeType, scopeId, `Выполняется ${tc.name}…`);
               const callId = `chat-tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
               const argsText = JSON.stringify(tc.args ?? {}, null, 2);
               const pendingEntry = {
@@ -5220,6 +5399,9 @@ export default function App() {
               role: 'user',
               content: `${resultBlocks.join('\n\n')}\n\nИспользуй полученные результаты инструментов выше, чтобы точно ответить на вопрос пользователя на русском языке.`,
             });
+          }
+          } finally {
+            clearScopeRun(scopeType, scopeId);
           }
         } catch (err) {
           const msg = formatError(err, 'Ошибка запуска LLM');
@@ -5807,12 +5989,16 @@ export default function App() {
         relativePath,
       });
       if (!raw) return null;
+      const fallbackSvgDataUrl =
+        raw.kind === 'svg' && !raw.data_url && raw.text
+          ? buildSafeSvgDataUrl(raw.text) ?? undefined
+          : undefined;
       return {
         kind: raw.kind,
         mimeType: raw.mime_type,
         sizeBytes: raw.size_bytes,
         text: raw.text ?? undefined,
-        dataUrl: raw.data_url ?? undefined,
+        dataUrl: raw.data_url ?? fallbackSvgDataUrl,
       };
     } catch {
       const text = await handleReadProjectFile(relativePath);
@@ -6115,6 +6301,18 @@ export default function App() {
               desktopPanels={agentDesktopPanels}
               panelOrder={agentPanelOrder}
               pinnedFiles={pinnedFiles}
+              showGrid2x2Control={
+                !isVerticalLayout &&
+                desktopOpenAgentTabs.length >= 2 &&
+                (desktopAgentLayout.canToggleGrid2x2 || desktopAgentLayout.grid2x2Forced)
+              }
+              isGrid2x2Active={desktopAgentLayout.mode === 'grid2x2'}
+              isGrid2x2Forced={desktopAgentLayout.grid2x2Forced}
+              onToggleGrid2x2={() => {
+                if (!desktopAgentLayout.grid2x2Forced) {
+                  setPreferGrid2x2((v) => !v);
+                }
+              }}
               onChangePolicy={(pol) => {
                 setProjects((prev) =>
                   prev.map((p) => (p.id === activeProject.id ? { ...p, policy: pol } : p)),
@@ -6144,7 +6342,7 @@ export default function App() {
               <MessageFeed
                 messages={currentMessages}
                 isChatMode={mode === 'chat'}
-                isStreaming={Boolean(currentScopeSlot)}
+                isStreaming={isCurrentScopeBusy}
                 emptyTitle={
                   mode === 'chat'
                     ? 'Новый чистый диалог'
@@ -6198,7 +6396,9 @@ export default function App() {
                 selectedModel={selectedModel}
                 reasoningEffort={reasoningEffort}
                 activeSlots={activeSlots}
-                isCurrentScopeStreaming={Boolean(currentScopeSlot)}
+                isCurrentScopeStreaming={isCurrentScopeTaskActive}
+                busyLabel={currentScopeBusyLabel}
+                interruptNotice={currentScopeInterruptNotice}
                 queuedCount={0}
                 webSearchEnabled={settings.webSearchEnabled}
                 slashCommands={slashCommands}
@@ -6224,7 +6424,11 @@ export default function App() {
                 }
                 onSend={handleSendMessage}
                 onStopCurrentScope={() => {
+                  cancelScopeRun(mode, currentScopeId);
                   if (currentScopeSlot) stopRequest(currentScopeSlot.requestId);
+                  if (mode === 'agent' && activeProject.ciWatch) {
+                    cancelCiWatchForProject(activeProject.id);
+                  }
                 }}
                 insertMention={composerMention}
               />
@@ -6238,7 +6442,7 @@ export default function App() {
                 isOverlay
                 platform={settings.platform}
                 isTauri={isTauriRuntime()}
-                isAgentRunning={Boolean(currentScopeSlot)}
+                isAgentRunning={isCurrentScopeBusy}
                 ptyRunning={Boolean(activePtyState?.running)}
                 ptyShellName={activePtyState?.shellName || ''}
                 slashCommands={slashCommands}
@@ -6281,13 +6485,7 @@ export default function App() {
             {mode === 'agent' &&
               !isVerticalLayout &&
               (() => {
-                const openTabs = getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder);
-                const layout = resolveAgentPanelLayout({
-                  viewportWidth: viewportSize.width,
-                  viewportHeight: viewportSize.height,
-                  openTabs,
-                  widths: columnWidths,
-                });
+                const layout = desktopAgentLayout;
 
                 if (layout.visibleTabs.length === 0) return null;
 
@@ -6347,6 +6545,59 @@ export default function App() {
                     window.addEventListener('blur', cleanup);
                   };
 
+                  const gridGeom = resolveGrid2x2Geometry(layout.visibleTabs, grid2x2ExpandedPanel);
+                  const colPct = Math.round(clampGrid2x2Ratio(grid2x2ColRatio) * 1000) / 10;
+                  const rowPct = Math.round(clampGrid2x2Ratio(grid2x2RowRatio) * 1000) / 10;
+
+                  const startInnerGridSplitDrag = (
+                    axis: 'col' | 'row' | 'both',
+                    e: React.PointerEvent<HTMLDivElement>,
+                  ) => {
+                    if (e.button !== 0) return;
+                    const container = grid2x2ContainerRef.current;
+                    if (!container) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = container.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return;
+                    setIsResizingColumn(true);
+                    document.body.style.cursor =
+                      axis === 'col' ? 'col-resize' : axis === 'row' ? 'row-resize' : 'move';
+                    document.body.style.userSelect = 'none';
+                    let done = false;
+                    const cleanup = () => {
+                      if (done) return;
+                      done = true;
+                      setIsResizingColumn(false);
+                      document.body.style.cursor = '';
+                      document.body.style.userSelect = '';
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', cleanup);
+                      window.removeEventListener('pointercancel', cleanup);
+                      window.removeEventListener('mouseup', cleanup);
+                      window.removeEventListener('blur', cleanup);
+                    };
+                    const onMove = (me: PointerEvent) => {
+                      if (me.pointerType === 'mouse' && me.buttons === 0) {
+                        cleanup();
+                        return;
+                      }
+                      if (axis === 'col' || axis === 'both') {
+                        const nextCol = clampGrid2x2Ratio((me.clientX - rect.left) / rect.width);
+                        setGrid2x2ColRatio(nextCol);
+                      }
+                      if (axis === 'row' || axis === 'both') {
+                        const nextRow = clampGrid2x2Ratio((me.clientY - rect.top) / rect.height);
+                        setGrid2x2RowRatio(nextRow);
+                      }
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', cleanup);
+                    window.addEventListener('pointercancel', cleanup);
+                    window.addEventListener('mouseup', cleanup);
+                    window.addEventListener('blur', cleanup);
+                  };
+
                   return (
                     <React.Fragment key={`${activeProject.id}-grid2x2`}>
                       <div
@@ -6368,28 +6619,59 @@ export default function App() {
                         <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
                       </div>
                       <div
+                        ref={grid2x2ContainerRef}
                         data-testid="agent-panel-grid-2x2"
-                        style={{ width: `${gridWidthPx}px` }}
-                        className={`grid h-full shrink-0 grid-cols-2 min-h-0 overflow-hidden ${
-                          layout.visibleTabs.length > 2 ? 'grid-rows-2' : 'grid-rows-1'
-                        }`}
+                        data-col-ratio={grid2x2ColRatio.toFixed(3)}
+                        data-row-ratio={grid2x2RowRatio.toFixed(3)}
+                        data-expanded-panel={gridGeom.activeExpandedPanel ?? ''}
+                        style={{
+                          width: `${gridWidthPx}px`,
+                          gridTemplateColumns: gridGeom.showColSplitter
+                            ? `minmax(0, ${colPct}%) 6px minmax(0, 1fr)`
+                            : 'minmax(0, 1fr) 0px 0px',
+                          gridTemplateRows: gridGeom.showRowSplitter
+                            ? `minmax(0, ${rowPct}%) 6px minmax(0, 1fr)`
+                            : 'minmax(0, 1fr) 0px 0px',
+                        }}
+                        className="grid h-full shrink-0 min-h-0 overflow-hidden bg-slate-300/30 dark:bg-slate-900/50"
                       >
-                        {layout.visibleTabs.map((panelTab) => (
+                        {gridGeom.cells.map((cell) => (
                           <AgentSidePanel
-                            key={`${activeProject.id}-grid-${panelTab}`}
+                            key={`${activeProject.id}-grid-${cell.panel}`}
                             project={activeProject}
-                            tab={panelTab}
+                            tab={cell.panel}
                             isOverlay={false}
                             fillContainer
+                            gridCellStyle={{
+                              gridColumn: cell.gridColumn,
+                              gridRow: cell.gridRow,
+                            }}
+                            gridExpandable={cell.canExpand}
+                            gridExpanded={cell.isExpanded}
+                            gridExpandDirection={cell.expandDirection}
+                            onToggleGridExpand={
+                              cell.canExpand
+                                ? () => {
+                                    const otherNeighbor = gridGeom.cells.find(
+                                      (c) => c.canExpand && c.panel !== cell.panel,
+                                    );
+                                    if (cell.isExpanded && otherNeighbor) {
+                                      setGrid2x2ExpandedPanel(otherNeighbor.panel);
+                                    } else {
+                                      setGrid2x2ExpandedPanel(cell.panel);
+                                    }
+                                  }
+                                : undefined
+                            }
                             platform={settings.platform}
                             isTauri={isTauriRuntime()}
-                            isAgentRunning={Boolean(currentScopeSlot)}
+                            isAgentRunning={isCurrentScopeBusy}
                             ptyRunning={Boolean(activePtyState?.running)}
                             ptyShellName={activePtyState?.shellName || ''}
                             slashCommands={slashCommands}
                             onAddSlashCommand={handleAddSlashCommand}
                             onDeleteSlashCommand={handleDeleteSlashCommand}
-                            onClose={() => handleToggleDesktopPanel(panelTab)}
+                            onClose={() => handleToggleDesktopPanel(cell.panel)}
                             onRunPtyCommand={handleRunPtyCommand}
                             onStartPty={handleStartPtySession}
                             onStopPty={handleStopPtySession}
@@ -6424,6 +6706,54 @@ export default function App() {
                             }}
                           />
                         ))}
+
+                        {gridGeom.showColSplitter && (
+                          <div
+                            role="separator"
+                            aria-orientation="vertical"
+                            aria-label="Переместить вертикальный разделитель сетки 2×2"
+                            data-testid="grid2x2-col-splitter"
+                            style={{ gridColumn: '2 / 3', gridRow: gridGeom.colSplitterRow }}
+                            onPointerDown={(e) => startInnerGridSplitDrag('col', e)}
+                            onDoubleClick={() => setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO)}
+                            title="Потяните по горизонтали для изменения ширины ячеек 2×2 (двойной клик — 50/50)"
+                            className="group relative z-20 flex h-full w-full cursor-col-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
+                          >
+                            <span className="h-8 w-0.5 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
+                          </div>
+                        )}
+
+                        {gridGeom.showRowSplitter && (
+                          <div
+                            role="separator"
+                            aria-orientation="horizontal"
+                            aria-label="Переместить горизонтальный разделитель сетки 2×2"
+                            data-testid="grid2x2-row-splitter"
+                            style={{ gridColumn: gridGeom.rowSplitterCol, gridRow: '2 / 3' }}
+                            onPointerDown={(e) => startInnerGridSplitDrag('row', e)}
+                            onDoubleClick={() => setGrid2x2RowRatio(DEFAULT_GRID2X2_RATIO)}
+                            title="Потяните по вертикали для изменения высоты ячеек 2×2 (двойной клик — 50/50)"
+                            className="group relative z-20 flex h-full w-full cursor-row-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
+                          >
+                            <span className="h-0.5 w-8 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
+                          </div>
+                        )}
+
+                        {gridGeom.showCenterHandle && (
+                          <div
+                            role="separator"
+                            aria-label="Переместить центр сетки 2×2"
+                            data-testid="grid2x2-center-splitter"
+                            style={{ gridColumn: '2 / 3', gridRow: '2 / 3' }}
+                            onPointerDown={(e) => startInnerGridSplitDrag('both', e)}
+                            onDoubleClick={() => {
+                              setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO);
+                              setGrid2x2RowRatio(DEFAULT_GRID2X2_RATIO);
+                            }}
+                            title="Потяните перекрестие для одновременного изменения ширины и высоты ячеек 2×2 (двойной клик — 50/50)"
+                            className="z-30 h-full w-full cursor-move touch-none select-none bg-sky-500/35 transition-colors hover:bg-sky-500/75"
+                          />
+                        )}
                       </div>
                     </React.Fragment>
                   );
@@ -6465,7 +6795,7 @@ export default function App() {
                         widthPx={panelWidth}
                         platform={settings.platform}
                         isTauri={isTauriRuntime()}
-                        isAgentRunning={Boolean(currentScopeSlot)}
+                        isAgentRunning={isCurrentScopeBusy}
                         ptyRunning={Boolean(activePtyState?.running)}
                         ptyShellName={activePtyState?.shellName || ''}
                         slashCommands={slashCommands}

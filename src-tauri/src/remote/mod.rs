@@ -329,6 +329,7 @@ async fn append_remote_chat_message(
         id: format!("remote-{}", Uuid::new_v4().simple()),
         role: "user".to_string(),
         content: trimmed.to_string(),
+        raw_content: None,
         thinking: None,
         in_context: true,
         temporary_context: false,

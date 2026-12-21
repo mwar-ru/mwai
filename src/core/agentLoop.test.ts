@@ -33,6 +33,27 @@ test('extractAgentToolCalls supports arguments key and detects truncated calls',
   const broken = `Проверяю файл:\n<tool_call>{"name": "project_read_file", "args": {"path": "src/Ap`;
   assert.equal(detectTruncatedToolCall(broken), true);
   assert.equal(extractAgentToolCalls(broken).hasTruncatedToolCall, true);
+  assert.equal(extractAgentToolCalls(broken).visibleText, 'Проверяю файл:');
+
+  const brokenFn = `Создаю план:\n<function=plan_create><parameter=title>Тест`;
+  assert.equal(detectTruncatedToolCall(brokenFn), true);
+  assert.equal(extractAgentToolCalls(brokenFn).visibleText, 'Создаю план:');
+
+  const brokenInvoke = `Вызываю:\n<invoke name="git_status"><parameter=short>true`;
+  assert.equal(detectTruncatedToolCall(brokenInvoke), true);
+
+  // Mixed valid call + trailing truncated call (</par): extracts valid call AND flags truncation
+  const mixedReal = `Принял — проверю состояние.<tool_call>\n<function=git_status>\n</function>\n</tool_call><tool_call>\n<function=git_log>\n<parameter=limit>\n3\n</par`;
+  const mixedRes = extractAgentToolCalls(mixedReal);
+  assert.equal(mixedRes.hasTruncatedToolCall, true);
+  assert.equal(mixedRes.toolCalls.length, 1);
+  assert.equal(mixedRes.toolCalls[0].name, 'git_status');
+  assert.equal(mixedRes.visibleText, 'Принял — проверю состояние.');
+
+  // Incomplete tag inside <think> or code fence must NOT false-trigger truncation
+  const safeCode = 'Пример:\n```xml\n<tool_call><function=demo\n```\nВсё ок.';
+  assert.equal(detectTruncatedToolCall(safeCode), false);
+  assert.equal(detectTruncatedToolCall('<think>думаю про <tool_call>...</think>Готово'), false);
 });
 
 test('buildAgentSystemPrompt reflects Plan vs Build policy and multi-tool rules', () => {

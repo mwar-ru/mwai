@@ -85,9 +85,163 @@ export function recoverJsonObject(raw: string): Record<string, unknown> | null {
   return tryParse(sanitized);
 }
 
+function coerceXmlParameterValue(rawValue: string): unknown {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return '';
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (trimmed === 'null') return null;
+  if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num)) return num;
+  }
+  if (
+    (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+    (trimmed.startsWith('[') && trimmed.endsWith(']'))
+  ) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      const sanitized = trimmed
+        .replace(/\\(?!["\\/bfnrtu])/g, '\\\\')
+        .replace(/\r?\n/g, '\\n');
+      try {
+        return JSON.parse(sanitized);
+      } catch {
+        // fall through to raw string
+      }
+    }
+  }
+  // Strip only a single leading/trailing wrapper newline so code indentation inside
+  // <parameter=old_text> / <parameter=new_text> / <parameter=content> stays exact.
+  const unwrapped = rawValue.replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+  return unwrapped.includes('\n') ? unwrapped : unwrapped.trim();
+}
+
+function parseXmlParameters(body: string): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  const paramRe =
+    /<parameter(?:\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))|\s+name\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+)))[^>]*>([\s\S]*?)<\/parameter>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = paramRe.exec(body)) !== null) {
+    const key = (m[1] || m[2] || m[3] || m[4] || m[5] || m[6] || '').trim();
+    if (!key) continue;
+    args[key] = coerceXmlParameterValue(m[7] ?? '');
+  }
+  return args;
+}
+
+function extractXmlFunctionCalls(
+  raw: string,
+  allowUnclosedInsideWrapper = false,
+): { calls: ExtractedToolCall[]; remaining: string } {
+  const calls: ExtractedToolCall[] = [];
+  // 1. Standard paired <function=name>...</function> and <invoke name="...">...</invoke>
+  const fnRe =
+    /<(function|invoke)(?:\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+))|\s+name\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+)))[^>]*?(?:\/>|>([\s\S]*?)<\/\1>)/gi;
+  let remaining = raw.replace(fnRe, (_m, _tag, a1, a2, a3, b1, b2, b3, body?: string) => {
+    const name = String(a1 || a2 || a3 || b1 || b2 || b3 || '').trim();
+    if (!name) return '';
+    calls.push({
+      name,
+      arguments: body ? parseXmlParameters(body) : {},
+      rawFormat: 'xml',
+    });
+    return '';
+  });
+
+  // 2. Inside an already-closed <tool_call>...</tool_call>, tolerate omitted </function>
+  if (allowUnclosedInsideWrapper && calls.length === 0) {
+    const unclosedFnRe =
+      /<(function|invoke)(?:\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+))|\s+name\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+)))[^>]*>([\s\S]*)$/i;
+    const m = unclosedFnRe.exec(remaining);
+    if (m) {
+      const name = String(m[2] || m[3] || m[4] || m[5] || m[6] || m[7] || '').trim();
+      if (name) {
+        calls.push({
+          name,
+          arguments: parseXmlParameters(m[8] ?? ''),
+          rawFormat: 'xml',
+        });
+        remaining = remaining.slice(0, m.index);
+      }
+    }
+  }
+
+  return { calls, remaining };
+}
+
+function maskNonToolCodeSpans(text: string): {
+  masked: string;
+  restore: (value: string) => string;
+} {
+  const protectedTokens: string[] = [];
+  const mask = (s: string) => {
+    const idx = protectedTokens.push(s) - 1;
+    return `\uE000MWAI_CODE_${idx}\uE001`;
+  };
+  let masked = text.replace(/```(?!(?:tool_call|mcp_call)\b)[\s\S]*?```/gi, mask);
+  masked = masked.replace(/`[^`\n]+`/g, mask);
+  return {
+    masked,
+    restore: (value: string) =>
+      value.replace(/\uE000MWAI_CODE_(\d+)\uE001/g, (_m, i) => protectedTokens[Number(i)] ?? ''),
+  };
+}
+
 /**
- * Extracts `<think>...</think>` blocks, XML/BBCode/fenced tool calls,
- * and cleans empty `<details>` / `<summary>` shells.
+ * Removes tool-call markup (`<tool_call>`, `<mcp_call>`, `<api_call>`, `<function=...>`,
+ * `<invoke name="...">`, `[mcp_call]`, ```` ```tool_call ```` / ```` ```mcp_call ````,
+ * and unclosed trailing tags) while preserving normal prose and backticked code mentions.
+ */
+export function stripToolCallMarkup(raw: string): string {
+  if (!raw) return '';
+  let text = raw;
+
+  // Strip tool_call / mcp_call fenced blocks first (complete and unclosed trailing)
+  text = text.replace(/```(?:tool_call|mcp_call)\b[\s\S]*?```/gi, '');
+  text = text.replace(/```(?:tool_call|mcp_call)\b[\s\S]*$/i, '');
+
+  // Temporarily mask remaining fenced code blocks and inline code spans
+  const { masked, restore } = maskNonToolCodeSpans(text);
+  text = masked;
+
+  // Strip complete XML/BBCode tool blocks (including self-closing <function=.../>)
+  text = text.replace(/<(?:mcp_call|tool_call|api_call)\b[^>]*>[\s\S]*?<\/(?:mcp_call|tool_call|api_call)>/gi, '');
+  text = text.replace(
+    /<(function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*?(?:\/>|>[\s\S]*?<\/\1>)/gi,
+    '',
+  );
+  text = text.replace(/\[mcp_call\][\s\S]*?\[\/mcp_call\]/gi, '');
+
+  // Strip unclosed trailing tool blocks (truncated streams/history, e.g. ...<parameter=limit>\n3\n</par)
+  text = text.replace(/<(?:mcp_call|tool_call|api_call)\b[^>]*>[\s\S]*$/i, '');
+  text = text.replace(
+    /<(?:function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*>[\s\S]*$/i,
+    '',
+  );
+  text = text.replace(/\[mcp_call\][\s\S]*$/i, '');
+
+  // Strip partial incomplete opening/closing tool tags right at the tail during streaming
+  text = text.replace(/<\/?(?:tool_call|mcp_call|api_call)\b[^\n<>]*$/i, '');
+  text = text.replace(/<(?:function|invoke)(?:\s*=|\s+name\s*=)[^\n<>]*$/i, '');
+
+  // Strip stray closing tags & empty <details> wrappers
+  text = text.replace(/<\/(?:mcp_call|tool_call|api_call|function|invoke|parameter)>/gi, '');
+  text = text.replace(/<details>\s*(?:<summary>[\s\S]*?<\/summary>)?\s*<\/details>/gi, '');
+
+  // Restore masked code spans/blocks
+  text = restore(text);
+
+  return text.replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Extracts `<think>...</think>` blocks, XML/BBCode/fenced tool calls
+ * (including `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>`,
+ * self-closing `<function=.../>`, and `<invoke name="...">`),
+ * and cleans raw tool markup and empty `<details>` / `<summary>` shells
+ * while preserving fenced code blocks and inline backtick mentions in prose.
  */
 export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
   const thinkingParts: string[] = [];
@@ -99,9 +253,29 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
     if (trimmed) thinkingParts.push(trimmed);
     return '';
   });
+  // Handle unclosed trailing <think> block cleanly without leaking raw tag into visibleText
+  text = text.replace(/<think>([\s\S]*)$/i, (_match, inner: string) => {
+    const trimmed = inner.trim();
+    if (trimmed) thinkingParts.push(trimmed);
+    return '';
+  });
 
-  const extractCall = (body: string, rawFormat: ExtractedToolCall['rawFormat']): string => {
-    const parsed = recoverJsonObject(body);
+  // Mask non-tool code fences & inline code spans so prose examples of <tool_call> are never executed or stripped
+  const { masked, restore } = maskNonToolCodeSpans(text);
+  text = masked;
+
+  const extractCall = (
+    body: string,
+    rawFormat: ExtractedToolCall['rawFormat'],
+    allowUnclosedInner = false,
+  ): string => {
+    const restoredBody = restore(body);
+    const xmlRes = extractXmlFunctionCalls(restoredBody, allowUnclosedInner);
+    if (xmlRes.calls.length > 0) {
+      toolCalls.push(...xmlRes.calls);
+      return '';
+    }
+    const parsed = recoverJsonObject(restoredBody);
     if (parsed && typeof parsed.name === 'string') {
       const rawArgs = parsed.arguments ?? parsed.args;
       const args =
@@ -111,27 +285,66 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
       toolCalls.push({ name: parsed.name, arguments: args, rawFormat });
       return '';
     }
-    return body;
+    return '';
   };
 
-  text = text.replace(/<(?:mcp_call|tool_call|api_call)>([\s\S]*?)<\/(?:mcp_call|tool_call|api_call)>/gi, (_m, inner: string) =>
-    extractCall(inner, 'xml'),
+  text = text.replace(
+    /<(?:mcp_call|tool_call|api_call)\b[^>]*>([\s\S]*?)<\/(?:mcp_call|tool_call|api_call)>/gi,
+    (_m, inner: string) => extractCall(inner, 'xml', true),
   );
   text = text.replace(/\[mcp_call\]([\s\S]*?)\[\/mcp_call\]/gi, (_m, inner: string) =>
-    extractCall(inner, 'bbcode'),
+    extractCall(inner, 'bbcode', true),
   );
-  text = text.replace(/```mcp_call\s*([\s\S]*?)```/gi, (_m, inner: string) =>
-    extractCall(inner, 'fence'),
+  text = text.replace(/```(?:mcp_call|tool_call)\b\s*([\s\S]*?)```/gi, (_m, inner: string) =>
+    extractCall(inner, 'fence', true),
   );
 
-  // Strip empty <details> wrappers
-  text = text.replace(/<details>\s*(?:<summary>[\s\S]*?<\/summary>)?\s*<\/details>/gi, '');
+  // Extract standalone <function=...> / <function name="..."> / <invoke name="..."> blocks
+  const standaloneXml = extractXmlFunctionCalls(text, false);
+  if (standaloneXml.calls.length > 0) {
+    toolCalls.push(...standaloneXml.calls);
+    text = standaloneXml.remaining;
+  }
 
   return {
     thinking: thinkingParts.length > 0 ? thinkingParts.join('\n\n') : null,
-    visibleText: text.trim(),
+    visibleText: stripToolCallMarkup(restore(text)),
     toolCalls,
   };
+}
+
+/**
+ * Builds the verbatim raw representation of an assistant message for Ctrl+Click raw copy,
+ * preserving unstripped `<think>`, raw `<tool_call>` / `<function=...>` tags, and tool traces.
+ */
+export function buildRawAssistantMessageText(msg: {
+  content: string;
+  rawContent?: string;
+  thinking?: string;
+  toolCalls?: Array<{ toolName: string; argsText?: string; argsPreview?: string }>;
+}): string {
+  const parts: string[] = [];
+  const rawBody = typeof msg.rawContent === 'string' && msg.rawContent.length > 0 ? msg.rawContent : msg.content;
+  const hasInlineThink = /<think>/i.test(rawBody);
+  if (msg.thinking && msg.thinking.trim() && !hasInlineThink) {
+    parts.push(`<think>\n${msg.thinking.trim()}\n</think>`);
+  }
+  if (rawBody) {
+    parts.push(rawBody);
+  }
+  if (
+    (!msg.rawContent || msg.rawContent.length === 0) &&
+    Array.isArray(msg.toolCalls) &&
+    msg.toolCalls.length > 0 &&
+    !/(?:<tool_call|<function=|<invoke\s)/i.test(rawBody)
+  ) {
+    const traces = msg.toolCalls.map((tc) => {
+      const rawArgs = tc.argsText || tc.argsPreview || '{}';
+      return `<tool_call>{"name": ${JSON.stringify(tc.toolName)}, "args": ${rawArgs}}</tool_call>`;
+    });
+    parts.push(traces.join('\n'));
+  }
+  return parts.join('\n\n');
 }
 
 export function isSafeHttpUrl(url: string): boolean {

@@ -5,6 +5,7 @@ import {
   MAX_COMBINED_SIDE_WIDTH_RATIO,
   MIN_HEALTHY_FEED_WIDTH_PX,
   clampDesktopColumnWidths,
+  clampGrid2x2Ratio,
   getActiveDesktopPanelTabs,
   getViewportLayoutTier,
   getWidthsForTier,
@@ -15,6 +16,7 @@ import {
   parsePersistedUiNavState,
   reorderAgentPanelOrder,
   resolveAgentPanelLayout,
+  resolveGrid2x2Geometry,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
   sanitizeAgentPanelOrder,
@@ -147,7 +149,7 @@ test('per-viewport-tier profiles preserve 32:9 sizes independently and reflow to
   const wideWidths = getWidthsForTier(profiles, 'wide', 1920, ['plan', 'files']);
   assert.equal(wideWidths.sidebar, 248);
 
-  // On 32:9, 4 open panels render side-by-side columns with healthy feed
+  // On 32:9, 4 open panels render side-by-side columns with healthy feed and can manually toggle to 2x2
   const ultraLayout = resolveAgentPanelLayout({
     viewportWidth: 3440,
     viewportHeight: 1440,
@@ -155,11 +157,36 @@ test('per-viewport-tier profiles preserve 32:9 sizes independently and reflow to
     widths: ultraWidths,
   });
   assert.equal(ultraLayout.mode, 'columns');
+  assert.equal(ultraLayout.canToggleGrid2x2, true);
+  assert.equal(ultraLayout.grid2x2Forced, false);
   assert.equal(ultraLayout.visibleTabs.length, 4);
   const ultraUsed = ultraLayout.sidebarWidthPx + Object.values(ultraLayout.panelWidths).reduce((s, n) => s + (n ?? 0), 0);
   assert.ok(3440 - ultraUsed >= MIN_HEALTHY_FEED_WIDTH_PX);
 
-  // On 1440px laptop with 4 panels from ultrawide, reflows into 2x2 grid while protecting the feed
+  // User can switch to 2x2 anytime on wide/ultrawide screens
+  const ultraManualGrid = resolveAgentPanelLayout({
+    viewportWidth: 3440,
+    viewportHeight: 1440,
+    openTabs: ['plan', 'files', 'terminal', 'preview'],
+    widths: ultraWidths,
+    preferGrid2x2: true,
+  });
+  assert.equal(ultraManualGrid.mode, 'grid2x2');
+  assert.equal(ultraManualGrid.canToggleGrid2x2, true);
+  assert.equal(ultraManualGrid.grid2x2Forced, false);
+
+  // Raised +20% mandatory threshold: 4 panels at 1680px forces 2x2 instead of cramped columns
+  const midWideLayout = resolveAgentPanelLayout({
+    viewportWidth: 1680,
+    viewportHeight: 1000,
+    openTabs: ['plan', 'files', 'terminal', 'preview'],
+    widths: wideWidths,
+  });
+  assert.equal(midWideLayout.mode, 'grid2x2');
+  assert.equal(midWideLayout.grid2x2Forced, true);
+  assert.equal(midWideLayout.canToggleGrid2x2, false);
+
+  // On 1440px laptop with 4 panels from ultrawide, forces 2x2 grid while protecting the feed
   const laptopLayout = resolveAgentPanelLayout({
     viewportWidth: 1440,
     viewportHeight: 900,
@@ -167,11 +194,12 @@ test('per-viewport-tier profiles preserve 32:9 sizes independently and reflow to
     widths: ultraWidths,
   });
   assert.equal(laptopLayout.mode, 'grid2x2');
+  assert.equal(laptopLayout.grid2x2Forced, true);
   assert.equal(laptopLayout.gridCols, 2);
   assert.deepEqual(laptopLayout.visibleTabs, ['plan', 'files', 'terminal', 'preview']);
   assert.ok(1440 - laptopLayout.sidebarWidthPx - (laptopLayout.gridWidthPx ?? 0) >= MIN_HEALTHY_FEED_WIDTH_PX);
 
-  // On narrow desktop, falls back cleanly to single panel
+  // On 1280px desktop, still protects the feed cleanly
   const narrowLayout = resolveAgentPanelLayout({
     viewportWidth: 1280,
     viewportHeight: 800,
@@ -179,6 +207,66 @@ test('per-viewport-tier profiles preserve 32:9 sizes independently and reflow to
     widths: ultraWidths,
   });
   assert.equal(narrowLayout.mode, 'grid2x2');
+  assert.equal(narrowLayout.grid2x2Forced, true);
   assert.ok(1280 - narrowLayout.sidebarWidthPx - (narrowLayout.gridWidthPx ?? 0) >= MIN_HEALTHY_FEED_WIDTH_PX);
+
+  // preferGrid2x2 + split ratios + expanded panel persist safely in UI nav state
+  assert.deepEqual(
+    parsePersistedUiNavState(
+      JSON.stringify({
+        preferGrid2x2: true,
+        grid2x2ColRatio: 0.62,
+        grid2x2RowRatio: 0.35,
+        grid2x2ExpandedPanel: 'files',
+      }),
+    ),
+    {
+      preferGrid2x2: true,
+      grid2x2ColRatio: 0.62,
+      grid2x2RowRatio: 0.35,
+      grid2x2ExpandedPanel: 'files',
+    },
+  );
+  assert.equal(clampGrid2x2Ratio(0.05), 0.2);
+  assert.equal(clampGrid2x2Ratio(0.95), 0.8);
 });
+
+test('resolveGrid2x2Geometry fills freed space for 2 and 3 panels and exposes adjacent expand toggles', () => {
+  // 2 panels: stacked full-width rows with draggable horizontal divider
+  const g2 = resolveGrid2x2Geometry(['plan', 'files']);
+  assert.equal(g2.showColSplitter, false);
+  assert.equal(g2.showRowSplitter, true);
+  assert.equal(g2.cells[0].gridColumn, '1 / 4');
+  assert.equal(g2.cells[1].gridColumn, '1 / 4');
+
+  // 3 panels (default): BL panel (terminal) expands horizontally into BR; TR (files) and BL (terminal) are adjacent
+  const g3Default = resolveGrid2x2Geometry(['plan', 'files', 'terminal']);
+  assert.equal(g3Default.activeExpandedPanel, 'terminal');
+  assert.equal(g3Default.cells[0].canExpand, false);
+  assert.equal(g3Default.cells[1].canExpand, true);
+  assert.equal(g3Default.cells[1].isExpanded, false);
+  assert.equal(g3Default.cells[2].canExpand, true);
+  assert.equal(g3Default.cells[2].isExpanded, true);
+  assert.equal(g3Default.cells[2].gridColumn, '1 / 4');
+  assert.equal(g3Default.colSplitterRow, '1 / 2');
+  assert.equal(g3Default.rowSplitterCol, '1 / 4');
+
+  // 3 panels with TR (files) selected to expand vertically into BR
+  const g3Right = resolveGrid2x2Geometry(['plan', 'files', 'terminal'], 'files');
+  assert.equal(g3Right.activeExpandedPanel, 'files');
+  assert.equal(g3Right.cells[1].isExpanded, true);
+  assert.equal(g3Right.cells[1].gridRow, '1 / 4');
+  assert.equal(g3Right.cells[2].isExpanded, false);
+  assert.equal(g3Right.cells[2].gridColumn, '1 / 2');
+  assert.equal(g3Right.colSplitterRow, '1 / 4');
+  assert.equal(g3Right.rowSplitterCol, '1 / 2');
+
+  // 4 panels: classic 2x2 quadrants with vertical, horizontal, and center drag handles
+  const g4 = resolveGrid2x2Geometry(['plan', 'files', 'terminal', 'preview']);
+  assert.equal(g4.showColSplitter, true);
+  assert.equal(g4.showRowSplitter, true);
+  assert.equal(g4.showCenterHandle, true);
+  assert.equal(g4.cells.every((c) => !c.canExpand), true);
+});
+
 

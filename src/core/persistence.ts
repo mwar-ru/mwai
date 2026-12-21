@@ -23,6 +23,7 @@ export interface RustChatMessage {
   id: string;
   role: string;
   content: string;
+  raw_content?: string | null;
   thinking: string | null;
   in_context: boolean;
   temporary_context: boolean;
@@ -100,6 +101,7 @@ export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): Messag
     id: m.id,
     role: m.role === 'user' ? 'user' : 'assistant',
     content: m.content,
+    rawContent: m.raw_content ?? undefined,
     thinking: m.thinking ?? undefined,
     createdAt: formatDisplayTime(m.created_at),
     model: m.model ?? undefined,
@@ -134,6 +136,7 @@ export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] 
     id: m.id,
     role: m.role,
     content: m.content,
+    raw_content: m.rawContent ?? null,
     thinking: m.thinking ?? null,
     in_context: Boolean(m.inContext),
     temporary_context: Boolean(m.temporaryContext),

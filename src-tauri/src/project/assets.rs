@@ -43,6 +43,176 @@ fn classify_ext(path: &Path) -> (&'static str, &'static str) {
     }
 }
 
+fn strip_ascii_ci_tag_block(input: &str, tag_name: &str) -> String {
+    let open_pat = format!("<{tag_name}");
+    let close_pat = format!("</{tag_name}>");
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(pos) = rest.to_ascii_lowercase().find(&open_pat) {
+        let after_name = pos + open_pat.len();
+        let valid_boundary = rest
+            .as_bytes()
+            .get(after_name)
+            .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+            .unwrap_or(false);
+        if !valid_boundary {
+            out.push_str(&rest[..after_name]);
+            rest = &rest[after_name..];
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let tail_lower = tail.to_ascii_lowercase();
+        let gt_pos = match tail.find('>') {
+            Some(g) => g,
+            None => return out,
+        };
+        let opening = &tail[..gt_pos];
+        if opening.trim_end().ends_with('/') {
+            rest = &tail[gt_pos + 1..];
+            continue;
+        }
+        if let Some(close_rel) = tail_lower[gt_pos + 1..].find(&close_pat) {
+            rest = &tail[gt_pos + 1 + close_rel + close_pat.len()..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_inline_event_attrs_in_tag(tag: &str) -> String {
+    let mut out = String::with_capacity(tag.len());
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() {
+            let ws_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let attr_start = i;
+            if i + 2 < bytes.len()
+                && bytes[i].eq_ignore_ascii_case(&b'o')
+                && bytes[i + 1].eq_ignore_ascii_case(&b'n')
+                && bytes[i + 2].is_ascii_alphabetic()
+            {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                    j += 1;
+                }
+                let mut k = j;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'=' {
+                    k += 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && (bytes[k] == b'"' || bytes[k] == b'\'') {
+                        let q = bytes[k];
+                        k += 1;
+                        while k < bytes.len() && bytes[k] != q {
+                            k += 1;
+                        }
+                        if k < bytes.len() {
+                            k += 1;
+                        }
+                    } else {
+                        while k < bytes.len()
+                            && !bytes[k].is_ascii_whitespace()
+                            && bytes[k] != b'>'
+                            && bytes[k] != b'/'
+                        {
+                            k += 1;
+                        }
+                    }
+                    i = k;
+                    continue;
+                }
+            }
+            out.push_str(&tag[ws_start..attr_start]);
+            continue;
+        }
+        let ch = tag[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_svg_for_data_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let svg_start = lower.find("<svg")?;
+    let after_svg = svg_start + 4;
+    let valid_svg_tag = trimmed
+        .as_bytes()
+        .get(after_svg)
+        .map(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
+        .unwrap_or(false);
+    if !valid_svg_tag {
+        return None;
+    }
+    let mut svg = strip_ascii_ci_tag_block(&trimmed[svg_start..], "script");
+    // Strip case-insensitive javascript: URIs
+    loop {
+        let l = svg.to_ascii_lowercase();
+        if let Some(idx) = l.find("javascript:") {
+            svg.replace_range(idx..idx + "javascript:".len(), "");
+        } else {
+            break;
+        }
+    }
+    // Strip inline on*= handlers inside tags and ensure xmlns on root <svg>
+    let mut cleaned = String::with_capacity(svg.len() + 36);
+    let mut pos = 0;
+    let mut is_first_tag = true;
+    while let Some(lt_rel) = svg[pos..].find('<') {
+        let lt = pos + lt_rel;
+        cleaned.push_str(&svg[pos..lt]);
+        if let Some(gt_rel) = svg[lt..].find('>') {
+            let gt = lt + gt_rel;
+            let raw_tag = &svg[lt..=gt];
+            let mut safe_tag = if raw_tag.starts_with("</") || raw_tag.starts_with("<!--") {
+                raw_tag.to_string()
+            } else {
+                strip_inline_event_attrs_in_tag(raw_tag)
+            };
+            if is_first_tag && safe_tag.to_ascii_lowercase().starts_with("<svg") {
+                is_first_tag = false;
+                if !safe_tag.to_ascii_lowercase().contains("xmlns=") {
+                    if let Some(insert_at) = safe_tag.to_ascii_lowercase().find("<svg").map(|x| x + 4) {
+                        safe_tag.insert_str(insert_at, " xmlns=\"http://www.w3.org/2000/svg\"");
+                    }
+                }
+            }
+            cleaned.push_str(&safe_tag);
+            pos = gt + 1;
+        } else {
+            cleaned.push_str(&svg[lt..]);
+            pos = svg.len();
+            break;
+        }
+    }
+    if pos < svg.len() {
+        cleaned.push_str(&svg[pos..]);
+    }
+    Some(cleaned)
+}
+
+fn build_safe_svg_data_url(raw: &str) -> Option<String> {
+    let sanitized = sanitize_svg_for_data_url(raw)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(sanitized.as_bytes());
+    Some(format!("data:image/svg+xml;base64,{encoded}"))
+}
+
 pub fn read_project_file_preview_sandboxed(
     root_path: &str,
     relative_path: &str,
@@ -65,12 +235,13 @@ pub fn read_project_file_preview_sandboxed(
             }
             let text =
                 fs::read_to_string(&target).map_err(|e| format!("Ошибка чтения SVG: {e}"))?;
+            let data_url = build_safe_svg_data_url(&text);
             Ok(ProjectFilePreviewPayload {
                 kind: "svg".to_string(),
                 mime_type: mime.to_string(),
                 size_bytes,
                 text: Some(text),
-                data_url: None,
+                data_url,
             })
         }
         "image" | "audio" => {

@@ -26,6 +26,7 @@ import {
 import { matchGlobalHotkey } from '../../core/hotkeys';
 import { getFeedSearchAriaLabel } from '../../core/platformCopy';
 import { shouldCollapseShellOutput } from '../../core/shellGuard';
+import { buildRawAssistantMessageText, stripToolCallMarkup } from '../../core/parser';
 import { MarkdownRenderer } from './MarkdownRenderer';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 
@@ -134,7 +135,7 @@ export function MessageFeed({
   const [expandedTriggers, setExpandedTriggers] = useState<Record<string, boolean>>({});
   const [expandedUsage, setExpandedUsage] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
-  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedState, setCopiedState] = useState<{ id: string; raw: boolean } | null>(null);
   const [copiedToolPart, setCopiedToolPart] = useState<string | null>(null);
   const [internalFindOpen, setInternalFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState('');
@@ -377,10 +378,19 @@ export function MessageFeed({
     });
   };
 
-  const handleCopy = (msg: MessageItem) => {
-    navigator.clipboard?.writeText(msg.content).catch(() => {});
-    setCopiedId(msg.id);
-    setTimeout(() => setCopiedId(null), 1500);
+  const handleCopy = (msg: MessageItem, rawMode = false) => {
+    const isAi = msg.role === 'assistant' && !msg.isSystemTrigger;
+    const useRaw = isAi && rawMode;
+    const text = useRaw
+      ? buildRawAssistantMessageText(msg)
+      : isAi
+        ? stripToolCallMarkup(msg.content) || msg.content
+        : msg.content;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedState({ id: msg.id, raw: useRaw });
+    setTimeout(() => {
+      setCopiedState((prev) => (prev?.id === msg.id ? null : prev));
+    }, 1700);
   };
 
   const handleCopyToolText = (key: string, text: string) => {
@@ -533,8 +543,19 @@ export function MessageFeed({
                         id: 'copy-msg',
                         label: 'Копировать сообщение',
                         icon: <Copy className="h-3.5 w-3.5" />,
-                        onSelect: () => handleCopy(msg),
+                        onSelect: () => handleCopy(msg, false),
                       },
+                      ...(!isUser && !isTrigger
+                        ? [
+                            {
+                              id: 'copy-msg-raw',
+                              label: 'Копировать в сыром виде (raw)',
+                              shortcut: 'Ctrl+ЛКМ',
+                              icon: <Copy className="h-3.5 w-3.5" />,
+                              onSelect: () => handleCopy(msg, true),
+                            },
+                          ]
+                        : []),
                       {
                         id: 'toggle-perm-ctx',
                         label: msg.inContext
@@ -658,13 +679,28 @@ export function MessageFeed({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleCopy(msg)}
-                        title="Копировать сообщение"
+                        data-testid={`copy-message-${msg.id}`}
+                        onClick={(e) => handleCopy(msg, !isUser && !isTrigger && (e.ctrlKey || e.metaKey))}
+                        title={
+                          !isUser && !isTrigger
+                            ? 'Копировать сообщение (Ctrl+ЛКМ — скопировать в сыром виде)'
+                            : 'Копировать сообщение'
+                        }
                         aria-label={`Копировать сообщение ${msg.id}`}
-                        className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        className="inline-flex items-center gap-1 rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                       >
-                        {copiedId === msg.id ? (
-                          <Check className="h-3.5 w-3.5 text-emerald-500" />
+                        {copiedState?.id === msg.id ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 text-emerald-500" />
+                            {copiedState.raw && (
+                              <span
+                                data-testid={`copy-raw-badge-${msg.id}`}
+                                className="font-mono text-[0.625rem] font-semibold leading-none text-emerald-500"
+                              >
+                                RAW
+                              </span>
+                            )}
+                          </>
                         ) : (
                           <Copy className="h-3.5 w-3.5" />
                         )}
@@ -943,11 +979,33 @@ export function MessageFeed({
                         </div>
                       )}
 
-                      <MarkdownRenderer
-                        content={msg.content}
-                        showReplaceSourceAction={isChatMode && !isUser}
-                        onReplaceSource={onReplaceSource}
-                      />
+                      {(() => {
+                        const displayContent =
+                          !isUser && !msg.isSystemTrigger
+                            ? stripToolCallMarkup(msg.content)
+                            : msg.content;
+                        if (
+                          !isUser &&
+                          !msg.isSystemTrigger &&
+                          !displayContent &&
+                          (!msg.toolCalls || msg.toolCalls.length === 0) &&
+                          msg.content.trim().length > 0 &&
+                          !isStreaming
+                        ) {
+                          return (
+                            <p className="text-xs italic text-slate-500 dark:text-slate-400">
+                              Служебный вызов инструмента был оборван или скрыт.
+                            </p>
+                          );
+                        }
+                        return (
+                          <MarkdownRenderer
+                            content={displayContent}
+                            showReplaceSourceAction={isChatMode && !isUser}
+                            onReplaceSource={onReplaceSource}
+                          />
+                        );
+                      })()}
 
                       {msg.shellResult && (() => {
                         const sr = msg.shellResult;

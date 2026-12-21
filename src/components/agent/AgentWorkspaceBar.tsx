@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   AtSign,
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Code2,
@@ -14,10 +15,10 @@ import {
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  LayoutGrid,
   ListChecks,
   Loader2,
   Maximize2,
-  Minimize2,
   Pin,
   Play,
   Plus,
@@ -40,12 +41,14 @@ import type {
 } from '../../types/mwai';
 import { summarizePlanProgress } from '../../core/agentPlan';
 import {
+  buildSafeSvgDataUrl,
   classifyProjectAsset,
   formatBytesCompact,
   normalizeAssetPreviewFromRaw,
   type ProjectFilePreviewData,
 } from '../../core/assetPreview';
 import { AgentPlanPanel } from './AgentPlanPanel';
+import { AssetImageViewport } from './AssetImageViewport';
 import {
   normalizeSlashCommandName,
   resolveCustomSlashCommand,
@@ -78,6 +81,10 @@ interface AgentWorkspaceBarProps {
   desktopPanels?: AgentDesktopPanels;
   panelOrder?: AgentPanelKey[];
   pinnedFiles: boolean;
+  showGrid2x2Control?: boolean;
+  isGrid2x2Active?: boolean;
+  isGrid2x2Forced?: boolean;
+  onToggleGrid2x2?: () => void;
   onChangePolicy: (policy: AgentPolicy) => void;
   onChangeSideTab: (tab: AgentSidePanelTab) => void;
   onToggleDesktopPanel?: (panel: keyof AgentDesktopPanels) => void;
@@ -97,6 +104,10 @@ export function AgentWorkspaceBar({
   desktopPanels,
   panelOrder = DEFAULT_AGENT_PANEL_ORDER,
   pinnedFiles,
+  showGrid2x2Control = false,
+  isGrid2x2Active = false,
+  isGrid2x2Forced = false,
+  onToggleGrid2x2,
   onChangePolicy,
   onChangeSideTab,
   onToggleDesktopPanel,
@@ -288,6 +299,31 @@ export function AgentWorkspaceBar({
             );
           })}
 
+          {showGrid2x2Control && onToggleGrid2x2 && (
+            <button
+              type="button"
+              data-testid="agent-toggle-grid2x2"
+              onClick={onToggleGrid2x2}
+              disabled={isGrid2x2Forced}
+              aria-pressed={isGrid2x2Active}
+              title={
+                isGrid2x2Forced
+                  ? 'Сетка 2×2 включена принудительно для комфортной ширины колонок на текущем размере окна'
+                  : isGrid2x2Active
+                    ? 'Переключить панели обратно в отдельные столбцы'
+                    : 'Переключить открытые панели в компактную сетку 2×2'
+              }
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                isGrid2x2Active
+                  ? 'mwai-accent-soft'
+                  : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
+              } ${isGrid2x2Forced ? 'opacity-80 cursor-default' : ''}`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              <span>2×2</span>
+            </button>
+          )}
+
           {filesActive && (
             <button
               type="button"
@@ -438,6 +474,11 @@ interface AgentSidePanelProps {
   tab: AgentSidePanelTab;
   isOverlay?: boolean;
   fillContainer?: boolean;
+  gridCellStyle?: React.CSSProperties;
+  gridExpandable?: boolean;
+  gridExpanded?: boolean;
+  gridExpandDirection?: 'vertical' | 'horizontal';
+  onToggleGridExpand?: () => void;
   widthPx?: number;
   platform: SettingsState['platform'];
   isTauri: boolean;
@@ -674,6 +715,11 @@ export function AgentSidePanel({
   tab,
   isOverlay = false,
   fillContainer = false,
+  gridCellStyle,
+  gridExpandable = false,
+  gridExpanded = false,
+  gridExpandDirection,
+  onToggleGridExpand,
   widthPx,
   platform,
   isTauri,
@@ -711,8 +757,8 @@ export function AgentSidePanel({
   const [selectedFile, setSelectedFile] = useState<ProjectFileNode | null>(null);
   const [loadedPreview, setLoadedPreview] = useState<ProjectFilePreviewData | null>(null);
   const [svgViewMode, setSvgViewMode] = useState<'visual' | 'code'>('visual');
-  const [imageZoomMode, setImageZoomMode] = useState<'fit' | 'actual'>('fit');
   const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
+  const [svgImgError, setSvgImgError] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
 
@@ -766,6 +812,16 @@ export function AgentSidePanel({
     return () => window.clearTimeout(timer);
   }, [tab, isOverlay]);
   const fileText = loadedPreview?.text ?? selectedFile?.content ?? '// Пустой файл';
+  const effectiveVisualDataUrl = useMemo(() => {
+    if (!loadedPreview) return undefined;
+    if (loadedPreview.kind === 'svg') {
+      return (
+        loadedPreview.dataUrl ||
+        (loadedPreview.text ? buildSafeSvgDataUrl(loadedPreview.text) ?? undefined : undefined)
+      );
+    }
+    return loadedPreview.dataUrl;
+  }, [loadedPreview]);
   const highlightedFileLines = useMemo(() => {
     if (!selectedFile) return [];
     if (loadedPreview && loadedPreview.kind !== 'text' && loadedPreview.kind !== 'svg') return [];
@@ -811,8 +867,8 @@ export function AgentSidePanel({
     setSelectedFile(node);
     setFileError(null);
     setImageDims(null);
+    setSvgImgError(false);
     setSvgViewMode('visual');
-    setImageZoomMode('fit');
     if (node.content !== undefined) {
       setLoadedPreview(normalizeAssetPreviewFromRaw(node.path, node.content, node.sizeBytes));
       return;
@@ -877,19 +933,25 @@ export function AgentSidePanel({
       aria-label="Инструментальная панель агента"
       data-testid={isOverlay ? 'agent-side-panel-overlay' : `agent-side-panel-${activeTab}`}
       data-overlay={isOverlay ? 'true' : 'false'}
-      style={!isOverlay && !fillContainer && widthPx ? { width: `${widthPx}px` } : undefined}
+      style={
+        gridCellStyle
+          ? gridCellStyle
+          : !isOverlay && !fillContainer && widthPx
+            ? { width: `${widthPx}px` }
+            : undefined
+      }
       className={
         isOverlay
           ? `relative z-10 flex max-h-[calc(100%-56px)] w-full flex-col rounded-b-2xl border-b border-slate-300/90 bg-white/97 backdrop-blur-xl shadow-2xl overflow-hidden dark:border-slate-700/90 dark:bg-slate-950/97 ${
               isClosingOverlay ? 'mwai-anim-sheet-down-out pointer-events-none' : 'mwai-anim-sheet-down-in'
             }`
           : fillContainer
-            ? 'mwai-sidebar flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden border-l border-t border-slate-300/60 dark:border-slate-800/80'
+            ? 'mwai-sidebar flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden border border-slate-300/50 dark:border-slate-800/80'
             : `mwai-sidebar flex h-full shrink-0 flex-col border-l ${widthPx ? '' : 'w-[390px]'}`
       }
     >
-      <div className="flex shrink-0 items-center justify-between border-b border-slate-300/70 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
-        <span>
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-300/70 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
+        <span className="truncate">
           {activeTab === 'plan'
             ? 'План задачи и комментарии'
             : activeTab === 'files'
@@ -898,7 +960,7 @@ export function AgentSidePanel({
                 ? 'Интерактивный терминал (PTY)'
                 : 'HTML-демо (.mwai_preview/)'}
         </span>
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           {activeTab === 'files' && onRefreshProjectFiles && (
             <button
               type="button"
@@ -908,6 +970,33 @@ export function AgentSidePanel({
               className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
             >
               <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          )}
+          {gridExpandable && onToggleGridExpand && (
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={gridExpanded}
+              data-testid={`panel-grid-expand-${activeTab}`}
+              onClick={onToggleGridExpand}
+              title={
+                gridExpanded
+                  ? `Блок расширен на свободную ячейку (${gridExpandDirection === 'vertical' ? 'по вертикали' : 'по горизонтали'})`
+                  : `Занять свободную ячейку 2×2 этим блоком (${gridExpandDirection === 'vertical' ? 'по вертикали' : 'по горизонтали'})`
+              }
+              aria-label={`Расширить панель ${activeTab} на свободную ячейку 2×2`}
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium transition-colors ${
+                gridExpanded
+                  ? 'mwai-accent-soft'
+                  : 'text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+              }`}
+            >
+              {gridExpanded ? (
+                <CheckSquare className="h-3.5 w-3.5" />
+              ) : (
+                <Square className="h-3.5 w-3.5" />
+              )}
+              <Maximize2 className="h-2.5 w-2.5 opacity-80" />
             </button>
           )}
           <button
@@ -1018,34 +1107,6 @@ export function AgentSidePanel({
                         </button>
                       </div>
                     )}
-                    {(loadedPreview?.kind === 'image' ||
-                      (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) && (
-                      <button
-                        type="button"
-                        data-testid="asset-zoom-toggle"
-                        onClick={() =>
-                          setImageZoomMode((m) => (m === 'fit' ? 'actual' : 'fit'))
-                        }
-                        title={
-                          imageZoomMode === 'fit'
-                            ? 'Показать в масштабе 1:1'
-                            : 'Вписать в область просмотра'
-                        }
-                        className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 text-[0.6875rem] font-medium text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                      >
-                        {imageZoomMode === 'fit' ? (
-                          <>
-                            <Maximize2 className="h-3 w-3" />
-                            1:1
-                          </>
-                        ) : (
-                          <>
-                            <Minimize2 className="h-3 w-3" />
-                            Вписать
-                          </>
-                        )}
-                      </button>
-                    )}
                     {desktop && onOpenProjectPathInSystem && (
                       <button
                         type="button"
@@ -1077,31 +1138,45 @@ export function AgentSidePanel({
                   <p className="text-xs text-rose-600 dark:text-rose-400">{fileError}</p>
                 ) : (loadedPreview?.kind === 'image' ||
                     (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) &&
-                  loadedPreview.dataUrl ? (
-                  <div
-                    className="flex min-h-[180px] items-center justify-center overflow-auto rounded-xl border border-slate-300/80 p-4 dark:border-slate-800 bg-[length:16px_16px] bg-[image:linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16)),linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16))] bg-[position:0_0,8px_8px]"
-                  >
-                    <img
-                      src={loadedPreview.dataUrl}
+                  effectiveVisualDataUrl ? (
+                  loadedPreview.kind === 'svg' && svgImgError ? (
+                    <div
+                      data-testid="asset-svg-decode-error"
+                      className="flex flex-col items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+                    >
+                      <div className="flex items-center gap-1.5 font-medium">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>Не удалось отобразить SVG как изображение (возможно, повреждённая разметка).</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setSvgViewMode('code')}
+                        className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[0.6875rem] font-medium hover:bg-amber-500/25"
+                      >
+                        <Code2 className="h-3 w-3" />
+                        Открыть код SVG
+                      </button>
+                    </div>
+                  ) : (
+                    <AssetImageViewport
+                      src={effectiveVisualDataUrl}
                       alt={selectedFile.name}
-                      data-testid={
+                      testId={
                         loadedPreview.kind === 'svg'
                           ? 'asset-svg-visual-preview'
                           : 'asset-image-preview'
                       }
-                      onLoad={(e) => {
-                        const img = e.currentTarget;
-                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-                          setImageDims({ w: img.naturalWidth, h: img.naturalHeight });
+                      onNaturalDimensions={(dims) => {
+                        setSvgImgError(false);
+                        setImageDims(dims);
+                      }}
+                      onImageError={() => {
+                        if (loadedPreview.kind === 'svg') {
+                          setSvgImgError(true);
                         }
                       }}
-                      className={
-                        imageZoomMode === 'fit'
-                          ? 'max-h-[300px] max-w-full object-contain drop-shadow-sm'
-                          : 'max-w-none drop-shadow-sm'
-                      }
                     />
-                  </div>
+                  )
                 ) : loadedPreview?.kind === 'audio' && loadedPreview.dataUrl ? (
                   <div className="space-y-3 rounded-xl border border-slate-300/80 bg-slate-100/80 p-4 dark:border-slate-800 dark:bg-slate-900/70">
                     <div className="flex items-center gap-2.5 text-xs">

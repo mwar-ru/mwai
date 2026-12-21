@@ -61,21 +61,45 @@ export function formatBytesCompact(sizeBytes?: number): string {
   return `${(sizeBytes / (1024 * 1024)).toFixed(2)} МБ`;
 }
 
+function encodeUtf8Base64(value: string): string {
+  if (typeof TextEncoder !== 'undefined' && typeof btoa === 'function') {
+    const bytes = new TextEncoder().encode(value);
+    let binary = '';
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    return btoa(binary);
+  }
+  return Buffer.from(value, 'utf-8').toString('base64');
+}
+
 /**
- * Strips script tags and inline event handlers from SVG text before rendering
- * inside an <img> data URL so visual previews are always safe and sandboxed.
+ * Strips BOM/XML prolog/comments, script tags, and inline event handlers from SVG text,
+ * ensures `xmlns="http://www.w3.org/2000/svg"` is present, and encodes as UTF-8 base64
+ * so visual previews render reliably in Chromium, WebView2, and Android WebView.
  */
 export function buildSafeSvgDataUrl(svgSource: string): string | null {
-  const trimmed = svgSource.trim();
-  if (!trimmed || !/<svg[\s>]/i.test(trimmed)) return null;
-  const sanitized = trimmed
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
+  const withoutBom = svgSource.replace(/^\uFEFF/, '').trim();
+  if (!withoutBom) return null;
+
+  const svgStartMatch = /<svg[\s>/]/i.exec(withoutBom);
+  if (!svgStartMatch) return null;
+
+  let sanitized = withoutBom
+    .slice(svgStartMatch.index)
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<script\b[^>]*\/>/gi, '')
     .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/javascript:/gi, '');
-  const encoded = encodeURIComponent(sanitized)
-    .replace(/'/g, '%27')
-    .replace(/"/g, '%22');
-  return `data:image/svg+xml;charset=utf-8,${encoded}`;
+
+  const openTagMatch = /^<svg\b[^>]*>/i.exec(sanitized);
+  if (openTagMatch && !/\sxmlns\s*=/i.test(openTagMatch[0])) {
+    const injected = openTagMatch[0].replace(/^<svg/i, '<svg xmlns="http://www.w3.org/2000/svg"');
+    sanitized = injected + sanitized.slice(openTagMatch[0].length);
+  }
+
+  return `data:image/svg+xml;base64,${encodeUtf8Base64(sanitized)}`;
 }
 
 export function normalizeAssetPreviewFromRaw(
@@ -116,3 +140,113 @@ export function normalizeAssetPreviewFromRaw(
     text: rawContent,
   };
 }
+
+export const MIN_PREVIEW_ZOOM = 0.1;
+export const MAX_PREVIEW_ZOOM = 8;
+
+export interface PreviewTransformState {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+export function clampPreviewZoom(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 1;
+  return Math.max(MIN_PREVIEW_ZOOM, Math.min(MAX_PREVIEW_ZOOM, zoom));
+}
+
+/**
+ * Computes the largest scale <= 1 (or up to 2 for tiny icons if desired) that fits
+ * an image inside a viewport box with padding.
+ */
+export function computeFitZoom(
+  viewportWidth: number,
+  viewportHeight: number,
+  imageWidth: number,
+  imageHeight: number,
+  paddingPx = 24,
+): number {
+  if (
+    !Number.isFinite(viewportWidth) ||
+    !Number.isFinite(viewportHeight) ||
+    !Number.isFinite(imageWidth) ||
+    !Number.isFinite(imageHeight) ||
+    imageWidth <= 0 ||
+    imageHeight <= 0
+  ) {
+    return 1;
+  }
+  const availW = Math.max(32, viewportWidth - paddingPx * 2);
+  const availH = Math.max(32, viewportHeight - paddingPx * 2);
+  const fit = Math.min(availW / imageWidth, availH / imageHeight, 1);
+  return clampPreviewZoom(Math.round(fit * 1000) / 1000);
+}
+
+/**
+ * Zooms toward a focal point `(focalX, focalY)` expressed relative to the viewport center
+ * so the pixel under the cursor or pinch midpoint stays anchored.
+ */
+export function computeZoomAtPoint(
+  current: PreviewTransformState,
+  nextZoomRaw: number,
+  focalOffsetX: number,
+  focalOffsetY: number,
+): PreviewTransformState {
+  const prevZoom = clampPreviewZoom(current.zoom);
+  const nextZoom = clampPreviewZoom(nextZoomRaw);
+  if (Math.abs(nextZoom - prevZoom) < 1e-6) {
+    return { zoom: nextZoom, panX: current.panX, panY: current.panY };
+  }
+  const ratio = nextZoom / prevZoom;
+  const panX = focalOffsetX - (focalOffsetX - current.panX) * ratio;
+  const panY = focalOffsetY - (focalOffsetY - current.panY) * ratio;
+  return {
+    zoom: Math.round(nextZoom * 1000) / 1000,
+    panX: Math.round(panX * 100) / 100,
+    panY: Math.round(panY * 100) / 100,
+  };
+}
+
+/**
+ * Computes wheel zoom multiplier from a WheelEvent deltaY (negative = zoom in).
+ */
+export function computeWheelNextZoom(currentZoom: number, deltaY: number): number {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return clampPreviewZoom(currentZoom);
+  const clampedDelta = Math.max(-240, Math.min(240, deltaY));
+  const factor = Math.exp(-clampedDelta * 0.0025);
+  return clampPreviewZoom(currentZoom * factor);
+}
+
+/**
+ * Computes combined zoom + pan from a 2-pointer pinch gesture.
+ */
+export function computePinchTransform(params: {
+  startState: PreviewTransformState;
+  startDistance: number;
+  currentDistance: number;
+  startMidOffsetX: number;
+  startMidOffsetY: number;
+  currentMidOffsetX: number;
+  currentMidOffsetY: number;
+}): PreviewTransformState {
+  const {
+    startState,
+    startDistance,
+    currentDistance,
+    startMidOffsetX,
+    startMidOffsetY,
+    currentMidOffsetX,
+    currentMidOffsetY,
+  } = params;
+  if (!Number.isFinite(startDistance) || startDistance <= 1 || !Number.isFinite(currentDistance)) {
+    return startState;
+  }
+  const targetZoom = clampPreviewZoom(startState.zoom * (currentDistance / startDistance));
+  const anchored = computeZoomAtPoint(startState, targetZoom, startMidOffsetX, startMidOffsetY);
+  return {
+    zoom: anchored.zoom,
+    panX: Math.round((anchored.panX + (currentMidOffsetX - startMidOffsetX)) * 100) / 100,
+    panY: Math.round((anchored.panY + (currentMidOffsetY - startMidOffsetY)) * 100) / 100,
+  };
+}
+

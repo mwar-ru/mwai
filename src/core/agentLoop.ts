@@ -10,7 +10,7 @@ import {
   formatSelfLearningRulesForPrompt,
   renderPromptTemplate,
 } from './promptMemory';
-import { parseAssistantPayload, recoverJsonObject } from './parser';
+import { parseAssistantPayload, stripToolCallMarkup } from './parser';
 
 export interface AgentToolCallSpec {
   name: string;
@@ -242,17 +242,37 @@ export function buildAgentSystemPrompt(params: {
 }
 
 export function detectTruncatedToolCall(rawText: string): boolean {
-  const openTagRe = /<(tool_call|mcp_call|api_call)\b[^>]*>/gi;
-  let lastOpenIdx = -1;
-  let lastTag = '';
-  let match: RegExpExecArray | null;
-  while ((match = openTagRe.exec(rawText)) !== null) {
-    lastOpenIdx = match.index;
-    lastTag = match[1].toLowerCase();
+  // Ignore <think>...</think>, non-tool code fences, and inline code spans so prose/reasoning never false-triggers
+  let cleaned = rawText
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<think>[\s\S]*$/i, '')
+    .replace(/```(?!(?:tool_call|mcp_call)\b)[\s\S]*?```/gi, '')
+    .replace(/`[^`\n]+`/g, '');
+
+  // Check unclosed fenced ```tool_call / ```mcp_call
+  const withoutCompleteFences = cleaned.replace(/```(?:tool_call|mcp_call)\b[\s\S]*?```/gi, '');
+  if (/```(?:tool_call|mcp_call)\b/i.test(withoutCompleteFences)) {
+    return true;
   }
-  if (lastOpenIdx === -1) return false;
-  const closeIdx = rawText.toLowerCase().indexOf(`</${lastTag}>`, lastOpenIdx);
-  return closeIdx === -1;
+  cleaned = withoutCompleteFences;
+
+  // Strip complete self-closing <function=.../> and <invoke .../> tags so they are not treated as unclosed
+  cleaned = cleaned.replace(
+    /<(?:function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*\/>/gi,
+    '',
+  );
+
+  // Strip complete paired <tool_call>...</tool_call> blocks first (so omitted </function> inside closed </tool_call> isn't flagged)
+  cleaned = cleaned.replace(/<(?:tool_call|mcp_call|api_call)\b[^>]*>[\s\S]*?<\/(?:tool_call|mcp_call|api_call)>/gi, '');
+  cleaned = cleaned.replace(
+    /<(function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*>[\s\S]*?<\/\1>/gi,
+    '',
+  );
+
+  // Any remaining opening tool/function/invoke tag means a truncated call!
+  return /<(?:tool_call|mcp_call|api_call)\b[^>]*>|<(?:function|invoke)(?:\s*=|\s+name\s*=)[^>]*>/i.test(
+    cleaned,
+  );
 }
 
 export function extractAgentToolCalls(rawText: string): AgentStepParseResult {
@@ -267,45 +287,9 @@ export function extractAgentToolCalls(rawText: string): AgentStepParseResult {
     });
   }
 
-  if (toolCalls.length === 0) {
-    const tagRe = /<(?:tool_call|mcp_call|api_call)>([\s\S]*?)<\/(?:tool_call|mcp_call|api_call)>/gi;
-    let m: RegExpExecArray | null;
-    while ((m = tagRe.exec(rawText)) !== null) {
-      const obj = recoverJsonObject(m[1]);
-      if (obj && typeof obj.name === 'string') {
-        const rawArgs = obj.args ?? obj.arguments;
-        const args =
-          rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-            ? (rawArgs as Record<string, unknown>)
-            : {};
-        toolCalls.push({ name: obj.name.trim(), args });
-      }
-    }
-  } else {
-    const tagRe = /<(?:tool_call|mcp_call|api_call)>([\s\S]*?)<\/(?:tool_call|mcp_call|api_call)>/gi;
-    const rawBodies: Record<string, unknown>[] = [];
-    let m: RegExpExecArray | null;
-    while ((m = tagRe.exec(rawText)) !== null) {
-      const obj = recoverJsonObject(m[1]);
-      if (obj && typeof obj.name === 'string') {
-        const rawArgs = obj.args ?? obj.arguments;
-        rawBodies.push(
-          rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-            ? (rawArgs as Record<string, unknown>)
-            : {},
-        );
-      }
-    }
-    for (let i = 0; i < toolCalls.length && i < rawBodies.length; i++) {
-      if (Object.keys(toolCalls[i].args).length === 0 && Object.keys(rawBodies[i]).length > 0) {
-        toolCalls[i].args = rawBodies[i];
-      }
-    }
-  }
-
   return {
     thinking: parsed.thinking,
-    visibleText: parsed.visibleText,
+    visibleText: stripToolCallMarkup(parsed.visibleText),
     toolCalls,
     hasTruncatedToolCall,
   };

@@ -43,6 +43,182 @@ export interface PersistedUiNavState {
   agentSideTabDesktop?: AgentSidePanelTab;
   agentDesktopPanels?: AgentDesktopPanels;
   agentPanelOrder?: AgentPanelKey[];
+  preferGrid2x2?: boolean;
+  grid2x2ColRatio?: number;
+  grid2x2RowRatio?: number;
+  grid2x2ExpandedPanel?: AgentPanelKey | null;
+}
+
+export const DEFAULT_GRID2X2_RATIO = 0.5;
+export const MIN_GRID2X2_RATIO = 0.2;
+export const MAX_GRID2X2_RATIO = 0.8;
+
+export function clampGrid2x2Ratio(value: unknown, fallback = DEFAULT_GRID2X2_RATIO): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(MIN_GRID2X2_RATIO, Math.min(MAX_GRID2X2_RATIO, Math.round(n * 1000) / 1000));
+}
+
+export interface Grid2x2CellPlacement {
+  panel: AgentPanelKey;
+  gridColumn: string;
+  gridRow: string;
+  canExpand: boolean;
+  isExpanded: boolean;
+  expandDirection?: 'vertical' | 'horizontal';
+}
+
+export interface Grid2x2Geometry {
+  cells: Grid2x2CellPlacement[];
+  showColSplitter: boolean;
+  colSplitterRow: string;
+  showRowSplitter: boolean;
+  rowSplitterCol: string;
+  showCenterHandle: boolean;
+  activeExpandedPanel: AgentPanelKey | null;
+}
+
+/**
+ * Computes exact CSS Grid (3x3 tracks: [col1] [col-splitter] [col2] x [row1] [row-splitter] [row2])
+ * placements for 2, 3, or 4 visible panels in 2x2 mode so freed space is always claimed cleanly:
+ * - 2 panels: stacked full-width rows separated by the draggable horizontal splitter.
+ * - 3 panels: TL, TR, BL with BR vacant — the two adjacent neighbors (TR vertical, BL horizontal)
+ *   can claim BR; whichever neighbor is chosen expands seamlessly and the dividers adapt.
+ * - 4 panels: classic 2x2 quadrants with draggable vertical, horizontal, and center handles.
+ */
+export function resolveGrid2x2Geometry(
+  visibleTabs: AgentPanelKey[],
+  preferredExpandedPanel?: AgentPanelKey | null,
+): Grid2x2Geometry {
+  const tabs = visibleTabs.slice(0, 4);
+  if (tabs.length <= 1) {
+    return {
+      cells: tabs.map((panel) => ({
+        panel,
+        gridColumn: '1 / 4',
+        gridRow: '1 / 4',
+        canExpand: false,
+        isExpanded: true,
+      })),
+      showColSplitter: false,
+      colSplitterRow: '1 / 4',
+      showRowSplitter: false,
+      rowSplitterCol: '1 / 4',
+      showCenterHandle: false,
+      activeExpandedPanel: tabs[0] ?? null,
+    };
+  }
+
+  if (tabs.length === 2) {
+    const [p0, p1] = tabs;
+    return {
+      cells: [
+        {
+          panel: p0,
+          gridColumn: '1 / 4',
+          gridRow: '1 / 2',
+          canExpand: false,
+          isExpanded: true,
+          expandDirection: 'horizontal',
+        },
+        {
+          panel: p1,
+          gridColumn: '1 / 4',
+          gridRow: '3 / 4',
+          canExpand: false,
+          isExpanded: true,
+          expandDirection: 'horizontal',
+        },
+      ],
+      showColSplitter: false,
+      colSplitterRow: '1 / 4',
+      showRowSplitter: true,
+      rowSplitterCol: '1 / 4',
+      showCenterHandle: false,
+      activeExpandedPanel: null,
+    };
+  }
+
+  if (tabs.length === 3) {
+    const [p0, p1, p2] = tabs;
+    // Empty slot is bottom-right; its two adjacent neighbors are p1 (top-right, expands vertically)
+    // and p2 (bottom-left, expands horizontally).
+    const expandTopRight = preferredExpandedPanel === p1;
+    const activeExpanded = expandTopRight ? p1 : p2;
+    if (expandTopRight) {
+      return {
+        cells: [
+          { panel: p0, gridColumn: '1 / 2', gridRow: '1 / 2', canExpand: false, isExpanded: false },
+          {
+            panel: p1,
+            gridColumn: '3 / 4',
+            gridRow: '1 / 4',
+            canExpand: true,
+            isExpanded: true,
+            expandDirection: 'vertical',
+          },
+          {
+            panel: p2,
+            gridColumn: '1 / 2',
+            gridRow: '3 / 4',
+            canExpand: true,
+            isExpanded: false,
+            expandDirection: 'horizontal',
+          },
+        ],
+        showColSplitter: true,
+        colSplitterRow: '1 / 4',
+        showRowSplitter: true,
+        rowSplitterCol: '1 / 2',
+        showCenterHandle: false,
+        activeExpandedPanel: activeExpanded,
+      };
+    }
+
+    return {
+      cells: [
+        { panel: p0, gridColumn: '1 / 2', gridRow: '1 / 2', canExpand: false, isExpanded: false },
+        {
+          panel: p1,
+          gridColumn: '3 / 4',
+          gridRow: '1 / 2',
+          canExpand: true,
+          isExpanded: false,
+          expandDirection: 'vertical',
+        },
+        {
+          panel: p2,
+          gridColumn: '1 / 4',
+          gridRow: '3 / 4',
+          canExpand: true,
+          isExpanded: true,
+          expandDirection: 'horizontal',
+        },
+      ],
+      showColSplitter: true,
+      colSplitterRow: '1 / 2',
+      showRowSplitter: true,
+      rowSplitterCol: '1 / 4',
+      showCenterHandle: false,
+      activeExpandedPanel: activeExpanded,
+    };
+  }
+
+  const [p0, p1, p2, p3] = tabs;
+  return {
+    cells: [
+      { panel: p0, gridColumn: '1 / 2', gridRow: '1 / 2', canExpand: false, isExpanded: false },
+      { panel: p1, gridColumn: '3 / 4', gridRow: '1 / 2', canExpand: false, isExpanded: false },
+      { panel: p2, gridColumn: '1 / 2', gridRow: '3 / 4', canExpand: false, isExpanded: false },
+      { panel: p3, gridColumn: '3 / 4', gridRow: '3 / 4', canExpand: false, isExpanded: false },
+    ],
+    showColSplitter: true,
+    colSplitterRow: '1 / 4',
+    showRowSplitter: true,
+    rowSplitterCol: '1 / 4',
+    showCenterHandle: true,
+    activeExpandedPanel: null,
+  };
 }
 
 export function sanitizeAgentPanelOrder(raw: unknown): AgentPanelKey[] {
@@ -236,7 +412,8 @@ export type ColumnWidthProfiles = Partial<Record<DesktopLayoutTier, DesktopColum
 
 export const UI_COLUMNS_PROFILES_STORAGE_KEY = 'mwai_ui_columns_profiles_v3';
 export const ULTRAWIDE_MIN_WIDTH = 2400;
-export const MIN_HEALTHY_FEED_WIDTH_PX = 420;
+export const MIN_HEALTHY_FEED_WIDTH_PX = 460;
+export const MIN_MULTI_COLUMN_PANEL_WIDTH_PX = 264;
 export const MIN_GRID_TOTAL_WIDTH_PX = 460;
 
 export const DEFAULT_COLUMN_WIDTHS_BY_TIER: Record<DesktopLayoutTier, DesktopColumnWidths> = {
@@ -317,13 +494,16 @@ export interface AgentPanelLayoutResolution {
   panelWidths: Partial<Record<AgentPanelKey, number>>;
   gridWidthPx?: number;
   gridCols?: 1 | 2;
+  canToggleGrid2x2: boolean;
+  grid2x2Forced: boolean;
 }
 
 /**
  * Computes a guaranteed-readable desktop layout across hot resizes (e.g. 32:9 -> laptop):
  * - Never crushes the main chat/agent feed below MIN_HEALTHY_FEED_WIDTH_PX (when possible).
- * - Uses full side-by-side columns when all open panels fit comfortably.
- * - Automatically reflows 2-4 open panels into a compact 2x2 cell grid when columns would overflow.
+ * - Uses full side-by-side columns when all open panels have at least MIN_MULTI_COLUMN_PANEL_WIDTH_PX
+ *   (unless the user manually prefers 2x2 grid).
+ * - Automatically forces 2-4 open panels into a compact 2x2 cell grid when columns would be cramped.
  * - Falls back to a single panel or hides panels cleanly on very narrow desktop windows.
  */
 export function resolveAgentPanelLayout(params: {
@@ -331,8 +511,9 @@ export function resolveAgentPanelLayout(params: {
   viewportHeight: number;
   openTabs: AgentPanelKey[];
   widths: DesktopColumnWidths;
+  preferGrid2x2?: boolean;
 }): AgentPanelLayoutResolution {
-  const { viewportWidth, viewportHeight, openTabs, widths } = params;
+  const { viewportWidth, viewportHeight, openTabs, widths, preferGrid2x2 = false } = params;
   const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
   const tier = getViewportLayoutTier(safeVw, viewportHeight);
 
@@ -344,11 +525,15 @@ export function resolveAgentPanelLayout(params: {
       visibleTabs: [],
       hiddenTabs: openTabs,
       panelWidths: {},
+      canToggleGrid2x2: false,
+      grid2x2Forced: false,
     };
   }
 
   const minSidebar = 196;
-  const minPanel = 220;
+  const minSinglePanel = 220;
+  const minColPanel =
+    openTabs.length >= 2 ? MIN_MULTI_COLUMN_PANEL_WIDTH_PX : minSinglePanel;
   const sidebarWidthPx = Math.max(
     minSidebar,
     Math.min(widths.sidebar, Math.min(440, Math.round(safeVw * 0.25))),
@@ -362,6 +547,8 @@ export function resolveAgentPanelLayout(params: {
       visibleTabs: [],
       hiddenTabs: [],
       panelWidths: {},
+      canToggleGrid2x2: false,
+      grid2x2Forced: false,
     };
   }
 
@@ -372,42 +559,14 @@ export function resolveAgentPanelLayout(params: {
     undefined,
     openTabs,
   );
-  const sumMinNeeded = openTabs.length * minPanel + Math.max(0, openTabs.length - 1) * 8;
+  const sumMinNeeded = openTabs.length * minColPanel + Math.max(0, openTabs.length - 1) * 8;
+  const columnsCanFit = sumMinNeeded <= maxRightBudget;
+  const gridCanFit = openTabs.length >= 2 && maxRightBudget >= MIN_GRID_TOTAL_WIDTH_PX;
 
-  // 1. Full side-by-side columns fit while keeping a healthy feed
-  if (sumMinNeeded <= maxRightBudget) {
-    const panelWidths: Partial<Record<AgentPanelKey, number>> = {};
-    // Ensure total rendered widths never squeeze the feed below MIN_HEALTHY_FEED_WIDTH_PX
-    let used = 0;
-    const order = openTabs.map((t) => ({ key: t, val: clampedColWidths[t] }));
-    for (const item of order) used += item.val;
-    let excess = used - maxRightBudget;
-    if (excess > 0) {
-      for (let i = order.length - 1; i >= 0 && excess > 0; i--) {
-        const canTrim = Math.max(0, order[i].val - minPanel);
-        const trim = Math.min(canTrim, excess);
-        order[i].val -= trim;
-        excess -= trim;
-      }
-    }
-    for (const item of order) panelWidths[item.key] = item.val;
-    return {
-      mode: openTabs.length === 1 ? 'single' : 'columns',
-      tier,
-      sidebarWidthPx: Math.min(sidebarWidthPx, safeVw - MIN_HEALTHY_FEED_WIDTH_PX - order.reduce((s, o) => s + o.val, 0)),
-      visibleTabs: openTabs,
-      hiddenTabs: [],
-      panelWidths,
-    };
-  }
-
-  // 2. If 2+ panels don't fit side-by-side, reflow them into a crisp 2x2 cell grid on the right
-  if (openTabs.length >= 2 && maxRightBudget >= MIN_GRID_TOTAL_WIDTH_PX) {
+  const buildGridResolution = (forced: boolean): AgentPanelLayoutResolution => {
     const preferredGrid = Math.max(
       MIN_GRID_TOTAL_WIDTH_PX,
-      Math.round(
-        openTabs.reduce((s, t) => s + widths[t], 0) / 2,
-      ),
+      Math.round(openTabs.reduce((s, t) => s + widths[t], 0) / 2),
     );
     const gridWidthPx = Math.max(
       MIN_GRID_TOTAL_WIDTH_PX,
@@ -422,11 +581,57 @@ export function resolveAgentPanelLayout(params: {
       panelWidths: {},
       gridWidthPx,
       gridCols: 2,
+      canToggleGrid2x2: !forced,
+      grid2x2Forced: forced,
+    };
+  };
+
+  // 1. User manually chose 2x2 grid on a window wide enough for columns
+  if (columnsCanFit && gridCanFit && preferGrid2x2) {
+    return buildGridResolution(false);
+  }
+
+  // 2. Full side-by-side columns fit while keeping a healthy feed and roomy columns
+  if (columnsCanFit) {
+    const panelWidths: Partial<Record<AgentPanelKey, number>> = {};
+    let used = 0;
+    const order = openTabs.map((t) => ({
+      key: t,
+      val: Math.max(minColPanel, clampedColWidths[t]),
+    }));
+    for (const item of order) used += item.val;
+    let excess = used - maxRightBudget;
+    if (excess > 0) {
+      for (let i = order.length - 1; i >= 0 && excess > 0; i--) {
+        const canTrim = Math.max(0, order[i].val - minColPanel);
+        const trim = Math.min(canTrim, excess);
+        order[i].val -= trim;
+        excess -= trim;
+      }
+    }
+    for (const item of order) panelWidths[item.key] = item.val;
+    return {
+      mode: openTabs.length === 1 ? 'single' : 'columns',
+      tier,
+      sidebarWidthPx: Math.min(
+        sidebarWidthPx,
+        safeVw - MIN_HEALTHY_FEED_WIDTH_PX - order.reduce((s, o) => s + o.val, 0),
+      ),
+      visibleTabs: openTabs,
+      hiddenTabs: [],
+      panelWidths,
+      canToggleGrid2x2: gridCanFit,
+      grid2x2Forced: false,
     };
   }
 
-  // 3. Narrow desktop: show single primary tab if it fits comfortably with a readable feed
-  if (maxRightBudget >= minPanel) {
+  // 3. If 2+ panels would be too cramped side-by-side, force crisp 2x2 cell grid
+  if (gridCanFit) {
+    return buildGridResolution(true);
+  }
+
+  // 4. Narrow desktop: show single primary tab if it fits comfortably with a readable feed
+  if (maxRightBudget >= minSinglePanel) {
     const first = openTabs[0];
     return {
       mode: 'single',
@@ -435,12 +640,14 @@ export function resolveAgentPanelLayout(params: {
       visibleTabs: [first],
       hiddenTabs: openTabs.slice(1),
       panelWidths: {
-        [first]: Math.max(minPanel, Math.min(widths[first], maxRightBudget)),
+        [first]: Math.max(minSinglePanel, Math.min(widths[first], maxRightBudget)),
       },
+      canToggleGrid2x2: false,
+      grid2x2Forced: false,
     };
   }
 
-  // 4. Last resort: hide right panels so chat/agent feed stays usable
+  // 5. Last resort: hide right panels so chat/agent feed stays usable
   return {
     mode: 'hidden',
     tier,
@@ -448,6 +655,8 @@ export function resolveAgentPanelLayout(params: {
     visibleTabs: [],
     hiddenTabs: openTabs,
     panelWidths: {},
+    canToggleGrid2x2: false,
+    grid2x2Forced: false,
   };
 }
 
@@ -499,6 +708,25 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
     }
     if (Array.isArray(parsed.agentPanelOrder)) {
       out.agentPanelOrder = sanitizeAgentPanelOrder(parsed.agentPanelOrder);
+    }
+    if (typeof parsed.preferGrid2x2 === 'boolean') {
+      out.preferGrid2x2 = parsed.preferGrid2x2;
+    }
+    if (typeof parsed.grid2x2ColRatio === 'number' && Number.isFinite(parsed.grid2x2ColRatio)) {
+      out.grid2x2ColRatio = clampGrid2x2Ratio(parsed.grid2x2ColRatio);
+    }
+    if (typeof parsed.grid2x2RowRatio === 'number' && Number.isFinite(parsed.grid2x2RowRatio)) {
+      out.grid2x2RowRatio = clampGrid2x2Ratio(parsed.grid2x2RowRatio);
+    }
+    if (
+      parsed.grid2x2ExpandedPanel === 'plan' ||
+      parsed.grid2x2ExpandedPanel === 'files' ||
+      parsed.grid2x2ExpandedPanel === 'terminal' ||
+      parsed.grid2x2ExpandedPanel === 'preview'
+    ) {
+      out.grid2x2ExpandedPanel = parsed.grid2x2ExpandedPanel;
+    } else if (parsed.grid2x2ExpandedPanel === null) {
+      out.grid2x2ExpandedPanel = null;
     }
     return out;
   } catch {
