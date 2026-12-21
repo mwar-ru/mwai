@@ -59,19 +59,19 @@ export function McpToolsInspector({ serverId, serverName, tools }: McpToolsInspe
             type="button"
             onClick={() => setExpanded(true)}
             title={t.description || t.name}
-            className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-800 hover:bg-sky-500/15 hover:text-sky-700 dark:bg-slate-950/70 dark:text-slate-200 dark:hover:text-sky-300"
+            className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[0.625rem] text-slate-800 hover:bg-sky-500/15 hover:text-sky-700 dark:bg-slate-950/70 dark:text-slate-200 dark:hover:text-sky-300"
           >
             {t.name}
           </button>
         ))}
         {!expanded && tools.length > 6 && (
-          <span className="text-[10px] opacity-75">+{tools.length - 6}</span>
+          <span className="text-[0.625rem] opacity-75">+{tools.length - 6}</span>
         )}
         <button
           type="button"
           onClick={() => setExpanded((v) => !v)}
           data-testid={`mcp-tools-toggle-${serverId}`}
-          className="ml-auto inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[10.5px] font-medium text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-200"
+          className="ml-auto inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-0.5 text-[0.65625rem] font-medium text-emerald-800 hover:bg-emerald-500/20 dark:text-emerald-200"
         >
           <Wrench className="h-3 w-3" />
           <span>{expanded ? 'Скрыть инструменты' : `Все инструменты (${tools.length})`}</span>
@@ -80,7 +80,7 @@ export function McpToolsInspector({ serverId, serverName, tools }: McpToolsInspe
       </div>
 
       {expanded && (
-        <div className="rounded-lg border border-slate-300/70 bg-white/85 p-2.5 text-[11px] text-slate-800 dark:border-slate-700/80 dark:bg-slate-950/85 dark:text-slate-200 space-y-2">
+        <div className="rounded-lg border border-slate-300/70 bg-white/85 p-2.5 text-[0.6875rem] text-slate-800 dark:border-slate-700/80 dark:bg-slate-950/85 dark:text-slate-200 space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="font-semibold">
               Инструменты «{serverName}» ({filtered.length} из {tools.length})
@@ -94,7 +94,7 @@ export function McpToolsInspector({ serverId, serverName, tools }: McpToolsInspe
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder="Поиск инструмента…"
                   aria-label="Поиск инструмента MCP"
-                  className="w-full rounded-md border border-slate-300 bg-white py-1 pl-6 pr-2 text-[10.5px] dark:border-slate-700 dark:bg-slate-900"
+                  className="w-full rounded-md border border-slate-300 bg-white py-1 pl-6 pr-2 text-[0.65625rem] dark:border-slate-700 dark:bg-slate-900"
                 />
               </div>
             )}
@@ -111,10 +111,10 @@ export function McpToolsInspector({ serverId, serverName, tools }: McpToolsInspe
                 >
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <div className="font-mono text-[11px] font-semibold text-sky-700 dark:text-sky-300">
+                      <div className="font-mono text-[0.6875rem] font-semibold text-sky-700 dark:text-sky-300">
                         {tool.name}
                       </div>
-                      <div className="text-[10.5px] text-slate-600 dark:text-slate-400">
+                      <div className="text-[0.65625rem] text-slate-600 dark:text-slate-400">
                         {tool.description || 'Описание не указано сервером MCP'}
                       </div>
                     </div>
@@ -122,7 +122,7 @@ export function McpToolsInspector({ serverId, serverName, tools }: McpToolsInspe
                       <button
                         type="button"
                         onClick={() => setRawOpenTool(showRaw ? null : tool.name)}
-                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-300 px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-200/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-300 px-1.5 py-0.5 text-[0.625rem] text-slate-600 hover:bg-slate-200/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                       >
                         <Code2 className="h-3 w-3" />
                         JSON
@@ -132,20 +132,20 @@ export function McpToolsInspector({ serverId, serverName, tools }: McpToolsInspe
 
                   {props.length > 0 && (
                     <div className="space-y-1 border-t border-slate-200/80 pt-1.5 dark:border-slate-800">
-                      <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                      <div className="text-[0.625rem] font-medium text-slate-500 dark:text-slate-400">
                         Параметры ({props.length}):
                       </div>
                       <div className="space-y-0.5">
                         {props.map((p) => (
-                          <div key={p.name} className="flex flex-wrap items-baseline gap-1.5 text-[10.5px]">
+                          <div key={p.name} className="flex flex-wrap items-baseline gap-1.5 text-[0.65625rem]">
                             <code className="font-mono font-semibold text-slate-900 dark:text-slate-100">
                               {p.name}
                             </code>
-                            <span className="font-mono text-[9.5px] text-slate-500 dark:text-slate-400">
+                            <span className="font-mono text-[0.59375rem] text-slate-500 dark:text-slate-400">
                               {p.type}
                             </span>
                             {p.required && (
-                              <span className="rounded bg-amber-500/15 px-1 text-[9px] font-medium text-amber-800 dark:text-amber-300">
+                              <span className="rounded bg-amber-500/15 px-1 text-[0.5625rem] font-medium text-amber-800 dark:text-amber-300">
                                 обяз.
                               </span>
                             )}
@@ -159,7 +159,7 @@ export function McpToolsInspector({ serverId, serverName, tools }: McpToolsInspe
                   )}
 
                   {showRaw && tool.input_schema && (
-                    <pre className="max-h-40 overflow-auto rounded bg-slate-900 p-2 font-mono text-[9.5px] leading-relaxed text-slate-100 dark:bg-black/60">
+                    <pre className="max-h-40 overflow-auto rounded bg-slate-900 p-2 font-mono text-[0.59375rem] leading-relaxed text-slate-100 dark:bg-black/60">
                       {JSON.stringify(tool.input_schema, null, 2)}
                     </pre>
                   )}
@@ -167,7 +167,7 @@ export function McpToolsInspector({ serverId, serverName, tools }: McpToolsInspe
               );
             })}
             {filtered.length === 0 && (
-              <div className="py-2 text-center text-[11px] text-slate-500">
+              <div className="py-2 text-center text-[0.6875rem] text-slate-500">
                 По запросу «{query}» инструменты не найдены.
               </div>
             )}

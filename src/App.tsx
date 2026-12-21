@@ -9,6 +9,7 @@ import {
 import { resolveBackAction, type BackNavigationSource } from './core/backStack';
 import { matchGlobalHotkey } from './core/hotkeys';
 import {
+  DEFAULT_AGENT_PANEL_ORDER,
   DEFAULT_DESKTOP_COLUMN_WIDTHS,
   UI_COLUMNS_STORAGE_KEY,
   UI_NAV_STATE_STORAGE_KEY,
@@ -18,9 +19,12 @@ import {
   isWideMultiColumnViewport,
   parsePersistedDesktopColumnWidths,
   parsePersistedUiNavState,
+  reorderAgentPanelOrder,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
+  sanitizeAgentPanelOrder,
   type AgentDesktopPanels,
+  type AgentPanelKey,
   type DesktopColumnWidths,
 } from './core/uiLayout';
 import { parseMwaiGodotMigration } from './core/migration';
@@ -201,6 +205,7 @@ import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
 import {
   buildThemeCssVars,
+  clampUiScale,
   computeRootFontSizePx,
   resolveUiScale,
 } from './core/themeEngine';
@@ -247,6 +252,7 @@ interface RustSlashCommandDef {
   category: 'builtin' | 'custom';
   run_on_startup: boolean;
   agent_available?: boolean;
+  execution_mode?: 'background' | 'terminal';
   script?: string | null;
 }
 
@@ -278,6 +284,7 @@ interface PersistedWorkspace {
   activeProjectId: string;
   agentSideTabDesktop?: AgentSidePanelTab;
   agentDesktopPanels?: AgentDesktopPanels;
+  agentPanelOrder?: AgentPanelKey[];
   providers: ProviderConfig[];
   selectedProviderId: string;
   selectedModel: string;
@@ -343,6 +350,9 @@ function loadWorkspace(): PersistedWorkspace {
             nav.agentDesktopPanels ??
             parsed.agentDesktopPanels ??
             resolveInitialDesktopPanels(undefined, resolvedDesktopTab),
+          agentPanelOrder: sanitizeAgentPanelOrder(
+            nav.agentPanelOrder ?? parsed.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER,
+          ),
           providers: finalProviders,
           selectedProviderId: nextSelectedProviderId,
           selectedModel: nextSelectedModel,
@@ -372,6 +382,7 @@ function loadWorkspace(): PersistedWorkspace {
     agentSideTabDesktop: nav.agentSideTabDesktop ?? 'files',
     agentDesktopPanels:
       nav.agentDesktopPanels ?? resolveInitialDesktopPanels(undefined, nav.agentSideTabDesktop),
+    agentPanelOrder: sanitizeAgentPanelOrder(nav.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER),
     providers: seeded.providers,
     selectedProviderId: POLLINATIONS_PROVIDER_ID,
     selectedModel: POLLINATIONS_DEFAULT_MODEL,
@@ -465,9 +476,13 @@ export default function App() {
   const [agentDesktopPanels, setAgentDesktopPanels] = useState<AgentDesktopPanels>(() =>
     resolveInitialDesktopPanels(initial.agentDesktopPanels, initial.agentSideTabDesktop),
   );
+  const [agentPanelOrder, setAgentPanelOrder] = useState<AgentPanelKey[]>(() =>
+    sanitizeAgentPanelOrder(initial.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER),
+  );
   const [agentSideTab, setAgentSideTab] = useState<AgentSidePanelTab>(() =>
     resolveInitialAgentSideTab(initial.agentSideTabDesktop, initialVertical),
   );
+  const [isResizingColumn, setIsResizingColumn] = useState(false);
   const [columnWidths, setColumnWidths] = useState<DesktopColumnWidths>(() => {
     try {
       return parsePersistedDesktopColumnWidths(localStorage.getItem(UI_COLUMNS_STORAGE_KEY));
@@ -483,6 +498,7 @@ export default function App() {
   const [migrationOpen, setMigrationOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
+  const [systemLogFocusSeq, setSystemLogFocusSeq] = useState(0);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -572,22 +588,57 @@ export default function App() {
     which: keyof DesktopColumnWidths,
     e: React.PointerEvent<HTMLDivElement>,
   ) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
     e.preventDefault();
+    e.stopPropagation();
+    const targetEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      targetEl.setPointerCapture?.(pointerId);
+    } catch {
+      // ignore unsupported capture
+    }
     const startX = e.clientX;
     const startWidth = columnWidths[which];
     const isRightSidePanel = which !== 'sidebar';
     const openRightTabs =
       mode === 'agent' && !isVerticalLayout
         ? isWideMultiColumn
-          ? getActiveDesktopPanelTabs(agentDesktopPanels, true)
+          ? getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder)
           : agentSideTab !== 'none'
             ? [agentSideTab]
             : []
         : [];
+
+    setIsResizingColumn(true);
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
+    let finished = false;
+    const cleanup = () => {
+      if (finished) return;
+      finished = true;
+      setIsResizingColumn(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      try {
+        targetEl.releasePointerCapture?.(pointerId);
+      } catch {
+        // ignore if already released
+      }
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('mouseup', onUp);
+      window.removeEventListener('blur', onUp);
+      document.removeEventListener('visibilitychange', onUp);
+    };
+
     const onMove = (moveEvent: PointerEvent) => {
+      if (moveEvent.pointerType === 'mouse' && moveEvent.buttons === 0) {
+        cleanup();
+        return;
+      }
       const deltaX = moveEvent.clientX - startX;
       const nextVal = isRightSidePanel ? startWidth - deltaX : startWidth + deltaX;
       setColumnWidths((prev) =>
@@ -599,14 +650,15 @@ export default function App() {
         ),
       );
     };
-    const onUp = () => {
-      document.body.style.cursor = '';
-      document.body.style.userSelect = '';
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', onUp);
-    };
+
+    const onUp = () => cleanup();
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+    window.addEventListener('mouseup', onUp);
+    window.addEventListener('blur', onUp);
+    document.addEventListener('visibilitychange', onUp);
   };
 
   const latestWorkspaceJsonRef = useRef<string | null>(null);
@@ -621,13 +673,14 @@ export default function App() {
         activeProjectId,
         agentSideTabDesktop,
         agentDesktopPanels,
+        agentPanelOrder,
       });
       latestUiNavJsonRef.current = uiNavJson;
       localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, uiNavJson);
     } catch {
       // Ignore storage quota issues
     }
-  }, [mode, activeChatId, activeProjectId, agentSideTabDesktop, agentDesktopPanels]);
+  }, [mode, activeChatId, activeProjectId, agentSideTabDesktop, agentDesktopPanels, agentPanelOrder]);
 
   // Persist full workspace to localStorage (+ synchronous pagehide flush)
   useEffect(() => {
@@ -640,6 +693,7 @@ export default function App() {
         activeProjectId,
         agentSideTabDesktop,
         agentDesktopPanels,
+        agentPanelOrder,
         providers,
         selectedProviderId,
         selectedModel,
@@ -662,6 +716,7 @@ export default function App() {
     activeProjectId,
     agentSideTabDesktop,
     agentDesktopPanels,
+    agentPanelOrder,
     providers,
     selectedProviderId,
     selectedModel,
@@ -1476,6 +1531,7 @@ export default function App() {
                 category: c.category,
                 runOnStartup: c.run_on_startup,
                 agentAvailable: Boolean(c.agent_available),
+                executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
                 script: c.script || undefined,
               })),
             );
@@ -2136,7 +2192,28 @@ export default function App() {
     };
   });
 
-  // Global desktop hotkeys (layout-independent: Ctrl+Q/Й, Ctrl+N/Т, Ctrl+,/Б, Ctrl+Shift+M/Ь, plus Escape back stack)
+  const handleToggleFullscreen = async () => {
+    if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
+      try {
+        const isFs = await invokeBackend<boolean>('toggle_fullscreen');
+        appendLog('info', 'ui::window', isFs ? 'Включён полноэкранный режим (F11)' : 'Выход из полноэкранного режима (F11)');
+        return;
+      } catch (err) {
+        appendLog('warn', 'ui::window', formatError(err, 'Не удалось переключить полный экран в Tauri'));
+      }
+    }
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await document.documentElement.requestFullscreen();
+      }
+    } catch {
+      showToast('Браузер заблокировал переключение полного экрана');
+    }
+  };
+
+  // Global desktop hotkeys (layout-independent: Ctrl+Q/Й, Ctrl+N/Т, Ctrl+,/Б, Ctrl+Shift+M/Ь, F11, F12, plus Escape back stack)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -2145,8 +2222,35 @@ export default function App() {
         }
         return;
       }
-      if (!isDesktopPlatform(settings.platform)) return;
       const action = matchGlobalHotkey(e);
+      if (action === 'toggle_fullscreen') {
+        e.preventDefault();
+        void handleToggleFullscreen();
+        return;
+      }
+      if (action === 'open_system_log') {
+        e.preventDefault();
+        setSettingsSection('updates_logs');
+        setSettingsOpen(true);
+        setSystemLogFocusSeq((n) => n + 1);
+        return;
+      }
+      if (!isDesktopPlatform(settings.platform)) return;
+      if (action === 'ui_scale_up' || action === 'ui_scale_down' || action === 'ui_scale_reset') {
+        e.preventDefault();
+        const isPortrait = window.innerHeight > window.innerWidth;
+        const field = isPortrait ? 'uiScalePortrait' : 'uiScaleLandscape';
+        setSettings((prev) => {
+          const cur = clampUiScale(prev[field]);
+          const next =
+            action === 'ui_scale_reset'
+              ? 100
+              : clampUiScale(cur + (action === 'ui_scale_up' ? 5 : -5));
+          showToast(`Масштаб интерфейса: ${next}%`);
+          return { ...prev, [field]: next };
+        });
+        return;
+      }
       if (action === 'quit_app') {
         e.preventDefault();
         handleQuitApp();
@@ -2212,6 +2316,7 @@ export default function App() {
       category: c.category,
       run_on_startup: Boolean(c.runOnStartup),
       agent_available: Boolean(c.agentAvailable),
+      execution_mode: c.executionMode === 'terminal' ? 'terminal' : 'background',
       script: c.script || null,
     }));
     void invokeBackend('save_slash_commands', { commands: payload }).catch((err) => {
@@ -2545,6 +2650,7 @@ export default function App() {
           category: c.category,
           runOnStartup: c.run_on_startup,
           agentAvailable: Boolean(c.agent_available),
+          executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
           script: c.script || undefined,
         })),
       );
@@ -2791,7 +2897,11 @@ export default function App() {
       if (action?.kind === 'shell') {
         appendLog('info', 'slash::startup', `Автозапуск ${cmd.command} → ${action.script}`);
         if (activeProject) {
-          executeShellCommandForProject(activeProject.id, action.script);
+          if (action.executionMode === 'terminal') {
+            void runShellCommandInTerminal(activeProject.id, action.script);
+          } else {
+            executeShellCommandForProject(activeProject.id, action.script);
+          }
         }
       } else if (action?.kind === 'prompt') {
         appendLog('info', 'slash::startup', `Готова стартовая команда ${cmd.command}`);
@@ -2800,19 +2910,36 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const postSystemAssistantMessage = (content: string) => {
+  const postSystemAssistantMessage = (
+    content: string,
+    shellResult?: MessageItem['shellResult'],
+  ): string => {
+    const msgId = `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
     updateMessagesForScope(mode, currentScopeId, (prev) => [
       ...prev,
       {
-        id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        id: msgId,
         role: 'assistant',
         model: 'mwai-system',
         createdAt: formatTime(),
         inContext: false,
         temporaryContext: false,
         content,
+        shellResult,
       },
     ]);
+    return msgId;
+  };
+
+  const patchSystemMessage = (
+    scopeMode: AppMode,
+    scopeId: string,
+    msgId: string,
+    patch: Partial<MessageItem>,
+  ) => {
+    updateMessagesForScope(scopeMode, scopeId, (prev) =>
+      prev.map((m) => (m.id === msgId ? { ...m, ...patch } : m)),
+    );
   };
 
   const runLiveWebSearch = async (query: string): Promise<WebSearchResponse> => {
@@ -2977,8 +3104,11 @@ export default function App() {
       const helpContent =
         lower === '/help'
           ? `### Встроенные и пользовательские слэш-команды\n\n${slashCommands
-              .map((c) => `- \`${c.command}\` — ${c.description}${c.runOnStartup ? ' *(автостарт)*' : ''}`)
-              .join('\n')}`
+              .map(
+                (c) =>
+                  `- \`${c.command}\` — ${c.description}${c.executionMode === 'terminal' ? ' *(PTY)*' : ''}${c.runOnStartup ? ' *(автостарт)*' : ''}`,
+              )
+              .join('\n')}\n\nГорячие клавиши: \`F11\` — полный экран, \`F12\` — системный журнал, \`Ctrl++ / Ctrl+- / Ctrl+0\` — масштаб интерфейса.`
           : `### Статус рабочей станции mwai\n\n- **Активных параллельных запросов:** ${activeSlots.length}\n- **Веб-поиск:** ${settings.webSearchEnabled ? 'Включён' : 'Выключен'}\n- **MCP-серверы:** ${mcpServers.filter((m) => m.enabled).length}/${mcpServers.length} активны\n- **Remote Host:** ${remoteHostStatus?.running ? `Активен (:${remoteHostStatus.port})` : 'Остановлен'}\n- **Desktop Keep-Awake:** ${keepAwakeActive ? 'Активен (экран не погаснет)' : settings.keepAwakeDesktop ? 'Ожидание (включится при запросе)' : 'Отключён'}\n- **Платформа:** ${settings.platform}\n- **Папка чатов:** \`${settings.chatsFolder}\``;
       postSystemAssistantMessage(helpContent);
       return { handled: true };
@@ -2988,16 +3118,37 @@ export default function App() {
     const customAction = resolveCustomSlashCommand(trimmed, slashCommands);
     if (customAction) {
       if (customAction.kind === 'shell') {
-        setMode('agent');
-        setAgentSideTab('terminal');
-        if (!isVerticalLayout) {
-          setAgentSideTabDesktop('terminal');
-          setAgentDesktopPanels((prev) => ({ ...prev, terminal: true }));
+        const execInTerminal = customAction.executionMode === 'terminal';
+        if (execInTerminal) {
+          void runShellCommandInTerminal(activeProject.id, customAction.script);
+          postSystemAssistantMessage(
+            `Запущена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` в отдельном окне терминала и панели PTY (проект **${activeProject.name}**).`,
+          );
+        } else {
+          const targetMode = mode;
+          const targetScopeId = currentScopeId;
+          const projName = activeProject.name;
+          const msgId = postSystemAssistantMessage(
+            `Выполнена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` (проект **${projName}**, в фоне — вывод также в PTY).`,
+            {
+              command: customAction.script,
+              output: '',
+              status: 'running',
+            },
+          );
+          executeShellCommandForProject(activeProject.id, customAction.script, {
+            onComplete: (res) => {
+              patchSystemMessage(targetMode, targetScopeId, msgId, {
+                shellResult: {
+                  command: customAction.script,
+                  output: res.output,
+                  status: res.status,
+                  exitCode: res.exitCode,
+                },
+              });
+            },
+          });
         }
-        handleRunPtyCommand(customAction.script);
-        postSystemAssistantMessage(
-          `Выполнена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` (результат в терминале проекта **${activeProject.name}**).`,
-        );
         return { handled: true };
       }
       return { handled: false, expandedPrompt: customAction.prompt };
@@ -4437,7 +4588,13 @@ export default function App() {
     showToast('Ответ догенерирован с места обрыва');
   };
 
-  const executeShellCommandForProject = (projectId: string, command: string) => {
+  const executeShellCommandForProject = (
+    projectId: string,
+    command: string,
+    options?: {
+      onComplete?: (res: { output: string; status: 'ok' | 'error'; exitCode?: number }) => void;
+    },
+  ) => {
     const trimmed = command.trim();
     if (!trimmed) return;
 
@@ -4445,12 +4602,13 @@ export default function App() {
       setProjects((prev) =>
         prev.map((p) => (p.id === projectId ? { ...p, ptyLines: [] } : p)),
       );
+      options?.onComplete?.({ output: 'Терминал очищен.', status: 'ok', exitCode: 0 });
       return;
     }
 
     if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
       const ptyLive = Boolean(ptySessions[projectId]?.running);
-      if (ptyLive) {
+      if (ptyLive && !options?.onComplete) {
         void invokeBackend('pty_write_input', {
           projectId,
           data: `${trimmed}\r\n`,
@@ -4477,9 +4635,11 @@ export default function App() {
             command: trimmed,
             timeoutSecs: 60,
           });
-          const lines = out?.combined?.trim()
-            ? out.combined.split('\n').slice(0, 120)
-            : [`✓ Команда завершена (код ${out?.exit_code ?? 0})`];
+          const rawOutput = (out?.combined || '').trim();
+          const exitCode = typeof out?.exit_code === 'number' ? out.exit_code : 0;
+          const lines = rawOutput
+            ? rawOutput.split('\n').slice(0, 120)
+            : [`✓ Команда завершена (код ${exitCode})`];
           setProjects((prev) =>
             prev.map((p) =>
               p.id === projectId
@@ -4490,6 +4650,11 @@ export default function App() {
           if (trimmed.startsWith('git ')) {
             void hydrateProjectDetails(projectId);
           }
+          options?.onComplete?.({
+            output: rawOutput,
+            status: exitCode === 0 ? 'ok' : 'error',
+            exitCode,
+          });
         } catch (err) {
           const msg = formatError(err, 'Ошибка выполнения команды');
           setProjects((prev) =>
@@ -4497,16 +4662,19 @@ export default function App() {
               p.id === projectId ? { ...p, ptyLines: [...p.ptyLines, `Ошибка: ${msg}`] } : p,
             ),
           );
+          options?.onComplete?.({ output: msg, status: 'error' });
         }
       })();
       return;
     }
 
     // Web preview interactive shell simulation
+    const targetProject = projectsRef.current.find((p) => p.id === projectId);
+    const simPreview = targetProject ? simulatePreviewShellCommand(trimmed, targetProject) : null;
     setProjects((prev) =>
       prev.map((p) => {
         if (p.id !== projectId) return p;
-        const sim = simulatePreviewShellCommand(trimmed, p);
+        const sim = simPreview ?? simulatePreviewShellCommand(trimmed, p);
         if (sim.clear) return { ...p, ptyLines: [] };
         return {
           ...p,
@@ -4514,6 +4682,114 @@ export default function App() {
         };
       }),
     );
+    if (options?.onComplete) {
+      options.onComplete({
+        output: simPreview?.clear ? 'Терминал очищен.' : (simPreview?.lines || []).join('\n'),
+        status: 'ok',
+        exitCode: 0,
+      });
+    }
+  };
+
+  const runShellCommandInTerminal = async (projectId: string, command: string) => {
+    const trimmed = command.trim();
+    if (!trimmed) return;
+
+    setMode('agent');
+    setAgentSideTab('terminal');
+    if (!isVerticalLayout) {
+      setAgentSideTabDesktop('terminal');
+      setAgentDesktopPanels((prev) => ({ ...prev, terminal: true }));
+    }
+
+    if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
+      // Open a standalone OS terminal window for non-background commands
+      void invokeBackend<string>('open_external_terminal', {
+        projectId,
+        command: trimmed,
+      })
+        .then((termLabel) => {
+          appendLog('info', 'terminal::external', `Открыт терминал ${termLabel}: ${trimmed}`);
+        })
+        .catch((err) => {
+          appendLog(
+            'warn',
+            'terminal::external',
+            formatError(err, 'Не удалось открыть системное окно терминала'),
+          );
+        });
+
+      let live = Boolean(ptySessions[projectId]?.running);
+      if (!live) {
+        try {
+          const snap = await invokeBackend<PtySessionSnapshot>('pty_start_session', {
+            projectId,
+          });
+          if (snap) {
+            ptyCursorRef.current.set(projectId, snap.next_cursor);
+            setPtySessions((prev) => ({
+              ...prev,
+              [projectId]: { running: snap.running, shellName: snap.shell_name },
+            }));
+            if (snap.lines.length > 0) {
+              setProjects((prev) =>
+                prev.map((p) =>
+                  p.id === projectId
+                    ? { ...p, ptyLines: [...p.ptyLines, ...snap.lines].slice(-400) }
+                    : p,
+                ),
+              );
+            }
+            live = Boolean(snap.running);
+          }
+        } catch (err) {
+          const msg = formatError(err, 'Не удалось запустить PTY для команды');
+          appendLog('warn', 'pty', msg);
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projectId
+                ? { ...p, ptyLines: [...p.ptyLines, `⚠ ${msg}`].slice(-400) }
+                : p,
+            ),
+          );
+        }
+      }
+      if (live) {
+        try {
+          await invokeBackend('pty_write_input', {
+            projectId,
+            data: `${trimmed}\r\n`,
+          });
+          return;
+        } catch (err) {
+          const msg = formatError(err, 'Ошибка отправки команды в PTY');
+          appendLog('warn', 'pty', msg);
+        }
+      }
+      executeShellCommandForProject(projectId, trimmed);
+      return;
+    }
+
+    if (!ptySessions[projectId]?.running) {
+      setPtySessions((prev) => ({
+        ...prev,
+        [projectId]: { running: true, shellName: 'Превью PTY' },
+      }));
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                ptyLines: [
+                  ...p.ptyLines,
+                  `✓ Запущена превью-сессия PTY в ${p.rootPath}`,
+                ].slice(-400),
+              }
+            : p,
+        ),
+      );
+    }
+    executeShellCommandForProject(projectId, trimmed);
   };
 
   const handleResolveApproval = (approvalId: string, decision: 'approved' | 'rejected') => {
@@ -4880,14 +5156,16 @@ export default function App() {
             )
           }
           title="Потяните для изменения ширины (двойной клик — сброс)"
-          className="hidden lg:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-sky-500/35 active:bg-sky-500/60 transition-colors"
-        />
+          className="group relative z-20 hidden lg:flex w-2.5 -mx-0.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-transparent transition-colors hover:bg-sky-500/20 active:bg-sky-500/35"
+        >
+          <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
+        </div>
 
         <main className="flex flex-1 flex-col min-w-0 min-h-0">
           {mode === 'chat' ? (
             <div className="mwai-chrome flex items-center justify-between gap-2 border-b px-3 py-1.5 text-xs sm:px-5">
               <div className="flex items-center gap-2 min-w-0">
-                <h1 className="truncate text-[13.5px] font-semibold text-slate-900 dark:text-slate-100">
+                <h1 className="truncate text-[0.84375rem] font-semibold text-slate-900 dark:text-slate-100">
                   {activeChat.title}
                 </h1>
                 {activeChat.systemPrompt && (
@@ -4895,7 +5173,7 @@ export default function App() {
                     <span aria-hidden="true" className="text-slate-400">
                       ·
                     </span>
-                    <span className="hidden sm:inline truncate max-w-[220px] text-[11px] text-slate-600 dark:text-slate-400">
+                    <span className="hidden sm:inline truncate max-w-[220px] text-[0.6875rem] text-slate-600 dark:text-slate-400">
                       Промпт задан
                     </span>
                   </>
@@ -4908,7 +5186,7 @@ export default function App() {
                   aria-pressed={findOpen}
                   aria-label="Поиск по ленте сообщений"
                   title={isDesktopPlatform(settings.platform) ? 'Поиск по ленте (Ctrl+F)' : 'Поиск по ленте'}
-                  className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+                  className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[0.71875rem] font-medium transition-colors whitespace-nowrap shrink-0 ${
                     findOpen
                       ? 'mwai-accent-soft'
                       : 'border-slate-400/35 bg-white/30 text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70'
@@ -4920,7 +5198,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setEditingChat(activeChat)}
-                  className="h-7 rounded-md border border-slate-400/35 bg-white/30 px-2.5 text-[11.5px] font-medium text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70 whitespace-nowrap shrink-0"
+                  className="h-7 rounded-md border border-slate-400/35 bg-white/30 px-2.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70 whitespace-nowrap shrink-0"
                 >
                   Название и промпт
                 </button>
@@ -4932,6 +5210,7 @@ export default function App() {
               sideTab={agentSideTab}
               isWideMultiColumn={isWideMultiColumn}
               desktopPanels={agentDesktopPanels}
+              panelOrder={agentPanelOrder}
               pinnedFiles={pinnedFiles}
               onChangePolicy={(pol) => {
                 setProjects((prev) =>
@@ -4941,6 +5220,9 @@ export default function App() {
               }}
               onChangeSideTab={handleChangeAgentSideTab}
               onToggleDesktopPanel={handleToggleDesktopPanel}
+              onReorderPanel={(fromKey, toKey) => {
+                setAgentPanelOrder((prev) => reorderAgentPanelOrder(prev, fromKey, toKey));
+              }}
               onTogglePinFiles={() => setPinnedFiles((v) => !v)}
               onResolveApproval={handleResolveApproval}
               onSwitchProjectPrompt={() => setProjectPickerOpen(true)}
@@ -5075,7 +5357,7 @@ export default function App() {
               !isVerticalLayout &&
               (() => {
                 const openTabs = isWideMultiColumn
-                  ? getActiveDesktopPanelTabs(agentDesktopPanels, true)
+                  ? getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder)
                   : agentSideTab !== 'none'
                     ? [agentSideTab]
                     : [];
@@ -5101,8 +5383,10 @@ export default function App() {
                           )
                         }
                         title="Потяните для изменения ширины (двойной клик — сброс)"
-                        className="hidden xl:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-sky-500/35 active:bg-sky-500/60 transition-colors"
-                      />
+                        className="group relative z-20 hidden xl:flex w-2.5 -mx-0.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-transparent transition-colors hover:bg-sky-500/20 active:bg-sky-500/35"
+                      >
+                        <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
+                      </div>
                     <AgentSidePanel
                       project={activeProject}
                       tab={panelTab}
@@ -5171,6 +5455,7 @@ export default function App() {
         initialSection={settingsSection}
         activeSection={settingsSection}
         onSectionChange={setSettingsSection}
+        systemLogFocusSeq={systemLogFocusSeq}
         currentVersion={currentVersion}
         settings={settings}
         providers={providers}
@@ -5301,6 +5586,15 @@ export default function App() {
           }
         }}
       />
+
+      {/* Full-viewport transparent shield while dragging column splitters so iframes never swallow pointerup */}
+      {isResizingColumn && (
+        <div
+          data-testid="column-resize-overlay"
+          aria-hidden="true"
+          className="fixed inset-0 z-[90] cursor-col-resize select-none"
+        />
+      )}
 
       {/* Non-intrusive toast feedback */}
       {toast && (

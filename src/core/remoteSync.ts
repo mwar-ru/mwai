@@ -25,6 +25,7 @@ export interface RemoteSlashCommandDef {
   category: 'builtin' | 'custom';
   run_on_startup: boolean;
   agent_available?: boolean;
+  execution_mode?: 'background' | 'terminal';
   script?: string | null;
 }
 

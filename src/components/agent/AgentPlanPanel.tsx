@@ -105,10 +105,10 @@ export function AgentPlanPanel({
             <ListChecks className="h-5 w-5" />
           </div>
           <div className="space-y-1">
-            <div className="text-[13px] font-semibold text-slate-900 dark:text-slate-100">
+            <div className="text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
               План задачи ещё не создан
             </div>
-            <p className="mx-auto max-w-[280px] text-[11.5px] leading-relaxed text-slate-500 dark:text-slate-400">
+            <p className="mx-auto max-w-[280px] text-[0.71875rem] leading-relaxed text-slate-500 dark:text-slate-400">
               При запуске новой задачи агент автоматически составит пошаговый план первым шагом и
               сразу начнёт выполнение без паузы.
             </p>
@@ -184,10 +184,10 @@ export function AgentPlanPanel({
       <div className="shrink-0 space-y-2 border-b border-slate-300/70 px-3.5 py-3 dark:border-slate-800">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <div className="text-[13px] font-semibold leading-snug text-slate-900 dark:text-slate-100">
+            <div className="text-[0.8125rem] font-semibold leading-snug text-slate-900 dark:text-slate-100">
               {plan.goal}
             </div>
-            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
               <span>
                 {summary.done}/{summary.total} шагов ({summary.percent}%)
               </span>
@@ -266,13 +266,13 @@ export function AgentPlanPanel({
                 <div className="min-w-0 flex-1">
                   <div className="flex items-start justify-between gap-1.5">
                     <span
-                      className={`text-[12px] font-medium leading-snug ${
+                      className={`text-[0.75rem] font-medium leading-snug ${
                         step.status === 'done'
                           ? 'text-slate-500 line-through dark:text-slate-400'
                           : 'text-slate-900 dark:text-slate-100'
                       }`}
                     >
-                      <span className="mr-1 font-mono text-[10.5px] text-slate-400 tabular-nums">
+                      <span className="mr-1 font-mono text-[0.65625rem] text-slate-400 tabular-nums">
                         {index + 1}.
                       </span>
                       {step.title}
@@ -292,7 +292,7 @@ export function AgentPlanPanel({
                   </div>
 
                   {step.aiNote && (
-                    <div className="mt-1 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                    <div className="mt-1 text-[0.6875rem] leading-relaxed text-slate-600 dark:text-slate-400">
                       {step.aiNote}
                     </div>
                   )}
@@ -302,7 +302,7 @@ export function AgentPlanPanel({
                       {stepComments.map((c) => (
                         <div
                           key={c.id}
-                          className={`flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[11px] leading-snug ${
+                          className={`flex items-start gap-1.5 rounded-lg px-2 py-1.5 text-[0.6875rem] leading-snug ${
                             c.author === 'user'
                               ? 'bg-sky-500/10 text-slate-800 dark:bg-sky-500/15 dark:text-slate-100'
                               : 'bg-slate-200/60 text-slate-700 dark:bg-slate-800/70 dark:text-slate-300'
@@ -316,7 +316,7 @@ export function AgentPlanPanel({
                           <div className="min-w-0 flex-1">
                             <span className="whitespace-pre-wrap break-words">{c.text}</span>
                             {c.author === 'user' && !c.acknowledged && (
-                              <span className="ml-1.5 font-mono text-[9.5px] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300">
+                              <span className="ml-1.5 font-mono text-[0.59375rem] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300">
                                 · в работе
                               </span>
                             )}
@@ -338,7 +338,7 @@ export function AgentPlanPanel({
                         onChange={(e) => setStepCommentDraft(e.target.value)}
                         placeholder="Правка к шагу (сразу применится)…"
                         aria-label={`Комментарий к шагу ${index + 1}`}
-                        className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11.5px] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                       />
                       <button
                         type="submit"
@@ -359,14 +359,14 @@ export function AgentPlanPanel({
         {/* General plan-level comments */}
         {generalComments.length > 0 && (
           <div className="pt-2 space-y-1.5">
-            <div className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+            <div className="text-[0.65625rem] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
               Общие комментарии ({generalComments.length})
             </div>
             {generalComments.map((c) => (
               <div
                 key={c.id}
                 data-testid="plan-general-comment"
-                className={`flex items-start gap-2 rounded-xl border px-2.5 py-2 text-[11.5px] leading-snug ${
+                className={`flex items-start gap-2 rounded-xl border px-2.5 py-2 text-[0.71875rem] leading-snug ${
                   c.author === 'user'
                     ? 'border-sky-400/50 bg-sky-500/10 text-slate-900 dark:border-sky-500/40 dark:bg-sky-950/35 dark:text-slate-100'
                     : 'border-slate-300/70 bg-white/60 text-slate-700 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300'
@@ -380,7 +380,7 @@ export function AgentPlanPanel({
                 <div className="min-w-0 flex-1">
                   <div className="whitespace-pre-wrap break-words">{c.text}</div>
                   {c.author === 'user' && !c.acknowledged && (
-                    <div className="mt-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                    <div className="mt-0.5 text-[0.625rem] font-medium text-sky-700 dark:text-sky-300">
                       Передано агенту в приоритет
                     </div>
                   )}
@@ -396,7 +396,7 @@ export function AgentPlanPanel({
         onSubmit={handleSubmitGeneral}
         className="shrink-0 border-t border-slate-300/70 bg-white/55 p-2.5 dark:border-slate-800 dark:bg-slate-950/55"
       >
-        <div className="mb-1 flex items-center justify-between text-[10.5px] text-slate-500 dark:text-slate-400">
+        <div className="mb-1 flex items-center justify-between text-[0.65625rem] text-slate-500 dark:text-slate-400">
           <span>
             {isAgentRunning
               ? 'Комментарий сразу вклинится в следующий шаг агента'

@@ -83,7 +83,7 @@ export function PathPickerInput({
   return (
     <div className={`space-y-1 ${className}`}>
       {fieldLabel && (
-        <label htmlFor={id} className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+        <label htmlFor={id} className="block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
           {fieldLabel}
         </label>
       )}
@@ -115,7 +115,7 @@ export function PathPickerInput({
         </button>
       </div>
       {hint && (
-        <div className="text-[10.5px] text-amber-700 dark:text-amber-300">{hint}</div>
+        <div className="text-[0.65625rem] text-amber-700 dark:text-amber-300">{hint}</div>
       )}
     </div>
   );

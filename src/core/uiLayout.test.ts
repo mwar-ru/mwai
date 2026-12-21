@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_AGENT_PANEL_ORDER,
   MAX_COMBINED_SIDE_WIDTH_RATIO,
   clampDesktopColumnWidths,
   getActiveDesktopPanelTabs,
@@ -8,8 +9,10 @@ import {
   isWideMultiColumnViewport,
   parsePersistedDesktopColumnWidths,
   parsePersistedUiNavState,
+  reorderAgentPanelOrder,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
+  sanitizeAgentPanelOrder,
 } from './uiLayout';
 
 test('isVerticalLayoutViewport and isWideMultiColumnViewport classify viewports accurately', () => {
@@ -103,4 +106,20 @@ test('parsePersistedUiNavState restores valid mode, ids, panels, and desktop tab
     parsePersistedUiNavState(JSON.stringify({ mode: 'weird', agentSideTabDesktop: 'bogus' })),
     {},
   );
+  assert.deepEqual(
+    parsePersistedUiNavState(
+      JSON.stringify({ agentPanelOrder: ['preview', 'terminal', 'invalid', 'preview'] }),
+    ),
+    { agentPanelOrder: ['preview', 'terminal', 'plan', 'files'] },
+  );
+});
+
+test('reorderAgentPanelOrder and sanitizeAgentPanelOrder drive desktop column order', () => {
+  assert.deepEqual(sanitizeAgentPanelOrder(['terminal', 'bogus']), ['terminal', 'plan', 'files', 'preview']);
+  const moved = reorderAgentPanelOrder(DEFAULT_AGENT_PANEL_ORDER, 'preview', 'plan');
+  assert.deepEqual(moved, ['preview', 'plan', 'files', 'terminal']);
+
+  const panels = resolveInitialDesktopPanels({ plan: true, files: false, terminal: true, preview: true });
+  assert.deepEqual(getActiveDesktopPanelTabs(panels, true, moved), ['preview', 'plan', 'terminal']);
+  assert.deepEqual(getActiveDesktopPanelTabs(panels, false, moved), ['preview']);
 });

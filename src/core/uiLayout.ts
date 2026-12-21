@@ -32,12 +32,53 @@ export const DEFAULT_DESKTOP_COLUMN_WIDTHS: DesktopColumnWidths = {
   preview: 400,
 };
 
+export type AgentPanelKey = Exclude<AgentSidePanelTab, 'none'>;
+
+export const DEFAULT_AGENT_PANEL_ORDER: AgentPanelKey[] = ['plan', 'files', 'terminal', 'preview'];
+
 export interface PersistedUiNavState {
   mode: 'chat' | 'agent';
   activeChatId?: string;
   activeProjectId?: string;
   agentSideTabDesktop?: AgentSidePanelTab;
   agentDesktopPanels?: AgentDesktopPanels;
+  agentPanelOrder?: AgentPanelKey[];
+}
+
+export function sanitizeAgentPanelOrder(raw: unknown): AgentPanelKey[] {
+  const seen = new Set<AgentPanelKey>();
+  const out: AgentPanelKey[] = [];
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (
+        (item === 'plan' || item === 'files' || item === 'terminal' || item === 'preview') &&
+        !seen.has(item)
+      ) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  for (const fallback of DEFAULT_AGENT_PANEL_ORDER) {
+    if (!seen.has(fallback)) out.push(fallback);
+  }
+  return out;
+}
+
+export function reorderAgentPanelOrder(
+  order: AgentPanelKey[],
+  dragged: AgentPanelKey,
+  target: AgentPanelKey,
+): AgentPanelKey[] {
+  if (dragged === target) return sanitizeAgentPanelOrder(order);
+  const current = sanitizeAgentPanelOrder(order);
+  const fromIdx = current.indexOf(dragged);
+  const toIdx = current.indexOf(target);
+  if (fromIdx === -1 || toIdx === -1) return current;
+  const next = [...current];
+  next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, dragged);
+  return next;
 }
 
 /**
@@ -117,12 +158,10 @@ export function resolveInitialDesktopPanels(
 export function getActiveDesktopPanelTabs(
   panels: AgentDesktopPanels,
   allowMultiColumn: boolean,
-): Array<Exclude<AgentSidePanelTab, 'none'>> {
-  const ordered: Array<Exclude<AgentSidePanelTab, 'none'>> = [];
-  if (panels.plan) ordered.push('plan');
-  if (panels.files) ordered.push('files');
-  if (panels.terminal) ordered.push('terminal');
-  if (panels.preview) ordered.push('preview');
+  panelOrder: AgentPanelKey[] = DEFAULT_AGENT_PANEL_ORDER,
+): AgentPanelKey[] {
+  const safeOrder = sanitizeAgentPanelOrder(panelOrder);
+  const ordered = safeOrder.filter((key) => panels[key]);
   return allowMultiColumn ? ordered : ordered.slice(0, 1);
 }
 
@@ -236,6 +275,9 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
     }
     if (parsed.agentDesktopPanels && typeof parsed.agentDesktopPanels === 'object') {
       out.agentDesktopPanels = resolveInitialDesktopPanels(parsed.agentDesktopPanels);
+    }
+    if (Array.isArray(parsed.agentPanelOrder)) {
+      out.agentPanelOrder = sanitizeAgentPanelOrder(parsed.agentPanelOrder);
     }
     return out;
   } catch {

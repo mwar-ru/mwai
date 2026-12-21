@@ -229,7 +229,7 @@ export function Composer({
         )}
 
         {/* Controls row: searchable provider/model picker, capability-aware thinking select, context flags */}
-        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[11.5px]">
+        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[0.71875rem]">
           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <ModelProviderPicker
               providers={providers}
@@ -342,10 +342,10 @@ export function Composer({
                   />
                 )}
                 <div className="min-w-0">
-                  <div className="max-w-[160px] truncate font-mono text-[11px] font-medium">
+                  <div className="max-w-[160px] truncate font-mono text-[0.6875rem] font-medium">
                     {att.name}
                   </div>
-                  <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                  <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
                     {att.previewText || formatAttachmentSize(att.sizeBytes)}
                   </div>
                 </div>
@@ -415,7 +415,7 @@ export function Composer({
             }}
             placeholder={getComposerPlaceholder(modeLabel, platform)}
             aria-label={`Поле ввода для режима ${modeLabel}`}
-            className="max-h-36 min-h-[40px] sm:min-h-[36px] flex-1 resize-none bg-transparent py-1.5 text-[13.5px] leading-snug text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
+            className="max-h-36 min-h-[40px] sm:min-h-[36px] flex-1 resize-none bg-transparent py-1.5 text-[0.84375rem] leading-snug text-slate-900 outline-none placeholder:text-slate-400 dark:text-slate-100"
           />
 
           <div className="flex items-center gap-1.5 shrink-0">

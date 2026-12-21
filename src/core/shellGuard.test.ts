@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assessShellCommand,
+  shouldCollapseShellOutput,
   simulatePreviewShellCommand,
   stripAnsiCodes,
 } from './shellGuard';
@@ -11,6 +12,16 @@ describe('stripAnsiCodes', () => {
   it('strips CSI color codes, OSC titles, and normalizes line breaks', () => {
     const raw = '\u001b]0;mwai-shell\u0007\u001b[32m✓ Finished\u001b[0m\r\n\u001b[1;34mmain\u001b[0m\r';
     assert.equal(stripAnsiCodes(raw), '✓ Finished\nmain');
+  });
+});
+
+describe('shouldCollapseShellOutput', () => {
+  it('keeps short single/double-line outputs inline and collapses large outputs', () => {
+    assert.equal(shouldCollapseShellOutput(''), false);
+    assert.equal(shouldCollapseShellOutput('AI Server уже запущен -> http://localhost:8080'), false);
+    assert.equal(shouldCollapseShellOutput('line1\nline2\nline3'), false);
+    assert.equal(shouldCollapseShellOutput('line1\nline2\nline3\nline4'), true);
+    assert.equal(shouldCollapseShellOutput('a'.repeat(221)), true);
   });
 });
 

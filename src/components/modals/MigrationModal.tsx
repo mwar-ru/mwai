@@ -175,14 +175,14 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
                         <div className="font-medium text-slate-800 dark:text-slate-100">
                           {cand.source_label} · ~{cand.detected_items} эл.
                         </div>
-                        <div className="truncate font-mono text-[10.5px] text-slate-500">
+                        <div className="truncate font-mono text-[0.65625rem] text-slate-500">
                           {cand.path}
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={() => void handleLoadCandidate(cand.path)}
-                        className="rounded-md mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap"
+                        className="rounded-md mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold whitespace-nowrap"
                       >
                         Загрузить
                       </button>
@@ -241,7 +241,7 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
                     <div>Команды: +{report.slashImported}</div>
                   </div>
                   {report.warnings.map((w, idx) => (
-                    <div key={idx} className="text-[11.5px] text-amber-800 dark:text-amber-300">
+                    <div key={idx} className="text-[0.71875rem] text-amber-800 dark:text-amber-300">
                       Примечание: {w}
                     </div>
                   ))}

@@ -22,7 +22,12 @@ export interface McpCallResult {
 }
 
 export type ParsedCustomSlashAction =
-  | { kind: 'shell'; command: string; script: string }
+  | {
+      kind: 'shell';
+      command: string;
+      script: string;
+      executionMode?: 'background' | 'terminal';
+    }
   | { kind: 'prompt'; command: string; prompt: string };
 
 export function normalizeSlashCommandName(raw: string): string {
@@ -93,16 +98,26 @@ export function resolveCustomSlashCommand(
 
   if (/^(?:sh|shell|cmd):/i.test(expanded)) {
     const shellCmd = expanded.replace(/^(?:sh|shell|cmd):/i, '').trim();
-    return { kind: 'shell', command: match.command, script: shellCmd };
+    return {
+      kind: 'shell',
+      command: match.command,
+      script: shellCmd,
+      executionMode: match.executionMode === 'terminal' ? 'terminal' : 'background',
+    };
   }
 
-  // Legacy mwai_godot convention: single-line shell commands without spaces-only prompt prose
+  // Legacy mwai_godot convention: shell commands without explicit sh: prefix
   if (
     /^(?:cargo|npm|npx|pnpm|yarn|git|python|python3|node|pytest|go|make|powershell|bash|sh)\b/i.test(
       expanded,
     )
   ) {
-    return { kind: 'shell', command: match.command, script: expanded };
+    return {
+      kind: 'shell',
+      command: match.command,
+      script: expanded,
+      executionMode: match.executionMode === 'terminal' ? 'terminal' : 'background',
+    };
   }
 
   const finalPrompt =

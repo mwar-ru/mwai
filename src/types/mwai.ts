@@ -80,6 +80,13 @@ export interface MessageUsageDetails {
   modelId?: string;
 }
 
+export interface ShellCommandMessageResult {
+  command: string;
+  output: string;
+  status: 'running' | 'ok' | 'error';
+  exitCode?: number;
+}
+
 export interface MessageItem {
   id: string;
   role: 'user' | 'assistant';
@@ -98,6 +105,7 @@ export interface MessageItem {
   stepNumber?: number;
   stepIssueLabel?: string;
   toolCalls?: ToolCallTrace[];
+  shellResult?: ShellCommandMessageResult;
   attachments?: AttachmentItem[];
   sourceDevice?: string;
   interrupted?: boolean;
@@ -254,12 +262,15 @@ export interface McpServerConfig {
   authToken?: string;
 }
 
+export type SlashCommandExecutionMode = 'background' | 'terminal';
+
 export interface SlashCommandConfig {
   command: string;
   description: string;
   category: 'builtin' | 'custom';
   runOnStartup?: boolean;
   agentAvailable?: boolean;
+  executionMode?: SlashCommandExecutionMode;
   script?: string;
 }
 

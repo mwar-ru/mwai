@@ -220,7 +220,7 @@ export function PromptMemoryPanel({
           </button>
         </div>
 
-        <label className="inline-flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300">
+        <label className="inline-flex items-center gap-2 text-[0.71875rem] text-slate-700 dark:text-slate-300">
           <input
             type="checkbox"
             checked={autoSelfLearn}
@@ -264,7 +264,7 @@ export function PromptMemoryPanel({
             <div className="flex items-center gap-2">
               <span
                 data-testid="template-status-label"
-                className={`text-[11px] font-medium ${
+                className={`text-[0.6875rem] font-medium ${
                   isModified
                     ? 'text-amber-700 dark:text-amber-400'
                     : 'text-emerald-700 dark:text-emerald-400'
@@ -275,7 +275,7 @@ export function PromptMemoryPanel({
               <button
                 type="button"
                 onClick={() => setShowPreview((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
               >
                 {showPreview ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 {showPreview ? 'Скрыть итог' : 'Предпросмотр'}
@@ -285,7 +285,7 @@ export function PromptMemoryPanel({
                 disabled={!isModified}
                 data-testid="template-reset-default"
                 onClick={handleResetTemplate}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 Сбросить к стандарту
@@ -293,7 +293,7 @@ export function PromptMemoryPanel({
             </div>
           </div>
 
-          <p className="text-[11.5px] leading-relaxed text-slate-600 dark:text-slate-400">
+          <p className="text-[0.71875rem] leading-relaxed text-slate-600 dark:text-slate-400">
             Вы редактируете непосредственно основной системный промпт без скрытых обёрток. Используйте
             переменные ниже — приложение подставит актуальные данные проекта, плана, AGENTS.md и
             правил самообучения.
@@ -301,7 +301,7 @@ export function PromptMemoryPanel({
 
           {/* Variable chips */}
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[10.5px] font-medium text-slate-500 dark:text-slate-400">
+            <span className="text-[0.65625rem] font-medium text-slate-500 dark:text-slate-400">
               Переменные:
             </span>
             {availableVars.map((v) => (
@@ -310,7 +310,7 @@ export function PromptMemoryPanel({
                 type="button"
                 title={v.label}
                 onClick={() => handleInsertVariable(v.token)}
-                className="rounded border border-slate-300/90 bg-white/80 px-1.5 py-0.5 font-mono text-[10.5px] text-sky-700 hover:border-sky-400 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-900 dark:text-sky-300 dark:hover:border-sky-500/60"
+                className="rounded border border-slate-300/90 bg-white/80 px-1.5 py-0.5 font-mono text-[0.65625rem] text-sky-700 hover:border-sky-400 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-900 dark:text-sky-300 dark:hover:border-sky-500/60"
               >
                 {v.token}
               </button>
@@ -328,15 +328,15 @@ export function PromptMemoryPanel({
                 : 'Базовая системная инструкция Чата'
             }
             data-testid="base-template-textarea"
-            className="w-full rounded-xl border border-slate-300 bg-white/90 p-3 font-mono text-[11.5px] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/90 dark:text-slate-100"
+            className="w-full rounded-xl border border-slate-300 bg-white/90 p-3 font-mono text-[0.71875rem] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/90 dark:text-slate-100"
           />
 
           {showPreview && (
             <div className="rounded-xl border border-slate-300/80 bg-slate-100/80 p-3 dark:border-slate-800 dark:bg-slate-950/80">
-              <div className="mb-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+              <div className="mb-1.5 text-[0.6875rem] font-semibold text-slate-700 dark:text-slate-300">
                 Итоговый системный промпт (пример подстановки)
               </div>
-              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-slate-700 dark:text-slate-300">
+              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.6875rem] leading-relaxed text-slate-700 dark:text-slate-300">
                 {previewText}
               </pre>
             </div>
@@ -364,7 +364,7 @@ export function PromptMemoryPanel({
                     key={item.id}
                     type="button"
                     onClick={() => setScopeFilter(item.id)}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    className={`rounded-md px-2.5 py-1 text-[0.6875rem] font-medium transition-colors ${
                       scopeFilter === item.id
                         ? 'mwai-accent-soft'
                         : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -374,7 +374,7 @@ export function PromptMemoryPanel({
                   </button>
                 ))}
               </div>
-              <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+              <span className="text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
                 Показано правил: {filteredRules.length}
               </span>
             </div>
@@ -396,7 +396,7 @@ export function PromptMemoryPanel({
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-slate-500 dark:text-slate-400">
+                          <div className="flex flex-wrap items-center gap-1.5 text-[0.65625rem] text-slate-500 dark:text-slate-400">
                             <span
                               className={`font-semibold ${
                                 rule.scope === 'global'
@@ -433,7 +433,7 @@ export function PromptMemoryPanel({
                                     }
                                     setEditingRuleId(null);
                                   }}
-                                  className="inline-flex items-center gap-1 rounded-md mwai-accent-btn px-2 py-1 text-[11px] font-semibold"
+                                  className="inline-flex items-center gap-1 rounded-md mwai-accent-btn px-2 py-1 text-[0.6875rem] font-semibold"
                                 >
                                   <Check className="h-3 w-3" />
                                   Сохранить
@@ -441,7 +441,7 @@ export function PromptMemoryPanel({
                                 <button
                                   type="button"
                                   onClick={() => setEditingRuleId(null)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] text-slate-600 dark:border-slate-700 dark:text-slate-300"
                                 >
                                   <X className="h-3 w-3" />
                                   Отмена
@@ -449,7 +449,7 @@ export function PromptMemoryPanel({
                               </div>
                             </div>
                           ) : (
-                            <p className="text-[12px] leading-relaxed text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words">
+                            <p className="text-[0.75rem] leading-relaxed text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words">
                               {rule.ruleText}
                             </p>
                           )}
@@ -525,12 +525,12 @@ export function PromptMemoryPanel({
             <div className="font-semibold text-slate-900 dark:text-slate-100">
               Новое правило памяти
             </div>
-            <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+            <p className="text-[0.6875rem] leading-relaxed text-slate-500 dark:text-slate-400">
               Глобальные правила действуют во всех проектах агента. Проектные правила привязаны
               только к активному проекту.
             </p>
             <div className="space-y-2">
-              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              <label className="block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
                 Область действия
               </label>
               <AnimatedSelect<SelfLearningScope>
@@ -551,7 +551,7 @@ export function PromptMemoryPanel({
             </div>
 
             <div className="space-y-2">
-              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              <label className="block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
                 Категория
               </label>
               <AnimatedSelect<SelfLearningCategory>
@@ -570,7 +570,7 @@ export function PromptMemoryPanel({
             </div>
 
             <div className="space-y-1.5">
-              <label className="block text-[11px] font-medium text-slate-700 dark:text-slate-300">
+              <label className="block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
                 Формулировка правила
               </label>
               <textarea

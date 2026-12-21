@@ -639,6 +639,24 @@ async fn run_project_shell_command(
 }
 
 #[tauri::command]
+async fn open_external_terminal(
+    state: State<'_, SharedState>,
+    project_id: String,
+    command: String,
+) -> Result<String, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::pty::open_external_terminal(&root_path, &command)
+}
+
+#[tauri::command]
 async fn upsert_mcp_server(
     state: State<'_, SharedState>,
     server: McpServerConfig,
@@ -819,6 +837,27 @@ fn get_update_progress(tracker: State<'_, SharedUpdater>) -> UpdateProgress {
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     updater::open_external_url(&app, &url)
+}
+
+#[tauri::command]
+fn toggle_fullscreen(app: AppHandle) -> Result<bool, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri::Manager;
+        let window = app
+            .get_webview_window("main")
+            .ok_or_else(|| "Главное окно не найдено".to_string())?;
+        let next = !window.is_fullscreen().unwrap_or(false);
+        window
+            .set_fullscreen(next)
+            .map_err(|e| format!("Не удалось переключить полный экран: {e}"))?;
+        Ok(next)
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        Ok(false)
+    }
 }
 
 #[tauri::command]
@@ -1147,6 +1186,7 @@ pub fn run() {
             pty_poll_output,
             pty_stop_session,
             run_project_shell_command,
+            open_external_terminal,
             get_project_git_status,
             upsert_mcp_server,
             delete_mcp_server,
@@ -1180,6 +1220,7 @@ pub fn run() {
             download_and_install_update,
             get_update_progress,
             open_external_url,
+            toggle_fullscreen,
             pick_directory,
             pick_file,
             pick_save_file,

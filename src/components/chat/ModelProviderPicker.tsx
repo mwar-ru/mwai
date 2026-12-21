@@ -213,7 +213,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
             )}
           </div>
           {showProviderName && (
-            <div className="flex items-center gap-1.5 text-[10px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+            <div className="flex items-center gap-1.5 text-[0.625rem] text-slate-500 dark:text-slate-400 truncate mt-0.5">
               {entry.provider.isOnline ? (
                 <Cloud className="w-2.5 h-2.5 shrink-0" />
               ) : (
@@ -273,7 +273,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
         )}
         <span className="truncate font-medium font-mono">{selectedModel || 'Выбрать модель'}</span>
         <span className="hidden sm:inline text-slate-400 dark:text-slate-500">·</span>
-        <span className="hidden sm:inline truncate text-[11px] text-slate-500 dark:text-slate-400 max-w-[115px]">
+        <span className="hidden sm:inline truncate text-[0.6875rem] text-slate-500 dark:text-slate-400 max-w-[115px]">
           {selectedProvider?.name}
         </span>
         {selectedCap?.supportsThinking === true && (
@@ -320,7 +320,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
             </div>
 
             {/* Filter tabs */}
-            <div className="flex items-center gap-1 text-[11px] overflow-x-auto">
+            <div className="flex items-center gap-1 text-[0.6875rem] overflow-x-auto">
               {(
                 [
                   { id: 'all', label: 'Все', count: counts.all },
@@ -368,7 +368,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
                 const limit = provider.allowParallel ? Math.max(1, provider.maxConcurrent) : 1;
                 return (
                   <div key={provider.id} className="space-y-0.5">
-                    <div className="flex items-center justify-between gap-2 px-2 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center justify-between gap-2 px-2 py-1 text-[0.625rem] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                       <div className="flex items-center gap-1.5 min-w-0">
                         {provider.isOnline ? (
                           <Cloud className="w-3 h-3 shrink-0" />

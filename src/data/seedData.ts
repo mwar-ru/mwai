@@ -391,7 +391,7 @@ export const SEED_PROJECTS: ProjectSession[] = [
             summary: 'Прочитан src-tauri/tauri.conf.json (identifier: mwar.ru.mwai)',
             argsPreview: '{"path": "src-tauri/tauri.conf.json"}',
             argsText: '{\n  "path": "src-tauri/tauri.conf.json"\n}',
-            outputText: '{\n  "productName": "mwai",\n  "version": "0.2.2",\n  "identifier": "mwar.ru.mwai"\n}',
+            outputText: '{\n  "productName": "mwai",\n  "version": "0.2.3",\n  "identifier": "mwar.ru.mwai"\n}',
             durationMs: 11,
           },
           {
@@ -602,7 +602,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.2.2 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.2.3 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

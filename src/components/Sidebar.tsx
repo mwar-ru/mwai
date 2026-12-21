@@ -109,7 +109,7 @@ export function Sidebar({
 
       {/* Sub-caption showing fixed chats folder */}
       {mode === 'chat' && (
-        <div className="border-b border-slate-400/15 px-3 py-1.5 text-[10.5px] text-slate-500 dark:border-slate-700/40 dark:text-slate-400">
+        <div className="border-b border-slate-400/15 px-3 py-1.5 text-[0.65625rem] text-slate-500 dark:border-slate-700/40 dark:text-slate-400">
           <div className="truncate font-mono" title={chatsFolder}>
             Папка: {chatsFolder}
           </div>
@@ -148,9 +148,9 @@ export function Sidebar({
                           title="Идёт генерация ответа"
                         />
                       )}
-                      <span className="truncate text-[13px] font-medium">{chat.title}</span>
+                      <span className="truncate text-[0.8125rem] font-medium">{chat.title}</span>
                     </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    <div className="mt-0.5 flex items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
                       <span>{chat.messages.length} сообщ.</span>
                       <span aria-hidden="true">·</span>
                       <span>{chat.updatedAt}</span>
@@ -210,7 +210,7 @@ export function Sidebar({
                   <div className="flex items-center justify-between gap-2 w-full">
                     <div className="flex items-center gap-1.5 min-w-0">
                       <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      <span className="truncate text-[13px] font-medium">{proj.name}</span>
+                      <span className="truncate text-[0.8125rem] font-medium">{proj.name}</span>
                     </div>
                     {isBusy && (
                       <span
@@ -219,7 +219,7 @@ export function Sidebar({
                       />
                     )}
                   </div>
-                  <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                     <span className="font-mono">{proj.gitBranch}</span>
                     <span aria-hidden="true">·</span>
                     <span className="capitalize">{proj.policy}</span>
@@ -241,7 +241,7 @@ export function Sidebar({
           <div className="mb-1.5 flex items-center justify-between font-semibold text-slate-700 dark:text-slate-200">
             <span className="tabular-nums">Активные запросы ({activeSlots.length})</span>
             {keepAwakeActive && (
-              <span className="inline-flex items-center gap-1 text-[11px] font-normal text-amber-600 dark:text-amber-400">
+              <span className="inline-flex items-center gap-1 text-[0.6875rem] font-normal text-amber-600 dark:text-amber-400">
                 <Sun className="h-3 w-3" />
                 Не спит
               </span>
@@ -251,18 +251,18 @@ export function Sidebar({
             {activeSlots.map((slot) => (
               <div
                 key={slot.requestId}
-                className="flex items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400"
+                className="flex items-center justify-between gap-2 text-[0.6875rem] text-slate-600 dark:text-slate-400"
               >
                 <div className="min-w-0">
                   <div className="truncate font-medium text-slate-800 dark:text-slate-200">
                     {slot.scopeTitle}
                   </div>
-                  <div className="truncate font-mono text-[10.5px]">{slot.model}</div>
+                  <div className="truncate font-mono text-[0.65625rem]">{slot.model}</div>
                 </div>
                 <button
                   type="button"
                   onClick={() => onStopRequest(slot.requestId)}
-                  className="rounded px-1.5 py-0.5 text-[11px] font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 shrink-0"
+                  className="rounded px-1.5 py-0.5 text-[0.6875rem] font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400 shrink-0"
                 >
                   Стоп
                 </button>

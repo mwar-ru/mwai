@@ -36,17 +36,18 @@ test('validateSlashCommandDraft rejects duplicates and invalid chars', () => {
   assert.equal(validateSlashCommandDraft({ command: 'audit', description: 'Audit', script: 'Проверь код' }, existing), null);
 });
 
-test('resolveCustomSlashCommand distinguishes shell scripts and prompt templates', () => {
+test('resolveCustomSlashCommand distinguishes shell scripts, PTY mode, and prompt templates', () => {
   const cmds: SlashCommandConfig[] = [
     { command: '/check', description: 'Cargo check', category: 'custom', script: 'cargo check {{args}}' },
     { command: '/review', description: 'Code review', category: 'custom', script: 'Проведи ревью: {{input}}' },
-    { command: '/shrun', description: 'Custom shell', category: 'custom', script: 'sh: ls -la' },
+    { command: '/shrun', description: 'Custom shell', category: 'custom', script: 'sh: ls -la', executionMode: 'terminal' },
   ];
 
   assert.deepEqual(resolveCustomSlashCommand('/check --all', cmds), {
     kind: 'shell',
     command: '/check',
     script: 'cargo check --all',
+    executionMode: 'background',
   });
 
   assert.deepEqual(resolveCustomSlashCommand('/review src/App.tsx', cmds), {
@@ -59,6 +60,7 @@ test('resolveCustomSlashCommand distinguishes shell scripts and prompt templates
     kind: 'shell',
     command: '/shrun',
     script: 'ls -la',
+    executionMode: 'terminal',
   });
 });
 

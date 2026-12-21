@@ -4,6 +4,11 @@ export type GlobalHotkeyAction =
   | 'toggle_settings'
   | 'toggle_mode'
   | 'open_find'
+  | 'toggle_fullscreen'
+  | 'open_system_log'
+  | 'ui_scale_up'
+  | 'ui_scale_down'
+  | 'ui_scale_reset'
   | null;
 
 export interface HotkeyEventLike {
@@ -23,11 +28,30 @@ export interface HotkeyEventLike {
  */
 export function matchGlobalHotkey(e: HotkeyEventLike): GlobalHotkeyAction {
   const mod = Boolean(e.ctrlKey || e.metaKey);
-  if (!mod || e.altKey) return null;
-
   const code = e.code || '';
   const key = (e.key || '').toLowerCase();
   const shift = Boolean(e.shiftKey);
+
+  if (!mod && !e.altKey && !shift) {
+    if (code === 'F11' || key === 'f11') {
+      return 'toggle_fullscreen';
+    }
+    if (code === 'F12' || key === 'f12') {
+      return 'open_system_log';
+    }
+  }
+
+  if (!mod || e.altKey) return null;
+
+  if (code === 'Equal' || code === 'NumpadAdd' || key === '+' || key === '=') {
+    return 'ui_scale_up';
+  }
+  if (code === 'Minus' || code === 'NumpadSubtract' || key === '-' || key === '_') {
+    return 'ui_scale_down';
+  }
+  if (!shift && (code === 'Digit0' || code === 'Numpad0' || key === '0')) {
+    return 'ui_scale_reset';
+  }
 
   if (!shift && (code === 'KeyQ' || key === 'q' || key === 'й')) {
     return 'quit_app';

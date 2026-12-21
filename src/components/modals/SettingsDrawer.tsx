@@ -81,6 +81,7 @@ import {
 } from '../../core/themeEngine';
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
+import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
 import { PathPickerInput } from '../ui/PathPickerInput';
 import { McpToolsInspector } from './McpToolsInspector';
 import { PromptMemoryPanel } from './PromptMemoryPanel';
@@ -96,6 +97,7 @@ import type {
   SelfLearningScope,
   SettingsState,
   SlashCommandConfig,
+  SlashCommandExecutionMode,
   SystemLogEntry,
   ThemeMode,
 } from '../../types/mwai';
@@ -160,6 +162,7 @@ interface SettingsDrawerProps {
   remoteHostStatus: RemoteHostStatusUi | null;
   remoteProbeStatus: RemoteProbeResultUi | null;
   remoteSyncState?: RemoteSyncState | null;
+  systemLogFocusSeq?: number;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
@@ -242,6 +245,7 @@ export function SettingsDrawer({
   remoteHostStatus,
   remoteProbeStatus,
   remoteSyncState,
+  systemLogFocusSeq = 0,
   onClose,
   onUpdateSettings,
   onUpdateProvider,
@@ -337,6 +341,8 @@ export function SettingsDrawer({
   const [newSlashScript, setNewSlashScript] = useState('');
   const [newSlashStartup, setNewSlashStartup] = useState(false);
   const [newSlashAgentAvailable, setNewSlashAgentAvailable] = useState(true);
+  const [newSlashExecutionMode, setNewSlashExecutionMode] =
+    useState<SlashCommandExecutionMode>('background');
   const [newSlashError, setNewSlashError] = useState<string | null>(null);
 
   // Inline edit state for custom slash / shell commands
@@ -347,6 +353,8 @@ export function SettingsDrawer({
   const [editCmdScript, setEditCmdScript] = useState('');
   const [editCmdStartup, setEditCmdStartup] = useState(false);
   const [editCmdAgentAvailable, setEditCmdAgentAvailable] = useState(false);
+  const [editCmdExecutionMode, setEditCmdExecutionMode] =
+    useState<SlashCommandExecutionMode>('background');
   const [editCmdError, setEditCmdError] = useState<string | null>(null);
 
   // Quick shell command form state in agent_git
@@ -355,7 +363,12 @@ export function SettingsDrawer({
   const [agentCmdDesc, setAgentCmdDesc] = useState('');
   const [agentCmdStartup, setAgentCmdStartup] = useState(false);
   const [agentCmdAgentAvailable, setAgentCmdAgentAvailable] = useState(true);
+  const [agentCmdExecutionMode, setAgentCmdExecutionMode] =
+    useState<SlashCommandExecutionMode>('background');
   const [agentCmdError, setAgentCmdError] = useState<string | null>(null);
+
+  const systemLogRef = React.useRef<HTMLDivElement | null>(null);
+  const [systemLogHighlight, setSystemLogHighlight] = useState(false);
 
   const startEditMcp = (mcp: McpServerConfig) => {
     setEditingMcpId(mcp.id);
@@ -382,6 +395,7 @@ export function SettingsDrawer({
     );
     setEditCmdStartup(Boolean(cmd.runOnStartup));
     setEditCmdAgentAvailable(Boolean(cmd.agentAvailable));
+    setEditCmdExecutionMode(cmd.executionMode === 'terminal' ? 'terminal' : 'background');
     setEditCmdError(null);
   };
 
@@ -426,6 +440,19 @@ export function SettingsDrawer({
     const timer = window.setTimeout(() => setRendered(false), 160);
     return () => window.clearTimeout(timer);
   }, [open, initialSection, activeSection]);
+
+  useEffect(() => {
+    if (!open || !systemLogFocusSeq || section !== 'updates_logs') return;
+    const t1 = window.setTimeout(() => {
+      systemLogRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      setSystemLogHighlight(true);
+    }, 120);
+    const t2 = window.setTimeout(() => setSystemLogHighlight(false), 1800);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [open, systemLogFocusSeq, section]);
 
   if (!rendered) return null;
 
@@ -535,7 +562,7 @@ export function SettingsDrawer({
     >
       <div
         data-testid="settings-drawer-panel"
-        className={`flex max-h-[92dvh] sm:max-h-[calc(100dvh-1.5rem)] lg:max-h-[min(88dvh,860px)] w-full max-w-xl lg:max-w-[min(94vw,1380px)] flex-col rounded-b-2xl sm:rounded-2xl border border-slate-400/35 bg-[#e6edf5]/92 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/90 safe-area-shell overflow-hidden ${
+        className={`flex max-h-[94dvh] sm:max-h-[calc(100dvh-1.5rem)] lg:h-[min(94dvh,1040px)] lg:max-h-[min(94dvh,1040px)] w-full max-w-xl lg:max-w-[min(96vw,1520px)] flex-col rounded-b-2xl sm:rounded-2xl border border-slate-400/35 bg-[#e6edf5]/92 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/90 safe-area-shell overflow-hidden ${
           open ? 'mwai-anim-sheet-down-in' : 'mwai-anim-sheet-down-out pointer-events-none'
         }`}
       >
@@ -553,7 +580,7 @@ export function SettingsDrawer({
                 Назад
               </button>
             )}
-            <h2 className="truncate text-[15px] font-semibold text-slate-900 dark:text-slate-100">
+            <h2 className="truncate text-[0.9375rem] font-semibold text-slate-900 dark:text-slate-100">
               {section === 'hub'
                 ? 'Настройки mwai'
                 : hubItems.find((i) => i.id === section)?.title}
@@ -586,7 +613,7 @@ export function SettingsDrawer({
               }`}
             >
               <span>Обзор разделов</span>
-              <span className="font-mono text-[10px] opacity-70">{hubItems.length}</span>
+              <span className="font-mono text-[0.625rem] opacity-70">{hubItems.length}</span>
             </button>
             <div className="my-1 border-t border-slate-300/40 dark:border-slate-800/70" />
             {hubItems.map((item) => {
@@ -607,10 +634,10 @@ export function SettingsDrawer({
                     {item.icon}
                   </span>
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[12px] font-semibold leading-tight">
+                    <span className="block truncate text-[0.75rem] font-semibold leading-tight">
                       {item.title}
                     </span>
-                    <span className="mt-0.5 block truncate text-[10.5px] opacity-75">
+                    <span className="mt-0.5 block truncate text-[0.65625rem] opacity-75">
                       {item.subtitle}
                     </span>
                   </span>
@@ -637,10 +664,10 @@ export function SettingsDrawer({
                         {item.icon}
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="text-[13px] font-semibold text-slate-900 dark:text-slate-100 leading-snug">
+                        <div className="text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100 leading-snug">
                           {item.title}
                         </div>
-                        <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+                        <div className="mt-0.5 truncate text-[0.6875rem] text-slate-500 dark:text-slate-400">
                           {item.subtitle}
                         </div>
                       </div>
@@ -675,7 +702,7 @@ export function SettingsDrawer({
                           <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                             {prov.name}
                           </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
                             {prov.isOnline ? 'Онлайн' : 'Локальный'} · {prov.models.length} мод. · n_ctx{' '}
                             {prov.contextLength.toLocaleString('ru-RU')}
                           </div>
@@ -713,7 +740,7 @@ export function SettingsDrawer({
                                 setRefreshingProvId(null);
                               }
                             }}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
                           >
                             <RefreshCw className={`h-3 w-3 ${isRefreshing ? 'animate-spin' : ''}`} />
                             Модели
@@ -746,7 +773,7 @@ export function SettingsDrawer({
                             }
                           }}
                           placeholder="http://127.0.0.1:8080/v1"
-                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
                         />
 
                         {(() => {
@@ -754,7 +781,7 @@ export function SettingsDrawer({
                           if (quickAlts.length < 2) return null;
                           return (
                             <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                              <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
                                 Быстрый адрес:
                               </span>
                               {quickAlts.map((alt) => (
@@ -765,7 +792,7 @@ export function SettingsDrawer({
                                     setUrlDrafts((prev) => ({ ...prev, [prov.id]: alt.baseUrl }));
                                     onUpdateProvider(prov.id, { baseUrl: alt.baseUrl });
                                   }}
-                                  className={`rounded border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
+                                  className={`rounded border px-2 py-0.5 text-[0.65625rem] font-medium transition-colors ${
                                     urlValue.replace(/\/+$/, '') === alt.baseUrl
                                       ? 'mwai-accent-soft'
                                       : 'border-slate-300 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-900'
@@ -793,7 +820,7 @@ export function SettingsDrawer({
                                   ? `Сохранён: ${prov.apiKeyMasked} (введите новый для замены)`
                                   : 'API-ключ (опционально для локальных)'
                               }
-                              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2.5 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-900"
+                              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2.5 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
                             />
                           </div>
                           <button
@@ -814,7 +841,7 @@ export function SettingsDrawer({
                                 },
                               }));
                             }}
-                            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
                           >
                             {keyValue.trim() ? 'Сохранить' : prov.apiKeyMasked ? 'Очистить' : 'Сохранить'}
                           </button>
@@ -823,7 +850,7 @@ export function SettingsDrawer({
 
                       {statusNote && (
                         <div
-                          className={`rounded-md px-2.5 py-1.5 text-[11px] ${
+                          className={`rounded-md px-2.5 py-1.5 text-[0.6875rem] ${
                             statusNote.ok
                               ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                               : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
@@ -912,7 +939,7 @@ export function SettingsDrawer({
                     <button
                       type="button"
                       onClick={() => setSelectedPresetGroup('online')}
-                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      className={`rounded px-2 py-0.5 text-[0.6875rem] font-medium ${
                         selectedPresetGroup === 'online'
                           ? 'mwai-accent-soft border'
                           : 'text-slate-600 dark:text-slate-400'
@@ -923,7 +950,7 @@ export function SettingsDrawer({
                     <button
                       type="button"
                       onClick={() => setSelectedPresetGroup('local')}
-                      className={`rounded px-2 py-0.5 text-[11px] font-medium ${
+                      className={`rounded px-2 py-0.5 text-[0.6875rem] font-medium ${
                         selectedPresetGroup === 'local'
                           ? 'mwai-accent-soft border'
                           : 'text-slate-600 dark:text-slate-400'
@@ -946,7 +973,7 @@ export function SettingsDrawer({
                       type="button"
                       onClick={() => applyPresetToNewForm(preset)}
                       title={preset.baseUrl}
-                      className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                      className={`rounded-md border px-2 py-1 text-[0.6875rem] font-medium transition-colors ${
                         newProvUrl === preset.baseUrl && newProvName === preset.name
                           ? 'mwai-accent-soft'
                           : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
@@ -1029,7 +1056,7 @@ export function SettingsDrawer({
                   <h3 className="font-semibold text-slate-800 dark:text-slate-200">
                     MCP-серверы (HTTP/SSE и локальный stdio в Rust)
                   </h3>
-                  <span className="font-mono text-[10.5px] text-slate-500">
+                  <span className="font-mono text-[0.65625rem] text-slate-500">
                     {mcpServers.filter((m) => m.enabled).length}/{mcpServers.length} вкл.
                   </span>
                 </div>
@@ -1091,8 +1118,9 @@ export function SettingsDrawer({
                               ]}
                             />
                           </div>
-                          <input
-                            type="text"
+                          <AutoGrowTextarea
+                            minRows={1}
+                            maxHeightPx={140}
                             value={editMcpTarget}
                             onChange={(e) => setEditMcpTarget(e.target.value)}
                             placeholder={
@@ -1124,8 +1152,9 @@ export function SettingsDrawer({
                               </button>
                             </div>
                           )}
-                          <input
-                            type="text"
+                          <AutoGrowTextarea
+                            minRows={1}
+                            maxHeightPx={160}
                             value={editMcpNotes}
                             onChange={(e) => setEditMcpNotes(e.target.value)}
                             placeholder="Назначение / подсказка агенту (опционально)"
@@ -1133,7 +1162,7 @@ export function SettingsDrawer({
                             className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                           />
                           {editMcpError && (
-                            <div className="text-[11px] text-rose-600 dark:text-rose-400">{editMcpError}</div>
+                            <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">{editMcpError}</div>
                           )}
                           <div className="flex items-center gap-2">
                             <button
@@ -1164,16 +1193,16 @@ export function SettingsDrawer({
                                   <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                                     {mcp.name}
                                   </span>
-                                  <span className="rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:text-slate-300">
+                                  <span className="rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[0.625rem] text-slate-600 dark:border-slate-700 dark:text-slate-300">
                                     {mcp.transport === 'http_sse' ? 'HTTP/SSE' : 'stdio'}
                                   </span>
                                   {mcp.authToken?.trim() && (
-                                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-sky-700 dark:text-sky-300">
                                       Bearer
                                     </span>
                                   )}
                                   {exampleInfo && (
-                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-800 dark:text-amber-300">
                                       пример (не встроен)
                                     </span>
                                   )}
@@ -1191,7 +1220,7 @@ export function SettingsDrawer({
                                       setProbingMcpId(null);
                                     }
                                   }}
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
                                 >
                                   <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
                                   Проверить
@@ -1223,16 +1252,16 @@ export function SettingsDrawer({
                                 </button>
                               </div>
                             </div>
-                            <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400" title={mcp.target}>
+                            <div className="truncate font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400" title={mcp.target}>
                               {mcp.target}
                             </div>
                             {mcp.learnedNotes && (!exampleInfo || !mcp.learnedNotes.trim().startsWith('Пример ')) && (
-                              <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                              <div className="text-[0.6875rem] text-slate-600 dark:text-slate-400">
                                 {mcp.learnedNotes}
                               </div>
                             )}
                             {exampleInfo && (
-                              <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-amber-900 dark:text-amber-200">
+                              <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[0.65625rem] leading-relaxed text-amber-900 dark:text-amber-200">
                                 <div className="font-medium">{exampleInfo.purpose}</div>
                                 <div className="opacity-90">{exampleInfo.requirement}</div>
                               </div>
@@ -1241,7 +1270,7 @@ export function SettingsDrawer({
 
                           {probe && (
                             <div
-                              className={`rounded-lg px-2.5 py-2 text-[11px] ${
+                              className={`rounded-lg px-2.5 py-2 text-[0.6875rem] ${
                                 probe.ok
                                   ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
                                   : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
@@ -1330,8 +1359,9 @@ export function SettingsDrawer({
                       ]}
                     />
                   </div>
-                  <input
-                    type="text"
+                  <AutoGrowTextarea
+                    minRows={1}
+                    maxHeightPx={140}
                     value={newMcpTarget}
                     onChange={(e) => setNewMcpTarget(e.target.value)}
                     placeholder={
@@ -1364,8 +1394,9 @@ export function SettingsDrawer({
                       </button>
                     </div>
                   )}
-                  <input
-                    type="text"
+                  <AutoGrowTextarea
+                    minRows={1}
+                    maxHeightPx={160}
                     value={newMcpNotes}
                     onChange={(e) => setNewMcpNotes(e.target.value)}
                     placeholder="Подсказка агенту (опционально)"
@@ -1373,7 +1404,7 @@ export function SettingsDrawer({
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                   {newMcpError && (
-                    <div className="text-[11px] text-rose-600 dark:text-rose-400">{newMcpError}</div>
+                    <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">{newMcpError}</div>
                   )}
                   <button
                     type="submit"
@@ -1429,6 +1460,8 @@ export function SettingsDrawer({
                                 category: 'custom',
                                 runOnStartup: editCmdStartup,
                                 agentAvailable: editCmdAgentAvailable,
+                                executionMode:
+                                  editCmdKind === 'shell' ? editCmdExecutionMode : 'background',
                                 script: resolvedScript,
                               });
                               setEditingCmdKey(null);
@@ -1440,7 +1473,7 @@ export function SettingsDrawer({
                               <button
                                 type="button"
                                 onClick={() => setEditCmdKind('shell')}
-                                className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${
+                                className={`rounded-md px-2 py-0.5 text-[0.65625rem] font-medium ${
                                   editCmdKind === 'shell'
                                     ? 'mwai-accent-soft shadow-xs'
                                     : 'text-slate-600 dark:text-slate-400'
@@ -1451,7 +1484,7 @@ export function SettingsDrawer({
                               <button
                                 type="button"
                                 onClick={() => setEditCmdKind('prompt')}
-                                className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${
+                                className={`rounded-md px-2 py-0.5 text-[0.65625rem] font-medium ${
                                   editCmdKind === 'prompt'
                                     ? 'mwai-accent-soft shadow-xs'
                                     : 'text-slate-600 dark:text-slate-400'
@@ -1468,22 +1501,24 @@ export function SettingsDrawer({
                                 aria-label="Редактировать имя команды"
                                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                               />
-                              <input
-                                type="text"
+                              <AutoGrowTextarea
+                                minRows={1}
+                                maxHeightPx={120}
                                 value={editCmdDesc}
                                 onChange={(e) => setEditCmdDesc(e.target.value)}
                                 aria-label="Редактировать описание команды"
                                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
                               />
                             </div>
-                            <input
-                              type="text"
+                            <AutoGrowTextarea
+                              minRows={2}
+                              maxHeightPx={240}
                               value={editCmdScript}
                               onChange={(e) => setEditCmdScript(e.target.value)}
                               aria-label="Редактировать скрипт или шаблон"
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                             />
-                            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-700 dark:text-slate-300">
+                            <div className="flex flex-wrap items-center gap-3 text-[0.6875rem] text-slate-700 dark:text-slate-300">
                               <label className="flex items-center gap-1.5">
                                 <input
                                   type="checkbox"
@@ -1502,16 +1537,30 @@ export function SettingsDrawer({
                                 />
                                 Доступна агенту
                               </label>
+                              {editCmdKind === 'shell' && (
+                                <div className="w-48">
+                                  <AnimatedSelect<SlashCommandExecutionMode>
+                                    value={editCmdExecutionMode}
+                                    onChange={setEditCmdExecutionMode}
+                                    ariaLabel="Режим выполнения команды"
+                                    size="sm"
+                                    options={[
+                                      { value: 'background', label: 'В фоне (PTY + ответ в чате)' },
+                                      { value: 'terminal', label: 'В терминале (отдельное окно + PTY)' },
+                                    ]}
+                                  />
+                                </div>
+                              )}
                             </div>
                             {editCmdError && (
-                              <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                              <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">
                                 {editCmdError}
                               </div>
                             )}
                             <div className="flex items-center gap-2">
                               <button
                                 type="submit"
-                                className="rounded-lg mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold"
+                                className="rounded-lg mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold"
                               >
                                 Сохранить
                               </button>
@@ -1521,7 +1570,7 @@ export function SettingsDrawer({
                                   setEditingCmdKey(null);
                                   setEditCmdError(null);
                                 }}
-                                className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                className="rounded-lg border border-slate-300 px-2.5 py-1 text-[0.6875rem] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                               >
                                 Отмена
                               </button>
@@ -1535,22 +1584,27 @@ export function SettingsDrawer({
                                   {cmd.command}
                                 </span>
                                 {cmd.category === 'custom' && (
-                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-emerald-700 dark:text-emerald-300">
                                     пользовательская
                                   </span>
                                 )}
                                 {cmd.category === 'custom' && cmd.agentAvailable && (
-                                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-sky-700 dark:text-sky-300">
                                     для агента
                                   </span>
                                 )}
+                                {cmd.category === 'custom' && cmd.executionMode === 'terminal' && (
+                                  <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-violet-700 dark:text-violet-300">
+                                    PTY
+                                  </span>
+                                )}
                                 {cmd.runOnStartup && (
-                                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-700 dark:text-amber-300">
                                     автостарт
                                   </span>
                                 )}
                               </div>
-                              <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                              <div className="line-clamp-2 whitespace-pre-wrap break-words text-[0.6875rem] text-slate-500 dark:text-slate-400">
                                 {cmd.description}
                                 {cmd.script ? ` · ${cmd.script}` : ''}
                               </div>
@@ -1561,7 +1615,7 @@ export function SettingsDrawer({
                                   type="button"
                                   onClick={() => onRunSlashCommand(cmd.command)}
                                   title={`Выполнить ${cmd.command}`}
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                                 >
                                   <Play className="h-3 w-3" />
                                   Запуск
@@ -1626,6 +1680,8 @@ export function SettingsDrawer({
                       category: 'custom',
                       runOnStartup: newSlashStartup,
                       agentAvailable: newSlashAgentAvailable,
+                      executionMode:
+                        newSlashKind === 'shell' ? newSlashExecutionMode : 'background',
                       script: resolvedScript,
                     });
                     setNewSlashName('');
@@ -1633,6 +1689,7 @@ export function SettingsDrawer({
                     setNewSlashScript('');
                     setNewSlashStartup(false);
                     setNewSlashAgentAvailable(true);
+                    setNewSlashExecutionMode('background');
                   }}
                   className="space-y-2 rounded-xl border border-dashed border-slate-300 p-3 dark:border-slate-700"
                 >
@@ -1644,7 +1701,7 @@ export function SettingsDrawer({
                       <button
                         type="button"
                         onClick={() => setNewSlashKind('shell')}
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                        className={`rounded-md px-2 py-0.5 text-[0.6875rem] font-medium ${
                           newSlashKind === 'shell'
                             ? 'mwai-accent-soft shadow-xs'
                             : 'text-slate-600 dark:text-slate-400'
@@ -1655,7 +1712,7 @@ export function SettingsDrawer({
                       <button
                         type="button"
                         onClick={() => setNewSlashKind('prompt')}
-                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                        className={`rounded-md px-2 py-0.5 text-[0.6875rem] font-medium ${
                           newSlashKind === 'prompt'
                             ? 'mwai-accent-soft shadow-xs'
                             : 'text-slate-600 dark:text-slate-400'
@@ -1674,8 +1731,9 @@ export function SettingsDrawer({
                       aria-label="Имя новой слэш-команды"
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
-                    <input
-                      type="text"
+                    <AutoGrowTextarea
+                      minRows={1}
+                      maxHeightPx={120}
                       value={newSlashDesc}
                       onChange={(e) => setNewSlashDesc(e.target.value)}
                       placeholder="Краткое описание"
@@ -1683,20 +1741,21 @@ export function SettingsDrawer({
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                   </div>
-                  <input
-                    type="text"
+                  <AutoGrowTextarea
+                    minRows={2}
+                    maxHeightPx={240}
                     value={newSlashScript}
                     onChange={(e) => setNewSlashScript(e.target.value)}
                     placeholder={
                       newSlashKind === 'shell'
-                        ? 'cargo test  или  npm run build'
+                        ? 'cargo test\nnpm run build'
                         : 'Проверь код по теме: {{args}}'
                     }
                     aria-label="Действие или шаблон слэш-команды"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                   <div className="flex flex-wrap items-center gap-4">
-                    <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300">
+                    <label className="flex items-center gap-2 text-[0.71875rem] text-slate-700 dark:text-slate-300">
                       <input
                         type="checkbox"
                         checked={newSlashStartup}
@@ -1705,7 +1764,7 @@ export function SettingsDrawer({
                       />
                       Автозапуск при старте
                     </label>
-                    <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300">
+                    <label className="flex items-center gap-2 text-[0.71875rem] text-slate-700 dark:text-slate-300">
                       <input
                         type="checkbox"
                         checked={newSlashAgentAvailable}
@@ -1714,9 +1773,23 @@ export function SettingsDrawer({
                       />
                       Доступна агенту
                     </label>
+                    {newSlashKind === 'shell' && (
+                      <div className="w-48">
+                        <AnimatedSelect<SlashCommandExecutionMode>
+                          value={newSlashExecutionMode}
+                          onChange={setNewSlashExecutionMode}
+                          ariaLabel="Режим выполнения новой команды"
+                          size="sm"
+                          options={[
+                            { value: 'background', label: 'В фоне (PTY + ответ в чате)' },
+                            { value: 'terminal', label: 'В терминале (отдельное окно + PTY)' },
+                          ]}
+                        />
+                      </div>
+                    )}
                   </div>
                   {newSlashError && (
-                    <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                    <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">
                       {newSlashError}
                     </div>
                   )}
@@ -1768,14 +1841,14 @@ export function SettingsDrawer({
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
                       Git и хостинг-сервис (GitHub / GitLab / Gitea / Bitbucket)
                     </div>
-                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                       Используется для подписи коммитов, проверки CI и релизов. Токен хранится только
                       локально и никогда не попадает в экспорт, файл синхронизации или промпты.
                     </div>
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Имя автора (user.name)
                       </span>
                       <input
@@ -1789,7 +1862,7 @@ export function SettingsDrawer({
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Email автора (user.email)
                       </span>
                       <input
@@ -1805,7 +1878,7 @@ export function SettingsDrawer({
                   </div>
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <div className="space-y-1">
-                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Git-сервис
                       </span>
                       <AnimatedSelect<GitServiceKind>
@@ -1826,7 +1899,7 @@ export function SettingsDrawer({
                       />
                     </div>
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Адрес сервиса (URL)
                       </span>
                       <input
@@ -1844,7 +1917,7 @@ export function SettingsDrawer({
                     </label>
                   </div>
                   <div className="space-y-1">
-                    <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                    <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                       Токен доступа ({GIT_SERVICE_PRESETS.find((p) => p.id === (settings.gitService ?? 'github'))?.tokenHint || 'Personal Access Token'})
                     </span>
                     <div className="relative">
@@ -1899,7 +1972,7 @@ export function SettingsDrawer({
                   </div>
                   {gitIdentityNotice && (
                     <div
-                      className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                      className={`rounded-lg px-2.5 py-1.5 text-[0.6875rem] ${
                         gitIdentityNotice.ok
                           ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                           : 'bg-amber-500/10 text-amber-800 dark:text-amber-300'
@@ -1916,7 +1989,7 @@ export function SettingsDrawer({
                       <div className="font-semibold text-slate-900 dark:text-slate-100">
                         Лимит шагов автономного агента
                       </div>
-                      <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                         В режиме «Без лимита» агент доводит сложные задачи и релизы до финала (защищён от циклов).
                       </div>
                     </div>
@@ -2001,13 +2074,13 @@ export function SettingsDrawer({
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
                       Параметры генерации LLM и авто-компактификация
                     </div>
-                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                       Пустые поля используют стандартные настройки модели/сервера.
                     </div>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Temperature
                       </span>
                       <input
@@ -2030,7 +2103,7 @@ export function SettingsDrawer({
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Top-P
                       </span>
                       <input
@@ -2053,7 +2126,7 @@ export function SettingsDrawer({
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Max tokens
                       </span>
                       <input
@@ -2076,7 +2149,7 @@ export function SettingsDrawer({
                       />
                     </label>
                     <label className="space-y-1">
-                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Авто-сжатие %
                       </span>
                       <input
@@ -2107,7 +2180,7 @@ export function SettingsDrawer({
                     <h3 className="font-semibold text-slate-900 dark:text-slate-100">
                       Пользовательские shell-команды ({customShellCommands.length})
                     </h3>
-                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <p className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                       Доступны для быстрого запуска в панели PTY проекта и через /команду в ленте.
                     </p>
                   </div>
@@ -2148,6 +2221,7 @@ export function SettingsDrawer({
                                   category: 'custom',
                                   runOnStartup: editCmdStartup,
                                   agentAvailable: editCmdAgentAvailable,
+                                  executionMode: editCmdExecutionMode,
                                   script: scriptValue,
                                 });
                                 setEditingCmdKey(null);
@@ -2163,22 +2237,24 @@ export function SettingsDrawer({
                                   aria-label="Редактировать алиас shell-команды"
                                   className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                                 />
-                                <input
-                                  type="text"
+                                <AutoGrowTextarea
+                                  minRows={1}
+                                  maxHeightPx={120}
                                   value={editCmdDesc}
                                   onChange={(e) => setEditCmdDesc(e.target.value)}
                                   aria-label="Редактировать описание shell-команды"
                                   className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
                                 />
                               </div>
-                              <input
-                                type="text"
+                              <AutoGrowTextarea
+                                minRows={2}
+                                maxHeightPx={240}
                                 value={editCmdScript}
                                 onChange={(e) => setEditCmdScript(e.target.value)}
                                 aria-label="Редактировать текст shell-команды"
-                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                               />
-                              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-700 dark:text-slate-300">
+                              <div className="flex flex-wrap items-center gap-3 text-[0.6875rem] text-slate-700 dark:text-slate-300">
                                 <label className="flex items-center gap-1.5">
                                   <input
                                     type="checkbox"
@@ -2197,16 +2273,28 @@ export function SettingsDrawer({
                                   />
                                   Доступна агенту
                                 </label>
+                                <div className="w-48">
+                                  <AnimatedSelect<SlashCommandExecutionMode>
+                                    value={editCmdExecutionMode}
+                                    onChange={setEditCmdExecutionMode}
+                                    ariaLabel="Режим выполнения shell-команды"
+                                    size="sm"
+                                    options={[
+                                      { value: 'background', label: 'В фоне (PTY + ответ в чате)' },
+                                      { value: 'terminal', label: 'В терминале (отдельное окно + PTY)' },
+                                    ]}
+                                  />
+                                </div>
                               </div>
                               {editCmdError && (
-                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">
                                   {editCmdError}
                                 </div>
                               )}
                               <div className="flex items-center gap-2">
                                 <button
                                   type="submit"
-                                  className="rounded-lg mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold"
+                                  className="rounded-lg mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold"
                                 >
                                   Сохранить
                                 </button>
@@ -2216,7 +2304,7 @@ export function SettingsDrawer({
                                     setEditingCmdKey(null);
                                     setEditCmdError(null);
                                   }}
-                                  className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                  className="rounded-lg border border-slate-300 px-2.5 py-1 text-[0.6875rem] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                                 >
                                   Отмена
                                 </button>
@@ -2230,17 +2318,22 @@ export function SettingsDrawer({
                                     {cmd.command}
                                   </span>
                                   {fullCmd?.agentAvailable && (
-                                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-sky-700 dark:text-sky-300">
                                       для агента
                                     </span>
                                   )}
+                                  {fullCmd?.executionMode === 'terminal' && (
+                                    <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-violet-700 dark:text-violet-300">
+                                      PTY
+                                    </span>
+                                  )}
                                   {cmd.runOnStartup && (
-                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-700 dark:text-amber-300">
                                       автостарт
                                     </span>
                                   )}
                                 </div>
-                                <div className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                                <div className="line-clamp-2 whitespace-pre-wrap break-words font-mono text-[0.6875rem] text-slate-600 dark:text-slate-400">
                                   $ {cmd.shellScript}
                                 </div>
                               </div>
@@ -2248,7 +2341,7 @@ export function SettingsDrawer({
                                 <button
                                   type="button"
                                   onClick={() => onRunSlashCommand(cmd.command)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                                 >
                                   <Play className="h-3 w-3" />
                                   Запуск
@@ -2266,6 +2359,9 @@ export function SettingsDrawer({
                                       setEditCmdScript(cmd.shellScript);
                                       setEditCmdStartup(Boolean(fullCmd.runOnStartup));
                                       setEditCmdAgentAvailable(Boolean(fullCmd.agentAvailable));
+                                      setEditCmdExecutionMode(
+                                        fullCmd.executionMode === 'terminal' ? 'terminal' : 'background',
+                                      );
                                       setEditCmdError(null);
                                     }}
                                     className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
@@ -2323,6 +2419,7 @@ export function SettingsDrawer({
                       category: 'custom',
                       runOnStartup: agentCmdStartup,
                       agentAvailable: agentCmdAgentAvailable,
+                      executionMode: agentCmdExecutionMode,
                       script: scriptValue,
                     });
                     setAgentCmdAlias('');
@@ -2330,6 +2427,7 @@ export function SettingsDrawer({
                     setAgentCmdDesc('');
                     setAgentCmdStartup(false);
                     setAgentCmdAgentAvailable(true);
+                    setAgentCmdExecutionMode('background');
                     setAgentCmdError(null);
                   }}
                   className="space-y-2 rounded-lg border border-dashed border-slate-300 p-2.5 dark:border-slate-700"
@@ -2346,8 +2444,9 @@ export function SettingsDrawer({
                       aria-label="Алиас shell-команды в разделе Агент"
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
-                    <input
-                      type="text"
+                    <AutoGrowTextarea
+                      minRows={1}
+                      maxHeightPx={120}
                       value={agentCmdDesc}
                       onChange={(e) => setAgentCmdDesc(e.target.value)}
                       placeholder="Краткое описание"
@@ -2355,17 +2454,18 @@ export function SettingsDrawer({
                       className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                   </div>
-                  <input
-                    type="text"
+                  <AutoGrowTextarea
+                    minRows={2}
+                    maxHeightPx={240}
                     value={agentCmdShell}
                     onChange={(e) => setAgentCmdShell(e.target.value)}
-                    placeholder="cargo check --workspace  или  npm run test"
+                    placeholder="cargo check --workspace\nnpm run test"
                     aria-label="Текст shell-команды"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-3">
-                      <label className="flex items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                      <label className="flex items-center gap-1.5 text-[0.6875rem] text-slate-700 dark:text-slate-300">
                         <input
                           type="checkbox"
                           checked={agentCmdStartup}
@@ -2374,7 +2474,7 @@ export function SettingsDrawer({
                         />
                         При запуске
                       </label>
-                      <label className="flex items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                      <label className="flex items-center gap-1.5 text-[0.6875rem] text-slate-700 dark:text-slate-300">
                         <input
                           type="checkbox"
                           checked={agentCmdAgentAvailable}
@@ -2383,6 +2483,18 @@ export function SettingsDrawer({
                         />
                         Доступна агенту
                       </label>
+                      <div className="w-48">
+                        <AnimatedSelect<SlashCommandExecutionMode>
+                          value={agentCmdExecutionMode}
+                          onChange={setAgentCmdExecutionMode}
+                          ariaLabel="Режим выполнения новой shell-команды"
+                          size="sm"
+                          options={[
+                            { value: 'background', label: 'В фоне (PTY + ответ в чате)' },
+                            { value: 'terminal', label: 'В терминале (отдельное окно + PTY)' },
+                          ]}
+                        />
+                      </div>
                     </div>
                     <button
                       type="submit"
@@ -2393,7 +2505,7 @@ export function SettingsDrawer({
                     </button>
                   </div>
                   {agentCmdError && (
-                    <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                    <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">
                       {agentCmdError}
                     </div>
                   )}
@@ -2411,7 +2523,7 @@ export function SettingsDrawer({
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
                       Экспорт и импорт настроек (JSON, без токенов)
                     </div>
-                    <div className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                    <div className="mt-0.5 text-[0.6875rem] leading-relaxed text-slate-500 dark:text-slate-400">
                       Универсальный формат <span className="font-mono">mwai-settings-v2</span>:
                       переносит тему, обои, параметры генерации, провайдеров, MCP-серверы,
                       команды, шаблоны и правила памяти. Локальные API-ключи и токены при импорте
@@ -2453,7 +2565,7 @@ export function SettingsDrawer({
                   </div>
                   {portableNotice && (
                     <div
-                      className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                      className={`rounded-lg px-2.5 py-1.5 text-[0.6875rem] ${
                         portableNotice.ok
                           ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                           : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
@@ -2470,7 +2582,7 @@ export function SettingsDrawer({
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
                       Экспорт диалогов и полный бэкап рабочего пространства
                     </div>
-                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                       Выгрузите активный чат/проект в Markdown или сохраните полную копию всех
                       диалогов, проектов, планов и правил памяти (без API-ключей и токенов).
                     </div>
@@ -2518,7 +2630,7 @@ export function SettingsDrawer({
                   </div>
                   {backupNotice && (
                     <div
-                      className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                      className={`rounded-lg px-2.5 py-1.5 text-[0.6875rem] ${
                         backupNotice.ok
                           ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                           : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
@@ -2541,7 +2653,7 @@ export function SettingsDrawer({
                     <div className="font-semibold text-slate-900 dark:text-slate-100">
                       Живой файл синхронизации настроек
                     </div>
-                    <div className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                    <div className="mt-0.5 text-[0.6875rem] leading-relaxed text-slate-500 dark:text-slate-400">
                       Укажите файл в общей папке (OneDrive, Dropbox, Syncthing, Google Drive) —
                       все настройки, провайдеры, MCP, команды и правила памяти будут автоматически
                       синхронизироваться между устройствами.
@@ -2549,7 +2661,7 @@ export function SettingsDrawer({
                   </div>
                 </div>
 
-                <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-emerald-800 dark:text-emerald-200">
+                <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[0.6875rem] leading-relaxed text-emerald-800 dark:text-emerald-200">
                   <span className="inline-flex items-center gap-1 font-semibold">
                     <ShieldCheck className="h-3.5 w-3.5" />
                     Без секретов:
@@ -2605,7 +2717,7 @@ export function SettingsDrawer({
                         });
                       }
                     }}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                   >
                     <Plus className="h-3.5 w-3.5" />
                     Создать новый файл…
@@ -2626,7 +2738,7 @@ export function SettingsDrawer({
                     <div className="font-medium text-slate-900 dark:text-slate-100">
                       Автоматически обновлять файл при изменении настроек
                     </div>
-                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                    <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
                       {settings.settingsSyncLastSyncedAt
                         ? `Последняя синхронизация: ${new Date(settings.settingsSyncLastSyncedAt).toLocaleString('ru-RU')}`
                         : 'Синхронизация ещё не выполнялась'}
@@ -2677,7 +2789,7 @@ export function SettingsDrawer({
 
                 {syncNotice && (
                   <div
-                    className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                    className={`rounded-lg px-2.5 py-1.5 text-[0.6875rem] ${
                       syncNotice.ok
                         ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                         : 'bg-amber-500/10 text-amber-800 dark:text-amber-300'
@@ -2727,7 +2839,7 @@ export function SettingsDrawer({
                       </button>
                     ))}
                   </div>
-                  <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  <p className="mt-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                     Светлая тема использует мягкий дневной серо-голубой фон без ослепляющего белого.
                   </p>
                 </div>
@@ -2738,7 +2850,7 @@ export function SettingsDrawer({
                     <div className="font-semibold text-slate-800 dark:text-slate-200">
                       Акцентный цвет и авто-градиент
                     </div>
-                    <div className="flex items-center gap-2 font-mono text-[10.5px] text-slate-500 dark:text-slate-400">
+                    <div className="flex items-center gap-2 font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400">
                       <span>{safeAccent}</span>
                       <span>→</span>
                       <span data-testid="auto-gradient-hex">{autoGradientEnd}</span>
@@ -2777,7 +2889,7 @@ export function SettingsDrawer({
                       );
                     })}
 
-                    <label className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 cursor-pointer dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200">
+                    <label className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 cursor-pointer dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200">
                       <input
                         type="color"
                         value={safeAccent}
@@ -2789,7 +2901,7 @@ export function SettingsDrawer({
                     </label>
                   </div>
 
-                  <label className="flex items-center justify-between gap-2 pt-1 text-[11.5px] text-slate-700 dark:text-slate-300">
+                  <label className="flex items-center justify-between gap-2 pt-1 text-[0.71875rem] text-slate-700 dark:text-slate-300">
                     <span>Эффекты градиента (второй цвет подбирается автоматически)</span>
                     <input
                       type="checkbox"
@@ -2845,7 +2957,7 @@ export function SettingsDrawer({
                     <div className="font-semibold text-slate-800 dark:text-slate-200">
                       Фон сообщений в ленте
                     </div>
-                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    <span className="font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
                       {settings.bubbleOpacity}%
                     </span>
                   </div>
@@ -2899,7 +3011,7 @@ export function SettingsDrawer({
                       data-testid="bubble-opacity-slider"
                       className="w-full mwai-accent-range"
                     />
-                    <div className="mt-1 flex justify-between text-[10px] text-slate-500 dark:text-slate-400">
+                    <div className="mt-1 flex justify-between text-[0.625rem] text-slate-500 dark:text-slate-400">
                       <span>0% — без фона</span>
                       <span>
                         {settings.bubbleSurfaceMode === 'blur'
@@ -2919,11 +3031,11 @@ export function SettingsDrawer({
                       backgroundSize: 'var(--mwai-wp-size)',
                     }}
                   >
-                    <div className="rounded-lg border px-2.5 py-1.5 text-[11px] text-slate-900 dark:text-slate-100 mwai-msg-user">
+                    <div className="rounded-lg border px-2.5 py-1.5 text-[0.6875rem] text-slate-900 dark:text-slate-100 mwai-msg-user">
                       <span className="font-semibold mwai-accent-text">Вы:</span>{' '}
                       Сообщение пользователя с оттенком акцента
                     </div>
-                    <div className="rounded-lg border px-2.5 py-1.5 text-[11px] text-slate-800 dark:text-slate-100 mwai-msg-ai">
+                    <div className="rounded-lg border px-2.5 py-1.5 text-[0.6875rem] text-slate-800 dark:text-slate-100 mwai-msg-ai">
                       <span className="font-semibold">Модель:</span>{' '}
                       Ответ ИИ на фоне активных обоев
                     </div>
@@ -2946,13 +3058,13 @@ export function SettingsDrawer({
                           onClick={() =>
                             onUpdateSettings({ wallpaperSeed: generateWallpaperSeed() })
                           }
-                          className="inline-flex items-center gap-1 rounded-md border border-slate-300/80 bg-white/70 px-2 py-0.5 text-[10.5px] font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300/80 bg-white/70 px-2 py-0.5 text-[0.65625rem] font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:bg-slate-800"
                         >
                           <Shuffle className="h-3 w-3" />
                           Перемешать узор
                         </button>
                       )}
-                      <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
                         {WALLPAPER_OPTIONS.length} вариантов
                       </span>
                     </div>
@@ -3001,7 +3113,7 @@ export function SettingsDrawer({
                                   : '100% 100%, 100% 100%, 130px 130px',
                             }}
                           />
-                          <span className="text-[10.5px] font-medium leading-tight">{w.label}</span>
+                          <span className="text-[0.65625rem] font-medium leading-tight">{w.label}</span>
                         </button>
                       );
                     })}
@@ -3047,7 +3159,7 @@ export function SettingsDrawer({
                       />
                     </div>
                   </div>
-                  <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                  <p className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
                     Масштаб применяется мгновенно ко всему интерфейсу через базовый размер шрифта (rem) для текущей ориентации экрана.
                   </p>
                 </div>
@@ -3096,7 +3208,7 @@ export function SettingsDrawer({
                 <button
                   type="button"
                   onClick={onTestSound}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
                 >
                   <Volume2 className="h-3.5 w-3.5" />
                   Проверить звук
@@ -3160,10 +3272,10 @@ export function SettingsDrawer({
                       <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
                         Горячие клавиши
                       </div>
-                      <div className="mb-2 text-[11px] text-slate-500 dark:text-slate-400">
+                      <div className="mb-2 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                         Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
                       </div>
-                      <div className="grid grid-cols-1 gap-1.5 text-[11px] sm:grid-cols-2">
+                      <div className="grid grid-cols-1 gap-1.5 text-[0.6875rem] sm:grid-cols-2">
                         {[
                           ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
                           ['Ctrl+N / Т', 'Создать новый чат'],
@@ -3177,7 +3289,7 @@ export function SettingsDrawer({
                             className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
                           >
                             <span className="text-slate-600 dark:text-slate-400">{desc}</span>
-                            <kbd className="shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                            <kbd className="shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
                               {combo}
                             </kbd>
                           </div>
@@ -3293,19 +3405,19 @@ export function SettingsDrawer({
                 {remoteHostStatus?.running && (
                   <div
                     data-testid="remote-host-running-card"
-                    className="space-y-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3 text-[11px] text-emerald-950 dark:text-emerald-100"
+                    className="space-y-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 p-3 text-[0.6875rem] text-emerald-950 dark:text-emerald-100"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-semibold">
                         Сервер активен · {remoteHostStatus.bind_addr}:{remoteHostStatus.port}
                       </span>
-                      <span className="font-mono text-[10.5px] tabular-nums">
+                      <span className="font-mono text-[0.65625rem] tabular-nums">
                         Клиентов WS: {remoteHostStatus.connected_clients}
                       </span>
                     </div>
 
                     {remoteHostStatus.access_token && (
-                      <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-white/80 px-2.5 py-1.5 font-mono text-[11px] dark:bg-slate-950/70">
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-white/80 px-2.5 py-1.5 font-mono text-[0.6875rem] dark:bg-slate-950/70">
                         <span className="truncate">
                           Токен: <strong>{remoteHostStatus.access_token}</strong>
                         </span>
@@ -3318,7 +3430,7 @@ export function SettingsDrawer({
                               setTimeout(() => setTokenCopied(false), 1600);
                             }
                           }}
-                          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
+                          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[0.625rem] font-semibold text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
                         >
                           <Copy className="h-3 w-3" />
                           {tokenCopied ? 'Скопировано' : 'Копировать'}
@@ -3328,18 +3440,18 @@ export function SettingsDrawer({
 
                     {remoteHostStatus.lan_urls.length > 0 && (
                       <div className="space-y-1">
-                        <div className="text-[10.5px] opacity-80">Адреса для браузера / телефона (LAN / PWA):</div>
+                        <div className="text-[0.65625rem] opacity-80">Адреса для браузера / телефона (LAN / PWA):</div>
                         <div className="flex flex-wrap gap-1.5">
                           {remoteHostStatus.lan_urls.map((u) => (
                             <span
                               key={u}
-                              className="rounded bg-white/80 px-2 py-0.5 font-mono text-[10.5px] text-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
+                              className="rounded bg-white/80 px-2 py-0.5 font-mono text-[0.65625rem] text-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
                             >
                               {u}
                             </span>
                           ))}
                         </div>
-                        <div className="text-[10px] leading-relaxed opacity-75">
+                        <div className="text-[0.625rem] leading-relaxed opacity-75">
                           Виртуальные TUN / fake-ip адреса (например, <span className="font-mono">198.18.0.0/15</span> от Mihomo / Clash) отфильтровываются автоматически — первыми показываются реальные <span className="font-mono">192.168.x.x</span> / <span className="font-mono">10.x.x.x</span> / Tailscale.
                         </div>
                       </div>
@@ -3348,7 +3460,7 @@ export function SettingsDrawer({
                 )}
 
                 {remoteHostStatus?.last_error && (
-                  <div className="rounded-lg bg-rose-500/10 px-3 py-2 text-[11px] text-rose-700 dark:text-rose-300">
+                  <div className="rounded-lg bg-rose-500/10 px-3 py-2 text-[0.6875rem] text-rose-700 dark:text-rose-300">
                     {remoteHostStatus.last_error}
                   </div>
                 )}
@@ -3396,7 +3508,7 @@ export function SettingsDrawer({
                 </div>
 
                 {isRemoteFakeIpWarningUrl(remoteTarget) && (
-                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[0.6875rem] text-amber-800 dark:text-amber-200">
                     Адрес из диапазона <span className="font-mono">198.18.0.0/15</span> — это виртуальный шлюз Mihomo / Clash TUN, недоступный с телефона. Укажите реальный локальный IP ПК (например, <span className="font-mono">192.168.x.x:18480</span>) или адрес Tailscale.
                   </div>
                 )}
@@ -3404,21 +3516,21 @@ export function SettingsDrawer({
                 {remoteSyncState ? (
                   <div
                     data-testid="remote-sync-card"
-                    className="space-y-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2.5 text-[11px] text-emerald-950 dark:text-emerald-100"
+                    className="space-y-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2.5 text-[0.6875rem] text-emerald-950 dark:text-emerald-100"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="font-semibold">
                         Синхронизировано с {remoteSyncState.endpoint}
                         {remoteSyncState.appVersion ? ` (v${remoteSyncState.appVersion})` : ''}
                       </span>
-                      <span className="text-[10.5px] opacity-80">
+                      <span className="text-[0.65625rem] opacity-80">
                         {remoteSyncState.wsConnected ? 'WebSocket · онлайн' : 'HTTP-снимок'}
                       </span>
                     </div>
-                    <div className="font-mono text-[10.5px] opacity-90">
+                    <div className="font-mono text-[0.65625rem] opacity-90">
                       {formatRemoteSyncSummary(remoteSyncState)}
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] opacity-80">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[0.65625rem] opacity-80">
                       <span>Обновлено: {remoteSyncState.lastSyncedAt}</span>
                       <div className="flex items-center gap-2">
                         {onSyncRemoteHost && (
@@ -3446,14 +3558,14 @@ export function SettingsDrawer({
                       </div>
                     </div>
                     {remoteSyncState.error && (
-                      <div className="rounded bg-rose-500/15 px-2 py-1 text-[10.5px] text-rose-700 dark:text-rose-200">
+                      <div className="rounded bg-rose-500/15 px-2 py-1 text-[0.65625rem] text-rose-700 dark:text-rose-200">
                         {remoteSyncState.error}
                       </div>
                     )}
                   </div>
                 ) : remoteProbeStatus ? (
                   <div
-                    className={`rounded-lg px-3 py-2 text-[11px] ${
+                    className={`rounded-lg px-3 py-2 text-[0.6875rem] ${
                       remoteProbeStatus.ok
                         ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
                         : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
@@ -3488,7 +3600,7 @@ export function SettingsDrawer({
                     <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                       Автообновление mwai · v{currentVersion}
                     </div>
-                    <div className="mt-0.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    <div className="mt-0.5 font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
                       GitHub Releases: {settings.updateRepo}
                     </div>
                   </div>
@@ -3538,7 +3650,7 @@ export function SettingsDrawer({
                           Доступно обновление {updateResult.tag}
                         </div>
                         {updateResult.published_at && (
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
                             Опубликовано: {updateResult.published_at.slice(0, 10)} · цель: {updateResult.platform_key}
                           </div>
                         )}
@@ -3546,7 +3658,7 @@ export function SettingsDrawer({
                       <button
                         type="button"
                         onClick={() => onOpenExternalUrl(updateResult.release_url)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
                       >
                         <ExternalLink className="h-3 w-3" />
                         GitHub
@@ -3555,7 +3667,7 @@ export function SettingsDrawer({
 
                     {updateResult.matched_asset ? (
                       <div className="space-y-2 rounded-md border border-slate-200 bg-slate-50 p-2.5 dark:border-slate-800 dark:bg-slate-900/70">
-                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[0.6875rem]">
                           <span className="truncate font-semibold text-slate-800 dark:text-slate-100">
                             {updateResult.matched_asset.name}
                           </span>
@@ -3564,7 +3676,7 @@ export function SettingsDrawer({
                           </span>
                         </div>
                         {updateResult.matched_asset.sha256 && (
-                          <div className="flex items-center gap-1.5 font-mono text-[10.5px] text-emerald-700 dark:text-emerald-400">
+                          <div className="flex items-center gap-1.5 font-mono text-[0.65625rem] text-emerald-700 dark:text-emerald-400">
                             <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
                             <span className="truncate">
                               SHA-256: {updateResult.matched_asset.sha256}
@@ -3572,7 +3684,7 @@ export function SettingsDrawer({
                           </div>
                         )}
                         {updateCopy.showManualModeToggle ? (
-                          <label className="flex items-start gap-2 pt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                          <label className="flex items-start gap-2 pt-1 text-[0.6875rem] text-slate-600 dark:text-slate-300">
                             <input
                               type="checkbox"
                               checked={manualUpdateMode}
@@ -3587,7 +3699,7 @@ export function SettingsDrawer({
                             </span>
                           </label>
                         ) : updateCopy.platformHint ? (
-                          <p className="pt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          <p className="pt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                             {updateCopy.platformHint}
                           </p>
                         ) : null}
@@ -3615,13 +3727,13 @@ export function SettingsDrawer({
                         </button>
                       </div>
                     ) : (
-                      <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                      <div className="text-[0.6875rem] text-amber-700 dark:text-amber-300">
                         Подходящий файл для платформы «{updateResult.platform_key}» не найден в релизе. Откройте страницу GitHub.
                       </div>
                     )}
 
                     {pendingAndroidApkPath && (
-                      <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-[11px] text-amber-900 dark:text-amber-200">
+                      <div className="space-y-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-[0.6875rem] text-amber-900 dark:text-amber-200">
                         <div className="flex items-start gap-2">
                           <Smartphone className="mt-0.5 h-4 w-4 shrink-0" />
                           <div className="min-w-0 break-words">
@@ -3646,7 +3758,7 @@ export function SettingsDrawer({
                             style={{ width: `${Math.max(4, Math.min(100, updateProgress.percent))}%` }}
                           />
                         </div>
-                        <div className="flex justify-between font-mono text-[10.5px] text-slate-500 tabular-nums">
+                        <div className="flex justify-between font-mono text-[0.65625rem] text-slate-500 tabular-nums">
                           <span>{updateProgress.stage}</span>
                           <span>
                             {formatBytes(updateProgress.downloaded_bytes)}
@@ -3657,9 +3769,9 @@ export function SettingsDrawer({
                     )}
 
                     {updateOutcome && (
-                      <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[11px] text-emerald-800 dark:text-emerald-200 min-w-0">
+                      <div className="rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-[0.6875rem] text-emerald-800 dark:text-emerald-200 min-w-0">
                         <div className="font-semibold break-words">{updateOutcome.message}</div>
-                        <div className="mt-0.5 truncate font-mono text-[10px] opacity-80">
+                        <div className="mt-0.5 truncate font-mono text-[0.625rem] opacity-80">
                           {updateOutcome.file_path}
                         </div>
                       </div>
@@ -3684,12 +3796,12 @@ export function SettingsDrawer({
                           История изменений (Patch Notes)
                         </div>
                         {newerCount > 0 ? (
-                          <div className="text-[11px] font-medium text-sky-600 dark:text-sky-400">
+                          <div className="text-[0.6875rem] font-medium text-sky-600 dark:text-sky-400">
                             Доступно новых версий после v{currentVersion}: {newerCount}
                           </div>
                         ) : previousInstalledVersion &&
                           compareSemver(currentVersion, previousInstalledVersion) === 1 ? (
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
                             Отмечены версии после v{previousInstalledVersion}
                           </div>
                         ) : null}
@@ -3697,7 +3809,7 @@ export function SettingsDrawer({
                       <button
                         type="button"
                         onClick={onOpenFullReleaseNotes}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[11px] font-semibold text-sky-700 hover:bg-sky-500/15 dark:text-sky-300 whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-[0.6875rem] font-semibold text-sky-700 hover:bg-sky-500/15 dark:text-sky-300 whitespace-nowrap"
                       >
                         <Maximize2 className="h-3 w-3" />
                         На весь экран
@@ -3731,32 +3843,32 @@ export function SettingsDrawer({
                                   v{rel.version}
                                 </span>
                                 {isNewUpdate && (
-                                  <span className="rounded bg-sky-600 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                                  <span className="rounded bg-sky-600 px-1.5 py-0.5 text-[0.625rem] font-semibold text-white">
                                     Новое
                                   </span>
                                 )}
                                 {isSincePrev && (
-                                  <span className="rounded bg-emerald-600/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                                  <span className="rounded bg-emerald-600/15 px-1.5 py-0.5 text-[0.625rem] font-semibold text-emerald-700 dark:text-emerald-300">
                                     Новое после v{previousInstalledVersion}
                                   </span>
                                 )}
                                 {isCurrent && (
-                                  <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                                  <span className="rounded bg-slate-200 px-1.5 py-0.5 text-[0.625rem] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                                     Текущая
                                   </span>
                                 )}
                               </div>
                               {dateLabel && (
-                                <span className="font-mono text-[10.5px] text-slate-500 tabular-nums">
+                                <span className="font-mono text-[0.65625rem] text-slate-500 tabular-nums">
                                   {dateLabel}
                                 </span>
                               )}
                             </div>
-                            <div className="min-w-0 break-words text-[12px]">
+                            <div className="min-w-0 break-words text-[0.75rem]">
                               {rel.body.trim() ? (
                                 <MarkdownRenderer content={rel.body} />
                               ) : (
-                                <p className="text-[11.5px] text-slate-500 dark:text-slate-400">
+                                <p className="text-[0.71875rem] text-slate-500 dark:text-slate-400">
                                   Описание для этой версии не указано.
                                 </p>
                               )}
@@ -3771,11 +3883,20 @@ export function SettingsDrawer({
 
               </div>
 
-              <div className="min-w-0">
-                <div className="mb-2 font-semibold text-slate-800 dark:text-slate-200">
-                  Системный журнал (SystemLogView)
+              <div
+                ref={systemLogRef}
+                data-testid="system-log-section"
+                className={`min-w-0 rounded-xl transition-shadow duration-300 ${
+                  systemLogHighlight ? 'ring-2 ring-sky-500/80 ring-offset-2 ring-offset-transparent' : ''
+                }`}
+              >
+                <div className="mb-2 flex items-center justify-between gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                  <span>Системный журнал (SystemLogView)</span>
+                  <span className="font-mono text-[0.65625rem] font-normal text-slate-500 dark:text-slate-400">
+                    F11 — полный экран · F12 — журнал · Ctrl++/-/0 — масштаб
+                  </span>
                 </div>
-                <div className="w-full max-w-full max-h-[60vh] overflow-y-auto space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[11px] text-slate-200 dark:border-slate-800">
+                <div className="w-full max-w-full max-h-[60vh] overflow-y-auto space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[0.6875rem] text-slate-200 dark:border-slate-800">
                   {logs.map((log) => (
                     <div
                       key={log.id}

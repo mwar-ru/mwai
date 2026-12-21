@@ -289,6 +289,12 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                     .or_else(|| item.get("available_to_agent"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                execution_mode: item
+                    .get("execution_mode")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| *s == "terminal" || *s == "background")
+                    .unwrap_or("background")
+                    .to_string(),
                 script: item
                     .get("script")
                     .or_else(|| item.get("shell_script"))

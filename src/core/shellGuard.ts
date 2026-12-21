@@ -96,6 +96,17 @@ export function stripAnsiCodes(input: string): string {
 }
 
 /**
+ * Returns true when shell command output is large enough to be rendered inside
+ * a collapsed-by-default accordion block inside the system message.
+ */
+export function shouldCollapseShellOutput(output: string): boolean {
+  const clean = output.trim();
+  if (!clean) return false;
+  const lineCount = clean.split('\n').length;
+  return lineCount > 3 || clean.length > 220;
+}
+
+/**
  * Evaluates whether a shell command should run directly, require explicit user approval
  * (RepoBoundaryLock), or be blocked by the active AgentPolicy / opt-in settings.
  */

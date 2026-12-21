@@ -25,6 +25,7 @@ import {
 } from '../../core/feedNavigation';
 import { matchGlobalHotkey } from '../../core/hotkeys';
 import { getFeedSearchAriaLabel } from '../../core/platformCopy';
+import { shouldCollapseShellOutput } from '../../core/shellGuard';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 interface MessageFeedProps {
@@ -441,7 +442,7 @@ export function MessageFeed({
                   className={cardClasses}
                 >
                   {/* Quiet metadata header (zero-pill discipline) */}
-                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-slate-500 dark:text-slate-400">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[0.71875rem] text-slate-500 dark:text-slate-400">
                     <div className="flex flex-wrap items-center gap-2 min-w-0">
                       <span
                         className={`font-semibold ${
@@ -562,8 +563,8 @@ export function MessageFeed({
                       data-testid={`usage-panel-${msg.id}`}
                     >
                       <div>
-                        <div className="mb-2.5 rounded-lg border border-slate-300/60 bg-slate-100/55 px-3 py-2 text-[11px] dark:border-slate-700/70 dark:bg-slate-950/55">
-                          <div className="mb-1.5 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                        <div className="mb-2.5 rounded-lg border border-slate-300/60 bg-slate-100/55 px-3 py-2 text-[0.6875rem] dark:border-slate-700/70 dark:bg-slate-950/55">
+                          <div className="mb-1.5 flex items-center justify-between text-[0.65625rem] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                             <span>Детализация запроса и токенов</span>
                             {msg.usage?.providerName && (
                               <span className="font-normal normal-case">{msg.usage.providerName}</span>
@@ -572,7 +573,7 @@ export function MessageFeed({
                           <div className="grid grid-cols-2 gap-x-4 gap-y-1.5 sm:grid-cols-3">
                             {usageItems.map((item) => (
                               <div key={item.label} className="min-w-0">
-                                <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                <div className="text-[0.625rem] text-slate-500 dark:text-slate-400 truncate">
                                   {item.label}
                                 </div>
                                 <div className="font-mono font-semibold text-slate-800 dark:text-slate-100 tabular-nums truncate">
@@ -638,7 +639,7 @@ export function MessageFeed({
                               setExpandedThink((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
                             }
                             aria-expanded={isThinkOpen}
-                            className="flex w-full items-center justify-between px-2.5 py-1.5 text-[11.5px] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                            className="flex w-full items-center justify-between px-2.5 py-1.5 text-[0.71875rem] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
                           >
                             <span>Размышления модели (&lt;think&gt;)</span>
                             <ChevronRight
@@ -696,12 +697,12 @@ export function MessageFeed({
                                   </div>
                                   <div className="flex items-center gap-2 shrink-0">
                                     {typeof tc.durationMs === 'number' && (
-                                      <span className="font-mono text-[10.5px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                      <span className="font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400 tabular-nums">
                                         {formatDurationMs(tc.durationMs)}
                                       </span>
                                     )}
                                     <span
-                                      className={`text-[11px] font-medium ${
+                                      className={`text-[0.6875rem] font-medium ${
                                         tc.status === 'ok'
                                           ? 'text-emerald-600 dark:text-emerald-400'
                                           : tc.status === 'blocked'
@@ -735,14 +736,14 @@ export function MessageFeed({
                                   <div>
                                     <div className="space-y-2 border-t border-slate-200/80 px-3 py-2.5 dark:border-slate-800/80">
                                       <div>
-                                        <div className="mb-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                        <div className="mb-1 flex items-center justify-between text-[0.65625rem] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                                           <span>Параметры вызова</span>
                                           <button
                                             type="button"
                                             onClick={() =>
                                               handleCopyToolText(`${tc.id}-args`, argsDisplay)
                                             }
-                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.625rem] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                                           >
                                             {copiedToolPart === `${tc.id}-args` ? (
                                               <Check className="h-3 w-3 text-emerald-500" />
@@ -752,20 +753,20 @@ export function MessageFeed({
                                             Копировать
                                           </button>
                                         </div>
-                                        <pre className="max-h-40 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[11px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
+                                        <pre className="max-h-40 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[0.6875rem] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
                                           {argsDisplay}
                                         </pre>
                                       </div>
 
                                       <div>
-                                        <div className="mb-1 flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                        <div className="mb-1 flex items-center justify-between text-[0.65625rem] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                                           <span>Вывод / результат</span>
                                           <button
                                             type="button"
                                             onClick={() =>
                                               handleCopyToolText(`${tc.id}-out`, outputDisplay)
                                             }
-                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.625rem] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                                           >
                                             {copiedToolPart === `${tc.id}-out` ? (
                                               <Check className="h-3 w-3 text-emerald-500" />
@@ -775,7 +776,7 @@ export function MessageFeed({
                                             Копировать
                                           </button>
                                         </div>
-                                        <pre className="max-h-64 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[11px] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
+                                        <pre className="max-h-64 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[0.6875rem] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
                                           {outputDisplay}
                                         </pre>
                                       </div>
@@ -804,10 +805,10 @@ export function MessageFeed({
                                 />
                               )}
                               <div className="min-w-0">
-                                <div className="max-w-[200px] truncate font-mono text-[11.5px] font-medium text-slate-800 dark:text-slate-100">
+                                <div className="max-w-[200px] truncate font-mono text-[0.71875rem] font-medium text-slate-800 dark:text-slate-100">
                                   {att.name}
                                 </div>
-                                <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                                <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
                                   {att.previewText || `${Math.max(1, Math.round(att.sizeBytes / 1024))} КБ`}
                                 </div>
                               </div>
@@ -821,6 +822,130 @@ export function MessageFeed({
                         showReplaceSourceAction={isChatMode && !isUser}
                         onReplaceSource={onReplaceSource}
                       />
+
+                      {msg.shellResult && (() => {
+                        const sr = msg.shellResult;
+                        const cleanOut = sr.output.trim();
+                        if (sr.status === 'running') {
+                          return (
+                            <div
+                              data-testid={`shell-result-${msg.id}`}
+                              className="mt-2 inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400"
+                            >
+                              <span className="h-2 w-2 rounded-full bg-sky-500 animate-pulse" />
+                              <span>Выполняется…</span>
+                            </div>
+                          );
+                        }
+                        if (!cleanOut) {
+                          return (
+                            <div
+                              data-testid={`shell-result-${msg.id}`}
+                              className={`mt-2 text-xs font-medium ${
+                                sr.status === 'error'
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-emerald-600 dark:text-emerald-400'
+                              }`}
+                            >
+                              Результат: команда завершена
+                              {typeof sr.exitCode === 'number' ? ` (код ${sr.exitCode})` : ''}.
+                            </div>
+                          );
+                        }
+                        const isLarge = shouldCollapseShellOutput(cleanOut);
+                        const collapseKey = `shell-out-${msg.id}`;
+                        const isOpen = Boolean(expandedTools[collapseKey]);
+                        const lineCount = cleanOut.split('\n').length;
+                        if (!isLarge) {
+                          return (
+                            <div
+                              data-testid={`shell-result-${msg.id}`}
+                              className="mt-2 rounded-lg border border-slate-300/70 bg-slate-100/70 px-3 py-2 text-xs dark:border-slate-700/70 dark:bg-slate-950/60"
+                            >
+                              <span
+                                className={`font-semibold ${
+                                  sr.status === 'error'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : 'text-emerald-700 dark:text-emerald-400'
+                                }`}
+                              >
+                                Результат{typeof sr.exitCode === 'number' && sr.exitCode !== 0 ? ` (код ${sr.exitCode})` : ''}:
+                              </span>{' '}
+                              <span className="whitespace-pre-wrap break-words font-mono text-[0.75rem] text-slate-800 dark:text-slate-200">
+                                {cleanOut}
+                              </span>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div
+                            data-testid={`shell-result-${msg.id}`}
+                            className="mt-2 overflow-hidden rounded-lg border border-slate-300/75 bg-slate-100/70 dark:border-slate-700/75 dark:bg-slate-950/65"
+                          >
+                            <button
+                              type="button"
+                              aria-expanded={isOpen}
+                              onClick={() =>
+                                setExpandedTools((prev) => ({
+                                  ...prev,
+                                  [collapseKey]: !prev[collapseKey],
+                                }))
+                              }
+                              className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-xs hover:bg-slate-200/60 dark:hover:bg-slate-800/60"
+                            >
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <ChevronRight
+                                  className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 shrink-0 ${
+                                    isOpen ? 'rotate-90' : ''
+                                  }`}
+                                />
+                                <span
+                                  className={`font-semibold ${
+                                    sr.status === 'error'
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-emerald-700 dark:text-emerald-400'
+                                  }`}
+                                >
+                                  Результат ({lineCount} стр.
+                                  {typeof sr.exitCode === 'number' && sr.exitCode !== 0
+                                    ? ` · код ${sr.exitCode}`
+                                    : ''}
+                                  )
+                                </span>
+                              </div>
+                              <span className="text-[0.6875rem] text-slate-500 dark:text-slate-400 shrink-0">
+                                {isOpen ? 'Свернуть' : 'Показать вывод'}
+                              </span>
+                            </button>
+                            <div
+                              className="mwai-collapse"
+                              data-open={isOpen ? 'true' : 'false'}
+                            >
+                              <div>
+                                <div className="border-t border-slate-300/70 px-3 py-2 dark:border-slate-800/80">
+                                  <div className="mb-1 flex justify-end">
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopyToolText(collapseKey, cleanOut)}
+                                      className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                    >
+                                      {copiedToolPart === collapseKey ? (
+                                        <Check className="h-3 w-3 text-emerald-500" />
+                                      ) : (
+                                        <Copy className="h-3 w-3" />
+                                      )}
+                                      <span>{copiedToolPart === collapseKey ? 'Скопировано' : 'Копировать'}</span>
+                                    </button>
+                                  </div>
+                                  <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.71875rem] leading-relaxed text-slate-800 dark:text-slate-200">
+                                    {cleanOut}
+                                  </pre>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       {msg.interrupted && (
                         <div className="mt-3 flex items-center justify-between gap-2 border-t border-slate-200 pt-2.5 text-xs dark:border-slate-800">

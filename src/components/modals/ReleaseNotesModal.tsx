@@ -67,7 +67,7 @@ export function ReleaseNotesModal({
             <h2 className="truncate text-base font-semibold text-slate-900 dark:text-slate-100">
               {isWhatsNew ? 'Что нового в mwai' : 'История всех обновлений'}
             </h2>
-            <p className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
+            <p className="truncate font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
               {isWhatsNew && fromVersion
                 ? `Обновление v${fromVersion} → v${currentVersion} · релизов: ${releases.length}`
                 : `Текущая версия v${currentVersion} · релизов в списке: ${releases.length}`}
@@ -147,17 +147,17 @@ export function ReleaseNotesModal({
                         v{rel.version}
                       </span>
                       {isNewUpdate && (
-                        <span className="rounded-md bg-sky-600 px-2 py-0.5 text-[11px] font-semibold text-white">
+                        <span className="rounded-md bg-sky-600 px-2 py-0.5 text-[0.6875rem] font-semibold text-white">
                           Новое
                         </span>
                       )}
                       {isSincePrev && (
-                        <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                        <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[0.6875rem] font-semibold text-emerald-700 dark:text-emerald-300">
                           Новое после v{fromVersion}
                         </span>
                       )}
                       {isCurrent && (
-                        <span className="rounded-md bg-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
+                        <span className="rounded-md bg-slate-200 px-2 py-0.5 text-[0.6875rem] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-200">
                           Текущая
                         </span>
                       )}
@@ -171,7 +171,7 @@ export function ReleaseNotesModal({
                       <button
                         type="button"
                         onClick={() => onOpenExternalUrl(rel.html_url)}
-                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
                       >
                         <ExternalLink className="h-3 w-3" />
                         GitHub

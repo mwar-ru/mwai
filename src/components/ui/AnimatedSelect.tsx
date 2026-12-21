@@ -172,7 +172,7 @@ export function AnimatedSelect<T extends string = string>({
                 <div className="min-w-0">
                   <div className="truncate">{opt.label}</div>
                   {opt.hint && (
-                    <div className="text-[10px] text-slate-400 dark:text-slate-500 truncate">
+                    <div className="text-[0.625rem] text-slate-400 dark:text-slate-500 truncate">
                       {opt.hint}
                     </div>
                   )}

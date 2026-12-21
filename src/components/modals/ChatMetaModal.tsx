@@ -91,7 +91,7 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
               required
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             />
-            <p className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+            <p className="mt-1 font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
               Файл истории: {activeChat.storageFile}
             </p>
           </div>

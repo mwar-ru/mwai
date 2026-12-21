@@ -678,44 +678,73 @@ pub async fn execute_project_tool_async(
         };
     }
     if normalized == "git_ci_status" {
+        let remote_url = project::run_git_args(
+            root_path,
+            git_dir_override,
+            &["remote", "get-url", "origin"],
+        )
+        .unwrap_or_default();
+        let trimmed_remote = remote_url.trim();
+        let explicit_service = arg_str(args, &["service"]).map(|s| s.to_ascii_lowercase());
+        let explicit_base = arg_str(args, &["service_url"])
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
         let explicit_repo = arg_str(args, &["repo"]).map(ToString::to_string);
-        let slug = match explicit_repo.filter(|s| s.contains('/')) {
-            Some(r) => r.trim().trim_end_matches(".git").to_string(),
-            None => {
-                let remote_url = project::run_git_args(
-                    root_path,
-                    git_dir_override,
-                    &["remote", "get-url", "origin"],
-                )
-                .unwrap_or_default();
-                let trimmed = remote_url.trim();
-                let extracted = if let Some(pos) = trimmed.find("github.com") {
-                    trimmed[pos + "github.com".len()..]
-                        .trim_start_matches([':', '/'])
-                        .trim_end_matches('/')
-                        .trim_end_matches(".git")
-                        .to_string()
-                } else {
-                    String::new()
-                };
-                if extracted.contains('/') {
-                    extracted
-                } else {
-                    return AgentToolExecutionResult {
-                        status: "error".to_string(),
-                        tool_name: normalized.to_string(),
-                        summary: "Не удалось определить GitHub-репозиторий (origin)".to_string(),
-                        output: format!("origin={trimmed}. Укажите аргумент {{\"repo\": \"owner/name\"}}."),
-                    };
+
+        let detected_service = explicit_service.unwrap_or_else(|| {
+            let low = trimmed_remote.to_ascii_lowercase();
+            if low.contains("gitlab") {
+                "gitlab".to_string()
+            } else if low.contains("gitea") || low.contains("forgejo") || low.contains("codeberg.org") {
+                "gitea".to_string()
+            } else if low.contains("bitbucket.org") {
+                "bitbucket".to_string()
+            } else {
+                "github".to_string()
+            }
+        });
+
+        let extract_host_and_slug = |raw: &str| -> (Option<String>, String) {
+            if let Some(rest) = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://")) {
+                let scheme = if raw.starts_with("https://") { "https://" } else { "http://" };
+                if let Some((host, path)) = rest.split_once('/') {
+                    let slug = path.trim_end_matches('/').trim_end_matches(".git").to_string();
+                    return (Some(format!("{scheme}{host}")), slug);
                 }
             }
+            if let Some(at_pos) = raw.find('@') {
+                let after_at = &raw[at_pos + 1..];
+                if let Some((host, path)) = after_at.split_once(':') {
+                    let slug = path.trim_start_matches('/').trim_end_matches('/').trim_end_matches(".git").to_string();
+                    return (Some(format!("https://{host}")), slug);
+                }
+            }
+            (None, String::new())
         };
+
+        let (remote_origin_base, remote_slug) = extract_host_and_slug(trimmed_remote);
+        let slug = explicit_repo
+            .filter(|s| s.contains('/'))
+            .map(|s| s.trim().trim_end_matches(".git").to_string())
+            .unwrap_or(remote_slug);
+
+        if !slug.contains('/') {
+            return AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: normalized.to_string(),
+                summary: "Не удалось определить репозиторий (origin)".to_string(),
+                output: format!(
+                    "origin={trimmed_remote}. Укажите аргумент {{\"repo\": \"owner/name\"}}."
+                ),
+            };
+        }
+
         let limit = args
             .get("limit")
             .and_then(|v| v.as_u64())
             .map(|n| n.clamp(1, 10))
             .unwrap_or(5);
-        let api_url = format!("https://api.github.com/repos/{slug}/actions/runs?per_page={limit}");
+
         let client = match reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
             .user_agent(concat!("mwai-agent/", env!("CARGO_PKG_VERSION")))
@@ -731,6 +760,209 @@ pub async fn execute_project_tool_async(
                 };
             }
         };
+
+        let service_base = explicit_base
+            .or(remote_origin_base)
+            .unwrap_or_else(|| match detected_service.as_str() {
+                "gitlab" => "https://gitlab.com".to_string(),
+                "bitbucket" => "https://bitbucket.org".to_string(),
+                "gitea" => "https://codeberg.org".to_string(),
+                _ => "https://github.com".to_string(),
+            });
+
+        if detected_service == "gitlab" {
+            let encoded_slug = slug.replace('/', "%2F");
+            let api_url = format!(
+                "{service_base}/api/v4/projects/{encoded_slug}/pipelines?per_page={limit}"
+            );
+            let mut req = client.get(&api_url);
+            if let Ok(tok) = std::env::var("GITLAB_TOKEN") {
+                let clean = tok.trim();
+                if !clean.is_empty() {
+                    req = req.header("PRIVATE-TOKEN", clean);
+                }
+            }
+            return match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let runs: Vec<Value> = resp.json().await.unwrap_or_default();
+                    if runs.is_empty() {
+                        return AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("GitLab CI ({slug}): пайплайнов пока нет"),
+                            output: format!("{service_base}/{slug}/-/pipelines"),
+                        };
+                    }
+                    let lines: Vec<String> = runs
+                        .iter()
+                        .take(limit as usize)
+                        .map(|r| {
+                            let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                            let ref_name = r.get("ref").and_then(|v| v.as_str()).unwrap_or("-");
+                            let id = r.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let url = r.get("web_url").and_then(|v| v.as_str()).unwrap_or("");
+                            format!("- [{status}] #{id} ({ref_name})\n  {url}")
+                        })
+                        .collect();
+                    let latest = runs[0].get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("GitLab CI ({slug}): последний пайплайн — {latest}"),
+                        output: truncate_output(lines.join("\n"), 6000),
+                    }
+                }
+                Ok(resp) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("GitLab API вернул HTTP {}", resp.status()),
+                    output: format!("Проверьте вручную: {service_base}/{slug}/-/pipelines"),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Сетевая ошибка GitLab CI ({slug})"),
+                    output: err.to_string(),
+                },
+            };
+        }
+
+        if detected_service == "gitea" || detected_service == "forgejo" {
+            let api_url = format!(
+                "{service_base}/api/v1/repos/{slug}/actions/runs?limit={limit}"
+            );
+            let mut req = client.get(&api_url);
+            if let Ok(tok) = std::env::var("GITEA_TOKEN") {
+                let clean = tok.trim();
+                if !clean.is_empty() {
+                    req = req.header("Authorization", format!("token {clean}"));
+                }
+            }
+            return match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let json: Value = resp.json().await.unwrap_or_default();
+                    let runs = json
+                        .get("workflow_runs")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if runs.is_empty() {
+                        return AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Gitea/Forgejo Actions ({slug}): запусков пока нет"),
+                            output: format!("{service_base}/{slug}/actions"),
+                        };
+                    }
+                    let lines: Vec<String> = runs
+                        .iter()
+                        .take(limit as usize)
+                        .map(|r| {
+                            let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                            let conclusion = r.get("conclusion").and_then(|v| v.as_str()).unwrap_or("pending");
+                            let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
+                            let url = r.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                            format!("- [{status}/{conclusion}] {name}\n  {url}")
+                        })
+                        .collect();
+                    let latest = runs[0]
+                        .get("conclusion")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| runs[0].get("status").and_then(|v| v.as_str()))
+                        .unwrap_or("unknown");
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("Gitea/Forgejo CI ({slug}): последний запуск — {latest}"),
+                        output: truncate_output(lines.join("\n"), 6000),
+                    }
+                }
+                Ok(resp) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Gitea/Forgejo API вернул HTTP {}", resp.status()),
+                    output: format!("Проверьте вручную: {service_base}/{slug}/actions"),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Сетевая ошибка Gitea/Forgejo CI ({slug})"),
+                    output: err.to_string(),
+                },
+            };
+        }
+
+        if detected_service == "bitbucket" {
+            let api_url = format!(
+                "https://api.bitbucket.org/2.0/repositories/{slug}/pipelines/?sort=-created_on&pagelen={limit}"
+            );
+            let mut req = client.get(&api_url);
+            if let Ok(tok) = std::env::var("BITBUCKET_TOKEN") {
+                let clean = tok.trim();
+                if !clean.is_empty() {
+                    req = req.bearer_auth(clean);
+                }
+            }
+            return match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let json: Value = resp.json().await.unwrap_or_default();
+                    let runs = json
+                        .get("values")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    if runs.is_empty() {
+                        return AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Bitbucket Pipelines ({slug}): запусков пока нет"),
+                            output: format!("https://bitbucket.org/{slug}/pipelines"),
+                        };
+                    }
+                    let lines: Vec<String> = runs
+                        .iter()
+                        .take(limit as usize)
+                        .map(|r| {
+                            let state = r
+                                .get("state")
+                                .and_then(|s| s.get("result"))
+                                .and_then(|x| x.get("name"))
+                                .or_else(|| r.get("state").and_then(|s| s.get("name")))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("?");
+                            let num = r.get("build_number").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let branch = r
+                                .get("target")
+                                .and_then(|t| t.get("ref_name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("-");
+                            format!("- [{state}] #{num} ({branch})")
+                        })
+                        .collect();
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("Bitbucket CI ({slug}): получено {} запусков", lines.len()),
+                        output: truncate_output(lines.join("\n"), 6000),
+                    }
+                }
+                Ok(resp) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Bitbucket API вернул HTTP {}", resp.status()),
+                    output: format!("Проверьте вручную: https://bitbucket.org/{slug}/pipelines"),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Сетевая ошибка Bitbucket CI ({slug})"),
+                    output: err.to_string(),
+                },
+            };
+        }
+
+        // Default: GitHub Actions
+        let api_url = format!("https://api.github.com/repos/{slug}/actions/runs?per_page={limit}");
         let mut req = client
             .get(&api_url)
             .header("Accept", "application/vnd.github+json");

@@ -60,7 +60,7 @@ function InlineTokens({ text }: { text: string }) {
           return (
             <code
               key={idx}
-              className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[12.5px] text-slate-800 dark:bg-slate-800 dark:text-sky-200"
+              className="rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[0.78125rem] text-slate-800 dark:bg-slate-800 dark:text-sky-200"
             >
               {tok.value}
             </code>
@@ -127,7 +127,7 @@ function CodeBlockView({
         : 'text';
 
   const toolbar = (
-    <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-200/60 px-2.5 py-1 text-[11px] text-slate-600 dark:bg-slate-900/72 dark:text-slate-400">
+    <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-200/60 px-2.5 py-1 text-[0.6875rem] text-slate-600 dark:bg-slate-900/72 dark:text-slate-400">
       <div className="flex items-center gap-2 min-w-0">
         <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
           {displayLang}
@@ -148,7 +148,7 @@ function CodeBlockView({
           <button
             type="button"
             onClick={() => onReplaceSource(block.filename!, block.code)}
-            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
+            className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700 whitespace-nowrap"
           >
             <Save className="h-3 w-3" />
             Заменить исходный
@@ -158,7 +158,7 @@ function CodeBlockView({
           type="button"
           onClick={() => setCollapsed((c) => !c)}
           aria-label={collapsed ? 'Развернуть блок кода' : 'Свернуть блок кода'}
-          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
+          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[0.6875rem] hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
         >
           {collapsed ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
           {collapsed ? 'Развернуть' : 'Свернуть'}
@@ -167,7 +167,7 @@ function CodeBlockView({
           type="button"
           onClick={handleCopy}
           aria-label="Скопировать код"
-          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
+          className="inline-flex items-center gap-1 rounded px-2 py-1 text-[0.6875rem] hover:bg-slate-200/70 dark:hover:bg-slate-800 whitespace-nowrap"
         >
           {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
           {copied ? 'Скопировано' : 'Копировать'}
@@ -185,7 +185,7 @@ function CodeBlockView({
       {toolbar}
       {!collapsed && (
         <div className="overflow-x-auto">
-          <pre className="py-1.5 text-[12px] leading-[1.5] font-mono">
+          <pre className="py-1.5 text-[0.75rem] leading-[1.5] font-mono">
             {lines.map((line, index) => {
               let rowClass = 'text-slate-800 dark:text-slate-200';
               let lineContent: React.ReactNode = null;
@@ -264,19 +264,19 @@ function TableBlockView({ block }: { block: Extract<MarkdownBlock, { type: 'tabl
 
   return (
     <div className="my-2 overflow-hidden rounded-lg border border-slate-300/60 dark:border-slate-700/70">
-      <div className="flex items-center justify-between bg-slate-200/55 px-2.5 py-1 text-[11px] text-slate-600 dark:bg-slate-900/70 dark:text-slate-400">
+      <div className="flex items-center justify-between bg-slate-200/55 px-2.5 py-1 text-[0.6875rem] text-slate-600 dark:bg-slate-900/70 dark:text-slate-400">
         <span className="tabular-nums">Таблица · {block.rows.length} строк</span>
         <button
           type="button"
           onClick={handleCopyTable}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] hover:bg-slate-300/50 dark:hover:bg-slate-800/70 whitespace-nowrap"
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.6875rem] hover:bg-slate-300/50 dark:hover:bg-slate-800/70 whitespace-nowrap"
         >
           {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
           {copied ? 'Скопировано' : 'Копировать таблицу'}
         </button>
       </div>
       <div className="overflow-x-auto max-w-full">
-        <table className="w-full border-collapse text-left text-[12.5px]">
+        <table className="w-full border-collapse text-left text-[0.78125rem]">
           <thead>
             <tr className="border-b border-slate-300/50 bg-slate-100/65 text-slate-700 dark:border-slate-800/80 dark:bg-slate-900/55 dark:text-slate-200">
               {block.headers.map((header, idx) => (
@@ -314,14 +314,14 @@ export function MarkdownRenderer({
   const blocks = parseMarkdownBlocks(content);
 
   return (
-    <div className="space-y-2 text-[13.5px] leading-[1.55] text-slate-800 dark:text-slate-200 break-words">
+    <div className="space-y-2 text-[0.84375rem] leading-[1.55] text-slate-800 dark:text-slate-200 break-words">
       {blocks.map((block, idx) => {
         if (block.type === 'heading') {
           const sizes = [
-            'text-[16px] font-semibold text-slate-900 dark:text-slate-50',
-            'text-[15px] font-semibold text-slate-900 dark:text-slate-50',
-            'text-[14px] font-semibold text-slate-900 dark:text-slate-100',
-            'text-[13.5px] font-semibold text-slate-800 dark:text-slate-200',
+            'text-[1rem] font-semibold text-slate-900 dark:text-slate-50',
+            'text-[0.9375rem] font-semibold text-slate-900 dark:text-slate-50',
+            'text-[0.875rem] font-semibold text-slate-900 dark:text-slate-100',
+            'text-[0.84375rem] font-semibold text-slate-800 dark:text-slate-200',
           ];
           return (
             <h3 key={idx} className={sizes[Math.min(block.level - 1, 3)]}>

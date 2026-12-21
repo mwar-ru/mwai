@@ -40,7 +40,12 @@ import { isDesktopPlatform } from '../../core/platformCopy';
 import { tokenizeCodeLines } from '../../core/syntaxHighlight';
 import { HighlightedTokenList } from '../chat/MarkdownRenderer';
 
-import type { AgentDesktopPanels, AgentSidePanelTab } from '../../core/uiLayout';
+import {
+  DEFAULT_AGENT_PANEL_ORDER,
+  type AgentDesktopPanels,
+  type AgentPanelKey,
+  type AgentSidePanelTab,
+} from '../../core/uiLayout';
 export type { AgentSidePanelTab };
 
 interface AgentWorkspaceBarProps {
@@ -48,10 +53,12 @@ interface AgentWorkspaceBarProps {
   sideTab: AgentSidePanelTab;
   isWideMultiColumn?: boolean;
   desktopPanels?: AgentDesktopPanels;
+  panelOrder?: AgentPanelKey[];
   pinnedFiles: boolean;
   onChangePolicy: (policy: AgentPolicy) => void;
   onChangeSideTab: (tab: AgentSidePanelTab) => void;
   onToggleDesktopPanel?: (panel: keyof AgentDesktopPanels) => void;
+  onReorderPanel?: (from: AgentPanelKey, to: AgentPanelKey) => void;
   onTogglePinFiles: () => void;
   onResolveApproval: (approvalId: string, decision: 'approved' | 'rejected') => void;
   onSwitchProjectPrompt: () => void;
@@ -62,22 +69,27 @@ export function AgentWorkspaceBar({
   sideTab,
   isWideMultiColumn = false,
   desktopPanels,
+  panelOrder = DEFAULT_AGENT_PANEL_ORDER,
   pinnedFiles,
   onChangePolicy,
   onChangeSideTab,
   onToggleDesktopPanel,
+  onReorderPanel,
   onTogglePinFiles,
   onResolveApproval,
   onSwitchProjectPrompt,
 }: AgentWorkspaceBarProps) {
+  const [draggedTab, setDraggedTab] = useState<AgentPanelKey | null>(null);
+  const [dragOverTab, setDragOverTab] = useState<AgentPanelKey | null>(null);
   const pendingApprovals = project.approvals.filter((a) => a.status === 'pending');
   const planSummary = useMemo(() => summarizePlanProgress(project.plan), [project.plan]);
-  const planActive = isWideMultiColumn ? Boolean(desktopPanels?.plan) : sideTab === 'plan';
   const filesActive = isWideMultiColumn ? Boolean(desktopPanels?.files) : sideTab === 'files';
-  const terminalActive = isWideMultiColumn
-    ? Boolean(desktopPanels?.terminal)
-    : sideTab === 'terminal';
-  const previewActive = isWideMultiColumn ? Boolean(desktopPanels?.preview) : sideTab === 'preview';
+  const activeByKey: Record<AgentPanelKey, boolean> = {
+    plan: isWideMultiColumn ? Boolean(desktopPanels?.plan) : sideTab === 'plan',
+    files: filesActive,
+    terminal: isWideMultiColumn ? Boolean(desktopPanels?.terminal) : sideTab === 'terminal',
+    preview: isWideMultiColumn ? Boolean(desktopPanels?.preview) : sideTab === 'preview',
+  };
 
   return (
     <div className="mwai-chrome shrink-0 border-b">
@@ -154,94 +166,98 @@ export function AgentWorkspaceBar({
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              if (isWideMultiColumn && onToggleDesktopPanel) {
-                onToggleDesktopPanel('plan');
-              } else {
-                onChangeSideTab(sideTab === 'plan' ? 'none' : 'plan');
-              }
-            }}
-            aria-pressed={planActive}
-            data-testid="agent-toggle-plan"
-            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap tabular-nums ${
-              planActive
-                ? 'mwai-accent-soft'
-                : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
-            }`}
-          >
-            <ListChecks className="h-3.5 w-3.5" />
-            <span>План</span>
-            {planSummary.total > 0 && (
-              <span className="font-mono text-[10.5px] opacity-80">
-                {planSummary.done}/{planSummary.total}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (isWideMultiColumn && onToggleDesktopPanel) {
-                onToggleDesktopPanel('files');
-              } else {
-                onChangeSideTab(sideTab === 'files' ? 'none' : 'files');
-              }
-            }}
-            aria-pressed={filesActive}
-            data-testid="agent-toggle-files"
-            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-              filesActive
-                ? 'mwai-accent-soft'
-                : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
-            }`}
-          >
-            <FolderOpen className="h-3.5 w-3.5" />
-            Файлы
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (isWideMultiColumn && onToggleDesktopPanel) {
-                onToggleDesktopPanel('terminal');
-              } else {
-                onChangeSideTab(sideTab === 'terminal' ? 'none' : 'terminal');
-              }
-            }}
-            aria-pressed={terminalActive}
-            data-testid="agent-toggle-terminal"
-            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-              terminalActive
-                ? 'mwai-accent-soft'
-                : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
-            }`}
-          >
-            <Terminal className="h-3.5 w-3.5" />
-            PTY
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (isWideMultiColumn && onToggleDesktopPanel) {
-                onToggleDesktopPanel('preview');
-              } else {
-                onChangeSideTab(sideTab === 'preview' ? 'none' : 'preview');
-              }
-            }}
-            aria-pressed={previewActive}
-            data-testid="agent-toggle-preview"
-            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-              previewActive
-                ? 'mwai-accent-soft'
-                : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
-            }`}
-          >
-            <Globe className="h-3.5 w-3.5" />
-            Демо
-          </button>
+          {panelOrder.map((panelKey) => {
+            const isActive = activeByKey[panelKey];
+            const isDropTarget = draggedTab !== null && draggedTab !== panelKey && dragOverTab === panelKey;
+            const meta =
+              panelKey === 'plan'
+                ? { icon: <ListChecks className="h-3.5 w-3.5" />, label: 'План' }
+                : panelKey === 'files'
+                  ? { icon: <FolderOpen className="h-3.5 w-3.5" />, label: 'Файлы' }
+                  : panelKey === 'terminal'
+                    ? { icon: <Terminal className="h-3.5 w-3.5" />, label: 'PTY' }
+                    : { icon: <Globe className="h-3.5 w-3.5" />, label: 'Демо' };
+            return (
+              <button
+                key={panelKey}
+                type="button"
+                draggable={Boolean(onReorderPanel)}
+                onDragStart={(e) => {
+                  setDraggedTab(panelKey);
+                  e.dataTransfer.effectAllowed = 'move';
+                  try {
+                    e.dataTransfer.setData('text/plain', panelKey);
+                  } catch {
+                    // ignore restricted dataTransfer
+                  }
+                }}
+                onDragOver={(e) => {
+                  if (!draggedTab && !onReorderPanel) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dragOverTab !== panelKey) setDragOverTab(panelKey);
+                }}
+                onDragLeave={() => {
+                  if (dragOverTab === panelKey) setDragOverTab(null);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  let fromKey = draggedTab;
+                  if (!fromKey) {
+                    const raw = e.dataTransfer.getData('text/plain');
+                    if (
+                      raw === 'plan' ||
+                      raw === 'files' ||
+                      raw === 'terminal' ||
+                      raw === 'preview'
+                    ) {
+                      fromKey = raw;
+                    }
+                  }
+                  if (fromKey && fromKey !== panelKey && onReorderPanel) {
+                    onReorderPanel(fromKey, panelKey);
+                  }
+                  setDraggedTab(null);
+                  setDragOverTab(null);
+                }}
+                onDragEnd={() => {
+                  setDraggedTab(null);
+                  setDragOverTab(null);
+                }}
+                onClick={() => {
+                  if (isWideMultiColumn && onToggleDesktopPanel) {
+                    onToggleDesktopPanel(panelKey);
+                  } else {
+                    onChangeSideTab(sideTab === panelKey ? 'none' : panelKey);
+                  }
+                }}
+                aria-pressed={isActive}
+                data-testid={`agent-toggle-${panelKey}`}
+                title={
+                  onReorderPanel
+                    ? `${meta.label}: нажмите чтобы открыть/скрыть, перетащите чтобы поменять порядок столбцов`
+                    : meta.label
+                }
+                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-all whitespace-nowrap tabular-nums ${
+                  onReorderPanel ? 'cursor-grab active:cursor-grabbing' : ''
+                } ${
+                  isDropTarget ? 'ring-2 ring-sky-500/80 ring-offset-1 ring-offset-transparent scale-[1.03]' : ''
+                } ${draggedTab === panelKey ? 'opacity-50' : ''} ${
+                  isActive
+                    ? 'mwai-accent-soft'
+                    : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
+                }`}
+              >
+                {meta.icon}
+                <span>{meta.label}</span>
+                {panelKey === 'plan' && planSummary.total > 0 && (
+                  <span className="font-mono text-[0.65625rem] opacity-80">
+                    {planSummary.done}/{planSummary.total}
+                  </span>
+                )}
+              </button>
+            );
+          })}
 
           {filesActive && (
             <button
@@ -299,7 +315,7 @@ export function AgentWorkspaceBar({
               )}
               <div className="min-w-0">
                 <div className="font-semibold">{appr.title}</div>
-                <div className="mt-0.5 text-[11.5px] opacity-90">
+                <div className="mt-0.5 text-[0.71875rem] opacity-90">
                   <code className="font-mono">{appr.command}</code> — {appr.reason}
                 </div>
               </div>
@@ -661,7 +677,7 @@ export function AgentSidePanel({
           <div className="flex-1 overflow-auto p-3">
             {selectedFile ? (
               <div>
-                <div className="mb-2 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                <div className="mb-2 font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
                   {selectedFile.path}
                 </div>
                 {loadingFile ? (
@@ -695,7 +711,7 @@ export function AgentSidePanel({
       {activeTab === 'terminal' && (
         <div className="flex flex-1 flex-col min-h-0 bg-slate-950 font-mono text-xs text-slate-200">
           {/* PTY controls toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2 font-sans text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2 font-sans text-[0.6875rem]">
             <div className="flex items-center gap-1.5 min-w-0">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
@@ -719,7 +735,7 @@ export function AgentSidePanel({
                   type="button"
                   onClick={onStartPty}
                   title={ptyRunning ? 'Перезапустить PTY-сессию' : 'Запустить PTY-сессию'}
-                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[11px] font-medium text-slate-100 hover:bg-slate-700"
+                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[0.6875rem] font-medium text-slate-100 hover:bg-slate-700"
                 >
                   {ptyRunning ? (
                     <>
@@ -739,7 +755,7 @@ export function AgentSidePanel({
                       type="button"
                       onClick={onSendCtrlC}
                       title="Отправить сигнал прерывания (Ctrl+C)"
-                      className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[10.5px] text-amber-300 hover:bg-slate-700"
+                      className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[0.65625rem] text-amber-300 hover:bg-slate-700"
                     >
                       ^C
                     </button>
@@ -771,7 +787,7 @@ export function AgentSidePanel({
           {desktop && (customShellCommands.length > 0 || onAddSlashCommand) && (
             <div className="border-b border-slate-800 bg-slate-900/60 px-3 py-2 font-sans">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[10.5px] font-semibold uppercase tracking-wide text-slate-400">
+                <span className="text-[0.65625rem] font-semibold uppercase tracking-wide text-slate-400">
                   Мои shell-команды ({customShellCommands.length})
                 </span>
                 {onAddSlashCommand && (
@@ -782,7 +798,7 @@ export function AgentSidePanel({
                       setShowAddShellCmd((v) => !v);
                       setNewCmdError(null);
                     }}
-                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[10.5px] font-medium text-slate-200 hover:bg-slate-700"
+                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[0.65625rem] font-medium text-slate-200 hover:bg-slate-700"
                   >
                     <Plus className="h-3 w-3" />
                     {showAddShellCmd ? 'Скрыть' : 'Команда'}
@@ -795,7 +811,7 @@ export function AgentSidePanel({
                   {customShellCommands.map((cmd) => (
                     <div
                       key={cmd.command}
-                      className="inline-flex items-center overflow-hidden rounded-md border border-slate-700 bg-slate-800/90 text-[11px]"
+                      className="inline-flex items-center overflow-hidden rounded-md border border-slate-700 bg-slate-800/90 text-[0.6875rem]"
                     >
                       <button
                         type="button"
@@ -862,7 +878,7 @@ export function AgentSidePanel({
                     setNewCmdError(null);
                     setShowAddShellCmd(false);
                   }}
-                  className="mt-2 space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/80 p-2 text-[11px]"
+                  className="mt-2 space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/80 p-2 text-[0.6875rem]"
                 >
                   <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                     <input
@@ -891,7 +907,7 @@ export function AgentSidePanel({
                     className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-100 outline-none focus:border-sky-500"
                   />
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex items-center gap-1.5 text-[10.5px] text-slate-300">
+                    <label className="flex items-center gap-1.5 text-[0.65625rem] text-slate-300">
                       <input
                         type="checkbox"
                         checked={newCmdStartup}
@@ -902,13 +918,13 @@ export function AgentSidePanel({
                     </label>
                     <button
                       type="submit"
-                      className="rounded mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold"
+                      className="rounded mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold"
                     >
                       Сохранить команду
                     </button>
                   </div>
                   {newCmdError && (
-                    <div className="text-[10.5px] text-rose-400">{newCmdError}</div>
+                    <div className="text-[0.65625rem] text-rose-400">{newCmdError}</div>
                   )}
                 </form>
               )}
@@ -921,7 +937,7 @@ export function AgentSidePanel({
               <p className="font-medium text-slate-200">
                 Интерактивный PTY-терминал доступен на ПК
               </p>
-              <p className="mt-1 max-w-[260px] text-[11.5px] leading-relaxed text-slate-400">
+              <p className="mt-1 max-w-[260px] text-[0.71875rem] leading-relaxed text-slate-400">
                 На Android локальный shell отключён ограничениями ОС. Вы можете управлять файлами
                 проекта или подключаться к ПК через Remote Host.
               </p>
@@ -985,7 +1001,7 @@ export function AgentSidePanel({
 
       {activeTab === 'preview' && (
         <div className="flex flex-1 flex-col min-h-0">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 px-3 py-2 text-[11px] dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 px-3 py-2 text-[0.6875rem] dark:border-slate-800">
             <div className="flex min-w-0 items-center gap-1.5 font-mono text-slate-600 dark:text-slate-400">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
@@ -1010,7 +1026,7 @@ export function AgentSidePanel({
                     ? `Автообновление при изменении файлов (последнее: ${lastReloadAt})`
                     : 'Автообновление превью при изменении файлов'
                 }
-                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[0.6875rem] font-medium transition-colors ${
                   liveReload
                     ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                     : 'border-slate-300 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
@@ -1031,7 +1047,7 @@ export function AgentSidePanel({
                 <button
                   type="button"
                   onClick={() => onTogglePreviewServer(!project.previewRunning)}
-                  className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   {project.previewRunning ? (
                     <>

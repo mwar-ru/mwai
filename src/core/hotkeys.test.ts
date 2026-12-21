@@ -25,3 +25,21 @@ test('matchGlobalHotkey rejects wrong modifiers', () => {
   assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'KeyM', key: 'm' }), null);
   assert.equal(matchGlobalHotkey({ code: 'KeyQ', key: 'q' }), null);
 });
+
+test('matchGlobalHotkey matches plain F11 fullscreen and F12 system log', () => {
+  assert.equal(matchGlobalHotkey({ code: 'F11', key: 'F11' }), 'toggle_fullscreen');
+  assert.equal(matchGlobalHotkey({ code: 'F12', key: 'F12' }), 'open_system_log');
+  assert.equal(matchGlobalHotkey({ shiftKey: true, code: 'F12', key: 'F12' }), null);
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'F11', key: 'F11' }), null);
+});
+
+test('matchGlobalHotkey matches Ctrl++ / Ctrl+- / Ctrl+0 UI scaling combos', () => {
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'Equal', key: '=' }), 'ui_scale_up');
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, shiftKey: true, code: 'Equal', key: '+' }), 'ui_scale_up');
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'NumpadAdd', key: '+' }), 'ui_scale_up');
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'Minus', key: '-' }), 'ui_scale_down');
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'NumpadSubtract', key: '-' }), 'ui_scale_down');
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'Digit0', key: '0' }), 'ui_scale_reset');
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'Numpad0', key: '0' }), 'ui_scale_reset');
+  assert.equal(matchGlobalHotkey({ ctrlKey: true, altKey: true, code: 'Equal', key: '=' }), null);
+});

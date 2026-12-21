@@ -47,7 +47,7 @@ export function TopBar({
       {remoteConnectedHost && (
         <div
           data-testid="remote-connected-banner"
-          className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/35 bg-sky-500/15 px-3 py-1 text-[11.5px] text-sky-900 backdrop-blur-md dark:border-sky-700/45 dark:bg-sky-950/60 dark:text-sky-200"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/35 bg-sky-500/15 px-3 py-1 text-[0.71875rem] text-sky-900 backdrop-blur-md dark:border-sky-700/45 dark:bg-sky-950/60 dark:text-sky-200"
         >
           <div className="flex items-center gap-2 min-w-0">
             <Globe className="h-3.5 w-3.5 shrink-0" />
@@ -133,7 +133,7 @@ export function TopBar({
           {keepAwakeActive && (
             <span
               title="Экран ПК удерживается от сна во время активного ответа"
-              className="hidden md:inline-flex items-center gap-1 text-[11.5px] font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap"
+              className="hidden md:inline-flex items-center gap-1 text-[0.71875rem] font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap"
             >
               <Sun className="h-3.5 w-3.5" />
               Экран активен
@@ -141,7 +141,7 @@ export function TopBar({
           )}
           {activeRequestCount > 0 && (
             <span
-              className="hidden sm:inline-flex items-center gap-1.5 text-[11.5px] font-mono tabular-nums mwai-accent-text whitespace-nowrap"
+              className="hidden sm:inline-flex items-center gap-1.5 text-[0.71875rem] font-mono tabular-nums mwai-accent-text whitespace-nowrap"
               title="Активные параллельные запросы"
             >
               <span className="h-2 w-2 rounded-full mwai-accent-dot animate-pulse" />
