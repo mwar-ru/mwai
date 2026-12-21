@@ -718,7 +718,7 @@ pub async fn execute_project_tool_async(
         let api_url = format!("https://api.github.com/repos/{slug}/actions/runs?per_page={limit}");
         let client = match reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(12))
-            .user_agent("mwai-agent/0.2.1")
+            .user_agent(concat!("mwai-agent/", env!("CARGO_PKG_VERSION")))
             .build()
         {
             Ok(c) => c,

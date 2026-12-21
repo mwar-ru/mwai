@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { FolderGit2, X } from 'lucide-react';
+import { PathPickerInput } from '../ui/PathPickerInput';
 
 interface ProjectPickerModalProps {
   open: boolean;
@@ -112,14 +113,23 @@ export function ProjectPickerModal({
             >
               Путь к рабочей папке проекта
             </label>
-            <input
+            <PathPickerInput
               id="proj-path-input"
-              type="text"
+              mode="directory"
               required
               value={rootPath}
-              onChange={(e) => setRootPath(e.target.value)}
+              onChange={(nextPath) => {
+                setRootPath(nextPath);
+                if (!name.trim()) {
+                  const parts = nextPath.replace(/[/\\]+$/, '').split(/[/\\]/);
+                  const folderName = parts[parts.length - 1];
+                  if (folderName) setName(folderName);
+                }
+              }}
+              dialogTitle="Выберите рабочую папку проекта"
               placeholder="C:\Projects\my-tauri-service"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              ariaLabel="Путь к рабочей папке проекта"
+              testId="proj-root-path-input"
             />
           </div>
 
@@ -130,13 +140,15 @@ export function ProjectPickerModal({
             >
               Внешний --git-dir (опционально, для папок в OneDrive)
             </label>
-            <input
+            <PathPickerInput
               id="proj-gitdir-input"
-              type="text"
+              mode="directory"
               value={gitDirOverride}
-              onChange={(e) => setGitDirOverride(e.target.value)}
+              onChange={setGitDirOverride}
+              dialogTitle="Выберите папку .git или bare-репозиторий"
               placeholder="C:\GitRepos\my-tauri-service.git"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              ariaLabel="Внешний git-dir"
+              testId="proj-git-dir-input"
             />
           </div>
 

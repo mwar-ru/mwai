@@ -10,6 +10,20 @@ import type {
 
 export const SEED_PROVIDERS: ProviderConfig[] = [
   {
+    id: 'pollinations',
+    name: 'Pollinations AI (Free)',
+    baseUrl: 'https://text.pollinations.ai/openai',
+    isOnline: true,
+    allowParallel: true,
+    maxConcurrent: 3,
+    models: ['openai-fast', 'openai', 'mistral', 'deepseek'],
+    favoriteModels: ['openai-fast'],
+    contextLength: 32768,
+    reasoningEfforts: ['none', 'low', 'medium'],
+    status: 'ok',
+    timeoutSec: 180,
+  },
+  {
     id: 'llama-swap',
     name: 'llama-swap (Local)',
     baseUrl: 'http://127.0.0.1:8080/v1',
@@ -377,7 +391,7 @@ export const SEED_PROJECTS: ProjectSession[] = [
             summary: 'Прочитан src-tauri/tauri.conf.json (identifier: mwar.ru.mwai)',
             argsPreview: '{"path": "src-tauri/tauri.conf.json"}',
             argsText: '{\n  "path": "src-tauri/tauri.conf.json"\n}',
-            outputText: '{\n  "productName": "mwai",\n  "version": "0.2.1",\n  "identifier": "mwar.ru.mwai"\n}',
+            outputText: '{\n  "productName": "mwai",\n  "version": "0.2.2",\n  "identifier": "mwar.ru.mwai"\n}',
             durationMs: 11,
           },
           {
@@ -540,6 +554,7 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
 export const SEED_SETTINGS: SettingsState = {
   theme: 'dark',
   wallpaper: 'doodles',
+  wallpaperSeed: 133742,
   accentColor: '#0ea5e9',
   accentIntensity: 70,
   wallpaperIntensity: 60,
@@ -550,6 +565,13 @@ export const SEED_SETTINGS: SettingsState = {
   uiScalePortrait: 100,
   chatsFolder: '<AppData>/mwai/chats',
   projectsContextFolder: '<Downloads>/mwai/.mwai_project_default',
+  gitAuthorName: '',
+  gitAuthorEmail: '',
+  gitService: 'github',
+  gitServiceUrl: 'https://github.com',
+  gitServiceToken: '',
+  settingsSyncEnabled: false,
+  settingsSyncFilePath: '',
   keepAwakeDesktop: true,
   minimizeToTray: true,
   autostartEnabled: false,
@@ -580,7 +602,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.2.1 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.2.2 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

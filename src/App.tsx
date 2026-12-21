@@ -120,6 +120,14 @@ import {
   triggerTextFileDownload,
 } from './core/workspaceExport';
 import {
+  POLLINATIONS_DEFAULT_MODEL,
+  POLLINATIONS_PROVIDER_ID,
+  buildPortableSettingsJson,
+  ensurePollinationsProvider,
+  parseAndMergePortableSettings,
+} from './core/settingsSync';
+import { readAbsTextFile, writeAbsTextFile } from './api/dialogs';
+import {
   buildOpenAiMessages,
   fetchProviderModelsWeb,
   mapRustProviderToUi,
@@ -197,6 +205,14 @@ import {
   resolveUiScale,
 } from './core/themeEngine';
 import { assessShellCommand, simulatePreviewShellCommand } from './core/shellGuard';
+import {
+  buildRemoteWsUrl,
+  extractRemoteWorkspaceCounts,
+  formatRemoteSyncSummary,
+  normalizeRemoteEndpoint,
+  type RemoteSyncState,
+  type RemoteWorkspaceSnapshot,
+} from './core/remoteSync';
 import {
   buildCustomCommandsPromptSection,
   buildMcpPromptSection,
@@ -299,6 +315,23 @@ function loadWorkspace(): PersistedWorkspace {
               ? parsed.activeProjectId
               : projectsList[0].id;
         const resolvedDesktopTab = nav.agentSideTabDesktop ?? parsed.agentSideTabDesktop;
+        const rawProviders =
+          parsed.providers.length > 0 ? parsed.providers : [];
+        const ensured = ensurePollinationsProvider(rawProviders);
+        const finalProviders = ensured.providers;
+        const nextSelectedProviderId =
+          rawProviders.length === 0
+            ? POLLINATIONS_PROVIDER_ID
+            : parsed.selectedProviderId && finalProviders.some((p) => p.id === parsed.selectedProviderId)
+              ? parsed.selectedProviderId
+              : finalProviders[0].id;
+        const selectedOwner = finalProviders.find((p) => p.id === nextSelectedProviderId) || finalProviders[0];
+        const nextSelectedModel =
+          rawProviders.length === 0
+            ? POLLINATIONS_DEFAULT_MODEL
+            : parsed.selectedModel && selectedOwner.models.includes(parsed.selectedModel)
+              ? parsed.selectedModel
+              : selectedOwner.models[0];
         return {
           mode: nav.mode ?? (parsed.mode === 'agent' ? 'agent' : 'chat'),
           chats: chatsList,
@@ -310,9 +343,9 @@ function loadWorkspace(): PersistedWorkspace {
             nav.agentDesktopPanels ??
             parsed.agentDesktopPanels ??
             resolveInitialDesktopPanels(undefined, resolvedDesktopTab),
-          providers: parsed.providers.length > 0 ? parsed.providers : SEED_PROVIDERS,
-          selectedProviderId: parsed.selectedProviderId || SEED_PROVIDERS[0].id,
-          selectedModel: parsed.selectedModel || SEED_PROVIDERS[0].models[0],
+          providers: finalProviders,
+          selectedProviderId: nextSelectedProviderId,
+          selectedModel: nextSelectedModel,
           reasoningEffort: parsed.reasoningEffort || 'medium',
           mcpServers: Array.isArray(parsed.mcpServers) ? parsed.mcpServers : SEED_MCP_SERVERS,
           slashCommands: Array.isArray(parsed.slashCommands) ? parsed.slashCommands : SEED_SLASH_COMMANDS,
@@ -323,6 +356,7 @@ function loadWorkspace(): PersistedWorkspace {
   } catch {
     // Fallback to clean seed workspace
   }
+  const seeded = ensurePollinationsProvider(SEED_PROVIDERS);
   return {
     mode: nav.mode ?? 'chat',
     chats: SEED_CHATS,
@@ -338,9 +372,9 @@ function loadWorkspace(): PersistedWorkspace {
     agentSideTabDesktop: nav.agentSideTabDesktop ?? 'files',
     agentDesktopPanels:
       nav.agentDesktopPanels ?? resolveInitialDesktopPanels(undefined, nav.agentSideTabDesktop),
-    providers: SEED_PROVIDERS,
-    selectedProviderId: SEED_PROVIDERS[0].id,
-    selectedModel: SEED_PROVIDERS[0].models[0],
+    providers: seeded.providers,
+    selectedProviderId: POLLINATIONS_PROVIDER_ID,
+    selectedModel: POLLINATIONS_DEFAULT_MODEL,
     reasoningEffort: 'medium',
     mcpServers: SEED_MCP_SERVERS,
     slashCommands: SEED_SLASH_COMMANDS,
@@ -483,12 +517,17 @@ export default function App() {
   const [mcpProbes, setMcpProbes] = useState<Record<string, McpProbeResult>>({});
   const [remoteHostStatus, setRemoteHostStatus] = useState<RemoteHostStatusUi | null>(null);
   const [remoteProbeStatus, setRemoteProbeStatus] = useState<RemoteProbeResultUi | null>(null);
+  const [remoteSyncState, setRemoteSyncState] = useState<RemoteSyncState | null>(null);
+  const remoteTokenRef = useRef<string | null>(null);
+  const remoteWsRef = useRef<WebSocket | null>(null);
   const [capabilityCache, setCapabilityCache] = useState<Record<string, ModelCapabilityRecord>>(
     () => loadCapabilityCache(),
   );
-  const [favoriteModelKeys, setFavoriteModelKeys] = useState<string[]>(() =>
-    loadFavoriteModelKeys(initial.providers),
-  );
+  const [favoriteModelKeys, setFavoriteModelKeys] = useState<string[]>(() => {
+    const loaded = loadFavoriteModelKeys(initial.providers);
+    const pollinationsKey = `${POLLINATIONS_PROVIDER_ID}::${POLLINATIONS_DEFAULT_MODEL}`;
+    return loaded.includes(pollinationsKey) ? loaded : [pollinationsKey, ...loaded];
+  });
   const [recentModels, setRecentModels] = useState<RecentModelEntry[]>(() => loadRecentModels());
 
   useEffect(() => {
@@ -536,7 +575,15 @@ export default function App() {
     e.preventDefault();
     const startX = e.clientX;
     const startWidth = columnWidths[which];
-    const isRightSidePanel = which === 'primaryPanel' || which === 'secondaryPanel';
+    const isRightSidePanel = which !== 'sidebar';
+    const openRightTabs =
+      mode === 'agent' && !isVerticalLayout
+        ? isWideMultiColumn
+          ? getActiveDesktopPanelTabs(agentDesktopPanels, true)
+          : agentSideTab !== 'none'
+            ? [agentSideTab]
+            : []
+        : [];
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
@@ -544,7 +591,12 @@ export default function App() {
       const deltaX = moveEvent.clientX - startX;
       const nextVal = isRightSidePanel ? startWidth - deltaX : startWidth + deltaX;
       setColumnWidths((prev) =>
-        clampDesktopColumnWidths({ ...prev, [which]: nextVal }, window.innerWidth),
+        clampDesktopColumnWidths(
+          { ...prev, [which]: nextVal },
+          window.innerWidth,
+          which,
+          openRightTabs,
+        ),
       );
     };
     const onUp = () => {
@@ -657,6 +709,7 @@ export default function App() {
         accentIntensity: settings.accentIntensity,
         wallpaperIntensity: settings.wallpaperIntensity,
         wallpaper: settings.wallpaper,
+        wallpaperSeed: settings.wallpaperSeed,
         bubbleSurfaceMode: settings.bubbleSurfaceMode,
         bubbleOpacity: settings.bubbleOpacity,
         gradientEnabled: settings.gradientEnabled,
@@ -679,6 +732,7 @@ export default function App() {
     settings.accentIntensity,
     settings.wallpaperIntensity,
     settings.wallpaper,
+    settings.wallpaperSeed,
     settings.bubbleSurfaceMode,
     settings.bubbleOpacity,
     settings.gradientEnabled,
@@ -962,6 +1016,201 @@ export default function App() {
     }
   };
 
+  const handleExportPortableSettings = () => {
+    const json = buildPortableSettingsJson({
+      appVersion: currentVersion,
+      settings,
+      providers,
+      mcpServers,
+      slashCommands,
+      selfLearningRules,
+    });
+    const stamp = new Date().toISOString().slice(0, 10);
+    const filename = `mwai-settings-${stamp}.json`;
+    triggerTextFileDownload(filename, json, 'application/json;charset=utf-8');
+    showToast(`Настройки экспортированы (без токенов): ${filename}`);
+  };
+
+  const handleImportPortableSettings = (rawJson: string): { ok: boolean; summary: string } => {
+    try {
+      const merged = parseAndMergePortableSettings(rawJson, {
+        settings,
+        providers,
+        mcpServers,
+        slashCommands,
+        selfLearningRules,
+      });
+      setSettings(merged.settings);
+      setProviders(merged.providers);
+      setMcpServers(merged.mcpServers);
+      setSlashCommands(merged.slashCommands);
+      setSelfLearningRules(merged.selfLearningRules);
+      appendLog('info', 'settings::import', merged.summary);
+      showToast(merged.summary);
+      return { ok: true, summary: merged.summary };
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось импортировать настройки JSON');
+      appendLog('error', 'settings::import', msg);
+      return { ok: false, summary: msg };
+    }
+  };
+
+  const handleSyncSettingsWrite = async (
+    filePath: string,
+  ): Promise<{ ok: boolean; summary: string }> => {
+    const target = filePath.trim();
+    if (!target) {
+      return { ok: false, summary: 'Укажите путь к файлу синхронизации.' };
+    }
+    if (!isTauriRuntime()) {
+      return {
+        ok: false,
+        summary:
+          'Запись в локальный файл работает в десктопном приложении Tauri. В веб-превью используйте «Экспорт настроек».',
+      };
+    }
+    const json = buildPortableSettingsJson({
+      appVersion: currentVersion,
+      settings,
+      providers,
+      mcpServers,
+      slashCommands,
+      selfLearningRules,
+    });
+    try {
+      const ok = await writeAbsTextFile(target, json);
+      if (!ok) {
+        return { ok: false, summary: 'Не удалось записать файл синхронизации.' };
+      }
+      const syncedAt = new Date().toISOString();
+      setSettings((prev) => ({ ...prev, settingsSyncLastSyncedAt: syncedAt }));
+      const summary = `Синхронизировано без секретов в ${target}`;
+      appendLog('info', 'settings::sync', summary);
+      return { ok: true, summary };
+    } catch (err) {
+      return { ok: false, summary: formatError(err, 'Не удалось записать файл синхронизации.') };
+    }
+  };
+
+  const handleSyncSettingsRead = async (
+    filePath: string,
+  ): Promise<{ ok: boolean; summary: string }> => {
+    const target = filePath.trim();
+    if (!target) {
+      return { ok: false, summary: 'Укажите путь к файлу синхронизации.' };
+    }
+    if (!isTauriRuntime()) {
+      return {
+        ok: false,
+        summary:
+          'Чтение локального файла работает в десктопном приложении Tauri. В веб-превью используйте «Импорт настроек».',
+      };
+    }
+    try {
+      const content = await readAbsTextFile(target);
+      if (content === null) {
+        return { ok: false, summary: 'Не удалось прочитать файл синхронизации.' };
+      }
+      return handleImportPortableSettings(content);
+    } catch (err) {
+      return { ok: false, summary: formatError(err, 'Не удалось прочитать файл синхронизации.') };
+    }
+  };
+
+  const handleApplyGitIdentity = async (
+    authorName: string,
+    authorEmail: string,
+  ): Promise<{ ok: boolean; summary: string }> => {
+    if (!authorName.trim() && !authorEmail.trim()) {
+      return { ok: false, summary: 'Укажите имя или email автора Git.' };
+    }
+    if (!isTauriRuntime()) {
+      return {
+        ok: false,
+        summary:
+          'Сохранено в настройках. Применение git config user.name/email на диске выполняется в десктопной версии Tauri.',
+      };
+    }
+    try {
+      const msg =
+        (await invokeBackend<string>('apply_git_identity', {
+          rootPath: activeProject?.rootPath || null,
+          gitDirOverride: activeProject?.gitDirOverride || null,
+          authorName,
+          authorEmail,
+        })) ?? 'Параметры Git применены';
+      showToast(msg);
+      appendLog('info', 'git::identity', msg);
+      return { ok: true, summary: msg };
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось применить user.name / email в Git');
+      appendLog('error', 'git::identity', msg);
+      return { ok: false, summary: msg };
+    }
+  };
+
+  // Auto-write secret-free settings to the configured local sync file when enabled on desktop
+  useEffect(() => {
+    if (!isTauriRuntime() || !hydratedFromDiskRef.current) return;
+    const syncPath = (settings.settingsSyncFilePath ?? '').trim();
+    if (!settings.settingsSyncEnabled || !syncPath) return;
+    const timer = window.setTimeout(() => {
+      const json = buildPortableSettingsJson({
+        appVersion: currentVersion,
+        settings,
+        providers,
+        mcpServers,
+        slashCommands,
+        selfLearningRules,
+      });
+      void writeAbsTextFile(syncPath, json)
+        .then((ok) => {
+          if (ok) {
+            setSettings((prev) =>
+              (prev.settingsSyncFilePath ?? '').trim() === syncPath
+                ? { ...prev, settingsSyncLastSyncedAt: new Date().toISOString() }
+                : prev,
+            );
+          }
+        })
+        .catch(() => {});
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    currentVersion,
+    mcpServers,
+    providers,
+    selfLearningRules,
+    settings.accentColor,
+    settings.accentIntensity,
+    settings.autoCompactThresholdPct,
+    settings.allowLocalShellTool,
+    settings.bubbleOpacity,
+    settings.bubbleSurfaceMode,
+    settings.chatsFolder,
+    settings.generationParams,
+    settings.gitAuthorEmail,
+    settings.gitAuthorName,
+    settings.gitService,
+    settings.gitServiceUrl,
+    settings.gradientEnabled,
+    settings.maxAgentSteps,
+    settings.projectsContextFolder,
+    settings.promptTemplates,
+    settings.settingsSyncEnabled,
+    settings.settingsSyncFilePath,
+    settings.soundsEnabled,
+    settings.theme,
+    settings.uiScaleLandscape,
+    settings.uiScalePortrait,
+    settings.unlimitedAgentSteps,
+    settings.wallpaper,
+    settings.wallpaperIntensity,
+    settings.wallpaperSeed,
+    settings.webSearchEnabled,
+    slashCommands,
+  ]);
+
   const handleCreateManualPlan = (goal: string, steps: string[]) => {
     const plan = createProjectPlan({
       title: goal.slice(0, 64),
@@ -1151,13 +1400,20 @@ export default function App() {
                   : prev.autostartEnabled,
             }));
           }
-          if (!cancelled && Array.isArray(snap?.providers) && snap.providers.length > 0) {
-            const mapped = snap.providers.map(mapRustProviderToUi);
+          if (!cancelled && Array.isArray(snap?.providers)) {
+            const rawMapped = snap.providers.map(mapRustProviderToUi);
+            const ensured = ensurePollinationsProvider(rawMapped);
+            const mapped = ensured.providers;
             setProviders(mapped);
             setSelectedProviderId((prev) =>
-              mapped.some((p) => p.id === prev) ? prev : mapped[0].id,
+              rawMapped.length === 0
+                ? POLLINATIONS_PROVIDER_ID
+                : mapped.some((p) => p.id === prev)
+                  ? prev
+                  : mapped[0].id,
             );
             setSelectedModel((prev) => {
+              if (rawMapped.length === 0) return POLLINATIONS_DEFAULT_MODEL;
               const owner = mapped.find((p) => p.models.includes(prev));
               return owner ? prev : mapped[0].models[0];
             });
@@ -1809,6 +2065,11 @@ export default function App() {
       const nextPrimary = activeList[0] ?? 'none';
       setAgentSideTab(nextPrimary);
       setAgentSideTabDesktop(nextPrimary);
+      if (next[panel] && typeof window !== 'undefined' && activeList.length > 0) {
+        setColumnWidths((cw) =>
+          clampDesktopColumnWidths(cw, window.innerWidth, undefined, activeList),
+        );
+      }
       return next;
     });
   };
@@ -2184,22 +2445,282 @@ export default function App() {
     }
   };
 
+  const closeRemoteWebSocket = () => {
+    if (remoteWsRef.current) {
+      try {
+        remoteWsRef.current.onopen = null;
+        remoteWsRef.current.onmessage = null;
+        remoteWsRef.current.onclose = null;
+        remoteWsRef.current.onerror = null;
+        remoteWsRef.current.close();
+      } catch {
+        // Ignore close errors
+      }
+      remoteWsRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      closeRemoteWebSocket();
+    };
+  }, []);
+
+  const applyRemoteWorkspaceSnapshot = (
+    snap: RemoteWorkspaceSnapshot,
+    endpoint: string,
+    appVersion: string | null,
+    wsConnected: boolean,
+  ) => {
+    if (Array.isArray(snap.providers) && snap.providers.length > 0) {
+      const mappedProviders = snap.providers.map(mapRustProviderToUi);
+      setProviders(mappedProviders);
+      setSelectedProviderId((prev) =>
+        mappedProviders.some((p) => p.id === prev) ? prev : mappedProviders[0].id,
+      );
+      setSelectedModel((prev) => {
+        const owner = mappedProviders.find((p) => p.models.includes(prev));
+        return owner ? prev : mappedProviders[0]?.models[0] || prev;
+      });
+    }
+
+    if (Array.isArray(snap.chats) && snap.chats.length > 0) {
+      const mappedChats = snap.chats.map(mapRustChatToUi);
+      setChats(mappedChats);
+      setActiveChatId((prev) =>
+        mappedChats.some((c) => c.id === prev) ? prev : mappedChats[0].id,
+      );
+    }
+
+    if (Array.isArray(snap.projects) && snap.projects.length > 0) {
+      const diskPlans =
+        snap.project_plans && typeof snap.project_plans === 'object' ? snap.project_plans : {};
+      const diskApprovals =
+        snap.pending_approvals && typeof snap.pending_approvals === 'object'
+          ? snap.pending_approvals
+          : {};
+      const diskPty = snap.pty_tails && typeof snap.pty_tails === 'object' ? snap.pty_tails : {};
+      const mappedProjects = snap.projects.map((rp) => {
+        const uiProj = mapRustProjectToUi(rp);
+        const savedPlan = diskPlans[rp.id];
+        const savedApprovals = diskApprovals[rp.id];
+        const savedPty = diskPty[rp.id];
+        return {
+          ...uiProj,
+          ...(savedPlan !== undefined ? { plan: savedPlan } : {}),
+          ...(Array.isArray(savedApprovals) ? { approvals: savedApprovals } : {}),
+          ...(Array.isArray(savedPty) ? { ptyLines: savedPty } : {}),
+        };
+      });
+      setProjects(mappedProjects);
+      setActiveProjectId((prev) =>
+        mappedProjects.some((p) => p.id === prev) ? prev : mappedProjects[0].id,
+      );
+    }
+
+    if (Array.isArray(snap.self_learning_rules) && snap.self_learning_rules.length > 0) {
+      setSelfLearningRules(snap.self_learning_rules);
+    }
+
+    if (Array.isArray(snap.mcp_servers) && snap.mcp_servers.length > 0) {
+      setMcpServers((prev) => {
+        const localTokens = new Map(prev.map((m) => [m.id, m.authToken]));
+        return snap.mcp_servers!.map((m) => ({
+          id: m.id,
+          name: m.name,
+          transport: m.transport,
+          target: m.target,
+          enabled: m.enabled,
+          learnedNotes: m.learned_notes || undefined,
+          authToken: m.auth_token || localTokens.get(m.id) || undefined,
+        }));
+      });
+    }
+
+    if (Array.isArray(snap.slash_commands) && snap.slash_commands.length > 0) {
+      setSlashCommands(
+        snap.slash_commands.map((c) => ({
+          command: c.command,
+          description: c.description,
+          category: c.category,
+          runOnStartup: c.run_on_startup,
+          agentAvailable: Boolean(c.agent_available),
+          script: c.script || undefined,
+        })),
+      );
+    }
+
+    const counts = extractRemoteWorkspaceCounts(snap);
+    setRemoteSyncState({
+      endpoint,
+      appVersion,
+      ...counts,
+      lastSyncedAt: formatTime(),
+      syncing: false,
+      wsConnected,
+      error: null,
+    });
+    return counts;
+  };
+
+  const openRemoteLiveSocket = (endpoint: string, token: string | null, appVersion: string | null) => {
+    closeRemoteWebSocket();
+    const wsUrl = buildRemoteWsUrl(endpoint, token);
+    if (!wsUrl) return;
+    try {
+      const ws = new WebSocket(wsUrl);
+      remoteWsRef.current = ws;
+      ws.onopen = () => {
+        setRemoteSyncState((prev) => (prev ? { ...prev, wsConnected: true, error: null } : prev));
+        try {
+          ws.send(JSON.stringify({ type: 'get_snapshot' }));
+        } catch {
+          // Ignore send error
+        }
+      };
+      ws.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(String(event.data || '{}')) as {
+            type?: string;
+            data?: RemoteWorkspaceSnapshot;
+            project_id?: string;
+            lines?: string[];
+          };
+          if (payload.type === 'snapshot' && payload.data) {
+            applyRemoteWorkspaceSnapshot(payload.data, endpoint, appVersion, true);
+          } else if (payload.type === 'pty_tail' && payload.project_id && Array.isArray(payload.lines)) {
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === payload.project_id ? { ...p, ptyLines: payload.lines! } : p,
+              ),
+            );
+          }
+        } catch {
+          // Ignore malformed WS frame
+        }
+      };
+      ws.onclose = () => {
+        if (remoteWsRef.current === ws) {
+          remoteWsRef.current = null;
+        }
+        setRemoteSyncState((prev) => (prev ? { ...prev, wsConnected: false } : prev));
+      };
+      ws.onerror = () => {
+        setRemoteSyncState((prev) => (prev ? { ...prev, wsConnected: false } : prev));
+      };
+    } catch {
+      // HTTP snapshot sync still remains active if WebSocket is unavailable
+    }
+  };
+
+  const handleDisconnectRemoteHost = () => {
+    closeRemoteWebSocket();
+    remoteTokenRef.current = null;
+    setRemoteProbeStatus(null);
+    setRemoteSyncState(null);
+    setSettings((prev) => ({ ...prev, remoteConnectedHost: null }));
+    appendLog('info', 'remote::client', 'Отключено от удалённого хоста');
+    showToast('Отключено от удалённого хоста');
+  };
+
+  const handleSyncRemoteWorkspace = async (
+    targetOverride?: string,
+    tokenOverride?: string | null,
+  ) => {
+    const rawTarget = targetOverride || settings.remoteConnectedHost || remoteSyncState?.endpoint;
+    const endpoint = normalizeRemoteEndpoint(rawTarget || '');
+    if (!endpoint) return;
+    const activeToken = tokenOverride !== undefined ? tokenOverride : remoteTokenRef.current;
+
+    setRemoteSyncState((prev) =>
+      prev ? { ...prev, syncing: true, error: null } : prev,
+    );
+
+    if (isTauriRuntime()) {
+      try {
+        const snap = await invokeBackend<RemoteWorkspaceSnapshot>('fetch_remote_workspace', {
+          targetUrl: endpoint,
+          token: activeToken || null,
+        });
+        if (!snap) {
+          throw new Error('Пустой ответ снимка от удалённого хоста');
+        }
+        const counts = applyRemoteWorkspaceSnapshot(
+          snap,
+          endpoint,
+          remoteProbeStatus?.app_version || remoteSyncState?.appVersion || null,
+          Boolean(remoteWsRef.current && remoteWsRef.current.readyState === WebSocket.OPEN),
+        );
+        const summary = formatRemoteSyncSummary(counts);
+        appendLog('info', 'remote::client', `Синхронизировано с ${endpoint}: ${summary}`);
+        showToast(`Синхронизировано: ${summary}`);
+      } catch (err) {
+        const msg = formatError(err, 'Не удалось синхронизировать рабочее пространство');
+        setRemoteSyncState((prev) =>
+          prev ? { ...prev, syncing: false, error: msg } : prev,
+        );
+        appendLog('warn', 'remote::client', msg);
+        showToast(msg);
+      }
+      return;
+    }
+
+    // Preview simulation
+    const counts = {
+      chatsCount: chats.length,
+      projectsCount: projects.length,
+      providersCount: providers.length,
+      modelsCount: providers.reduce((sum, p) => sum + p.models.length, 0),
+    };
+    setRemoteSyncState({
+      endpoint,
+      appVersion: currentVersion,
+      ...counts,
+      lastSyncedAt: formatTime(),
+      syncing: false,
+      wsConnected: false,
+      error: null,
+    });
+    const summary = formatRemoteSyncSummary(counts);
+    appendLog('info', 'remote::client', `Синхронизация с ${endpoint} (превью): ${summary}`);
+    showToast(`Синхронизировано: ${summary}`);
+  };
+
   const handleConnectRemoteHost = async (target: string, token?: string) => {
     const cleaned = target.trim();
     if (!cleaned) return;
+    const normalizedToken = token?.trim() || null;
 
     if (isTauriRuntime()) {
       try {
         const res = await invokeBackend<RemoteProbeResultUi>('probe_remote_host', {
           targetUrl: cleaned,
-          token: token || null,
+          token: normalizedToken,
         });
         if (res) {
           setRemoteProbeStatus(res);
           if (res.ok) {
+            remoteTokenRef.current = normalizedToken;
             setSettings((prev) => ({ ...prev, remoteConnectedHost: res.endpoint }));
-            appendLog('info', 'remote::client', `Подключено к ${res.endpoint}`);
-            showToast(`Подключено к ${res.endpoint}`);
+            const snap = await invokeBackend<RemoteWorkspaceSnapshot>('fetch_remote_workspace', {
+              targetUrl: res.endpoint,
+              token: normalizedToken,
+            });
+            if (snap) {
+              const counts = applyRemoteWorkspaceSnapshot(
+                snap,
+                res.endpoint,
+                res.app_version,
+                false,
+              );
+              const summary = formatRemoteSyncSummary(counts);
+              appendLog('info', 'remote::client', `Подключено к ${res.endpoint} · ${summary}`);
+              showToast(`Подключено к ${res.endpoint} (${summary})`);
+            } else {
+              appendLog('warn', 'remote::client', `Хост ${res.endpoint} вернул пустой снимок`);
+              showToast(`Подключено к ${res.endpoint}, но снимок пуст`);
+            }
+            openRemoteLiveSocket(res.endpoint, normalizedToken, res.app_version);
           } else {
             appendLog('warn', 'remote::client', res.error || 'Не удалось подключиться');
             showToast(res.error || 'Не удалось подключиться к хосту');
@@ -2213,7 +2734,9 @@ export default function App() {
           app_version: null,
           require_password: false,
           chats_count: null,
+          projects_count: null,
           providers_count: null,
+          models_count: null,
           error: msg,
         });
         showToast(msg);
@@ -2221,19 +2744,38 @@ export default function App() {
       return;
     }
 
-    const endpoint = /^https?:\/\//i.test(cleaned) ? cleaned : `http://${cleaned}`;
+    const endpoint = normalizeRemoteEndpoint(cleaned);
+    remoteTokenRef.current = normalizedToken;
+    const counts = {
+      chatsCount: chats.length,
+      projectsCount: projects.length,
+      providersCount: providers.length,
+      modelsCount: providers.reduce((sum, p) => sum + p.models.length, 0),
+    };
     setRemoteProbeStatus({
       ok: true,
       endpoint,
       app_version: currentVersion,
-      require_password: Boolean(token),
-      chats_count: chats.length,
-      providers_count: providers.length,
+      require_password: Boolean(normalizedToken),
+      chats_count: counts.chatsCount,
+      projects_count: counts.projectsCount,
+      providers_count: counts.providersCount,
+      models_count: counts.modelsCount,
       error: null,
     });
-    setSettings((prev) => ({ ...prev, remoteConnectedHost: cleaned }));
-    appendLog('info', 'remote::client', `Подключено к хосту ${endpoint} (превью)`);
-    showToast(`Подключено к ${endpoint}`);
+    setRemoteSyncState({
+      endpoint,
+      appVersion: currentVersion,
+      ...counts,
+      lastSyncedAt: formatTime(),
+      syncing: false,
+      wsConnected: false,
+      error: null,
+    });
+    setSettings((prev) => ({ ...prev, remoteConnectedHost: endpoint }));
+    const summary = formatRemoteSyncSummary(counts);
+    appendLog('info', 'remote::client', `Подключено к хосту ${endpoint} (превью) · ${summary}`);
+    showToast(`Подключено к ${endpoint} (${summary})`);
   };
 
   // Run custom slash commands marked with runOnStartup once on launch
@@ -4282,10 +4824,11 @@ export default function App() {
         activeRequestCount={activeSlots.length}
         keepAwakeActive={keepAwakeActive}
         remoteConnectedHost={settings.remoteConnectedHost}
+        remoteSyncSummary={remoteSyncState ? formatRemoteSyncSummary(remoteSyncState) : null}
+        remoteSyncing={Boolean(remoteSyncState?.syncing)}
         availableUpdateVersion={updateResult?.has_update ? updateResult.latest_version : null}
         onChangeMode={setMode}
         onToggleSidebar={() => setSidebarMobileOpen((v) => !v)}
-        onOpenMigration={() => setMigrationOpen(true)}
         onOpenSettings={() => {
           setSettingsSection('hub');
           setSettingsOpen(true);
@@ -4294,9 +4837,10 @@ export default function App() {
           setSettingsSection('updates_logs');
           setSettingsOpen(true);
         }}
-        onDisconnectRemote={() =>
-          setSettings((prev) => ({ ...prev, remoteConnectedHost: null }))
-        }
+        onSyncRemote={() => {
+          void handleSyncRemoteWorkspace();
+        }}
+        onDisconnectRemote={handleDisconnectRemoteHost}
       />
 
       <div className="flex flex-1 min-h-0 min-w-0 overflow-hidden">
@@ -4529,39 +5073,36 @@ export default function App() {
 
             {mode === 'agent' &&
               !isVerticalLayout &&
-              (isWideMultiColumn
-                ? getActiveDesktopPanelTabs(agentDesktopPanels, true)
-                : agentSideTab !== 'none'
-                  ? [agentSideTab]
-                  : []
-              ).map((panelTab, idx) => {
-                const widthKey = idx === 0 ? 'primaryPanel' : 'secondaryPanel';
-                const panelWidth = columnWidths[widthKey];
-                return (
-                  <React.Fragment key={`${activeProject.id}-${panelTab}`}>
-                    <div
-                      role="separator"
-                      aria-orientation="vertical"
-                      aria-label={`Изменить ширину панели ${panelTab}`}
-                      data-testid={
-                        idx === 0
-                          ? 'resize-handle-agent-primary'
-                          : idx === 1
-                            ? 'resize-handle-agent-secondary'
-                            : 'resize-handle-agent-tertiary'
-                      }
-                      onPointerDown={(e) => startColumnResize(widthKey, e)}
-                      onDoubleClick={() =>
-                        setColumnWidths((prev) =>
-                          clampDesktopColumnWidths(
-                            { ...prev, [widthKey]: DEFAULT_DESKTOP_COLUMN_WIDTHS[widthKey] },
-                            window.innerWidth,
-                          ),
-                        )
-                      }
-                      title="Потяните для изменения ширины (двойной клик — сброс)"
-                      className="hidden xl:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-sky-500/35 active:bg-sky-500/60 transition-colors"
-                    />
+              (() => {
+                const openTabs = isWideMultiColumn
+                  ? getActiveDesktopPanelTabs(agentDesktopPanels, true)
+                  : agentSideTab !== 'none'
+                    ? [agentSideTab]
+                    : [];
+                return openTabs.map((panelTab) => {
+                  const widthKey = panelTab;
+                  const panelWidth = columnWidths[widthKey];
+                  return (
+                    <React.Fragment key={`${activeProject.id}-${panelTab}`}>
+                      <div
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label={`Изменить ширину панели ${panelTab}`}
+                        data-testid={`resize-handle-agent-${panelTab}`}
+                        onPointerDown={(e) => startColumnResize(widthKey, e)}
+                        onDoubleClick={() =>
+                          setColumnWidths((prev) =>
+                            clampDesktopColumnWidths(
+                              { ...prev, [widthKey]: DEFAULT_DESKTOP_COLUMN_WIDTHS[widthKey] },
+                              window.innerWidth,
+                              widthKey,
+                              openTabs,
+                            ),
+                          )
+                        }
+                        title="Потяните для изменения ширины (двойной клик — сброс)"
+                        className="hidden xl:flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-transparent hover:bg-sky-500/35 active:bg-sky-500/60 transition-colors"
+                      />
                     <AgentSidePanel
                       project={activeProject}
                       tab={panelTab}
@@ -4599,7 +5140,8 @@ export default function App() {
                     />
                   </React.Fragment>
                 );
-              })}
+              });
+              })()}
           </div>
         </main>
       </div>
@@ -4648,8 +5190,8 @@ export default function App() {
         pendingAndroidApkPath={pendingAndroidApkPath}
         remoteHostStatus={remoteHostStatus}
         remoteProbeStatus={remoteProbeStatus}
+        remoteSyncState={remoteSyncState}
         onClose={() => setSettingsOpen(false)}
-        onOpenMigration={() => setMigrationOpen(true)}
         onUpdateSettings={handleUpdateSettings}
         onQuitApp={handleQuitApp}
         onUpdateProvider={handleUpdateProvider}
@@ -4678,6 +5220,8 @@ export default function App() {
         }}
         onToggleRemoteHost={handleToggleRemoteHost}
         onConnectRemoteHost={handleConnectRemoteHost}
+        onSyncRemoteHost={handleSyncRemoteWorkspace}
+        onDisconnectRemoteHost={handleDisconnectRemoteHost}
         onTestSound={() => {
           const played = playUiSound('response_done', true, true);
           showToast(played ? 'Звуковой сигнал воспроизведён' : 'Аудиоконтекст браузера недоступен');
@@ -4708,6 +5252,11 @@ export default function App() {
         onExportActiveMarkdown={handleExportActiveMarkdown}
         onExportWorkspaceBackup={handleExportWorkspaceBackup}
         onImportWorkspaceBackup={handleImportWorkspaceBackup}
+        onExportPortableSettings={handleExportPortableSettings}
+        onImportPortableSettings={handleImportPortableSettings}
+        onSyncSettingsWrite={handleSyncSettingsWrite}
+        onSyncSettingsRead={handleSyncSettingsRead}
+        onApplyGitIdentity={handleApplyGitIdentity}
       />
 
       <ReleaseNotesModal

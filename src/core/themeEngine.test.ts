@@ -7,6 +7,7 @@ import {
   buildWallpaperCss,
   computeGradientColor,
   computeRootFontSizePx,
+  isRandomizedWallpaper,
   normalizeHexColor,
   resolveUiScale,
 } from './themeEngine';
@@ -31,6 +32,7 @@ test('buildThemeCssVars respects gradientEnabled, translucency, intensities, and
     accentIntensity: 80,
     wallpaperIntensity: 65,
     wallpaper: 'space',
+    wallpaperSeed: 42,
     gradientEnabled: true,
     isDark: true,
   });
@@ -46,6 +48,7 @@ test('buildThemeCssVars respects gradientEnabled, translucency, intensities, and
     accentIntensity: 40,
     wallpaperIntensity: 25,
     wallpaper: 'nature',
+    wallpaperSeed: 7,
     gradientEnabled: false,
     isDark: false,
   });
@@ -56,8 +59,8 @@ test('buildThemeCssVars respects gradientEnabled, translucency, intensities, and
 });
 
 test('wallpaper intensity makes doodle SVG strokes thicker and more opaque', () => {
-  const low = buildWallpaperCss('doodles', 20, '#0ea5e9', '#6366f1', true);
-  const high = buildWallpaperCss('doodles', 95, '#0ea5e9', '#6366f1', true);
+  const low = buildWallpaperCss('doodles', 20, '#0ea5e9', '#6366f1', true, 101);
+  const high = buildWallpaperCss('doodles', 95, '#0ea5e9', '#6366f1', true, 101);
   const extractSvg = (s: string) => {
     const m = /url\("data:image\/svg\+xml,([^"]+)"\)/.exec(s);
     return m ? decodeURIComponent(m[1]) : '';
@@ -75,6 +78,25 @@ test('wallpaper intensity makes doodle SVG strokes thicker and more opaque', () 
   assert.ok(WALLPAPER_OPTIONS.length >= 10);
 });
 
+test('chaotic wallpapers vary layout by seed while regular patterns stay deterministic', () => {
+  assert.equal(isRandomizedWallpaper('doodles'), true);
+  assert.equal(isRandomizedWallpaper('circuit'), true);
+  assert.equal(isRandomizedWallpaper('grid'), false);
+  assert.equal(isRandomizedWallpaper('dots'), false);
+
+  const doodlesA = buildWallpaperCss('doodles', 70, '#0ea5e9', '#6366f1', true, 12345);
+  const doodlesB = buildWallpaperCss('doodles', 70, '#0ea5e9', '#6366f1', true, 67890);
+  assert.notEqual(doodlesA.backgroundImage, doodlesB.backgroundImage);
+
+  const circuitA = buildWallpaperCss('circuit', 70, '#0ea5e9', '#6366f1', true, 12345);
+  const circuitB = buildWallpaperCss('circuit', 70, '#0ea5e9', '#6366f1', true, 67890);
+  assert.notEqual(circuitA.backgroundImage, circuitB.backgroundImage);
+
+  const gridA = buildWallpaperCss('grid', 70, '#0ea5e9', '#6366f1', true, 12345);
+  const gridB = buildWallpaperCss('grid', 70, '#0ea5e9', '#6366f1', true, 67890);
+  assert.equal(gridA.backgroundImage, gridB.backgroundImage);
+});
+
 test('UI scaling resolves orientation and computes proportional root font-size', () => {
   assert.equal(resolveUiScale(110, 90, false), 110);
   assert.equal(resolveUiScale(110, 90, true), 90);
@@ -85,7 +107,16 @@ test('UI scaling resolves orientation and computes proportional root font-size',
   assert.ok(computeRootFontSizePx(85) < computeRootFontSizePx(100));
 });
 
-test('bubbleSurfaceMode and bubbleOpacity handle 0% transparent, mid blur/translucent, and 100% opaque', () => {
+test('bubbleSurfaceMode and bubbleOpacity provide smooth blur curve with no 99->100 cliff', () => {
+  const extractAlpha = (rgba: string) => {
+    const m = /rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\)/.exec(rgba);
+    return m ? Number(m[1]) : NaN;
+  };
+  const extractBlurPx = (filter: string) => {
+    const m = /blur\(([\d.]+)px\)/.exec(filter);
+    return m ? Number(m[1]) : 0;
+  };
+
   const zeroBlur = buildThemeCssVars({
     accentColor: '#0ea5e9',
     accentIntensity: 70,
@@ -104,12 +135,40 @@ test('bubbleSurfaceMode and bubbleOpacity handle 0% transparent, mid blur/transl
     accentIntensity: 70,
     wallpaperIntensity: 60,
     bubbleSurfaceMode: 'blur',
-    bubbleOpacity: 55,
+    bubbleOpacity: 50,
     gradientEnabled: true,
     isDark: true,
   });
-  assert.ok(midBlur['--mwai-msg-backdrop'].includes('blur('));
+  assert.ok(extractBlurPx(midBlur['--mwai-msg-backdrop']) >= 18);
   assert.notEqual(midBlur['--mwai-ai-msg-bg'], midBlur['--mwai-user-msg-bg']);
+
+  const blur99 = buildThemeCssVars({
+    accentColor: '#10b981',
+    accentIntensity: 70,
+    wallpaperIntensity: 60,
+    bubbleSurfaceMode: 'blur',
+    bubbleOpacity: 99,
+    gradientEnabled: true,
+    isDark: true,
+  });
+  const solid100 = buildThemeCssVars({
+    accentColor: '#10b981',
+    accentIntensity: 70,
+    wallpaperIntensity: 60,
+    bubbleSurfaceMode: 'blur',
+    bubbleOpacity: 100,
+    gradientEnabled: true,
+    isDark: true,
+  });
+  assert.ok(
+    Math.abs(extractAlpha(solid100['--mwai-ai-msg-bg']) - extractAlpha(blur99['--mwai-ai-msg-bg'])) <= 0.03,
+  );
+  assert.ok(
+    Math.abs(extractAlpha(solid100['--mwai-user-msg-bg']) - extractAlpha(blur99['--mwai-user-msg-bg'])) <= 0.03,
+  );
+  assert.equal(solid100['--mwai-msg-backdrop'], 'none');
+  assert.ok(solid100['--mwai-ai-msg-bg'].includes('1.000)'));
+  assert.ok(solid100['--mwai-user-msg-bg'].includes('1.000)'));
 
   const midTranslucent = buildThemeCssVars({
     accentColor: '#d946ef',
@@ -122,18 +181,4 @@ test('bubbleSurfaceMode and bubbleOpacity handle 0% transparent, mid blur/transl
   });
   assert.equal(midTranslucent['--mwai-msg-backdrop'], 'none');
   assert.ok(midTranslucent['--mwai-ai-msg-bg'].includes('0.550'));
-
-  const solid100 = buildThemeCssVars({
-    accentColor: '#10b981',
-    accentIntensity: 70,
-    wallpaperIntensity: 60,
-    bubbleSurfaceMode: 'blur',
-    bubbleOpacity: 100,
-    gradientEnabled: true,
-    isDark: true,
-  });
-  assert.equal(solid100['--mwai-msg-backdrop'], 'none');
-  assert.ok(solid100['--mwai-ai-msg-bg'].includes('1.000)'));
-  assert.ok(solid100['--mwai-user-msg-bg'].includes('1.000)'));
 });
-

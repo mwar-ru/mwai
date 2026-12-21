@@ -9,19 +9,27 @@ export interface AgentDesktopPanels {
 
 export interface DesktopColumnWidths {
   sidebar: number;
-  primaryPanel: number;
-  secondaryPanel: number;
+  plan: number;
+  files: number;
+  terminal: number;
+  preview: number;
 }
+
+export type ResizableColumnKey = keyof DesktopColumnWidths;
 
 export const DESKTOP_SIDE_PANEL_MIN_WIDTH = 1280;
 export const WIDE_MULTI_COLUMN_MIN_WIDTH = 1520;
 export const UI_NAV_STATE_STORAGE_KEY = 'mwai_ui_state_v1';
-export const UI_COLUMNS_STORAGE_KEY = 'mwai_ui_columns_v1';
+export const UI_COLUMNS_STORAGE_KEY = 'mwai_ui_columns_v2';
+export const MAX_COMBINED_SIDE_WIDTH_RATIO = 0.8;
+export const MIN_CENTER_FEED_WIDTH_PX = 280;
 
 export const DEFAULT_DESKTOP_COLUMN_WIDTHS: DesktopColumnWidths = {
-  sidebar: 256,
-  primaryPanel: 380,
-  secondaryPanel: 380,
+  sidebar: 248,
+  plan: 320,
+  files: 300,
+  terminal: 360,
+  preview: 400,
 };
 
 export interface PersistedUiNavState {
@@ -121,30 +129,82 @@ export function getActiveDesktopPanelTabs(
 export function clampDesktopColumnWidths(
   draft: Partial<DesktopColumnWidths> | null | undefined,
   viewportWidth = 1680,
+  activeColumn?: ResizableColumnKey,
+  openRightTabs?: Array<Exclude<AgentSidePanelTab, 'none'>>,
 ): DesktopColumnWidths {
-  const sidebarRaw = Number(draft?.sidebar ?? DEFAULT_DESKTOP_COLUMN_WIDTHS.sidebar);
-  const primaryRaw = Number(draft?.primaryPanel ?? DEFAULT_DESKTOP_COLUMN_WIDTHS.primaryPanel);
-  const secondaryRaw = Number(draft?.secondaryPanel ?? DEFAULT_DESKTOP_COLUMN_WIDTHS.secondaryPanel);
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1680;
+  const maxSidebar = Math.min(440, Math.max(200, Math.round(safeVw * 0.28)));
+  const maxSinglePanel = Math.max(280, Math.round(safeVw * 0.62));
+  const minSidebar = 196;
+  const minPanel = 220;
 
-  const maxSidebar = Math.min(420, Math.max(220, Math.round(viewportWidth * 0.28)));
-  const maxPanel = Math.min(640, Math.max(300, Math.round(viewportWidth * 0.4)));
-
-  return {
-    sidebar: Number.isFinite(sidebarRaw) ? Math.max(196, Math.min(maxSidebar, Math.round(sidebarRaw))) : 256,
-    primaryPanel: Number.isFinite(primaryRaw)
-      ? Math.max(280, Math.min(maxPanel, Math.round(primaryRaw)))
-      : 380,
-    secondaryPanel: Number.isFinite(secondaryRaw)
-      ? Math.max(280, Math.min(maxPanel, Math.round(secondaryRaw)))
-      : 380,
+  const sanitize = (raw: unknown, fallback: number, min: number, max: number) => {
+    const n = Number(raw);
+    return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n))) : fallback;
   };
+
+  const next: DesktopColumnWidths = {
+    sidebar: sanitize(draft?.sidebar, DEFAULT_DESKTOP_COLUMN_WIDTHS.sidebar, minSidebar, maxSidebar),
+    plan: sanitize(draft?.plan, DEFAULT_DESKTOP_COLUMN_WIDTHS.plan, minPanel, maxSinglePanel),
+    files: sanitize(draft?.files, DEFAULT_DESKTOP_COLUMN_WIDTHS.files, minPanel, maxSinglePanel),
+    terminal: sanitize(draft?.terminal, DEFAULT_DESKTOP_COLUMN_WIDTHS.terminal, minPanel, maxSinglePanel),
+    preview: sanitize(draft?.preview, DEFAULT_DESKTOP_COLUMN_WIDTHS.preview, minPanel, maxSinglePanel),
+  };
+
+  if (openRightTabs && openRightTabs.length > 0) {
+    // Allow all side columns (sidebar + open right panels) combined up to 80% of viewport width
+    // while keeping at least 20% (or MIN_CENTER_FEED_WIDTH_PX on smaller screens) for the main feed.
+    const maxCombinedBudget = Math.max(
+      minSidebar + minPanel * openRightTabs.length,
+      Math.min(
+        Math.round(safeVw * MAX_COMBINED_SIDE_WIDTH_RATIO),
+        safeVw - MIN_CENTER_FEED_WIDTH_PX,
+      ),
+    );
+    const activeKeys: ResizableColumnKey[] = ['sidebar', ...openRightTabs];
+    const totalUsed = () => activeKeys.reduce((sum, key) => sum + next[key], 0);
+    const overflow = totalUsed() - maxCombinedBudget;
+
+    if (overflow > 0) {
+      if (activeColumn && activeKeys.includes(activeColumn)) {
+        // Clamp ONLY the column currently being dragged so other columns never jump/scale unexpectedly.
+        const minForActive = activeColumn === 'sidebar' ? minSidebar : minPanel;
+        const otherSum = totalUsed() - next[activeColumn];
+        next[activeColumn] = Math.max(minForActive, Math.min(next[activeColumn], maxCombinedBudget - otherSum));
+      } else {
+        // If viewport itself shrank, proportionally trim only the excess across open panels.
+        let remaining = overflow;
+        const order: ResizableColumnKey[] = [...openRightTabs].reverse();
+        order.push('sidebar');
+        for (const key of order) {
+          if (remaining <= 0) break;
+          const minForKey = key === 'sidebar' ? minSidebar : minPanel;
+          const canTrim = Math.max(0, next[key] - minForKey);
+          const trim = Math.min(canTrim, remaining);
+          next[key] -= trim;
+          remaining -= trim;
+        }
+      }
+    }
+  }
+
+  return next;
 }
 
 export function parsePersistedDesktopColumnWidths(raw: string | null | undefined): DesktopColumnWidths {
   if (!raw) return DEFAULT_DESKTOP_COLUMN_WIDTHS;
   try {
-    const parsed = JSON.parse(raw) as Partial<DesktopColumnWidths>;
-    return clampDesktopColumnWidths(parsed);
+    const parsed = JSON.parse(raw) as Partial<DesktopColumnWidths> & {
+      primaryPanel?: number;
+      secondaryPanel?: number;
+    };
+    return clampDesktopColumnWidths({
+      sidebar: parsed.sidebar,
+      plan: parsed.plan ?? parsed.primaryPanel,
+      files: parsed.files ?? parsed.primaryPanel,
+      terminal: parsed.terminal ?? parsed.secondaryPanel,
+      preview: parsed.preview ?? parsed.secondaryPanel,
+    });
   } catch {
     return DEFAULT_DESKTOP_COLUMN_WIDTHS;
   }

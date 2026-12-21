@@ -11,8 +11,8 @@ use axum::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::net::UdpSocket;
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -63,7 +63,9 @@ pub struct RemoteProbeResult {
     pub app_version: Option<String>,
     pub require_password: bool,
     pub chats_count: Option<usize>,
+    pub projects_count: Option<usize>,
     pub providers_count: Option<usize>,
+    pub models_count: Option<usize>,
     pub error: Option<String>,
 }
 
@@ -279,6 +281,14 @@ async fn health_handler(State(state): State<RemoteRouterState>) -> impl IntoResp
     }))
 }
 
+fn sanitized_remote_snapshot(state: &AppState) -> crate::app_state::WorkspaceSnapshot {
+    let mut snap = state.snapshot();
+    for mcp in &mut snap.mcp_servers {
+        mcp.auth_token = None;
+    }
+    snap
+}
+
 async fn snapshot_handler(
     State(state): State<RemoteRouterState>,
     headers: HeaderMap,
@@ -293,7 +303,7 @@ async fn snapshot_handler(
     }
     let snap = {
         let guard = state.app_state.read().await;
-        guard.snapshot()
+        sanitized_remote_snapshot(&guard)
     };
     Json(snap).into_response()
 }
@@ -336,7 +346,7 @@ async fn append_remote_chat_message(
     target.messages.push(msg.clone());
     target.updated_at = now;
     let saved = guard.save_chat_session(target)?;
-    let snap = guard.snapshot();
+    let snap = sanitized_remote_snapshot(&guard);
     drop(guard);
 
     let event = serde_json::json!({
@@ -390,7 +400,7 @@ async fn set_project_policy_handler(
     }
     let res = {
         let mut guard = state.app_state.write().await;
-        guard.set_project_policy(&project_id, body.policy).map(|_| guard.snapshot())
+        guard.set_project_policy(&project_id, body.policy).map(|_| sanitized_remote_snapshot(&guard))
     };
     match res {
         Ok(snap) => {
@@ -429,7 +439,7 @@ async fn add_plan_comment_handler(
         let mut guard = state.app_state.write().await;
         guard
             .append_plan_comment(&project_id, body.step_id, &body.text)
-            .map(|plan| (plan, guard.snapshot()))
+            .map(|plan| (plan, sanitized_remote_snapshot(&guard)))
     };
     match res {
         Ok((plan, snap)) => {
@@ -468,7 +478,7 @@ async fn resolve_approval_handler(
         let mut guard = state.app_state.write().await;
         guard
             .resolve_project_approval(&project_id, &approval_id, body.approved)
-            .map(|_| guard.snapshot())
+            .map(|_| sanitized_remote_snapshot(&guard))
     };
     match res {
         Ok(snap) => {
@@ -571,7 +581,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
                             "get_snapshot" => {
                                 let snap = {
                                     let guard = state.app_state.read().await;
-                                    guard.snapshot()
+                                    sanitized_remote_snapshot(&guard)
                                 };
                                 let payload = serde_json::json!({
                                     "type": "snapshot",
@@ -592,7 +602,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
                                 let title = parsed.get("title").and_then(|v| v.as_str()).map(ToString::to_string);
                                 let res = {
                                     let mut guard = state.app_state.write().await;
-                                    guard.create_chat(title, None).map(|chat| (chat, guard.snapshot()))
+                                    guard.create_chat(title, None).map(|chat| (chat, sanitized_remote_snapshot(&guard)))
                                 };
                                 match res {
                                     Ok((chat, snap)) => {
@@ -615,7 +625,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
                                 };
                                 let res = {
                                     let mut guard = state.app_state.write().await;
-                                    guard.set_project_policy(project_id, policy).map(|_| guard.snapshot())
+                                    guard.set_project_policy(project_id, policy).map(|_| sanitized_remote_snapshot(&guard))
                                 };
                                 match res {
                                     Ok(snap) => {
@@ -636,7 +646,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
                                     let mut guard = state.app_state.write().await;
                                     guard
                                         .append_plan_comment(project_id, step_id, text)
-                                        .map(|plan| (plan, guard.snapshot()))
+                                        .map(|plan| (plan, sanitized_remote_snapshot(&guard)))
                                 };
                                 match res {
                                     Ok((plan, snap)) => {
@@ -663,7 +673,7 @@ async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
                                     let mut guard = state.app_state.write().await;
                                     guard
                                         .resolve_project_approval(project_id, approval_id, approved)
-                                        .map(|_| guard.snapshot())
+                                        .map(|_| sanitized_remote_snapshot(&guard))
                                 };
                                 match res {
                                     Ok(snap) => {
@@ -1007,43 +1017,307 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
     Html(html)
 }
 
-fn detect_lan_urls(port: u16) -> Vec<String> {
-    let mut urls = vec![format!("http://127.0.0.1:{port}")];
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(local_addr) = sock.local_addr() {
-                let ip = local_addr.ip().to_string();
-                if ip != "127.0.0.1" && ip != "0.0.0.0" {
-                    urls.insert(0, format!("http://{ip}:{port}"));
+pub fn normalize_remote_endpoint(target: &str) -> String {
+    let trimmed = target.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// Filters loopback, link-local, unspecified, multicast/reserved,
+/// and benchmark/fake-ip ranges (including Mihomo / Clash TUN 198.18.0.0/15).
+fn is_virtual_or_fake_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, d] = ip.octets();
+    if a == 0 || a == 127 {
+        return true;
+    }
+    if a == 169 && b == 254 {
+        return true;
+    }
+    // RFC 2544 fake-ip subnet used by Mihomo / Clash / Surge TUN
+    if a == 198 && (b == 18 || b == 19) {
+        return true;
+    }
+    if a >= 224 {
+        return true;
+    }
+    if d == 0 || d == 255 {
+        return true;
+    }
+    false
+}
+
+fn lan_ipv4_priority(ip: Ipv4Addr) -> u8 {
+    if is_virtual_or_fake_ipv4(ip) {
+        return 99;
+    }
+    let [a, b, _, _] = ip.octets();
+    if a == 192 && b == 168 {
+        1
+    } else if a == 10 {
+        2
+    } else if a == 172 && (16..=31).contains(&b) {
+        3
+    } else if a == 100 && (64..=127).contains(&b) {
+        // Tailscale / CGNAT
+        4
+    } else {
+        5
+    }
+}
+
+fn extract_ipv4s_from_text(text: &str) -> Vec<Ipv4Addr> {
+    let mut found = Vec::new();
+    for raw in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
+        let token = raw.trim_matches('.');
+        if let Ok(ip) = token.parse::<Ipv4Addr>() {
+            if !is_virtual_or_fake_ipv4(ip) {
+                found.push(ip);
+            }
+        }
+    }
+    found
+}
+
+#[cfg(target_os = "windows")]
+fn parse_windows_ipconfig_ipv4s(output: &str) -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    let mut skip_adapter = false;
+    for line in output.lines() {
+        let lower = line.to_ascii_lowercase();
+        let is_header = !line.starts_with(' ') && !line.starts_with('\t') && line.contains(':');
+        if is_header {
+            skip_adapter = lower.contains("mihomo")
+                || lower.contains("clash")
+                || lower.contains("wintun")
+                || lower.contains("meta ")
+                || lower.contains("virtualbox")
+                || lower.contains("vmware")
+                || lower.contains("wsl")
+                || lower.contains("hyper-v")
+                || lower.contains("loopback");
+            continue;
+        }
+        if skip_adapter {
+            continue;
+        }
+        if lower.contains("ipv4") {
+            ips.extend(extract_ipv4s_from_text(line));
+        }
+    }
+    ips
+}
+
+#[cfg(all(unix, not(target_os = "android")))]
+fn parse_unix_ip_addr_output(output: &str) -> Vec<Ipv4Addr> {
+    let mut ips = Vec::new();
+    for line in output.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let iface = parts[1].to_ascii_lowercase();
+        if iface == "lo"
+            || iface.starts_with("tun")
+            || iface.starts_with("tap")
+            || iface.starts_with("utun")
+            || iface.starts_with("mihomo")
+            || iface.starts_with("clash")
+            || iface.starts_with("meta")
+            || iface.starts_with("docker")
+            || iface.starts_with("br-")
+            || iface.starts_with("veth")
+            || iface.starts_with("virbr")
+        {
+            continue;
+        }
+        if let Some(pos) = parts.iter().position(|p| *p == "inet") {
+            if let Some(cidr) = parts.get(pos + 1) {
+                let addr_str = cidr.split('/').next().unwrap_or(cidr);
+                if let Ok(ip) = addr_str.parse::<Ipv4Addr>() {
+                    if !is_virtual_or_fake_ipv4(ip) {
+                        ips.push(ip);
+                    }
                 }
             }
         }
     }
+    ips
+}
+
+fn collect_candidate_ipv4s() -> Vec<Ipv4Addr> {
+    let mut candidates = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = std::process::Command::new("ipconfig").output() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            candidates.extend(parse_windows_ipconfig_ipv4s(&stdout));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "android")))]
+    {
+        if let Ok(out) = std::process::Command::new("ip")
+            .args(["-4", "-o", "addr", "show"])
+            .output()
+        {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                candidates.extend(parse_unix_ip_addr_output(&stdout));
+            }
+        }
+        if candidates.is_empty() {
+            if let Ok(out) = std::process::Command::new("hostname").arg("-I").output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    candidates.extend(extract_ipv4s_from_text(&stdout));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            if let Ok(out) = std::process::Command::new("ifconfig").output() {
+                if out.status.success() {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    for line in stdout.lines() {
+                        if line.contains("inet ") && !line.contains("inet6") {
+                            candidates.extend(extract_ipv4s_from_text(line));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // UDP route probes as universal fallback (including Android):
+    // query private LAN targets first so Mihomo TUN's default route doesn't shadow 192.168.x.x.
+    for probe in [
+        "192.168.1.1:80",
+        "192.168.0.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "8.8.8.8:80",
+    ] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(local_addr) = sock.local_addr() {
+                    if let std::net::IpAddr::V4(ipv4) = local_addr.ip() {
+                        if !is_virtual_or_fake_ipv4(ipv4) {
+                            candidates.push(ipv4);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    candidates
+}
+
+fn build_lan_urls_from_ips(ips: Vec<Ipv4Addr>, port: u16) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut ranked: Vec<(u8, Ipv4Addr)> = Vec::new();
+    for ip in ips {
+        if is_virtual_or_fake_ipv4(ip) {
+            continue;
+        }
+        if seen.insert(ip) {
+            ranked.push((lan_ipv4_priority(ip), ip));
+        }
+    }
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.octets().cmp(&b.1.octets())));
+    let mut urls: Vec<String> = ranked
+        .into_iter()
+        .map(|(_, ip)| format!("http://{ip}:{port}"))
+        .collect();
+    urls.push(format!("http://127.0.0.1:{port}"));
     urls
 }
 
-pub async fn probe_remote_host(target: &str, token: Option<&str>) -> RemoteProbeResult {
-    let trimmed = target.trim().trim_end_matches('/');
-    let endpoint = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        trimmed.to_string()
-    } else {
-        format!("http://{trimmed}")
-    };
+fn detect_lan_urls(port: u16) -> Vec<String> {
+    let candidates = collect_candidate_ipv4s();
+    build_lan_urls_from_ips(candidates, port)
+}
 
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
+fn build_remote_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
         .build()
-    {
+        .map_err(|e| format!("HTTP клиент не создан: {e}"))
+}
+
+pub async fn fetch_remote_workspace(
+    target: &str,
+    token: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let endpoint = normalize_remote_endpoint(target);
+    let client = build_remote_client()?;
+    let snap_url = format!("{endpoint}/api/snapshot");
+    let mut req = client.get(&snap_url);
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.header("X-Mwai-Token", tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось получить снимок с хоста ({snap_url}): {e}"))?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Хост требует верный токен доступа (X-Mwai-Token)".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("Ошибка снимка HTTP {} от {snap_url}", resp.status()));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Некорректный JSON снимка с хоста: {e}"))
+}
+
+pub async fn send_remote_chat_message(
+    target: &str,
+    token: Option<&str>,
+    chat_id: &str,
+    content: &str,
+) -> Result<serde_json::Value, String> {
+    let endpoint = normalize_remote_endpoint(target);
+    let client = build_remote_client()?;
+    let url = format!("{endpoint}/api/chats/{chat_id}/message");
+    let mut req = client.post(&url).json(&serde_json::json!({ "content": content }));
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.header("X-Mwai-Token", tok);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка отправки сообщения на хост ({url}): {e}"))?;
+    if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+        return Err("Хост требует верный токен доступа (X-Mwai-Token)".to_string());
+    }
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {} при отправке сообщения на хост", resp.status()));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Некорректный ответ хоста: {e}"))
+}
+
+pub async fn probe_remote_host(target: &str, token: Option<&str>) -> RemoteProbeResult {
+    let endpoint = normalize_remote_endpoint(target);
+
+    let client = match build_remote_client() {
         Ok(c) => c,
-        Err(e) => {
+        Err(msg) => {
             return RemoteProbeResult {
                 ok: false,
                 endpoint,
                 app_version: None,
                 require_password: false,
                 chats_count: None,
+                projects_count: None,
                 providers_count: None,
-                error: Some(format!("HTTP клиент не создан: {e}")),
+                models_count: None,
+                error: Some(msg),
             };
         }
     };
@@ -1058,7 +1332,9 @@ pub async fn probe_remote_host(target: &str, token: Option<&str>) -> RemoteProbe
                 app_version: None,
                 require_password: false,
                 chats_count: None,
+                projects_count: None,
                 providers_count: None,
+                models_count: None,
                 error: Some(format!("Хост недоступен ({health_url}): {e}")),
             };
         }
@@ -1071,7 +1347,9 @@ pub async fn probe_remote_host(target: &str, token: Option<&str>) -> RemoteProbe
             app_version: None,
             require_password: false,
             chats_count: None,
+            projects_count: None,
             providers_count: None,
+            models_count: None,
             error: Some(format!("HTTP {} от {health_url}", health_resp.status())),
         };
     }
@@ -1095,16 +1373,24 @@ pub async fn probe_remote_host(target: &str, token: Option<&str>) -> RemoteProbe
     match snap_req.send().await {
         Ok(resp) if resp.status().is_success() => {
             let snap: serde_json::Value = resp.json().await.unwrap_or_default();
+            let providers_arr = snap.get("providers").and_then(|v| v.as_array());
+            let models_count = providers_arr.map(|list| {
+                list.iter()
+                    .filter_map(|p| p.get("models").and_then(|m| m.as_array()).map(|a| a.len()))
+                    .sum::<usize>()
+            });
             RemoteProbeResult {
                 ok: true,
                 endpoint,
                 app_version,
                 require_password,
                 chats_count: snap.get("chats").and_then(|v| v.as_array()).map(|a| a.len()),
-                providers_count: snap
-                    .get("providers")
+                projects_count: snap
+                    .get("projects")
                     .and_then(|v| v.as_array())
                     .map(|a| a.len()),
+                providers_count: providers_arr.map(|a| a.len()),
+                models_count,
                 error: None,
             }
         }
@@ -1114,7 +1400,9 @@ pub async fn probe_remote_host(target: &str, token: Option<&str>) -> RemoteProbe
             app_version,
             require_password: true,
             chats_count: None,
+            projects_count: None,
             providers_count: None,
+            models_count: None,
             error: Some("Хост найден, но требуется верный токен доступа (X-Mwai-Token)".to_string()),
         },
         Ok(resp) => RemoteProbeResult {
@@ -1123,7 +1411,9 @@ pub async fn probe_remote_host(target: &str, token: Option<&str>) -> RemoteProbe
             app_version,
             require_password,
             chats_count: None,
+            projects_count: None,
             providers_count: None,
+            models_count: None,
             error: Some(format!("Ошибка снимка HTTP {}", resp.status())),
         },
         Err(e) => RemoteProbeResult {
@@ -1132,8 +1422,44 @@ pub async fn probe_remote_host(target: &str, token: Option<&str>) -> RemoteProbe
             app_version,
             require_password,
             chats_count: None,
+            projects_count: None,
             providers_count: None,
+            models_count: None,
             error: Some(format!("Ошибка запроса снимка: {e}")),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_mihomo_fake_ip_and_prioritizes_real_lan() {
+        assert!(is_virtual_or_fake_ipv4(Ipv4Addr::new(198, 18, 0, 1)));
+        assert!(is_virtual_or_fake_ipv4(Ipv4Addr::new(198, 19, 42, 7)));
+        assert!(is_virtual_or_fake_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
+        assert!(is_virtual_or_fake_ipv4(Ipv4Addr::new(169, 254, 1, 2)));
+        assert!(!is_virtual_or_fake_ipv4(Ipv4Addr::new(192, 168, 1, 42)));
+
+        let urls = build_lan_urls_from_ips(
+            vec![
+                Ipv4Addr::new(198, 18, 0, 1),
+                Ipv4Addr::new(100, 90, 5, 6),
+                Ipv4Addr::new(10, 0, 0, 10),
+                Ipv4Addr::new(192, 168, 1, 42),
+                Ipv4Addr::new(192, 168, 1, 42),
+            ],
+            18480,
+        );
+        assert_eq!(
+            urls,
+            vec![
+                "http://192.168.1.42:18480",
+                "http://10.0.0.10:18480",
+                "http://100.90.5.6:18480",
+                "http://127.0.0.1:18480",
+            ]
+        );
     }
 }

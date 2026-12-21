@@ -740,6 +740,24 @@ async fn probe_remote_host(
 }
 
 #[tauri::command]
+async fn fetch_remote_workspace(
+    target_url: String,
+    token: Option<String>,
+) -> Result<serde_json::Value, String> {
+    remote::fetch_remote_workspace(&target_url, token.as_deref()).await
+}
+
+#[tauri::command]
+async fn remote_send_chat_message(
+    target_url: String,
+    token: Option<String>,
+    chat_id: String,
+    content: String,
+) -> Result<serde_json::Value, String> {
+    remote::send_remote_chat_message(&target_url, token.as_deref(), &chat_id, &content).await
+}
+
+#[tauri::command]
 async fn detect_godot_migration() -> Result<Vec<GodotMigrationCandidate>, String> {
     Ok(migration::detect_mwai_godot_configs())
 }
@@ -801,6 +819,219 @@ fn get_update_progress(tracker: State<'_, SharedUpdater>) -> UpdateProgress {
 #[tauri::command]
 fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     updater::open_external_url(&app, &url)
+}
+
+#[tauri::command]
+async fn pick_directory(
+    app: AppHandle,
+    title: Option<String>,
+    default_path: Option<String>,
+) -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        tokio::task::spawn_blocking(move || {
+            let mut builder = app.dialog().file();
+            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                builder = builder.set_title(t);
+            }
+            if let Some(dp) = default_path.filter(|s| !s.trim().is_empty()) {
+                let path = std::path::PathBuf::from(dp);
+                if path.exists() {
+                    builder = builder.set_directory(path);
+                }
+            }
+            builder.blocking_pick_folder().map(|fp| fp.to_string())
+        })
+        .await
+        .map_err(|e| format!("Ошибка диалога выбора папки: {e}"))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, title, default_path);
+        Err("На Android системный выбор папки недоступен — укажите путь вручную.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn pick_file(
+    app: AppHandle,
+    title: Option<String>,
+    default_path: Option<String>,
+    filter_name: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        tokio::task::spawn_blocking(move || {
+            let mut builder = app.dialog().file();
+            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                builder = builder.set_title(t);
+            }
+            if let Some(dp) = default_path.filter(|s| !s.trim().is_empty()) {
+                let path = std::path::PathBuf::from(dp);
+                if path.is_dir() {
+                    builder = builder.set_directory(path);
+                } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+                    builder = builder.set_directory(parent);
+                }
+            }
+            if let Some(exts) = extensions.filter(|e| !e.is_empty()) {
+                let label = filter_name.unwrap_or_else(|| "Files".to_string());
+                let refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+                builder = builder.add_filter(label, &refs);
+            }
+            builder.blocking_pick_file().map(|fp| fp.to_string())
+        })
+        .await
+        .map_err(|e| format!("Ошибка диалога выбора файла: {e}"))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, title, default_path, filter_name, extensions);
+        Err("На Android используйте стандартный импорт/выбор файла.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn pick_save_file(
+    app: AppHandle,
+    title: Option<String>,
+    default_path: Option<String>,
+    default_name: Option<String>,
+    filter_name: Option<String>,
+    extensions: Option<Vec<String>>,
+) -> Result<Option<String>, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        tokio::task::spawn_blocking(move || {
+            let mut builder = app.dialog().file();
+            if let Some(t) = title.filter(|s| !s.trim().is_empty()) {
+                builder = builder.set_title(t);
+            }
+            if let Some(dp) = default_path.filter(|s| !s.trim().is_empty()) {
+                let path = std::path::PathBuf::from(dp);
+                if path.is_dir() {
+                    builder = builder.set_directory(path);
+                } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+                    builder = builder.set_directory(parent);
+                }
+            }
+            if let Some(name) = default_name.filter(|s| !s.trim().is_empty()) {
+                builder = builder.set_file_name(name);
+            }
+            if let Some(exts) = extensions.filter(|e| !e.is_empty()) {
+                let label = filter_name.unwrap_or_else(|| "Files".to_string());
+                let refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
+                builder = builder.add_filter(label, &refs);
+            }
+            builder.blocking_save_file().map(|fp| fp.to_string())
+        })
+        .await
+        .map_err(|e| format!("Ошибка диалога сохранения файла: {e}"))
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, title, default_path, default_name, filter_name, extensions);
+        Err("На Android используйте экспорт через загрузку файла.".to_string())
+    }
+}
+
+#[tauri::command]
+async fn read_text_file_abs(path: String) -> Result<String, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Путь к файлу не указан".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        std::fs::read_to_string(&trimmed)
+            .map_err(|e| format!("Не удалось прочитать файл «{trimmed}»: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения файла: {e}"))?
+}
+
+#[tauri::command]
+async fn write_text_file_abs(path: String, content: String) -> Result<(), String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Путь к файлу не указан".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        let p = std::path::Path::new(&trimmed);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку для файла: {e}"))?;
+            }
+        }
+        std::fs::write(p, content.as_bytes())
+            .map_err(|e| format!("Не удалось записать файл «{trimmed}»: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Ошибка записи файла: {e}"))?
+}
+
+#[tauri::command]
+async fn apply_git_identity(
+    root_path: Option<String>,
+    git_dir_override: Option<String>,
+    author_name: String,
+    author_email: String,
+) -> Result<String, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        let name = author_name.trim().to_string();
+        let email = author_email.trim().to_string();
+        if name.is_empty() && email.is_empty() {
+            return Err("Укажите имя или email автора Git".to_string());
+        }
+        tokio::task::spawn_blocking(move || {
+            let repo = root_path.unwrap_or_default().trim().to_string();
+            let git_dir = git_dir_override.unwrap_or_default().trim().to_string();
+            let use_global = repo.is_empty() && git_dir.is_empty();
+
+            let mut applied: Vec<String> = Vec::new();
+            for (key, value) in [("user.name", name.as_str()), ("user.email", email.as_str())] {
+                if value.is_empty() {
+                    continue;
+                }
+                let mut cmd = std::process::Command::new("git");
+                if !git_dir.is_empty() {
+                    cmd.arg("--git-dir").arg(&git_dir);
+                } else if !repo.is_empty() {
+                    cmd.arg("-C").arg(&repo);
+                }
+                cmd.arg("config");
+                if use_global {
+                    cmd.arg("--global");
+                }
+                cmd.arg(key).arg(value);
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("Не удалось запустить git: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!(
+                        "git config {key} завершился с ошибкой: {}",
+                        stderr.trim()
+                    ));
+                }
+                applied.push(format!("{key}={value}"));
+            }
+            let scope = if use_global { "глобально" } else { "для репозитория" };
+            Ok(format!("Применено {scope}: {}", applied.join(", ")))
+        })
+        .await
+        .map_err(|e| format!("Ошибка настройки Git: {e}"))?
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (root_path, git_dir_override, author_name, author_email);
+        Err("Локальная команда git недоступна на Android.".to_string())
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -927,6 +1158,8 @@ pub fn run() {
             start_remote_host,
             stop_remote_host,
             probe_remote_host,
+            fetch_remote_workspace,
+            remote_send_chat_message,
             upsert_provider,
             set_provider_api_key,
             delete_provider,
@@ -947,6 +1180,12 @@ pub fn run() {
             download_and_install_update,
             get_update_progress,
             open_external_url,
+            pick_directory,
+            pick_file,
+            pick_save_file,
+            read_text_file_abs,
+            write_text_file_abs,
+            apply_git_identity,
         ]);
 
     #[cfg(not(target_os = "android"))]

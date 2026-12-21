@@ -16,6 +16,24 @@ pub fn mask_api_key(key: &str) -> Option<String> {
 pub fn default_providers() -> Vec<ProviderConfig> {
     vec![
         ProviderConfig {
+            id: "pollinations".to_string(),
+            name: "Pollinations AI (Free)".to_string(),
+            base_url: "https://text.pollinations.ai/openai".to_string(),
+            is_online: true,
+            allow_parallel: true,
+            max_concurrent: 3,
+            api_key_masked: None,
+            models: vec![
+                "openai-fast".to_string(),
+                "openai".to_string(),
+                "mistral".to_string(),
+                "deepseek".to_string(),
+            ],
+            context_length: 32768,
+            reasoning_efforts: vec!["none".into(), "low".into(), "medium".into()],
+            status: ProviderStatus::Ok,
+        },
+        ProviderConfig {
             id: "llama-swap".to_string(),
             name: "llama-swap (Local)".to_string(),
             base_url: "http://127.0.0.1:8080/v1".to_string(),

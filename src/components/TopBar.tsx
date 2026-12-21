@@ -2,10 +2,10 @@ import React from 'react';
 import {
   ArrowDownToLine,
   Bot,
-  Download,
   Globe,
   Menu,
   MessageSquare,
+  RefreshCw,
   Settings,
   Sun,
 } from 'lucide-react';
@@ -16,12 +16,14 @@ interface TopBarProps {
   activeRequestCount: number;
   keepAwakeActive: boolean;
   remoteConnectedHost: string | null;
+  remoteSyncSummary?: string | null;
+  remoteSyncing?: boolean;
   availableUpdateVersion: string | null;
   onChangeMode: (mode: AppMode) => void;
   onToggleSidebar: () => void;
-  onOpenMigration: () => void;
   onOpenSettings: () => void;
   onOpenUpdates: () => void;
+  onSyncRemote?: () => void;
   onDisconnectRemote: () => void;
 }
 
@@ -30,31 +32,50 @@ export function TopBar({
   activeRequestCount,
   keepAwakeActive,
   remoteConnectedHost,
+  remoteSyncSummary,
+  remoteSyncing,
   availableUpdateVersion,
   onChangeMode,
   onToggleSidebar,
-  onOpenMigration,
   onOpenSettings,
   onOpenUpdates,
+  onSyncRemote,
   onDisconnectRemote,
 }: TopBarProps) {
   return (
     <div className="shrink-0">
       {remoteConnectedHost && (
-        <div className="flex items-center justify-between gap-3 border-b border-sky-400/35 bg-sky-500/15 px-3 py-1 text-[11.5px] text-sky-900 backdrop-blur-md dark:border-sky-700/45 dark:bg-sky-950/60 dark:text-sky-200">
+        <div
+          data-testid="remote-connected-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-sky-400/35 bg-sky-500/15 px-3 py-1 text-[11.5px] text-sky-900 backdrop-blur-md dark:border-sky-700/45 dark:bg-sky-950/60 dark:text-sky-200"
+        >
           <div className="flex items-center gap-2 min-w-0">
             <Globe className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate">
               Подключено к хосту: <strong className="font-mono">{remoteConnectedHost}</strong>
+              {remoteSyncSummary ? <span className="opacity-80"> · {remoteSyncSummary}</span> : null}
             </span>
           </div>
-          <button
-            type="button"
-            onClick={onDisconnectRemote}
-            className="text-sky-700 underline hover:text-sky-900 dark:text-sky-300 whitespace-nowrap shrink-0"
-          >
-            Отключиться
-          </button>
+          <div className="flex items-center gap-3 shrink-0">
+            {onSyncRemote && (
+              <button
+                type="button"
+                onClick={onSyncRemote}
+                disabled={remoteSyncing}
+                className="inline-flex items-center gap-1 text-sky-800 hover:text-sky-950 disabled:opacity-60 dark:text-sky-200 dark:hover:text-white whitespace-nowrap"
+              >
+                <RefreshCw className={`h-3 w-3 ${remoteSyncing ? 'animate-spin' : ''}`} />
+                {remoteSyncing ? 'Синхронизация…' : 'Синхронизировать'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onDisconnectRemote}
+              className="text-sky-700 underline hover:text-sky-900 dark:text-sky-300 whitespace-nowrap"
+            >
+              Отключиться
+            </button>
+          </div>
         </div>
       )}
 
@@ -139,15 +160,6 @@ export function TopBar({
               <span className="hidden sm:inline">v{availableUpdateVersion}</span>
             </button>
           )}
-          <button
-            type="button"
-            onClick={onOpenMigration}
-            aria-label="Импорт настроек из mwai_godot"
-            className="hidden sm:inline-flex h-8 items-center gap-1.5 rounded-lg border border-slate-400/35 bg-white/30 px-2.5 text-xs font-medium text-slate-700 hover:bg-white/50 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-200 dark:hover:bg-slate-800/65 whitespace-nowrap shrink-0"
-          >
-            <Download className="h-3.5 w-3.5" />
-            Импорт
-          </button>
           <button
             type="button"
             onClick={onOpenSettings}

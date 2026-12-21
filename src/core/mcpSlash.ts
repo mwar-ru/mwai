@@ -237,17 +237,53 @@ export function simulatePreviewMcpProbe(server: McpServerConfig): McpProbeResult
       ? [
           {
             name: 'search_docs',
-            description: 'Поиск по локальной документации проекта (превью MCP)',
+            description: 'Поиск по локальной документации и спецификациям проекта (превью MCP)',
+            input_schema: {
+              type: 'object',
+              properties: {
+                query: { type: 'string', description: 'Поисковый запрос на русском или английском' },
+                limit: { type: 'integer', description: 'Максимум результатов (по умолчанию 5)' },
+                section: { type: 'string', description: 'Необязательный фильтр по разделу' },
+              },
+              required: ['query'],
+            },
           },
           {
             name: 'fetch_schema',
-            description: 'Получить JSON-схему модуля (превью MCP)',
+            description: 'Получить JSON-схему модуля или API-контракта (превью MCP)',
+            input_schema: {
+              type: 'object',
+              properties: {
+                module: { type: 'string', description: 'Имя модуля, например auth или billing' },
+                includeExamples: { type: 'boolean', description: 'Включить примеры запросов' },
+              },
+              required: ['module'],
+            },
           },
         ]
       : [
           {
             name: 'inspect_tree',
             description: 'Анализ структуры каталога через локальный stdio MCP (превью)',
+            input_schema: {
+              type: 'object',
+              properties: {
+                path: { type: 'string', description: 'Путь к директории относительно корня' },
+                maxDepth: { type: 'integer', description: 'Глубина обхода каталогов' },
+              },
+              required: ['path'],
+            },
+          },
+          {
+            name: 'read_multiple_files',
+            description: 'Пакетное чтение нескольких файлов за один вызов',
+            input_schema: {
+              type: 'object',
+              properties: {
+                paths: { type: 'array', description: 'Список путей к файлам' },
+              },
+              required: ['paths'],
+            },
           },
         ];
   return {

@@ -271,9 +271,12 @@ export interface SystemLogEntry {
   message: string;
 }
 
+export type GitServiceKind = 'github' | 'gitlab' | 'gitea' | 'bitbucket' | 'custom';
+
 export interface SettingsState {
   theme: ThemeMode;
   wallpaper: WallpaperStyle;
+  wallpaperSeed?: number;
   accentColor: string;
   accentIntensity: number;
   wallpaperIntensity: number;
@@ -284,6 +287,14 @@ export interface SettingsState {
   uiScalePortrait: number;
   chatsFolder: string;
   projectsContextFolder: string;
+  gitAuthorName?: string;
+  gitAuthorEmail?: string;
+  gitService?: GitServiceKind;
+  gitServiceUrl?: string;
+  gitServiceToken?: string;
+  settingsSyncEnabled?: boolean;
+  settingsSyncFilePath?: string;
+  settingsSyncLastSyncedAt?: string;
   keepAwakeDesktop: boolean;
   minimizeToTray: boolean;
   autostartEnabled: boolean;

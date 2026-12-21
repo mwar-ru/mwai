@@ -6,12 +6,14 @@ import {
   CheckCircle2,
   Copy,
   Cpu,
+  Database,
   Download,
   ExternalLink,
   Eye,
   EyeOff,
   FileDown,
   FolderGit2,
+  FolderSync,
   Globe,
   History,
   KeyRound,
@@ -24,6 +26,7 @@ import {
   RefreshCw,
   Search,
   ShieldCheck,
+  Shuffle,
   Smartphone,
   Sun,
   Trash2,
@@ -41,6 +44,7 @@ import {
 } from '../../core/mcpSlash';
 import { clampAgentMaxSteps } from '../../core/agentLoop';
 import { formatError } from '../../api/transport';
+import { pickSystemSaveFile } from '../../api/dialogs';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import {
   getPlatformDisplayLabel,
@@ -60,18 +64,29 @@ import {
   PROVIDER_PRESETS,
   type ProviderPreset,
 } from '../../core/providerPresets';
+import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
+import {
+  formatRemoteSyncSummary,
+  isRemoteFakeIpWarningUrl,
+  type RemoteSyncState,
+} from '../../core/remoteSync';
 import {
   ACCENT_PRESETS,
   WALLPAPER_OPTIONS,
   buildWallpaperCss,
   computeGradientColor,
+  generateWallpaperSeed,
+  isRandomizedWallpaper,
   normalizeHexColor,
 } from '../../core/themeEngine';
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
+import { PathPickerInput } from '../ui/PathPickerInput';
+import { McpToolsInspector } from './McpToolsInspector';
 import { PromptMemoryPanel } from './PromptMemoryPanel';
 import type {
   BubbleSurfaceMode,
+  GitServiceKind,
   McpServerConfig,
   PlatformKind,
   ProjectSession,
@@ -91,6 +106,7 @@ export type SettingsSection =
   | 'prompts_memory'
   | 'search_mcp'
   | 'agent_git'
+  | 'data_sync'
   | 'appearance'
   | 'sounds_power'
   | 'remote'
@@ -113,7 +129,9 @@ export interface RemoteProbeResultUi {
   app_version: string | null;
   require_password: boolean;
   chats_count: number | null;
+  projects_count?: number | null;
   providers_count: number | null;
+  models_count?: number | null;
   error: string | null;
 }
 
@@ -141,8 +159,8 @@ interface SettingsDrawerProps {
   pendingAndroidApkPath: string | null;
   remoteHostStatus: RemoteHostStatusUi | null;
   remoteProbeStatus: RemoteProbeResultUi | null;
+  remoteSyncState?: RemoteSyncState | null;
   onClose: () => void;
-  onOpenMigration: () => void;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
   onAddCustomProvider: (provider: ProviderConfig, apiKey?: string) => void;
@@ -164,6 +182,8 @@ interface SettingsDrawerProps {
   onRunSlashCommand: (commandName: string) => void;
   onToggleRemoteHost: (enabled: boolean, port: number, requirePassword: boolean) => Promise<void>;
   onConnectRemoteHost: (target: string, token?: string) => Promise<void>;
+  onSyncRemoteHost?: () => Promise<void>;
+  onDisconnectRemoteHost?: () => void;
   onTestSound: () => void;
   onCheckUpdates: () => void;
   onToggleManualUpdateMode: (manual: boolean) => void;
@@ -187,6 +207,14 @@ interface SettingsDrawerProps {
   onExportActiveMarkdown: () => void;
   onExportWorkspaceBackup: () => void;
   onImportWorkspaceBackup: (rawJson: string) => { ok: boolean; summary: string };
+  onExportPortableSettings: () => void;
+  onImportPortableSettings: (rawJson: string) => { ok: boolean; summary: string };
+  onSyncSettingsWrite: (filePath: string) => Promise<{ ok: boolean; summary: string }>;
+  onSyncSettingsRead: (filePath: string) => Promise<{ ok: boolean; summary: string }>;
+  onApplyGitIdentity: (
+    authorName: string,
+    authorEmail: string,
+  ) => Promise<{ ok: boolean; summary: string }>;
 }
 
 export function SettingsDrawer({
@@ -213,8 +241,8 @@ export function SettingsDrawer({
   pendingAndroidApkPath,
   remoteHostStatus,
   remoteProbeStatus,
+  remoteSyncState,
   onClose,
-  onOpenMigration,
   onUpdateSettings,
   onUpdateProvider,
   onAddCustomProvider,
@@ -232,6 +260,8 @@ export function SettingsDrawer({
   onRunSlashCommand,
   onToggleRemoteHost,
   onConnectRemoteHost,
+  onSyncRemoteHost,
+  onDisconnectRemoteHost,
   onTestSound,
   onCheckUpdates,
   onToggleManualUpdateMode,
@@ -250,6 +280,11 @@ export function SettingsDrawer({
   onExportActiveMarkdown,
   onExportWorkspaceBackup,
   onImportWorkspaceBackup,
+  onExportPortableSettings,
+  onImportPortableSettings,
+  onSyncSettingsWrite,
+  onSyncSettingsRead,
+  onApplyGitIdentity,
 }: SettingsDrawerProps) {
   const [internalSection, setInternalSection] = useState<SettingsSection>(initialSection);
   const section = activeSection ?? internalSection;
@@ -359,6 +394,14 @@ export function SettingsDrawer({
   const [remoteConnecting, setRemoteConnecting] = useState(false);
   const [tokenCopied, setTokenCopied] = useState(false);
   const [backupNotice, setBackupNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [portableNotice, setPortableNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [showGitToken, setShowGitToken] = useState(false);
+  const [gitIdentityBusy, setGitIdentityBusy] = useState(false);
+  const [gitIdentityNotice, setGitIdentityNotice] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
 
   const applyPresetToNewForm = (preset: ProviderPreset) => {
     setNewProvName(preset.name);
@@ -419,11 +462,19 @@ export function SettingsDrawer({
     },
     {
       id: 'agent_git',
-      title: 'Агент, папки, генерация и бэкапы',
+      title: 'Агент, Git и генерация',
       subtitle: settings.unlimitedAgentSteps
-        ? 'Без лимита шагов · параметры LLM · бэкапы'
+        ? 'Без лимита шагов · Git · параметры LLM'
         : `До ${clampAgentMaxSteps(settings.maxAgentSteps)} шагов · Git · параметры LLM`,
       icon: <FolderGit2 className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
+    },
+    {
+      id: 'data_sync',
+      title: 'Данные, экспорт и синхронизация',
+      subtitle: settings.settingsSyncEnabled && settings.settingsSyncFilePath
+        ? 'Файл синхронизации активен (без токенов)'
+        : 'Экспорт JSON/Markdown · бэкапы · синхронизация',
+      icon: <Database className="h-4 w-4 text-teal-600 dark:text-teal-400" />,
     },
     {
       id: 'appearance',
@@ -566,19 +617,6 @@ export function SettingsDrawer({
                 </button>
               );
             })}
-            <div className="pt-2 mt-auto">
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onOpenMigration();
-                }}
-                className="flex w-full items-center justify-between rounded-xl border border-dashed border-sky-400/60 bg-sky-50/60 px-3 py-2.5 text-left text-[11.5px] font-semibold text-sky-800 hover:bg-sky-50 dark:border-sky-500/40 dark:bg-sky-950/30 dark:text-sky-200 dark:hover:bg-sky-950/50"
-              >
-                <span>Импорт из mwai_godot…</span>
-                <span>→</span>
-              </button>
-            </div>
           </nav>
 
           <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 space-y-4 sm:p-5">
@@ -609,17 +647,6 @@ export function SettingsDrawer({
                     </button>
                   ))}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClose();
-                    onOpenMigration();
-                  }}
-                  className="flex w-full items-center justify-between rounded-xl border border-dashed border-sky-400/60 bg-sky-50/50 p-3.5 text-left text-xs font-semibold text-sky-800 hover:bg-sky-50 dark:border-sky-500/40 dark:bg-sky-950/30 dark:text-sky-200 dark:hover:bg-sky-950/50"
-                >
-                  <span>Импорт настроек и проектов из mwai_godot…</span>
-                  <span>Открыть</span>
-                </button>
               </div>
             )}
 
@@ -1226,19 +1253,11 @@ export function SettingsDrawer({
                                     Подключено ({probe.server_name || mcp.name}
                                     {probe.protocol_version ? ` · v${probe.protocol_version}` : ''}) — инструментов: {probe.tools.length}
                                   </div>
-                                  {probe.tools.length > 0 && (
-                                    <div className="flex flex-wrap gap-1 pt-0.5">
-                                      {probe.tools.slice(0, 8).map((t) => (
-                                        <span
-                                          key={t.name}
-                                          title={t.description}
-                                          className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
-                                        >
-                                          {t.name}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  )}
+                                  <McpToolsInspector
+                                    serverId={mcp.id}
+                                    serverName={probe.server_name || mcp.name}
+                                    tools={probe.tools}
+                                  />
                                 </div>
                               ) : (
                                 <div>Ошибка проверки: {probe.error || 'сервер недоступен'}</div>
@@ -1716,27 +1735,179 @@ export function SettingsDrawer({
           {section === 'agent_git' && (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
               <div className="space-y-4">
-                <div>
-                  <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                    Фиксированная папка хранения отдельных чатов
-                  </label>
-                  <input
-                    type="text"
+                <div className="space-y-3 rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    Папки хранения
+                  </div>
+                  <PathPickerInput
+                    mode="directory"
+                    label="Фиксированная папка хранения отдельных чатов"
                     value={settings.chatsFolder}
-                    onChange={(e) => onUpdateSettings({ chatsFolder: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                    onChange={(val) => onUpdateSettings({ chatsFolder: val })}
+                    placeholder="C:\Users\...\Documents\mwai\chats"
+                    dialogTitle="Выберите папку хранения чатов"
+                    testId="input-chats-folder"
+                  />
+                  <PathPickerInput
+                    mode="directory"
+                    label="Общая папка контекстов проектов"
+                    value={settings.projectsContextFolder}
+                    onChange={(val) => onUpdateSettings({ projectsContextFolder: val })}
+                    placeholder="C:\Users\...\Documents\mwai\projects"
+                    dialogTitle="Выберите общую папку контекстов проектов"
+                    testId="input-projects-context-folder"
                   />
                 </div>
-                <div>
-                  <label className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
-                    Общая папка контекстов проектов
-                  </label>
-                  <input
-                    type="text"
-                    value={settings.projectsContextFolder}
-                    onChange={(e) => onUpdateSettings({ projectsContextFolder: e.target.value })}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                  />
+
+                {/* Git identity & Forge service settings */}
+                <div
+                  data-testid="git-forge-settings-card"
+                  className="space-y-3 rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50"
+                >
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Git и хостинг-сервис (GitHub / GitLab / Gitea / Bitbucket)
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Используется для подписи коммитов, проверки CI и релизов. Токен хранится только
+                      локально и никогда не попадает в экспорт, файл синхронизации или промпты.
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                        Имя автора (user.name)
+                      </span>
+                      <input
+                        type="text"
+                        value={settings.gitAuthorName}
+                        onChange={(e) => onUpdateSettings({ gitAuthorName: e.target.value })}
+                        placeholder="mwar_ru"
+                        aria-label="Имя автора Git"
+                        data-testid="input-git-author-name"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                        Email автора (user.email)
+                      </span>
+                      <input
+                        type="email"
+                        value={settings.gitAuthorEmail}
+                        onChange={(e) => onUpdateSettings({ gitAuthorEmail: e.target.value })}
+                        placeholder="you@example.com"
+                        aria-label="Email автора Git"
+                        data-testid="input-git-author-email"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                        Git-сервис
+                      </span>
+                      <AnimatedSelect<GitServiceKind>
+                        value={settings.gitService ?? 'github'}
+                        onChange={(next) => {
+                          const preset = GIT_SERVICE_PRESETS.find((p) => p.id === next);
+                          onUpdateSettings({
+                            gitService: next,
+                            gitServiceUrl: preset?.defaultUrl || settings.gitServiceUrl || '',
+                          });
+                        }}
+                        ariaLabel="Выбор Git-сервиса"
+                        size="sm"
+                        options={GIT_SERVICE_PRESETS.map((p) => ({
+                          value: p.id,
+                          label: p.label,
+                        }))}
+                      />
+                    </div>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                        Адрес сервиса (URL)
+                      </span>
+                      <input
+                        type="url"
+                        value={settings.gitServiceUrl ?? ''}
+                        onChange={(e) => onUpdateSettings({ gitServiceUrl: e.target.value })}
+                        placeholder={
+                          GIT_SERVICE_PRESETS.find((p) => p.id === (settings.gitService ?? 'github'))
+                            ?.defaultUrl || 'https://github.com'
+                        }
+                        aria-label="URL Git-сервиса"
+                        data-testid="input-git-service-url"
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                  </div>
+                  <div className="space-y-1">
+                    <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                      Токен доступа ({GIT_SERVICE_PRESETS.find((p) => p.id === (settings.gitService ?? 'github'))?.tokenHint || 'Personal Access Token'})
+                    </span>
+                    <div className="relative">
+                      <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        type={showGitToken ? 'text' : 'password'}
+                        value={settings.gitServiceToken ?? ''}
+                        onChange={(e) => onUpdateSettings({ gitServiceToken: e.target.value })}
+                        placeholder="ghp_… / glpat-… (хранится локально)"
+                        aria-label="Токен доступа Git-сервиса"
+                        data-testid="input-git-service-token"
+                        autoComplete="off"
+                        className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-9 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowGitToken((v) => !v)}
+                        aria-label={showGitToken ? 'Скрыть Git-токен' : 'Показать Git-токен'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        {showGitToken ? (
+                          <EyeOff className="h-3.5 w-3.5" />
+                        ) : (
+                          <Eye className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={gitIdentityBusy}
+                      data-testid="btn-apply-git-identity"
+                      onClick={async () => {
+                        setGitIdentityBusy(true);
+                        setGitIdentityNotice(null);
+                        try {
+                          const res = await onApplyGitIdentity(
+                            settings.gitAuthorName ?? '',
+                            settings.gitAuthorEmail ?? '',
+                          );
+                          setGitIdentityNotice({ ok: res.ok, text: res.summary });
+                        } finally {
+                          setGitIdentityBusy(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      {gitIdentityBusy ? 'Применяю…' : 'Применить user.name / email в Git'}
+                    </button>
+                  </div>
+                  {gitIdentityNotice && (
+                    <div
+                      className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                        gitIdentityNotice.ok
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                      }`}
+                    >
+                      {gitIdentityNotice.text}
+                    </div>
+                  )}
                 </div>
 
                 <div className="rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50 space-y-2.5">
@@ -1927,70 +2098,6 @@ export function SettingsDrawer({
                   </div>
                 </div>
 
-                {/* Export & Backup */}
-                <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-2.5">
-                  <div>
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      Экспорт диалогов и резервные копии
-                    </div>
-                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                      Выгрузите текущий чат/проект в Markdown или сохраните портативный JSON-бэкап
-                      (без API-ключей).
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={onExportActiveMarkdown}
-                      data-testid="btn-export-markdown"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                    >
-                      <FileDown className="h-3.5 w-3.5" />
-                      Экспорт в Markdown
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onExportWorkspaceBackup}
-                      data-testid="btn-export-backup"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Скачать бэкап JSON
-                    </button>
-                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800">
-                      <Upload className="h-3.5 w-3.5" />
-                      Восстановить JSON
-                      <input
-                        type="file"
-                        accept="application/json,.json"
-                        className="hidden"
-                        onChange={(e) => {
-                          const file = e.target.files?.[0];
-                          if (!file) return;
-                          const reader = new FileReader();
-                          reader.onload = () => {
-                            const raw = typeof reader.result === 'string' ? reader.result : '';
-                            const res = onImportWorkspaceBackup(raw);
-                            setBackupNotice({ ok: res.ok, text: res.summary });
-                          };
-                          reader.readAsText(file);
-                          e.target.value = '';
-                        }}
-                      />
-                    </label>
-                  </div>
-                  {backupNotice && (
-                    <div
-                      className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
-                        backupNotice.ok
-                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                      }`}
-                    >
-                      {backupNotice.text}
-                    </div>
-                  )}
-                </div>
               </div>
 
               {/* User custom shell commands section ("как в Godot версии") */}
@@ -2295,6 +2402,294 @@ export function SettingsDrawer({
             </div>
           )}
 
+          {section === 'data_sync' && (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
+              <div className="space-y-4">
+                {/* Portable settings export/import (secret-free) */}
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-2.5">
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Экспорт и импорт настроек (JSON, без токенов)
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      Универсальный формат <span className="font-mono">mwai-settings-v2</span>:
+                      переносит тему, обои, параметры генерации, провайдеров, MCP-серверы,
+                      команды, шаблоны и правила памяти. Локальные API-ключи и токены при импорте
+                      сохраняются и не перезаписываются.
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onExportPortableSettings}
+                      data-testid="btn-export-portable-settings"
+                      className="inline-flex items-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Экспорт настроек
+                    </button>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800">
+                      <Upload className="h-3.5 w-3.5" />
+                      Импорт настроек
+                      <input
+                        type="file"
+                        accept="application/json,.json"
+                        data-testid="input-import-portable-settings"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            const raw = typeof reader.result === 'string' ? reader.result : '';
+                            const res = onImportPortableSettings(raw);
+                            setPortableNotice({ ok: res.ok, text: res.summary });
+                          };
+                          reader.readAsText(file);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {portableNotice && (
+                    <div
+                      className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                        portableNotice.ok
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      }`}
+                    >
+                      {portableNotice.text}
+                    </div>
+                  )}
+                </div>
+
+                {/* Full workspace backup + Markdown export */}
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-2.5">
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Экспорт диалогов и полный бэкап рабочего пространства
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Выгрузите активный чат/проект в Markdown или сохраните полную копию всех
+                      диалогов, проектов, планов и правил памяти (без API-ключей и токенов).
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onExportActiveMarkdown}
+                      data-testid="btn-export-markdown"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <FileDown className="h-3.5 w-3.5" />
+                      Экспорт в Markdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onExportWorkspaceBackup}
+                      data-testid="btn-export-backup"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Скачать бэкап JSON
+                    </button>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800">
+                      <Upload className="h-3.5 w-3.5" />
+                      Восстановить бэкап
+                      <input
+                        type="file"
+                        accept="application/json,.json"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            const raw = typeof reader.result === 'string' ? reader.result : '';
+                            const res = onImportWorkspaceBackup(raw);
+                            setBackupNotice({ ok: res.ok, text: res.summary });
+                          };
+                          reader.readAsText(file);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {backupNotice && (
+                    <div
+                      className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                        backupNotice.ok
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      }`}
+                    >
+                      {backupNotice.text}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Live local sync file (OneDrive / Dropbox / Syncthing) */}
+              <div
+                data-testid="settings-sync-file-card"
+                className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3"
+              >
+                <div className="flex items-start gap-2.5">
+                  <FolderSync className="mt-0.5 h-4 w-4 shrink-0 text-teal-600 dark:text-teal-400" />
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Живой файл синхронизации настроек
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      Укажите файл в общей папке (OneDrive, Dropbox, Syncthing, Google Drive) —
+                      все настройки, провайдеры, MCP, команды и правила памяти будут автоматически
+                      синхронизироваться между устройствами.
+                    </div>
+                  </div>
+                </div>
+
+                <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[11px] leading-relaxed text-emerald-800 dark:text-emerald-200">
+                  <span className="inline-flex items-center gap-1 font-semibold">
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    Без секретов:
+                  </span>{' '}
+                  API-ключи провайдеров, Bearer-токены MCP и Git-токен <strong>никогда</strong> не
+                  записываются в файл синхронизации.
+                </div>
+
+                <PathPickerInput
+                  mode="file"
+                  label="Путь к файлу синхронизации (.json)"
+                  value={settings.settingsSyncFilePath ?? ''}
+                  onChange={(val) => onUpdateSettings({ settingsSyncFilePath: val })}
+                  placeholder="C:\Users\...\OneDrive\mwai-settings.json"
+                  dialogTitle="Выберите файл синхронизации настроек"
+                  filterName="JSON Settings"
+                  extensions={['json']}
+                  testId="input-settings-sync-path"
+                />
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="btn-create-sync-file"
+                    onClick={async () => {
+                      if (!isTauri) {
+                        setSyncNotice({
+                          ok: false,
+                          text: 'В веб-превью системный диалог сохранения недоступен — в десктопной версии он создаёт файл в OneDrive/Dropbox/Syncthing.',
+                        });
+                        return;
+                      }
+                      try {
+                        const picked = await pickSystemSaveFile({
+                          title: 'Создать файл синхронизации настроек mwai',
+                          defaultPath: settings.settingsSyncFilePath || undefined,
+                          defaultName: 'mwai-settings.json',
+                          filterName: 'JSON Settings',
+                          extensions: ['json'],
+                        });
+                        if (picked) {
+                          onUpdateSettings({
+                            settingsSyncFilePath: picked,
+                            settingsSyncEnabled: true,
+                          });
+                          const written = await onSyncSettingsWrite(picked);
+                          setSyncNotice({ ok: written.ok, text: written.summary });
+                        }
+                      } catch (err) {
+                        setSyncNotice({
+                          ok: false,
+                          text: formatError(err, 'Не удалось создать файл синхронизации.'),
+                        });
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[11.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    Создать новый файл…
+                  </button>
+                </div>
+
+                <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-white/60 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.settingsSyncEnabled)}
+                    onChange={(e) =>
+                      onUpdateSettings({ settingsSyncEnabled: e.target.checked })
+                    }
+                    data-testid="toggle-settings-sync-enabled"
+                    className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
+                  />
+                  <div>
+                    <div className="font-medium text-slate-900 dark:text-slate-100">
+                      Автоматически обновлять файл при изменении настроек
+                    </div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      {settings.settingsSyncLastSyncedAt
+                        ? `Последняя синхронизация: ${new Date(settings.settingsSyncLastSyncedAt).toLocaleString('ru-RU')}`
+                        : 'Синхронизация ещё не выполнялась'}
+                    </div>
+                  </div>
+                </label>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={syncBusy || !(settings.settingsSyncFilePath ?? '').trim()}
+                    data-testid="btn-sync-write"
+                    onClick={async () => {
+                      setSyncBusy(true);
+                      setSyncNotice(null);
+                      try {
+                        const res = await onSyncSettingsWrite(settings.settingsSyncFilePath ?? '');
+                        setSyncNotice({ ok: res.ok, text: res.summary });
+                      } finally {
+                        setSyncBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Записать сейчас
+                  </button>
+                  <button
+                    type="button"
+                    disabled={syncBusy || !(settings.settingsSyncFilePath ?? '').trim()}
+                    data-testid="btn-sync-read"
+                    onClick={async () => {
+                      setSyncBusy(true);
+                      setSyncNotice(null);
+                      try {
+                        const res = await onSyncSettingsRead(settings.settingsSyncFilePath ?? '');
+                        setSyncNotice({ ok: res.ok, text: res.summary });
+                      } finally {
+                        setSyncBusy(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Upload className="h-3.5 w-3.5" />
+                    Загрузить из файла
+                  </button>
+                </div>
+
+                {syncNotice && (
+                  <div
+                    className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                      syncNotice.ok
+                        ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                        : 'bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                    }`}
+                  >
+                    {syncNotice.text}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {section === 'appearance' && (() => {
             const safeAccent = normalizeHexColor(settings.accentColor);
             const autoGradientEnd = computeGradientColor(safeAccent);
@@ -2313,7 +2708,14 @@ export function SettingsDrawer({
                       <button
                         key={t}
                         type="button"
-                        onClick={() => onUpdateSettings({ theme: t })}
+                        onClick={() =>
+                          onUpdateSettings({
+                            theme: t,
+                            wallpaperSeed: isRandomizedWallpaper(settings.wallpaper)
+                              ? generateWallpaperSeed()
+                              : settings.wallpaperSeed,
+                          })
+                        }
                         aria-pressed={settings.theme === t}
                         className={`rounded-lg border px-3 py-2 font-medium transition-colors ${
                           settings.theme === t
@@ -2532,13 +2934,28 @@ export function SettingsDrawer({
                 {/* Live wallpaper selector & UI scales */}
                 <div className="space-y-4">
                 <div>
-                  <div className="mb-2 flex items-center justify-between">
+                  <div className="mb-2 flex items-center justify-between gap-2">
                     <span className="font-semibold text-slate-800 dark:text-slate-200">
                       Фон рабочей области
                     </span>
-                    <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
-                      {WALLPAPER_OPTIONS.length} вариантов
-                    </span>
+                    <div className="flex items-center gap-2">
+                      {isRandomizedWallpaper(settings.wallpaper) && (
+                        <button
+                          type="button"
+                          data-testid="btn-shuffle-wallpaper"
+                          onClick={() =>
+                            onUpdateSettings({ wallpaperSeed: generateWallpaperSeed() })
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300/80 bg-white/70 px-2 py-0.5 text-[10.5px] font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <Shuffle className="h-3 w-3" />
+                          Перемешать узор
+                        </button>
+                      )}
+                      <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                        {WALLPAPER_OPTIONS.length} вариантов
+                      </span>
+                    </div>
                   </div>
                   <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-4">
                     {WALLPAPER_OPTIONS.map((w) => {
@@ -2549,12 +2966,20 @@ export function SettingsDrawer({
                         safeAccent,
                         autoGradientEnd,
                         isDarkActive,
+                        settings.wallpaperSeed,
                       );
                       return (
                         <button
                           key={w.id}
                           type="button"
-                          onClick={() => onUpdateSettings({ wallpaper: w.id })}
+                          onClick={() =>
+                            onUpdateSettings({
+                              wallpaper: w.id,
+                              ...(isRandomizedWallpaper(w.id)
+                                ? { wallpaperSeed: generateWallpaperSeed() }
+                                : {}),
+                            })
+                          }
                           aria-pressed={active}
                           className={`flex flex-col gap-1 rounded-lg border p-1 text-center transition-colors ${
                             active
@@ -2914,6 +3339,9 @@ export function SettingsDrawer({
                             </span>
                           ))}
                         </div>
+                        <div className="text-[10px] leading-relaxed opacity-75">
+                          Виртуальные TUN / fake-ip адреса (например, <span className="font-mono">198.18.0.0/15</span> от Mihomo / Clash) отфильтровываются автоматически — первыми показываются реальные <span className="font-mono">192.168.x.x</span> / <span className="font-mono">10.x.x.x</span> / Tailscale.
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2967,7 +3395,63 @@ export function SettingsDrawer({
                   </button>
                 </div>
 
-                {remoteProbeStatus && (
+                {isRemoteFakeIpWarningUrl(remoteTarget) && (
+                  <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                    Адрес из диапазона <span className="font-mono">198.18.0.0/15</span> — это виртуальный шлюз Mihomo / Clash TUN, недоступный с телефона. Укажите реальный локальный IP ПК (например, <span className="font-mono">192.168.x.x:18480</span>) или адрес Tailscale.
+                  </div>
+                )}
+
+                {remoteSyncState ? (
+                  <div
+                    data-testid="remote-sync-card"
+                    className="space-y-2 rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-3 py-2.5 text-[11px] text-emerald-950 dark:text-emerald-100"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        Синхронизировано с {remoteSyncState.endpoint}
+                        {remoteSyncState.appVersion ? ` (v${remoteSyncState.appVersion})` : ''}
+                      </span>
+                      <span className="text-[10.5px] opacity-80">
+                        {remoteSyncState.wsConnected ? 'WebSocket · онлайн' : 'HTTP-снимок'}
+                      </span>
+                    </div>
+                    <div className="font-mono text-[10.5px] opacity-90">
+                      {formatRemoteSyncSummary(remoteSyncState)}
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] opacity-80">
+                      <span>Обновлено: {remoteSyncState.lastSyncedAt}</span>
+                      <div className="flex items-center gap-2">
+                        {onSyncRemoteHost && (
+                          <button
+                            type="button"
+                            disabled={remoteSyncState.syncing}
+                            onClick={() => {
+                              void onSyncRemoteHost();
+                            }}
+                            className="inline-flex items-center gap-1 rounded bg-white/80 px-2 py-0.5 font-semibold text-emerald-800 hover:bg-white disabled:opacity-50 dark:bg-slate-950/70 dark:text-emerald-200"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${remoteSyncState.syncing ? 'animate-spin' : ''}`} />
+                            {remoteSyncState.syncing ? 'Обновление…' : 'Синхронизировать'}
+                          </button>
+                        )}
+                        {onDisconnectRemoteHost && (
+                          <button
+                            type="button"
+                            onClick={onDisconnectRemoteHost}
+                            className="rounded px-2 py-0.5 font-semibold text-rose-700 hover:bg-rose-500/15 dark:text-rose-300"
+                          >
+                            Отключиться
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    {remoteSyncState.error && (
+                      <div className="rounded bg-rose-500/15 px-2 py-1 text-[10.5px] text-rose-700 dark:text-rose-200">
+                        {remoteSyncState.error}
+                      </div>
+                    )}
+                  </div>
+                ) : remoteProbeStatus ? (
                   <div
                     className={`rounded-lg px-3 py-2 text-[11px] ${
                       remoteProbeStatus.ok
@@ -2980,14 +3464,17 @@ export function SettingsDrawer({
                         Подключено к <strong>{remoteProbeStatus.endpoint}</strong>
                         {remoteProbeStatus.app_version ? ` (v${remoteProbeStatus.app_version})` : ''}
                         {typeof remoteProbeStatus.chats_count === 'number'
-                          ? ` · чатов: ${remoteProbeStatus.chats_count}, провайдеров: ${remoteProbeStatus.providers_count ?? 0}`
+                          ? ` · чатов: ${remoteProbeStatus.chats_count}, проектов: ${remoteProbeStatus.projects_count ?? 0}, провайдеров: ${remoteProbeStatus.providers_count ?? 0}`
+                          : ''}
+                        {typeof remoteProbeStatus.models_count === 'number'
+                          ? ` (моделей: ${remoteProbeStatus.models_count})`
                           : ''}
                       </span>
                     ) : (
                       <span>{remoteProbeStatus.error || 'Не удалось подключиться к хосту'}</span>
                     )}
                   </div>
-                )}
+                ) : null}
               </div>
             </div>
           )}

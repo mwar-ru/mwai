@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_COMBINED_SIDE_WIDTH_RATIO,
   clampDesktopColumnWidths,
   getActiveDesktopPanelTabs,
   isVerticalLayoutViewport,
@@ -38,19 +39,44 @@ test('resolveInitialAgentSideTab keeps vertical startup on feed while restoring 
   assert.equal(resolveInitialAgentSideTab('invalid', false), 'files');
 });
 
-test('multi-column desktop panel resolution and width clamping work cleanly', () => {
-  const panels = resolveInitialDesktopPanels({ plan: false, files: true, terminal: true, preview: false });
-  assert.deepEqual(getActiveDesktopPanelTabs(panels, true), ['files', 'terminal']);
-  assert.deepEqual(getActiveDesktopPanelTabs(panels, false), ['files']);
+test('independent desktop column widths allow up to 80% combined and never scale sibling panels during drag', () => {
+  const panels = resolveInitialDesktopPanels({ plan: true, files: true, terminal: true, preview: true });
+  const openTabs = getActiveDesktopPanelTabs(panels, true);
+  assert.deepEqual(openTabs, ['plan', 'files', 'terminal', 'preview']);
+  assert.deepEqual(getActiveDesktopPanelTabs(panels, false), ['plan']);
 
-  const clamped = clampDesktopColumnWidths({ sidebar: 50, primaryPanel: 1200, secondaryPanel: 900 }, 1680);
-  assert.equal(clamped.sidebar, 196);
-  assert.equal(clamped.primaryPanel, 640);
-  assert.equal(clamped.secondaryPanel, 640);
+  // Single-column drag clamps only the active column; siblings remain untouched
+  const dragged = clampDesktopColumnWidths(
+    { sidebar: 200, plan: 240, files: 900, terminal: 260, preview: 260 },
+    1680,
+    'files',
+    openTabs,
+  );
+  assert.equal(dragged.sidebar, 200);
+  assert.equal(dragged.plan, 240);
+  assert.equal(dragged.terminal, 260);
+  assert.equal(dragged.preview, 260);
+  const total = dragged.sidebar + dragged.plan + dragged.files + dragged.terminal + dragged.preview;
+  assert.equal(total, Math.round(1680 * MAX_COMBINED_SIDE_WIDTH_RATIO));
 
-  const parsedWidths = parsePersistedDesktopColumnWidths(JSON.stringify({ sidebar: 310, primaryPanel: 440 }));
-  assert.equal(parsedWidths.sidebar, 310);
-  assert.equal(parsedWidths.primaryPanel, 440);
+  // Legacy primaryPanel/secondaryPanel migration works cleanly
+  const migrated = parsePersistedDesktopColumnWidths(
+    JSON.stringify({ sidebar: 310, primaryPanel: 440, secondaryPanel: 375 }),
+  );
+  assert.equal(migrated.sidebar, 310);
+  assert.equal(migrated.plan, 440);
+  assert.equal(migrated.files, 440);
+  assert.equal(migrated.terminal, 375);
+  assert.equal(migrated.preview, 375);
+
+  // New independent keys persist separately
+  const independent = parsePersistedDesktopColumnWidths(
+    JSON.stringify({ sidebar: 260, plan: 290, files: 340, terminal: 410, preview: 455 }),
+  );
+  assert.equal(independent.plan, 290);
+  assert.equal(independent.files, 340);
+  assert.equal(independent.terminal, 410);
+  assert.equal(independent.preview, 455);
 });
 
 test('parsePersistedUiNavState restores valid mode, ids, panels, and desktop tab safely', () => {

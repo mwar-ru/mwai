@@ -131,6 +131,20 @@ export const PROVIDER_PRESETS: ProviderPreset[] = [
 
   // Online APIs
   {
+    id: 'pollinations',
+    label: 'Pollinations (Free)',
+    name: 'Pollinations AI (Free)',
+    baseUrl: 'https://text.pollinations.ai/openai',
+    isOnline: true,
+    allowParallel: true,
+    maxConcurrent: 3,
+    models: ['openai-fast', 'openai', 'mistral', 'deepseek'],
+    contextLength: 32768,
+    reasoningEfforts: ['none', 'low', 'medium'],
+    keyPlaceholder: 'Не требуется (работает бесплатно без ключа)',
+    note: 'Бесплатный OpenAI-совместимый провайдер для мгновенного старта без регистрации',
+  },
+  {
     id: 'gemini',
     label: 'Gemini',
     name: 'Google Gemini',
