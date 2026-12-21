@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Debug, Clone, Serialize)]
@@ -6,6 +6,12 @@ pub struct TelegramBotInfo {
     pub id: i64,
     pub username: String,
     pub first_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TelegramBotCommandDef {
+    pub command: String,
+    pub description: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -17,6 +23,8 @@ pub struct TelegramIncomingMessage {
     pub from_name: Option<String>,
     pub text: String,
     pub date_unix: i64,
+    pub callback_query_id: Option<String>,
+    pub is_callback: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,7 +145,58 @@ pub async fn update_profile(
     }
 }
 
-pub async fn send_message(bot_token: &str, chat_id: &str, text: &str) -> Result<i64, String> {
+pub async fn set_my_commands(
+    bot_token: &str,
+    commands: Vec<TelegramBotCommandDef>,
+) -> Result<String, String> {
+    let token = clean_token(bot_token)?;
+    let client = build_client(15)?;
+    let cleaned: Vec<TelegramBotCommandDef> = commands
+        .into_iter()
+        .filter_map(|c| {
+            let cmd = c.command.trim().trim_start_matches('/').to_ascii_lowercase();
+            let desc = c.description.trim().chars().take(250).collect::<String>();
+            if cmd.is_empty() || desc.is_empty() {
+                None
+            } else {
+                Some(TelegramBotCommandDef {
+                    command: cmd,
+                    description: desc,
+                })
+            }
+        })
+        .take(100)
+        .collect();
+
+    let url = format!("https://api.telegram.org/bot{token}/setMyCommands");
+    let resp = client
+        .post(&url)
+        .json(&serde_json::json!({ "commands": cleaned }))
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка setMyCommands: {e}"))?;
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ setMyCommands: {e}"))?;
+    check_telegram_json(&json, "setMyCommands")?;
+
+    let menu_url = format!("https://api.telegram.org/bot{token}/setChatMenuButton");
+    let _ = client
+        .post(&menu_url)
+        .json(&serde_json::json!({ "menu_button": { "type": "commands" } }))
+        .send()
+        .await;
+
+    Ok(format!("В Telegram добавлены команды меню ({}).", cleaned.len()))
+}
+
+pub async fn send_message(
+    bot_token: &str,
+    chat_id: &str,
+    text: &str,
+    reply_markup: Option<Value>,
+) -> Result<i64, String> {
     let token = clean_token(bot_token)?;
     let chat = chat_id.trim();
     if chat.is_empty() {
@@ -145,13 +204,19 @@ pub async fn send_message(bot_token: &str, chat_id: &str, text: &str) -> Result<
     }
     let client = build_client(20)?;
     let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    let mut payload = serde_json::json!({
+        "chat_id": chat,
+        "text": text,
+        "disable_web_page_preview": true
+    });
+    if let Some(markup) = reply_markup {
+        if !markup.is_null() {
+            payload["reply_markup"] = markup;
+        }
+    }
     let resp = client
         .post(&url)
-        .json(&serde_json::json!({
-            "chat_id": chat,
-            "text": text,
-            "disable_web_page_preview": true
-        }))
+        .json(&payload)
         .send()
         .await
         .map_err(|e| format!("Ошибка отправки в Telegram: {e}"))?;
@@ -161,6 +226,87 @@ pub async fn send_message(bot_token: &str, chat_id: &str, text: &str) -> Result<
         .map_err(|e| format!("Некорректный ответ sendMessage: {e}"))?;
     let result = check_telegram_json(&json, "sendMessage")?;
     Ok(result.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+}
+
+pub async fn edit_message_text(
+    bot_token: &str,
+    chat_id: &str,
+    message_id: i64,
+    text: &str,
+    reply_markup: Option<Value>,
+) -> Result<(), String> {
+    let token = clean_token(bot_token)?;
+    let chat = chat_id.trim();
+    if chat.is_empty() || message_id <= 0 {
+        return Err("Некорректные chat_id/message_id для обновления сообщения.".to_string());
+    }
+    let client = build_client(20)?;
+    let url = format!("https://api.telegram.org/bot{token}/editMessageText");
+    let mut payload = serde_json::json!({
+        "chat_id": chat,
+        "message_id": message_id,
+        "text": text,
+        "disable_web_page_preview": true
+    });
+    if let Some(markup) = reply_markup {
+        if !markup.is_null() {
+            payload["reply_markup"] = markup;
+        }
+    }
+    let resp = client
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка editMessageText в Telegram: {e}"))?;
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ editMessageText: {e}"))?;
+    if json.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return Ok(());
+    }
+    let desc = json
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if desc.to_ascii_lowercase().contains("message is not modified") {
+        return Ok(());
+    }
+    check_telegram_json(&json, "editMessageText")?;
+    Ok(())
+}
+
+pub async fn answer_callback_query(
+    bot_token: &str,
+    callback_query_id: &str,
+    text: Option<&str>,
+) -> Result<(), String> {
+    let token = clean_token(bot_token)?;
+    let cq_id = callback_query_id.trim();
+    if cq_id.is_empty() {
+        return Ok(());
+    }
+    let client = build_client(12)?;
+    let url = format!("https://api.telegram.org/bot{token}/answerCallbackQuery");
+    let mut payload = serde_json::json!({
+        "callback_query_id": cq_id
+    });
+    if let Some(note) = text.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["text"] = serde_json::json!(note.chars().take(190).collect::<String>());
+    }
+    let resp = client
+        .post(&url)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка answerCallbackQuery: {e}"))?;
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ answerCallbackQuery: {e}"))?;
+    let _ = check_telegram_json(&json, "answerCallbackQuery");
+    Ok(())
 }
 
 pub async fn send_document(
@@ -248,7 +394,7 @@ pub async fn poll_updates(
     let url = format!("https://api.telegram.org/bot{token}/getUpdates");
     let mut payload = serde_json::json!({
         "timeout": poll_timeout,
-        "allowed_updates": ["message"]
+        "allowed_updates": ["message", "callback_query"]
     });
     if let Some(off) = offset {
         payload["offset"] = serde_json::json!(off);
@@ -273,6 +419,61 @@ pub async fn poll_updates(
             let update_id = item.get("update_id").and_then(|v| v.as_i64()).unwrap_or(0);
             if update_id >= next_offset {
                 next_offset = update_id + 1;
+            }
+            if let Some(cb) = item.get("callback_query") {
+                let cq_id = cb
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let Some(data) = cb.get("data").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let msg = cb.get("message");
+                let chat_id = msg
+                    .and_then(|m| m.get("chat"))
+                    .and_then(|c| c.get("id"))
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| cb.get("from").and_then(|f| f.get("id")).and_then(|v| v.as_i64()))
+                    .map(|n| n.to_string())
+                    .unwrap_or_default();
+                if chat_id.is_empty() {
+                    continue;
+                }
+                let from_id = cb
+                    .get("from")
+                    .and_then(|f| f.get("id"))
+                    .and_then(|v| v.as_i64())
+                    .map(|n| n.to_string());
+                let from_name = cb.get("from").and_then(|f| {
+                    f.get("username")
+                        .and_then(|v| v.as_str())
+                        .map(|u| format!("@{u}"))
+                        .or_else(|| {
+                            f.get("first_name")
+                                .and_then(|v| v.as_str())
+                                .map(ToString::to_string)
+                        })
+                });
+                let message_id = msg
+                    .and_then(|m| m.get("message_id"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let date_unix = msg
+                    .and_then(|m| m.get("date"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                messages.push(TelegramIncomingMessage {
+                    update_id,
+                    message_id,
+                    chat_id,
+                    from_id,
+                    from_name,
+                    text: data.to_string(),
+                    date_unix,
+                    callback_query_id: cq_id,
+                    is_callback: true,
+                });
+                continue;
             }
             let Some(msg) = item.get("message") else {
                 continue;
@@ -310,6 +511,8 @@ pub async fn poll_updates(
                 from_name,
                 text: text.to_string(),
                 date_unix,
+                callback_query_id: None,
+                is_callback: false,
             });
         }
     }

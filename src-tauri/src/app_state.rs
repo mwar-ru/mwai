@@ -90,6 +90,8 @@ pub struct ChatMessage {
     #[serde(default)]
     pub system_trigger_summary: Option<String>,
     #[serde(default)]
+    pub source_device: Option<String>,
+    #[serde(default)]
     pub tool_calls: Option<Vec<PersistedToolCall>>,
 }
 

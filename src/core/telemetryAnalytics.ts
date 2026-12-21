@@ -215,3 +215,39 @@ export function computeTaskRunStats(
     avgTokPerSec,
   };
 }
+
+export const CONTEXT_WINDOW_PRESETS: Array<{ value: number; label: string }> = [
+  { value: 8192, label: '8k' },
+  { value: 16384, label: '16k' },
+  { value: 32768, label: '32k' },
+  { value: 65536, label: '64k' },
+  { value: 131072, label: '128k' },
+  { value: 262144, label: '256k' },
+];
+
+/**
+ * Resolves the effective context window for the active provider+model pair:
+ * 1. Explicit per-model override (`modelOverride`), when configured by the user.
+ * 2. Otherwise, the tighter of `providerContextLength` and `capabilityContextLength`,
+ *    because a provider may allocate less context to a specific model than its max spec.
+ */
+export function resolveEffectiveContextLength(params: {
+  modelOverride?: number | null;
+  capabilityContextLength?: number | null;
+  providerContextLength?: number | null;
+}): number {
+  const valid = (v?: number | null): number | null =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 1024 ? Math.round(v) : null;
+
+  const override = valid(params.modelOverride);
+  if (override !== null) return override;
+
+  const cap = valid(params.capabilityContextLength);
+  const prov = valid(params.providerContextLength);
+
+  if (cap !== null && prov !== null) {
+    return Math.min(prov, cap);
+  }
+  return prov ?? cap ?? 32768;
+}
+

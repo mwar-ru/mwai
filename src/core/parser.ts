@@ -416,9 +416,92 @@ export function buildRawAssistantMessageText(msg: {
   content: string;
   rawContent?: string;
   thinking?: string;
+  model?: string;
+  providerId?: string;
+  createdAt?: string;
+  stepNumber?: number;
+  stepIssueLabel?: string;
+  sourceDevice?: string;
+  interrupted?: boolean;
+  tokensUsed?: number;
+  tokPerSec?: number;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    reasoningTokens?: number;
+    cachedInputTokens?: number;
+    totalTokens?: number;
+    prefillMs?: number;
+    prefillTokPerSec?: number;
+    generationMs?: number;
+    tokPerSec?: number;
+    totalDurationMs?: number;
+    finishReason?: string;
+  };
   toolCalls?: Array<{ toolName: string; argsText?: string; argsPreview?: string }>;
 }): string {
+  const metaLines: string[] = [];
+  if (msg.model || msg.providerId) {
+    const modelPart = msg.model ? msg.model : 'не указана';
+    const provPart = msg.providerId ? ` (провайдер: ${msg.providerId})` : '';
+    metaLines.push(`Модель: ${modelPart}${provPart}`);
+  }
+
+  const runBadges: string[] = [];
+  if (msg.stepNumber !== undefined) runBadges.push(`шаг ${msg.stepNumber}`);
+  if (msg.createdAt) runBadges.push(`время ${msg.createdAt}`);
+  if (msg.sourceDevice) runBadges.push(`устройство: ${msg.sourceDevice}`);
+  if (msg.usage?.finishReason) runBadges.push(`finish_reason=${msg.usage.finishReason}`);
+  if (msg.stepIssueLabel) runBadges.push(msg.stepIssueLabel);
+  if (msg.interrupted) runBadges.push('прервано');
+  if (runBadges.length > 0) {
+    metaLines.push(`Выполнение: ${runBadges.join(' · ')}`);
+  }
+
+  const tokParts: string[] = [];
+  if (typeof msg.usage?.inputTokens === 'number') tokParts.push(`prompt=${msg.usage.inputTokens}`);
+  if (typeof msg.usage?.outputTokens === 'number') tokParts.push(`output=${msg.usage.outputTokens}`);
+  if (typeof msg.usage?.reasoningTokens === 'number') {
+    tokParts.push(`reasoning=${msg.usage.reasoningTokens}`);
+  }
+  if (typeof msg.usage?.cachedInputTokens === 'number') {
+    tokParts.push(`cached=${msg.usage.cachedInputTokens}`);
+  }
+  if (typeof msg.usage?.totalTokens === 'number') {
+    tokParts.push(`total=${msg.usage.totalTokens}`);
+  } else if (typeof msg.tokensUsed === 'number' && msg.tokensUsed > 0) {
+    tokParts.push(`total=${msg.tokensUsed}`);
+  }
+  if (tokParts.length > 0) {
+    metaLines.push(`Токены: ${tokParts.join(', ')}`);
+  }
+
+  const timingParts: string[] = [];
+  if (typeof msg.usage?.totalDurationMs === 'number') {
+    timingParts.push(`total=${msg.usage.totalDurationMs} мс`);
+  }
+  if (typeof msg.usage?.prefillMs === 'number') {
+    timingParts.push(`prefill=${msg.usage.prefillMs} мс`);
+  }
+  if (typeof msg.usage?.prefillTokPerSec === 'number') {
+    timingParts.push(`prefill_speed=${msg.usage.prefillTokPerSec.toFixed(1)} tok/s`);
+  }
+  if (typeof msg.usage?.generationMs === 'number') {
+    timingParts.push(`gen=${msg.usage.generationMs} мс`);
+  }
+  const effTps = msg.usage?.tokPerSec ?? msg.tokPerSec;
+  if (typeof effTps === 'number' && effTps > 0) {
+    timingParts.push(`speed=${effTps.toFixed(1)} tok/s`);
+  }
+  if (timingParts.length > 0) {
+    metaLines.push(`Тайминги: ${timingParts.join(', ')}`);
+  }
+
   const parts: string[] = [];
+  if (metaLines.length > 0) {
+    parts.push(`[mwai raw]\n${metaLines.join('\n')}\n---`);
+  }
+
   const rawBody = typeof msg.rawContent === 'string' && msg.rawContent.length > 0 ? msg.rawContent : msg.content;
   const hasInlineThink = /<think>/i.test(rawBody);
   if (msg.thinking && msg.thinking.trim() && !hasInlineThink) {

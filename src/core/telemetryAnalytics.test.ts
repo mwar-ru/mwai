@@ -6,6 +6,7 @@ import {
   computeTaskRunStats,
   formatElapsedCompact,
   formatTokenCountCompact,
+  resolveEffectiveContextLength,
 } from './telemetryAnalytics';
 
 test('computeScopeContextUsage uses latest post-compaction API inputTokens plus tail delta', () => {
@@ -195,3 +196,42 @@ test('computeTaskRunStats aggregates steps, tools, tokens, speed, and live elaps
   assert.equal(formatTokenCountCompact(70729), '70.7k');
   assert.equal(formatElapsedCompact(65400), '1м 05с');
 });
+
+test('resolveEffectiveContextLength respects per-model overrides and caps model spec by provider allocation', () => {
+  // Provider allocated 32k even though model YAML declares 512k -> cap at 32k
+  assert.equal(
+    resolveEffectiveContextLength({
+      capabilityContextLength: 524288,
+      providerContextLength: 32768,
+    }),
+    32768,
+  );
+  // Model itself only supports 16k on a 64k provider -> cap at 16k
+  assert.equal(
+    resolveEffectiveContextLength({
+      capabilityContextLength: 16384,
+      providerContextLength: 65536,
+    }),
+    16384,
+  );
+  // Explicit per-model override always wins (whether smaller or larger than defaults)
+  assert.equal(
+    resolveEffectiveContextLength({
+      modelOverride: 24576,
+      capabilityContextLength: 524288,
+      providerContextLength: 65536,
+    }),
+    24576,
+  );
+  assert.equal(
+    resolveEffectiveContextLength({
+      modelOverride: 131072,
+      capabilityContextLength: 65536,
+      providerContextLength: 65536,
+    }),
+    131072,
+  );
+  // Fallback when neither is set
+  assert.equal(resolveEffectiveContextLength({}), 32768);
+});
+

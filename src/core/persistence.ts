@@ -36,6 +36,7 @@ export interface RustChatMessage {
   tokens_used?: number | null;
   tok_per_sec?: number | null;
   system_trigger_summary?: string | null;
+  source_device?: string | null;
   tool_calls?: RustToolCallTrace[] | null;
 }
 
@@ -115,6 +116,7 @@ export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): Messag
     systemTriggerSummary: m.system_trigger_summary ?? undefined,
     stepNumber: m.step_number ?? undefined,
     stepIssueLabel: m.step_issue_label ?? undefined,
+    sourceDevice: m.source_device ?? undefined,
     toolCalls: Array.isArray(m.tool_calls)
       ? m.tool_calls.map((tc) => ({
           id: tc.id,
@@ -150,6 +152,7 @@ export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] 
     tokens_used: typeof m.tokensUsed === 'number' ? Math.round(m.tokensUsed) : null,
     tok_per_sec: typeof m.tokPerSec === 'number' ? m.tokPerSec : null,
     system_trigger_summary: m.systemTriggerSummary ?? null,
+    source_device: m.sourceDevice ?? null,
     tool_calls: m.toolCalls
       ? m.toolCalls.map((tc) => ({
           id: tc.id,

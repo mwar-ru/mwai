@@ -35,6 +35,8 @@ struct StreamEntry {
     snapshot: StreamSnapshot,
     started_at_ms: u128,
     first_token_at_ms: Option<u128>,
+    saw_native_gen_ms: bool,
+    saw_native_tps: bool,
     in_think_tag: bool,
     think_tag_buf: String,
     cancel_tx: watch::Sender<bool>,
@@ -171,6 +173,8 @@ impl StreamRegistry {
             },
             started_at_ms: now_ms(),
             first_token_at_ms: None,
+            saw_native_gen_ms: false,
+            saw_native_tps: false,
             in_think_tag: false,
             think_tag_buf: String::new(),
             cancel_tx: tx,
@@ -218,6 +222,12 @@ impl StreamRegistry {
         }
 
         if let Some(u) = usage_delta {
+            if u.generation_ms.is_some() {
+                entry.saw_native_gen_ms = true;
+            }
+            if u.tok_per_sec.is_some() {
+                entry.saw_native_tps = true;
+            }
             merge_usage(&mut entry.snapshot.usage, u);
         }
         if let Some(fr) = finish_reason {
@@ -226,10 +236,10 @@ impl StreamRegistry {
 
         let total_ms = now.saturating_sub(entry.started_at_ms) as u64;
         let gen_start = entry.first_token_at_ms.unwrap_or(entry.started_at_ms);
-        let gen_ms = now.saturating_sub(gen_start) as u64;
+        let wall_gen_ms = now.saturating_sub(gen_start) as u64;
         entry.snapshot.usage.total_duration_ms = Some(total_ms);
-        if entry.snapshot.usage.generation_ms.is_none() && gen_ms > 0 {
-            entry.snapshot.usage.generation_ms = Some(gen_ms);
+        if !entry.saw_native_gen_ms && wall_gen_ms > 0 {
+            entry.snapshot.usage.generation_ms = Some(wall_gen_ms);
         }
 
         let content_chars = entry.snapshot.content.chars().count();
@@ -249,10 +259,17 @@ impl StreamRegistry {
             .unwrap_or_else(|| entry.snapshot.usage.input_tokens.unwrap_or(0) + effective_out);
         entry.snapshot.tokens_used = total_tok.max(effective_out);
 
-        let gen_secs = (entry.snapshot.usage.generation_ms.unwrap_or(gen_ms) as f32) / 1000.0;
-        if let Some(native_tps) = entry.snapshot.usage.tok_per_sec {
-            entry.snapshot.tok_per_sec = round1(native_tps);
-        } else if gen_secs > 0.15 && effective_out > 0 {
+        let effective_gen_ms = if entry.saw_native_gen_ms {
+            entry.snapshot.usage.generation_ms.unwrap_or(wall_gen_ms)
+        } else {
+            wall_gen_ms
+        };
+        let gen_secs = (effective_gen_ms as f32) / 1000.0;
+        if entry.saw_native_tps {
+            if let Some(native_tps) = entry.snapshot.usage.tok_per_sec {
+                entry.snapshot.tok_per_sec = round1(native_tps);
+            }
+        } else if gen_secs >= 0.35 && effective_out > 0 {
             let tps = round1((effective_out as f32) / gen_secs);
             entry.snapshot.tok_per_sec = tps;
         }
@@ -284,6 +301,12 @@ impl StreamRegistry {
         }
 
         if let Some(u) = final_usage.as_ref() {
+            if u.generation_ms.is_some() {
+                entry.saw_native_gen_ms = true;
+            }
+            if u.tok_per_sec.is_some() {
+                entry.saw_native_tps = true;
+            }
             merge_usage(&mut entry.snapshot.usage, u);
         }
 
@@ -298,11 +321,15 @@ impl StreamRegistry {
                     .map(|t| t.saturating_sub(entry.started_at_ms) as u64)
                     .unwrap_or(total_ms)
             });
-        let gen_ms = entry
-            .snapshot
-            .usage
-            .generation_ms
+        let wall_gen_ms = entry
+            .first_token_at_ms
+            .map(|t| now.saturating_sub(t) as u64)
             .unwrap_or_else(|| total_ms.saturating_sub(prefill_ms));
+        let gen_ms = if entry.saw_native_gen_ms {
+            entry.snapshot.usage.generation_ms.unwrap_or(wall_gen_ms)
+        } else {
+            wall_gen_ms.max(total_ms.saturating_sub(prefill_ms))
+        };
 
         entry.snapshot.usage.prefill_ms = Some(prefill_ms);
         entry.snapshot.usage.generation_ms = Some(gen_ms);
@@ -327,21 +354,26 @@ impl StreamRegistry {
             entry.snapshot.usage.total_tokens = Some(in_tok + out_tok);
         }
 
-        if entry.snapshot.usage.prefill_tok_per_sec.is_none() && in_tok > 0 && prefill_ms > 5 {
+        if entry.snapshot.usage.prefill_tok_per_sec.is_none() && in_tok > 0 && prefill_ms > 20 {
             entry.snapshot.usage.prefill_tok_per_sec =
                 Some(round1((in_tok as f32) / (prefill_ms as f32 / 1000.0)));
         }
 
-        if let Some(native_tps) = entry.snapshot.usage.tok_per_sec {
-            entry.snapshot.tok_per_sec = round1(native_tps);
-        } else if out_tok > 0 && gen_ms > 10 {
+        if entry.saw_native_tps {
+            if let Some(native_tps) = entry.snapshot.usage.tok_per_sec {
+                entry.snapshot.tok_per_sec = round1(native_tps);
+            }
+        } else if out_tok > 0 && gen_ms >= 200 {
             let tps = round1((out_tok as f32) / (gen_ms as f32 / 1000.0));
             entry.snapshot.usage.tok_per_sec = Some(tps);
             entry.snapshot.tok_per_sec = tps;
-        } else if out_tok > 0 && total_ms > 10 {
+        } else if out_tok > 0 && total_ms >= 200 {
             let tps = round1((out_tok as f32) / (total_ms as f32 / 1000.0));
             entry.snapshot.usage.tok_per_sec = Some(tps);
             entry.snapshot.tok_per_sec = tps;
+        } else {
+            entry.snapshot.usage.tok_per_sec = None;
+            entry.snapshot.tok_per_sec = 0.0;
         }
 
         entry.snapshot.tokens_used = entry
@@ -357,6 +389,7 @@ impl StreamRegistry {
     pub fn finish_stopped(&self, request_id: &str) -> Option<StreamSnapshot> {
         let mut guard = self.entries.lock().ok()?;
         let entry = guard.get_mut(request_id)?;
+        let now = now_ms();
         if !entry.think_tag_buf.is_empty() {
             if entry.in_think_tag {
                 entry.snapshot.reasoning.push_str(&entry.think_tag_buf);
@@ -364,6 +397,14 @@ impl StreamRegistry {
                 entry.snapshot.content.push_str(&entry.think_tag_buf);
             }
             entry.think_tag_buf.clear();
+        }
+        let total_ms = now.saturating_sub(entry.started_at_ms) as u64;
+        entry.snapshot.usage.total_duration_ms = Some(total_ms);
+        if let Some(ft) = entry.first_token_at_ms {
+            let wall_gen_ms = now.saturating_sub(ft) as u64;
+            if !entry.saw_native_gen_ms {
+                entry.snapshot.usage.generation_ms = Some(wall_gen_ms);
+            }
         }
         entry.snapshot.status = "stopped".to_string();
         Some(entry.snapshot.clone())

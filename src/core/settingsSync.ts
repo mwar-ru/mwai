@@ -129,6 +129,8 @@ export function stripSecretsFromSettings(settings: SettingsState): Partial<Setti
   delete copy.settingsSyncEnabled;
   delete copy.settingsSyncLastSyncedAt;
   delete copy.remoteConnectedHost;
+  delete copy.remoteHostToken;
+  delete copy.remoteClientDeviceName;
   if (copy.telegramConfig) {
     copy.telegramConfig = {
       ...copy.telegramConfig,
@@ -241,6 +243,12 @@ export function parseAndMergePortableSettings(
     settingsSyncFilePath: current.settings.settingsSyncFilePath,
     settingsSyncLastSyncedAt: new Date().toISOString(),
     remoteConnectedHost: current.settings.remoteConnectedHost,
+    remoteHostToken: current.settings.remoteHostToken,
+    remoteClientDeviceName: current.settings.remoteClientDeviceName,
+    modelContextOverrides: {
+      ...(current.settings.modelContextOverrides ?? {}),
+      ...(incomingSettings.modelContextOverrides ?? {}),
+    },
     platform: current.settings.platform,
   };
 

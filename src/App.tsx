@@ -146,6 +146,7 @@ import {
 import {
   computeScopeContextUsage,
   computeTaskRunStats,
+  resolveEffectiveContextLength,
 } from './core/telemetryAnalytics';
 import {
   buildInterruptedContinuationInstruction,
@@ -248,17 +249,25 @@ import {
   createDefaultWatchConfig,
   createDefaultWatchState,
   formatPlanMarkdown,
+  isReadOnlyAgentPolicy,
   readKnowledgeDocLocalMirror,
   renderWatchDigestMarkdown,
   sanitizeProjectSlug,
   saveKnowledgeDocLocalMirror,
 } from './core/watchKnowledge';
 import {
+  buildTelegramInteractiveMenu,
   buildTriggerDigestAttachment,
+  buildTriggerQuickActionsMarkup,
+  formatTelegramHelpText,
   formatTelegramTriggerMessage,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
+  loadSavedTelegramOffset,
   parseIncomingTelegramReply,
+  saveSavedTelegramOffset,
+  summarizeForTelegramMessage,
+  TELEGRAM_BOT_COMMANDS,
   type TriggerEventPayload,
 } from './core/triggersTelegram';
 import {
@@ -274,11 +283,19 @@ import {
 } from './core/shellGuard';
 import {
   buildRemoteWsUrl,
+  detectClientDeviceLabel,
   extractRemoteWorkspaceCounts,
+  findSavedRemoteHost,
   formatRemoteSyncSummary,
+  generateStableRemoteHostToken,
+  loadSavedRemoteHostsFromStorage,
   normalizeRemoteEndpoint,
+  removeSavedRemoteHost,
+  saveSavedRemoteHostsToStorage,
+  upsertSavedRemoteHost,
   type RemoteSyncState,
   type RemoteWorkspaceSnapshot,
+  type SavedRemoteHostEntry,
 } from './core/remoteSync';
 import {
   buildCustomCommandsPromptSection,
@@ -528,6 +545,22 @@ export default function App() {
 
   const projectsRef = useRef<ProjectSession[]>(projects);
   projectsRef.current = projects;
+  const activeProjectIdRef = useRef<string>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const chatsRef = useRef<ChatSession[]>(chats);
+  chatsRef.current = chats;
+  const activeChatIdRef = useRef<string>(activeChatId);
+  activeChatIdRef.current = activeChatId;
+  const modeRef = useRef<AppMode>(mode);
+  modeRef.current = mode;
+  const selectedProviderIdRef = useRef<string>(selectedProviderId);
+  selectedProviderIdRef.current = selectedProviderId;
+  const selectedModelRef = useRef<string>(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const reasoningEffortRef = useRef<ReasoningEffort>(reasoningEffort);
+  reasoningEffortRef.current = reasoningEffort;
+  const slashCommandsRef = useRef<SlashCommandConfig[]>(slashCommands);
+  slashCommandsRef.current = slashCommands;
   const selfLearningRulesRef = useRef<SelfLearningRule[]>(selfLearningRules);
   selfLearningRulesRef.current = selfLearningRules;
   const settingsRef = useRef<SettingsState>(settings);
@@ -700,6 +733,8 @@ export default function App() {
 
   const streamTimersRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
   const streamUnlistenRef = useRef<Map<string, () => void>>(new Map());
+  const streamResolversRef = useRef<Map<string, (snap: StreamSnapshot | null) => void>>(new Map());
+  const streamLatestSnapRef = useRef<Map<string, StreamSnapshot>>(new Map());
   const previewKeysRef = useRef<Map<string, string>>(new Map());
   const ptyCursorRef = useRef<Map<string, number>>(new Map());
   const autoCheckRanRef = useRef(false);
@@ -715,11 +750,21 @@ export default function App() {
   const [remoteHostStatus, setRemoteHostStatus] = useState<RemoteHostStatusUi | null>(null);
   const [remoteProbeStatus, setRemoteProbeStatus] = useState<RemoteProbeResultUi | null>(null);
   const [remoteSyncState, setRemoteSyncState] = useState<RemoteSyncState | null>(null);
+  const [savedRemoteHosts, setSavedRemoteHosts] = useState<SavedRemoteHostEntry[]>(() =>
+    loadSavedRemoteHostsFromStorage(),
+  );
   const remoteTokenRef = useRef<string | null>(null);
   const remoteWsRef = useRef<WebSocket | null>(null);
+  const remoteAutoStartedRef = useRef(false);
+  const processedRemoteCmdIdsRef = useRef<Set<string>>(new Set());
+  const lastRemoteBroadcastAtRef = useRef<number>(0);
+  const lastRemoteBroadcastSigRef = useRef<string>('');
+  const telegramSyncedCommandsTokenRef = useRef<string>('');
   const [capabilityCache, setCapabilityCache] = useState<Record<string, ModelCapabilityRecord>>(
     () => loadCapabilityCache(),
   );
+  const capabilityCacheRef = useRef<Record<string, ModelCapabilityRecord>>(capabilityCache);
+  capabilityCacheRef.current = capabilityCache;
   const [favoriteModelKeys, setFavoriteModelKeys] = useState<string[]>(() => {
     const loaded = loadFavoriteModelKeys(initial.providers);
     const pollinationsKey = `${POLLINATIONS_PROVIDER_ID}::${POLLINATIONS_DEFAULT_MODEL}`;
@@ -1080,8 +1125,32 @@ export default function App() {
     });
   };
 
+  const getClientDeviceLabel = () =>
+    detectClientDeviceLabel({
+      customName: settingsRef.current.remoteClientDeviceName,
+      platform: settingsRef.current.platform,
+    });
+
+  const isRemoteClientConnected = () => Boolean(settingsRef.current.remoteConnectedHost?.trim());
+
   const persistProjectPolicyToDisk = (projectId: string, policy: AgentPolicy) => {
     if (!isTauriRuntime()) return;
+    const remoteHost = settingsRef.current.remoteConnectedHost?.trim();
+    if (remoteHost) {
+      void invokeBackend('remote_set_project_policy', {
+        targetUrl: remoteHost,
+        token: remoteTokenRef.current || null,
+        projectId,
+        policy,
+      }).catch((err) => {
+        appendLog(
+          'warn',
+          'remote::client',
+          `Не удалось обновить политику на хосте: ${formatError(err, 'error')}`,
+        );
+      });
+      return;
+    }
     void invokeBackend('set_project_policy', { projectId, policy }).catch((err) => {
       appendLog(
         'warn',
@@ -1093,6 +1162,24 @@ export default function App() {
 
   const hydrateProjectDetails = async (projectId: string) => {
     if (!isTauriRuntime()) return;
+    const remoteHost = settingsRef.current.remoteConnectedHost?.trim();
+    if (remoteHost) {
+      try {
+        const entries = await invokeBackend<RustProjectFileEntry[]>('remote_list_project_files', {
+          targetUrl: remoteHost,
+          token: remoteTokenRef.current || null,
+          projectId,
+        });
+        if (entries) {
+          setProjects((prev) =>
+            prev.map((p) => (p.id === projectId ? { ...p, files: buildProjectFileTree(entries) } : p)),
+          );
+        }
+      } catch (err) {
+        appendLog('warn', 'remote::fs', formatError(err, 'Не удалось прочитать файлы проекта с хоста'));
+      }
+      return;
+    }
     try {
       const [entries, gitSummary, agentsMd, previewStatus] = await Promise.all([
         invokeBackend<RustProjectFileEntry[]>('list_project_files', { projectId }).catch(() => null),
@@ -1825,12 +1912,52 @@ export default function App() {
             () => null,
           );
           if (!cancelled && remoteStat) {
-            setRemoteHostStatus(remoteStat);
-            setSettings((prev) => ({
-              ...prev,
-              remoteHostEnabled: remoteStat.running,
-              remoteHostPort: remoteStat.port || prev.remoteHostPort,
-            }));
+            if (remoteStat.running) {
+              setRemoteHostStatus(remoteStat);
+              setSettings((prev) => ({
+                ...prev,
+                remoteHostEnabled: true,
+                remoteHostPort: remoteStat.port || prev.remoteHostPort,
+                remoteHostToken: remoteStat.access_token || prev.remoteHostToken,
+              }));
+            } else if (settingsRef.current.remoteHostAutoStart && !remoteAutoStartedRef.current) {
+              remoteAutoStartedRef.current = true;
+              const stableTok =
+                settingsRef.current.remoteHostToken?.trim() || generateStableRemoteHostToken();
+              const port = settingsRef.current.remoteHostPort || 18480;
+              const allowRemember = settingsRef.current.remoteHostAllowRememberToken ?? true;
+              const started = await invokeBackend<RemoteHostStatusUi>('start_remote_host', {
+                bindAddr: '0.0.0.0',
+                port,
+                requirePassword: true,
+                customToken: stableTok,
+                allowRememberToken: allowRemember,
+              }).catch(() => null);
+              if (!cancelled && started) {
+                setRemoteHostStatus(started);
+                setSettings((prev) => ({
+                  ...prev,
+                  remoteHostEnabled: started.running,
+                  remoteHostPort: started.port || port,
+                  remoteHostToken: started.access_token || stableTok,
+                  remoteHostAllowRememberToken: allowRemember,
+                }));
+                if (started.running) {
+                  appendLog(
+                    'info',
+                    'remote::host',
+                    `Remote Host автозапущен при старте (${started.bind_addr}:${started.port})`,
+                  );
+                }
+              }
+            } else {
+              setRemoteHostStatus(remoteStat);
+              setSettings((prev) => ({
+                ...prev,
+                remoteHostEnabled: false,
+                remoteHostPort: remoteStat.port || prev.remoteHostPort,
+              }));
+            }
           }
         } catch {
           // Keep fallback version / local state
@@ -2047,8 +2174,31 @@ export default function App() {
         : undefined,
     [capabilityCache, currentProviderForStats, selectedModel],
   );
-  const effectiveContextLimit =
-    currentModelCap?.contextLength || currentProviderForStats?.contextLength || 32768;
+  const activeModelContextOverride =
+    currentProviderForStats && selectedModel
+      ? settings.modelContextOverrides?.[`${currentProviderForStats.id}::${selectedModel}`]
+      : undefined;
+  const effectiveContextLimit = resolveEffectiveContextLength({
+    modelOverride: activeModelContextOverride,
+    capabilityContextLength: currentModelCap?.contextLength,
+    providerContextLength: currentProviderForStats?.contextLength,
+  });
+  const handleUpdateModelContextOverride = (
+    providerId: string,
+    modelId: string,
+    limit: number | null,
+  ) => {
+    const key = `${providerId}::${modelId}`;
+    setSettings((prev) => {
+      const next = { ...(prev.modelContextOverrides ?? {}) };
+      if (limit === null || !Number.isFinite(limit) || limit < 1024) {
+        delete next[key];
+      } else {
+        next[key] = Math.round(limit);
+      }
+      return { ...prev, modelContextOverrides: next };
+    });
+  };
   const activeScopeMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
   const currentScopeContextUsage = useMemo(
     () =>
@@ -2255,11 +2405,28 @@ export default function App() {
       unlisten();
       streamUnlistenRef.current.delete(requestId);
     }
+    const lastSnap = streamLatestSnapRef.current.get(requestId);
+    streamLatestSnapRef.current.delete(requestId);
+    const pendingResolve = streamResolversRef.current.get(requestId);
+    if (pendingResolve) {
+      streamResolversRef.current.delete(requestId);
+      pendingResolve({
+        request_id: requestId,
+        status: 'stopped',
+        content: lastSnap?.content ?? '',
+        reasoning: lastSnap?.reasoning ?? '',
+        error: null,
+        tokens_used: lastSnap?.tokens_used ?? 0,
+        tok_per_sec: lastSnap?.tok_per_sec ?? 0,
+        usage: lastSnap?.usage ?? { finish_reason: 'stopped' },
+      });
+    }
     if (isTauriRuntime()) {
       void invokeBackend('stop_llm_request', { requestId }).catch(() => {});
     }
-    const slot = activeSlots.find((s) => s.requestId === requestId);
-    setActiveSlots((prev) => prev.filter((s) => s.requestId !== requestId));
+    const slot = activeSlotsRef.current.find((s) => s.requestId === requestId);
+    activeSlotsRef.current = activeSlotsRef.current.filter((s) => s.requestId !== requestId);
+    setActiveSlots(activeSlotsRef.current);
     if (slot) {
       updateMessagesForScope(slot.scopeType, slot.scopeId, (msgs) =>
         msgs.map((m, idx) =>
@@ -2272,7 +2439,58 @@ export default function App() {
     }
   };
 
+  const stopScopeExecution = (scopeType: AppMode, scopeId: string) => {
+    cancelScopeRun(scopeType, scopeId);
+    const matching = activeSlotsRef.current.filter(
+      (s) => s.scopeType === scopeType && s.scopeId === scopeId,
+    );
+    for (const slot of matching) {
+      stopRequest(slot.requestId);
+    }
+    if (scopeType === 'agent') {
+      const targetProj = projectsRef.current.find((p) => p.id === scopeId);
+      if (targetProj?.ciWatch) {
+        cancelCiWatchForProject(scopeId);
+      }
+    }
+    // Always guarantee UI releases if no native loop resolver remained alive
+    if (matching.length === 0) {
+      const stillHasResolver = Array.from(streamResolversRef.current.keys()).length > 0;
+      if (!stillHasResolver) {
+        clearScopeRun(scopeType, scopeId);
+      }
+    }
+    const remoteHost = settingsRef.current.remoteConnectedHost?.trim();
+    if (remoteHost && isTauriRuntime()) {
+      void invokeBackend('remote_execute_command', {
+        targetUrl: remoteHost,
+        token: remoteTokenRef.current || null,
+        command: {
+          id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'stop_scope',
+          scope_type: scopeType,
+          scope_id: scopeId,
+        },
+      }).catch(() => {});
+    }
+  };
+
   const handleUpdateProvider = (provId: string, patch: Partial<ProviderConfig>) => {
+    if (patch.contextLength !== undefined) {
+      setCapabilityCache((prev) => {
+        let changed = false;
+        const next: Record<string, ModelCapabilityRecord> = {};
+        for (const [k, rec] of Object.entries(prev)) {
+          if (k.startsWith(`${provId}::`) && rec.contextLength !== undefined) {
+            changed = true;
+            next[k] = { ...rec, contextLength: undefined };
+          } else {
+            next[k] = rec;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
     setProviders((prev) => {
       const next = prev.map((p) => (p.id === provId ? { ...p, ...patch } : p));
       const updated = next.find((p) => p.id === provId);
@@ -2432,6 +2650,29 @@ export default function App() {
   };
 
   const handleCreateChat = () => {
+    const remoteHost = settingsRef.current.remoteConnectedHost?.trim();
+    if (remoteHost && isTauriRuntime()) {
+      void (async () => {
+        try {
+          const created = await invokeBackend<RustChatSession>('remote_create_chat', {
+            targetUrl: remoteHost,
+            token: remoteTokenRef.current || null,
+            title: 'Новый чат',
+          });
+          if (created) {
+            const uiChat = mapRustChatToUi(created);
+            setChats((prev) => [uiChat, ...prev.filter((c) => c.id !== uiChat.id)]);
+            setActiveChatId(uiChat.id);
+            setMode('chat');
+            showToast('Чат создан на хосте');
+          }
+        } catch (err) {
+          showToast(formatError(err, 'Не удалось создать чат на хосте'));
+        }
+      })();
+      return;
+    }
+
     const id = `chat-${Date.now()}`;
     const nextChat: ChatSession = {
       id,
@@ -2904,11 +3145,27 @@ export default function App() {
     showToast(`Команда ${commandName} удалена`);
   };
 
+  const ensureStableRemoteHostToken = (): string => {
+    const existing = settingsRef.current.remoteHostToken?.trim();
+    if (existing) return existing;
+    const created = generateStableRemoteHostToken();
+    setSettings((prev) => ({ ...prev, remoteHostToken: created }));
+    return created;
+  };
+
   const handleToggleRemoteHost = async (
     enabled: boolean,
     port: number,
     requirePassword: boolean,
+    allowRememberTokenOverride?: boolean,
+    explicitTokenOverride?: string,
   ) => {
+    const allowRemember =
+      allowRememberTokenOverride ?? settingsRef.current.remoteHostAllowRememberToken ?? true;
+    const stableToken = enabled
+      ? (explicitTokenOverride?.trim() || ensureStableRemoteHostToken())
+      : settingsRef.current.remoteHostToken?.trim() || '';
+
     if (isTauriRuntime()) {
       try {
         const status = enabled
@@ -2916,7 +3173,8 @@ export default function App() {
               bindAddr: '0.0.0.0',
               port,
               requirePassword,
-              customToken: null,
+              customToken: stableToken || null,
+              allowRememberToken: allowRemember,
             })
           : await invokeBackend<RemoteHostStatusUi>('stop_remote_host');
         if (status) {
@@ -2925,13 +3183,17 @@ export default function App() {
             ...prev,
             remoteHostEnabled: status.running,
             remoteHostPort: status.port || port,
+            remoteHostAllowRememberToken: allowRemember,
+            ...(enabled
+              ? { remoteHostToken: status.access_token || stableToken }
+              : {}),
           }));
           appendLog(
             'info',
             'remote::host',
             status.running
               ? `Remote Host запущен на ${status.bind_addr}:${status.port}`
-              : 'Remote Host остановлен',
+              : 'Remote Host остановлен (токен сохранён)',
           );
           showToast(
             status.running
@@ -2946,7 +3208,8 @@ export default function App() {
           bind_addr: prev?.bind_addr || '0.0.0.0',
           port,
           require_password: requirePassword,
-          access_token: null,
+          allow_remember_token: allowRemember,
+          access_token: stableToken || null,
           connected_clients: 0,
           lan_urls: prev?.lan_urls || [`http://127.0.0.1:${port}`],
           last_error: msg,
@@ -2958,20 +3221,26 @@ export default function App() {
       return;
     }
 
-    // Interactive browser preview simulation
+    // Interactive browser preview simulation (keeps token stable!)
     if (enabled) {
-      const previewToken = `mwai-${Math.random().toString(36).slice(2, 10)}`;
       setRemoteHostStatus({
         running: true,
         bind_addr: '0.0.0.0',
         port,
         require_password: requirePassword,
-        access_token: requirePassword ? previewToken : null,
+        allow_remember_token: allowRemember,
+        access_token: requirePassword ? stableToken : null,
         connected_clients: 0,
         lan_urls: [`http://192.168.1.42:${port}`, `http://127.0.0.1:${port}`],
         last_error: null,
       });
-      setSettings((prev) => ({ ...prev, remoteHostEnabled: true, remoteHostPort: port }));
+      setSettings((prev) => ({
+        ...prev,
+        remoteHostEnabled: true,
+        remoteHostPort: port,
+        remoteHostToken: stableToken,
+        remoteHostAllowRememberToken: allowRemember,
+      }));
       appendLog('info', 'remote::host', `Remote Host активирован (превью, порт ${port})`);
       showToast(`Remote Host запущен на порту ${port}`);
     } else {
@@ -2980,13 +3249,33 @@ export default function App() {
         bind_addr: '0.0.0.0',
         port,
         require_password: requirePassword,
-        access_token: null,
+        allow_remember_token: allowRemember,
+        access_token: stableToken || null,
         connected_clients: 0,
         lan_urls: [`http://127.0.0.1:${port}`],
         last_error: null,
       });
       setSettings((prev) => ({ ...prev, remoteHostEnabled: false }));
       showToast('Remote Host остановлен');
+    }
+  };
+
+  const handleRegenerateRemoteHostToken = async () => {
+    const nextToken = generateStableRemoteHostToken();
+    const port = remoteHostStatus?.port || settingsRef.current.remoteHostPort || 18480;
+    const reqPass = remoteHostStatus?.require_password ?? true;
+    const allowRem =
+      remoteHostStatus?.allow_remember_token ??
+      settingsRef.current.remoteHostAllowRememberToken ??
+      true;
+    setSettings((prev) => ({ ...prev, remoteHostToken: nextToken }));
+    if (remoteHostStatus?.running) {
+      await handleToggleRemoteHost(true, port, reqPass, allowRem, nextToken);
+    } else {
+      setRemoteHostStatus((prev) =>
+        prev ? { ...prev, access_token: nextToken } : prev,
+      );
+      showToast('Сгенерирован новый постоянный токен Remote Host');
     }
   };
 
@@ -3232,10 +3521,23 @@ export default function App() {
     showToast(`Синхронизировано: ${summary}`);
   };
 
+  const persistSavedRemoteHostsList = (next: SavedRemoteHostEntry[]) => {
+    setSavedRemoteHosts(next);
+    saveSavedRemoteHostsToStorage(next);
+  };
+
+  const handleForgetSavedRemoteHost = (endpoint: string) => {
+    const next = removeSavedRemoteHost(savedRemoteHosts, endpoint);
+    persistSavedRemoteHostsList(next);
+    showToast('Сохранённый хост и токен удалены');
+  };
+
   const handleConnectRemoteHost = async (target: string, token?: string) => {
     const cleaned = target.trim();
     if (!cleaned) return;
-    const normalizedToken = token?.trim() || null;
+    const savedEntry = findSavedRemoteHost(savedRemoteHosts, cleaned);
+    const normalizedToken =
+      token?.trim() || (savedEntry?.allowRememberToken ? savedEntry.token?.trim() : undefined) || null;
 
     if (isTauriRuntime()) {
       try {
@@ -3245,9 +3547,32 @@ export default function App() {
         });
         if (res) {
           setRemoteProbeStatus(res);
+          const allowRemember = res.allow_remember_token !== false;
+          if (!allowRemember) {
+            // Host explicitly forbids caching its token -> wipe any stored token immediately
+            persistSavedRemoteHostsList(
+              upsertSavedRemoteHost(savedRemoteHosts, {
+                endpoint: res.endpoint,
+                token: null,
+                allowRememberToken: false,
+                requirePassword: res.require_password,
+                appVersion: res.app_version,
+              }),
+            );
+          }
+
           if (res.ok) {
             remoteTokenRef.current = normalizedToken;
             setSettings((prev) => ({ ...prev, remoteConnectedHost: res.endpoint }));
+            persistSavedRemoteHostsList(
+              upsertSavedRemoteHost(savedRemoteHosts, {
+                endpoint: res.endpoint,
+                token: allowRemember ? normalizedToken : null,
+                allowRememberToken: allowRemember,
+                requirePassword: res.require_password,
+                appVersion: res.app_version,
+              }),
+            );
             const snap = await invokeBackend<RemoteWorkspaceSnapshot>('fetch_remote_workspace', {
               targetUrl: res.endpoint,
               token: normalizedToken,
@@ -3261,13 +3586,29 @@ export default function App() {
               );
               const summary = formatRemoteSyncSummary(counts);
               appendLog('info', 'remote::client', `Подключено к ${res.endpoint} · ${summary}`);
-              showToast(`Подключено к ${res.endpoint} (${summary})`);
+              showToast(
+                allowRemember
+                  ? `Подключено к ${res.endpoint} (${summary})`
+                  : `Подключено к ${res.endpoint} (хост запретил запоминание токена)`,
+              );
             } else {
               appendLog('warn', 'remote::client', `Хост ${res.endpoint} вернул пустой снимок`);
               showToast(`Подключено к ${res.endpoint}, но снимок пуст`);
             }
             openRemoteLiveSocket(res.endpoint, normalizedToken, res.app_version);
           } else {
+            if (res.error?.includes('X-Mwai-Token') && savedEntry?.token) {
+              // Drop rejected stale cached token so user can enter a fresh one
+              persistSavedRemoteHostsList(
+                upsertSavedRemoteHost(savedRemoteHosts, {
+                  endpoint: res.endpoint,
+                  token: null,
+                  allowRememberToken: allowRemember,
+                  requirePassword: true,
+                  appVersion: res.app_version,
+                }),
+              );
+            }
             appendLog('warn', 'remote::client', res.error || 'Не удалось подключиться');
             showToast(res.error || 'Не удалось подключиться к хосту');
           }
@@ -3279,6 +3620,7 @@ export default function App() {
           endpoint: cleaned,
           app_version: null,
           require_password: false,
+          allow_remember_token: true,
           chats_count: null,
           projects_count: null,
           providers_count: null,
@@ -3291,7 +3633,20 @@ export default function App() {
     }
 
     const endpoint = normalizeRemoteEndpoint(cleaned);
+    const previewAllowRemember =
+      endpoint.includes(`:${settingsRef.current.remoteHostPort || 18480}`)
+        ? (settingsRef.current.remoteHostAllowRememberToken ?? true)
+        : true;
     remoteTokenRef.current = normalizedToken;
+    persistSavedRemoteHostsList(
+      upsertSavedRemoteHost(savedRemoteHosts, {
+        endpoint,
+        token: previewAllowRemember ? normalizedToken : null,
+        allowRememberToken: previewAllowRemember,
+        requirePassword: Boolean(normalizedToken),
+        appVersion: currentVersion,
+      }),
+    );
     const counts = {
       chatsCount: chats.length,
       projectsCount: projects.length,
@@ -3303,6 +3658,7 @@ export default function App() {
       endpoint,
       app_version: currentVersion,
       require_password: Boolean(normalizedToken),
+      allow_remember_token: previewAllowRemember,
       chats_count: counts.chatsCount,
       projects_count: counts.projectsCount,
       providers_count: counts.providersCount,
@@ -3321,8 +3677,218 @@ export default function App() {
     setSettings((prev) => ({ ...prev, remoteConnectedHost: endpoint }));
     const summary = formatRemoteSyncSummary(counts);
     appendLog('info', 'remote::client', `Подключено к хосту ${endpoint} (превью) · ${summary}`);
-    showToast(`Подключено к ${endpoint} (${summary})`);
+    showToast(
+      previewAllowRemember
+        ? `Подключено к ${endpoint} (${summary})`
+        : `Подключено к ${endpoint} (хост запретил запоминание токена)`,
+    );
   };
+
+  interface RemoteHostCommandUi {
+    id: string;
+    kind: string;
+    scope_type?: string | null;
+    scope_id?: string | null;
+    content?: string | null;
+    provider_id?: string | null;
+    model?: string | null;
+    reasoning_effort?: string | null;
+    source_device?: string | null;
+    action_id?: string | null;
+    enabled?: boolean | null;
+    force_watch?: boolean | null;
+    use_llm?: boolean | null;
+    command?: string | null;
+  }
+
+  const executeRemoteHostCommand = (cmd: RemoteHostCommandUi) => {
+    if (!cmd || !cmd.id) return;
+    if (processedRemoteCmdIdsRef.current.has(cmd.id)) return;
+    processedRemoteCmdIdsRef.current.add(cmd.id);
+    if (processedRemoteCmdIdsRef.current.size > 400) {
+      const first = processedRemoteCmdIdsRef.current.values().next().value;
+      if (first) processedRemoteCmdIdsRef.current.delete(first);
+    }
+
+    const scopeType: AppMode = cmd.scope_type === 'chat' ? 'chat' : 'agent';
+    const scopeId =
+      cmd.scope_id?.trim() ||
+      (scopeType === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current);
+    const deviceLabel = cmd.source_device?.trim() || 'Удалённый клиент';
+
+    appendLog(
+      'info',
+      'remote::host_cmd',
+      `Команда от клиента (${deviceLabel}): ${cmd.kind} [${scopeType}:${scopeId}]`,
+    );
+
+    if (cmd.kind === 'send_prompt') {
+      const text = (cmd.content || '').trim();
+      if (!text) return;
+      if (scopeType === 'chat' && chatsRef.current.some((c) => c.id === scopeId)) {
+        activeChatIdRef.current = scopeId;
+        setActiveChatId(scopeId);
+      } else if (scopeType === 'agent' && projectsRef.current.some((p) => p.id === scopeId)) {
+        activeProjectIdRef.current = scopeId;
+        setActiveProjectId(scopeId);
+      }
+      modeRef.current = scopeType;
+      setMode(scopeType);
+      handleSendMessage({
+        text,
+        noContext: false,
+        tempContext: false,
+        attachments: [],
+        fromRemoteClient: true,
+        sourceDevice: deviceLabel,
+        overrideScopeType: scopeType,
+        overrideScopeId: scopeId,
+        overrideProviderId: cmd.provider_id || undefined,
+        overrideModel: cmd.model || undefined,
+        overrideReasoningEffort: (cmd.reasoning_effort as ReasoningEffort | null) || undefined,
+      });
+      return;
+    }
+
+    if (cmd.kind === 'stop_scope') {
+      stopScopeExecution(scopeType, scopeId);
+      return;
+    }
+
+    if (cmd.kind === 'watch_check') {
+      void runWatchCheckForProject(scopeId, true, true);
+      return;
+    }
+
+    if (cmd.kind === 'toggle_watch') {
+      handleToggleWatchRunning(scopeId, true);
+      return;
+    }
+
+    if (cmd.kind === 'run_compact') {
+      runManualScopeCompaction({ scopeType, scopeId, fromRemoteHost: true });
+      return;
+    }
+
+    if (cmd.kind === 'pty_command') {
+      const shellCmd = (cmd.command || cmd.content || '').trim();
+      if (shellCmd && projectsRef.current.some((p) => p.id === scopeId)) {
+        executeShellCommandForProject(scopeId, shellCmd);
+      }
+      return;
+    }
+
+    if (cmd.kind === 'run_action') {
+      const actionRaw = (cmd.action_id || cmd.command || cmd.content || '').trim();
+      if (!actionRaw) return;
+      const custom = resolveCustomSlashCommand(actionRaw, slashCommandsRef.current);
+      if (custom?.kind === 'shell') {
+        executeShellCommandForProject(scopeId, custom.script);
+      } else if (custom?.kind === 'prompt') {
+        handleSendMessage({
+          text: custom.prompt,
+          noContext: false,
+          tempContext: false,
+          attachments: [],
+          fromRemoteClient: true,
+          sourceDevice: deviceLabel,
+          overrideScopeType: scopeType,
+          overrideScopeId: scopeId,
+        });
+      }
+    }
+  };
+
+  // Remote Host: execute incoming client commands pushed via Tauri events + fallback polling
+  useEffect(() => {
+    if (!isTauriRuntime() || !remoteHostStatus?.running) return;
+    let disposed = false;
+    let unlistenFn: (() => void) | null = null;
+
+    const drainCommands = async () => {
+      try {
+        const list = await invokeBackend<RemoteHostCommandUi[]>('take_remote_host_commands');
+        if (disposed || !Array.isArray(list)) return;
+        for (const cmd of list) {
+          executeRemoteHostCommand(cmd);
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+
+    void listenBackendEvent<RemoteHostCommandUi>('mwai://remote-command', (cmd) => {
+      if (!disposed) {
+        executeRemoteHostCommand(cmd);
+      }
+    }).then((unlisten) => {
+      if (disposed) unlisten();
+      else unlistenFn = unlisten;
+    });
+
+    void drainCommands();
+    const timer = window.setInterval(() => {
+      void drainCommands();
+    }, 380);
+
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      if (unlistenFn) unlistenFn();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteHostStatus?.running]);
+
+  // Remote Host: throttled live workspace snapshot broadcast (including streaming tokens)
+  useEffect(() => {
+    if (!isTauriRuntime() || !remoteHostStatus?.running || !hydratedFromDiskRef.current) return;
+    const lastChat = chats.find((c) => c.id === activeChatId) ?? chats[0];
+    const lastProj = projects.find((p) => p.id === activeProjectId) ?? projects[0];
+    const lastChatMsg = lastChat?.messages[lastChat.messages.length - 1];
+    const lastProjMsg = lastProj?.messages[lastProj.messages.length - 1];
+    const sig = [
+      mode,
+      activeSlots.length,
+      chats.length,
+      lastChat?.messages.length ?? 0,
+      lastChatMsg?.content.length ?? 0,
+      lastChatMsg?.thinking?.length ?? 0,
+      projects.length,
+      lastProj?.messages.length ?? 0,
+      lastProjMsg?.content.length ?? 0,
+      lastProjMsg?.thinking?.length ?? 0,
+      lastProjMsg?.toolCalls?.map((t) => `${t.id}:${t.status}`).join(',') ?? '',
+      lastProj?.policy ?? '',
+      lastProj?.approvals.length ?? 0,
+    ].join('|');
+    if (sig === lastRemoteBroadcastSigRef.current) return;
+
+    const now = Date.now();
+    const elapsed = now - lastRemoteBroadcastAtRef.current;
+    const delayMs = activeSlots.length > 0 ? Math.max(0, 260 - elapsed) : 140;
+
+    const timer = window.setTimeout(() => {
+      lastRemoteBroadcastSigRef.current = sig;
+      lastRemoteBroadcastAtRef.current = Date.now();
+      void (async () => {
+        try {
+          if (mode === 'chat' && lastChat) {
+            await invokeBackend('save_chat_session', { chat: mapUiChatToRust(lastChat) }).catch(() => {});
+          } else if (lastProj) {
+            await invokeBackend('save_project_messages', {
+              projectId: lastProj.id,
+              messages: mapUiMessagesToRust(lastProj.messages),
+            }).catch(() => {});
+          }
+          await invokeBackend('remote_broadcast_snapshot', { reason: 'live_sync' });
+        } catch {
+          // Ignore transient broadcast error
+        }
+      })();
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [remoteHostStatus?.running, mode, chats, projects, activeChatId, activeProjectId, activeSlots.length]);
 
   // Run custom slash commands marked with runOnStartup once on launch
   useEffect(() => {
@@ -3393,16 +3959,55 @@ export default function App() {
     return simulatePreviewWebSearch(query);
   };
 
-  const runManualScopeCompaction = () => {
-    const targetMode = mode;
-    const targetScopeId = currentScopeId;
-    const targetPlan = targetMode === 'agent' ? activeProject.plan : undefined;
+  const runManualScopeCompaction = (opts?: {
+    scopeType?: AppMode;
+    scopeId?: string;
+    fromRemoteHost?: boolean;
+  }) => {
+    const targetMode = opts?.scopeType ?? modeRef.current;
+    const targetScopeId =
+      opts?.scopeId ?? (targetMode === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current);
+
+    if (isRemoteClientConnected() && !opts?.fromRemoteHost && isTauriRuntime()) {
+      const remoteHost = settingsRef.current.remoteConnectedHost!.trim();
+      const deviceLabel = getClientDeviceLabel();
+      showToast('Запрос сжатия контекста отправлен на хост…');
+      void invokeBackend('remote_execute_command', {
+        targetUrl: remoteHost,
+        token: remoteTokenRef.current || null,
+        deviceLabel,
+        command: {
+          id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'run_compact',
+          scope_type: targetMode,
+          scope_id: targetScopeId,
+          use_llm: true,
+          source_device: deviceLabel,
+        },
+      })
+        .then(() => {
+          window.setTimeout(() => void handleSyncRemoteWorkspace(), 900);
+        })
+        .catch((err) => {
+          showToast(formatError(err, 'Не удалось выполнить сжатие на хосте'));
+        });
+      return;
+    }
+
+    const targetProjectObj =
+      projectsRef.current.find((p) => p.id === targetScopeId) || activeProject;
+    const targetChatObj = chatsRef.current.find((c) => c.id === targetScopeId) || activeChat;
+    const targetPlan = targetMode === 'agent' ? targetProjectObj.plan : undefined;
+    const sourceMsgs = targetMode === 'agent' ? targetProjectObj.messages : targetChatObj.messages;
+    const activeCount = sourceMsgs.filter((m) => m.inContext || m.temporaryContext).length;
+    const dynamicKeepRecent = Math.max(2, Math.min(6, activeCount - 2));
+
     const applyCompact = (llmSummaryText?: string | null) => {
       let summaryNote = 'Контекст уже компактен';
       updateMessagesForScope(targetMode, targetScopeId, (msgs) => {
         const res = runThreeStageCompaction({
           messages: msgs,
-          keepRecent: 6,
+          keepRecent: dynamicKeepRecent,
           plan: targetPlan,
           llmSummaryText: llmSummaryText || undefined,
           nowTime: formatTime(),
@@ -3417,9 +4022,7 @@ export default function App() {
     };
 
     if (isTauriRuntime()) {
-      const sourceMsgs =
-        targetMode === 'agent' ? activeProject.messages : activeChat.messages;
-      const { older } = extractCompactionCandidates(sourceMsgs, 6);
+      const { older } = extractCompactionCandidates(sourceMsgs, dynamicKeepRecent);
       if (older.length === 0) {
         showToast('Контекст уже компактен');
         return;
@@ -3742,10 +4345,75 @@ export default function App() {
     const supervisorHistory: SupervisorHistoryEntry[] = [];
     const runToolOutcomes: string[] = [];
     const runErrorsAndGuardrails: string[] = [];
-    const effectiveCtxLength =
-      resolveModelCapability(capabilityCache, provider, modelId).contextLength ||
-      provider.contextLength ||
-      32768;
+    const effectiveCtxLength = resolveEffectiveContextLength({
+      modelOverride: settingsRef.current.modelContextOverrides?.[`${provider.id}::${modelId}`],
+      capabilityContextLength: resolveModelCapability(capabilityCacheRef.current, provider, modelId).contextLength,
+      providerContextLength: provider.contextLength,
+    });
+    const initialUsage = computeScopeContextUsage({
+      messages: targetProject.messages,
+      contextLength: effectiveCtxLength,
+      autoCompactThresholdPct: settingsRef.current.autoCompactThresholdPct ?? 78,
+      extraSystemChars: 4500,
+    });
+    if (initialUsage.source === 'api' && initialUsage.usedTokens > 0) {
+      lastObservedInputTokens = initialUsage.usedTokens;
+    }
+
+    const maybeRunAutoCompact = async (
+      proj: ProjectSession,
+      sysPromptText: string,
+      resumeInstruction: string,
+    ): Promise<boolean> => {
+      if (
+        !shouldTriggerAutoCompact({
+          messages: proj.messages,
+          contextLength: effectiveCtxLength,
+          thresholdPct: settingsRef.current.autoCompactThresholdPct ?? 78,
+          extraSystemChars: sysPromptText.length,
+          observedPromptTokens: lastObservedInputTokens,
+          conversationTokensEstimate: estimateConversationTokens(conversation),
+        })
+      ) {
+        return false;
+      }
+      const activeCount = proj.messages.filter((m) => m.inContext || m.temporaryContext).length;
+      const dynamicKeepRecent = Math.max(2, Math.min(6, activeCount - 2));
+      const { older } = extractCompactionCandidates(proj.messages, dynamicKeepRecent);
+      if (older.length === 0) return false;
+
+      const llmSummary = await runQuickLlmTextCompletion(
+        buildCompactionSummaryPrompt(older, proj.plan),
+        provider,
+        modelId,
+        15000,
+      );
+      const compactRes = runThreeStageCompaction({
+        messages: proj.messages,
+        keepRecent: dynamicKeepRecent,
+        plan: proj.plan,
+        llmSummaryText: llmSummary || undefined,
+        nowTime: formatTime(),
+      });
+      if (compactRes.stats.summarizedMessages > 0) {
+        lastObservedInputTokens = 0;
+        updateMessagesForScope(scopeType, scopeId, () => compactRes.messages);
+        const rebuilt = buildOpenAiMessages(
+          compactRes.messages,
+          resumeInstruction,
+          sysPromptText,
+          { noContext: false, tempContext: false, attachments: [] },
+        );
+        conversation.splice(0, conversation.length, ...rebuilt);
+        appendLog(
+          'info',
+          'agent::compact',
+          `${llmSummary ? 'Авто-компактификация (ИИ)' : 'Авто-компактификация'}: ~${compactRes.stats.estimatedTokensBefore} → ~${compactRes.stats.estimatedTokensAfter} ток. (свёрнуто ${compactRes.stats.summarizedMessages} сообщ.)`,
+        );
+        return true;
+      }
+      return false;
+    };
 
     const runKey = getScopeRunKey(scopeType, scopeId);
     if (!taskStartedAtRef.current[runKey]) {
@@ -3798,50 +4466,11 @@ export default function App() {
       }
 
       // Auto-compaction safety check before overflowing context window
-      if (
-        shouldTriggerAutoCompact({
-          messages: freshProj.messages,
-          contextLength: effectiveCtxLength,
-          thresholdPct: settingsRef.current.autoCompactThresholdPct ?? 78,
-          extraSystemChars: refreshedSysPrompt.length,
-          observedPromptTokens: lastObservedInputTokens,
-          conversationTokensEstimate: estimateConversationTokens(conversation),
-        })
-      ) {
-        const { older } = extractCompactionCandidates(freshProj.messages, 6);
-        const llmSummary =
-          older.length > 0
-            ? await runQuickLlmTextCompletion(
-                buildCompactionSummaryPrompt(older, freshProj.plan),
-                provider,
-                modelId,
-                15000,
-              )
-            : null;
-        const compactRes = runThreeStageCompaction({
-          messages: freshProj.messages,
-          keepRecent: 6,
-          plan: freshProj.plan,
-          llmSummaryText: llmSummary || undefined,
-          nowTime: formatTime(),
-        });
-        if (compactRes.stats.summarizedMessages > 0) {
-          lastObservedInputTokens = 0;
-          updateMessagesForScope(scopeType, scopeId, () => compactRes.messages);
-          const rebuilt = buildOpenAiMessages(
-            compactRes.messages,
-            'Продолжай выполнение активного плана после автоматической компактификации контекста.',
-            refreshedSysPrompt,
-            { noContext: false, tempContext: false, attachments: [] },
-          );
-          conversation.splice(0, conversation.length, ...rebuilt);
-          appendLog(
-            'info',
-            'agent::compact',
-            `${llmSummary ? 'Авто-компактификация (ИИ)' : 'Авто-компактификация'}: ~${compactRes.stats.estimatedTokensBefore} → ~${compactRes.stats.estimatedTokensAfter} ток.`,
-          );
-        }
-      }
+      await maybeRunAutoCompact(
+        freshProj,
+        refreshedSysPrompt,
+        'Продолжай выполнение активного плана после автоматической компактификации контекста.',
+      );
 
       const stepMsg: MessageItem = {
         id: stepMsgId,
@@ -3894,8 +4523,32 @@ export default function App() {
 
           snap = await new Promise<StreamSnapshot | null>((resolve) => {
             let settled = false;
+            const settleResolve = (val: StreamSnapshot | null) => {
+              if (settled) return;
+              settled = true;
+              streamResolversRef.current.delete(nativeReqId);
+              streamLatestSnapRef.current.delete(nativeReqId);
+              const timer = streamTimersRef.current.get(nativeReqId);
+              if (timer) {
+                clearInterval(timer);
+                streamTimersRef.current.delete(nativeReqId);
+              }
+              const unlisten = streamUnlistenRef.current.get(nativeReqId);
+              if (unlisten) {
+                unlisten();
+                streamUnlistenRef.current.delete(nativeReqId);
+              }
+              activeSlotsRef.current = activeSlotsRef.current.filter(
+                (s) => s.requestId !== nativeReqId,
+              );
+              setActiveSlots(activeSlotsRef.current);
+              resolve(val);
+            };
+            streamResolversRef.current.set(nativeReqId, settleResolve);
+
             const applyAgentSnap = (cur: StreamSnapshot) => {
-              if (cur.request_id !== nativeReqId) return;
+              if (cur.request_id !== nativeReqId || settled) return;
+              streamLatestSnapRef.current.set(nativeReqId, cur);
               const mappedUsage = mapRustUsageToUi(cur.usage, {
                 tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
                 tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
@@ -3921,16 +4574,7 @@ export default function App() {
                     : m,
                 ),
               );
-              if (cur.status !== 'streaming' && !settled) {
-                settled = true;
-                clearInterval(pollTimer);
-                streamTimersRef.current.delete(nativeReqId);
-                const unlisten = streamUnlistenRef.current.get(nativeReqId);
-                if (unlisten) {
-                  unlisten();
-                  streamUnlistenRef.current.delete(nativeReqId);
-                }
-                setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+              if (cur.status !== 'streaming') {
                 const finalStatus = cur.status;
                 setCapabilityCache((prev) =>
                   learnCapabilityFromResponse(prev, {
@@ -3942,9 +4586,24 @@ export default function App() {
                     status: finalStatus,
                   }),
                 );
-                resolve(cur);
+                settleResolve(cur);
               }
             };
+
+            if (isScopeRunCancelled(scopeType, scopeId)) {
+              void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
+              settleResolve({
+                request_id: nativeReqId,
+                status: 'stopped',
+                content: '',
+                reasoning: '',
+                error: null,
+                tokens_used: 0,
+                tok_per_sec: 0,
+                usage: { finish_reason: 'stopped' },
+              });
+              return;
+            }
 
             void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyAgentSnap).then(
               (unlisten) => {
@@ -4129,8 +4788,16 @@ export default function App() {
               temporaryContext: false,
             },
           ]);
-          conversation.push({ role: 'assistant', content: snap.content });
-          conversation.push({ role: 'user', content: completeness.nudgePrompt });
+          const projAfterEof = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
+          const compactedOnEof = await maybeRunAutoCompact(
+            projAfterEof,
+            refreshedSysPrompt,
+            completeness.nudgePrompt,
+          );
+          if (!compactedOnEof) {
+            conversation.push({ role: 'assistant', content: snap.content });
+            conversation.push({ role: 'user', content: completeness.nudgePrompt });
+          }
           continue;
         }
         streamContinuationRetries = 0;
@@ -4216,12 +4883,24 @@ export default function App() {
           'Агент завершил задачу',
           settingsRef.current.notificationsEnabled,
         );
+        const hasPendingApprovals = currentProjForGuard.approvals.some(
+          (a) => a.status === 'pending',
+        );
+        const endsWithQuestion = /[?？]\s*$/.test(cleanVisible);
         void dispatchTriggerEvent({
           kind: 'agent_finished',
           projectId: freshProj.id,
           projectName: freshProj.name,
           title: 'Агент завершил задачу',
-          summary: (cleanVisible || 'Работа агента завершена без ошибок.').slice(0, 600),
+          summary: summarizeForTelegramMessage(
+            cleanVisible || 'Работа агента завершена без ошибок.',
+            260,
+          ),
+          actionRequired: hasPendingApprovals
+            ? 'есть ожидающие подтверждения в mwai.'
+            : endsWithQuestion
+              ? 'агент задал вопрос — ответьте при необходимости.'
+              : '',
           detailsMarkdown: cleanVisible || undefined,
         });
         break;
@@ -4755,6 +5434,19 @@ export default function App() {
       }
     }
     } finally {
+      const orphanedSlots = activeSlotsRef.current.filter(
+        (s) => s.scopeType === scopeType && s.scopeId === scopeId,
+      );
+      if (orphanedSlots.length > 0) {
+        for (const s of orphanedSlots) {
+          streamResolversRef.current.delete(s.requestId);
+          streamLatestSnapRef.current.delete(s.requestId);
+        }
+        activeSlotsRef.current = activeSlotsRef.current.filter(
+          (s) => !(s.scopeType === scopeType && s.scopeId === scopeId),
+        );
+        setActiveSlots(activeSlotsRef.current);
+      }
       clearScopeRun(scopeType, scopeId);
     }
 
@@ -5144,15 +5836,22 @@ export default function App() {
         botToken: token,
         chatId: firstChatId,
         text,
+        replyMarkup: buildTriggerQuickActionsMarkup(),
       });
-      if (cfg.attachMarkdownDigest && (payload.detailsMarkdown || payload.kind === 'ci_failed' || payload.kind === 'watch_alert')) {
+      const shouldAttachMd =
+        Boolean(cfg.attachMarkdownDigest) &&
+        (Boolean(payload.detailsMarkdown) ||
+          payload.kind === 'ci_failed' ||
+          payload.kind === 'watch_alert' ||
+          payload.kind === 'agent_finished');
+      if (shouldAttachMd) {
         const doc = buildTriggerDigestAttachment(payload);
         await invokeBackend('telegram_send_document', {
           botToken: token,
           chatId: firstChatId,
           filename: doc.filename,
           content: doc.content,
-          caption: `Сводка: ${payload.projectName} (${payload.kind})`,
+          caption: `Полная сводка: ${payload.projectName} (${payload.kind})`,
         });
       }
       return true;
@@ -5160,6 +5859,23 @@ export default function App() {
       appendLog('warn', 'telegram::send', formatError(err, 'Ошибка отправки события в Telegram'));
       return false;
     }
+  };
+
+  const handleSyncTelegramCommands = async (tokenOverride?: string): Promise<string> => {
+    const token = (tokenOverride ?? settingsRef.current.telegramConfig?.botToken ?? '').trim();
+    if (!token) {
+      throw new Error('Укажите токен Telegram-бота (от @BotFather).');
+    }
+    if (!isTauriRuntime()) {
+      return `Список команд (${TELEGRAM_BOT_COMMANDS.length}) готов к синхронизации в нативном mwai (/menu, /build, /plan, /watch, /projects, /actions и др.).`;
+    }
+    const msg = await invokeBackend<string>('telegram_set_my_commands', {
+      botToken: token,
+      commands: TELEGRAM_BOT_COMMANDS,
+    });
+    telegramSyncedCommandsTokenRef.current = token;
+    appendLog('info', 'telegram::commands', msg || 'Команды меню Telegram обновлены');
+    return msg || `Команды бота обновлены (${TELEGRAM_BOT_COMMANDS.length}).`;
   };
 
   const handleTestTelegramTrigger = async (): Promise<string> => {
@@ -5176,9 +5892,9 @@ export default function App() {
       kind: 'watch_alert',
       projectId: activeProject.id,
       projectName: activeProject.name,
-      title: 'Тестовое уведомление mwai v0.3.0',
+      title: `Тестовое уведомление mwai v${currentVersion}`,
       summary:
-        'Связь с Telegram-ботом работает. Вы можете ответить на это сообщение в Telegram (или отправить /status, /watch, /plan, /stop) — ответ прилетит прямо в mwai без сервера.',
+        'Связь с Telegram-ботом работает. Используйте кнопки ниже, команду /menu или ответьте текстом для управления проектами, режимами и агентом.',
       detailsMarkdown: renderWatchDigestMarkdown({
         template: settingsRef.current.watchDigestTemplate,
         project: activeProject,
@@ -5189,13 +5905,15 @@ export default function App() {
 
     if (!isTauriRuntime()) {
       appendLog('info', 'telegram::test', `Тестовое сообщение и .md-файл сформированы для чата ${chatId} (веб-превью).`);
-      return `В веб-превью проверены формат сообщения и .md-вложение для чата ${chatId}. В приложении на ПК/Android отправка идёт напрямую в Telegram Bot API.`;
+      return `В веб-превью проверены формат сообщения, интерактивное меню и .md-вложение для чата ${chatId}. В приложении на ПК/Android отправка идёт напрямую в Telegram Bot API.`;
     }
 
+    await handleSyncTelegramCommands(token).catch(() => {});
     await invokeBackend('telegram_send_message', {
       botToken: token,
       chatId,
       text: formatTelegramTriggerMessage(samplePayload),
+      replyMarkup: buildTriggerQuickActionsMarkup(),
     });
     if (cfg?.attachMarkdownDigest) {
       const doc = buildTriggerDigestAttachment(samplePayload);
@@ -5208,11 +5926,39 @@ export default function App() {
       });
     }
     return cfg?.attachMarkdownDigest
-      ? `Тестовое сообщение и .md-файл отправлены в чат ${chatId}.`
-      : `Тестовое сообщение отправлено в чат ${chatId}.`;
+      ? `Тестовое сообщение, меню команд и .md-файл отправлены в чат ${chatId}.`
+      : `Тестовое сообщение и меню команд отправлены в чат ${chatId}.`;
   };
 
-  const runWatchCheckForProject = async (projectId: string, manual = false) => {
+  const runWatchCheckForProject = async (
+    projectId: string,
+    manual = false,
+    fromRemoteHost = false,
+  ) => {
+    if (isRemoteClientConnected() && !fromRemoteHost && isTauriRuntime()) {
+      const remoteHost = settingsRef.current.remoteConnectedHost!.trim();
+      const deviceLabel = getClientDeviceLabel();
+      if (manual) showToast('Запуск проверки Watch на хосте…');
+      try {
+        await invokeBackend('remote_execute_command', {
+          targetUrl: remoteHost,
+          token: remoteTokenRef.current || null,
+          deviceLabel,
+          command: {
+            id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            kind: 'watch_check',
+            scope_type: 'agent',
+            scope_id: projectId,
+            source_device: deviceLabel,
+          },
+        });
+        window.setTimeout(() => void handleSyncRemoteWorkspace(), 900);
+      } catch (err) {
+        if (manual) showToast(formatError(err, 'Не удалось запустить Watch на хосте'));
+      }
+      return;
+    }
+
     if (watchCheckInFlightRef.current.has(projectId)) return;
     const proj = projectsRef.current.find((p) => p.id === projectId);
     if (!proj) return;
@@ -5355,6 +6101,7 @@ export default function App() {
           projectName: proj.name,
           title: 'Watch обнаружил падение CI',
           summary: ciSummary,
+          actionRequired: 'проверьте лог во вложении или отправьте команду на исправление.',
           detailsMarkdown: digestMd,
         });
       } else if (manual) {
@@ -5383,9 +6130,33 @@ export default function App() {
     }
   };
 
-  const handleToggleWatchRunning = (projectId: string) => {
+  const handleToggleWatchRunning = (projectId: string, fromRemoteHost = false) => {
     const target = projectsRef.current.find((p) => p.id === projectId);
     if (!target) return;
+    if (isRemoteClientConnected() && !fromRemoteHost && isTauriRuntime()) {
+      const remoteHost = settingsRef.current.remoteConnectedHost!.trim();
+      const deviceLabel = getClientDeviceLabel();
+      void invokeBackend('remote_execute_command', {
+        targetUrl: remoteHost,
+        token: remoteTokenRef.current || null,
+        deviceLabel,
+        command: {
+          id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'toggle_watch',
+          scope_type: 'agent',
+          scope_id: projectId,
+          source_device: deviceLabel,
+        },
+      })
+        .then(() => {
+          window.setTimeout(() => void handleSyncRemoteWorkspace(), 600);
+        })
+        .catch((err) => {
+          showToast(formatError(err, 'Не удалось переключить Watch на хосте'));
+        });
+      return;
+    }
+
     const nextRunning = !Boolean(target.watchState?.running);
     setProjects((prev) =>
       prev.map((p) => {
@@ -5401,7 +6172,7 @@ export default function App() {
     );
     if (nextRunning) {
       showToast(`Watch для «${target.name}» запущен (работает до остановки)`);
-      void runWatchCheckForProject(projectId, false);
+      void runWatchCheckForProject(projectId, false, fromRemoteHost);
     } else {
       showToast(`Watch для «${target.name}» остановлен`);
     }
@@ -5491,7 +6262,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projects]);
 
-  // Serverless interactive Telegram Bot replies via getUpdates long-polling (desktop/Android Tauri)
+  // Serverless interactive Telegram Bot replies & inline menu via getUpdates long-polling (desktop/Android Tauri)
   useEffect(() => {
     const tg = settings.telegramConfig;
     if (
@@ -5508,6 +6279,79 @@ export default function App() {
     const token = tg.botToken.trim();
     const allowedTargets = tg.targetChatId.trim();
 
+    if (telegramSyncedCommandsTokenRef.current !== token) {
+      void handleSyncTelegramCommands(token).catch(() => {});
+    }
+    if (telegramPollOffsetRef.current === null) {
+      const restored = loadSavedTelegramOffset(token);
+      if (restored !== null) {
+        telegramPollOffsetRef.current = restored;
+      }
+    }
+
+    const replyOrEditMenu = async (
+      upd: {
+        chat_id: string;
+        message_id: number;
+        is_callback?: boolean;
+        callback_query_id?: string | null;
+      },
+      view: 'main' | 'projects' | 'actions',
+      notice?: string,
+      callbackToast?: string,
+      overrideProjectId?: string,
+    ) => {
+      const allProjects = projectsRef.current;
+      const targetProj =
+        allProjects.find((p) => p.id === (overrideProjectId ?? activeProjectIdRef.current)) ||
+        allProjects[0];
+      const customActions = slashCommandsRef.current
+        .filter((c) => c.category === 'custom')
+        .map((c) => ({ command: c.command, description: c.description }));
+
+      const built = buildTelegramInteractiveMenu({
+        view,
+        projectName: targetProj?.name || 'mwai',
+        projectId: targetProj?.id || '',
+        policy: targetProj?.policy || 'auto',
+        watchRunning: Boolean(targetProj?.watchState?.running),
+        activeRequestsCount: activeSlotsRef.current.length,
+        projects: allProjects.map((p) => ({ id: p.id, name: p.name, policy: p.policy })),
+        actions: customActions,
+        notice,
+      });
+
+      if (upd.is_callback && upd.callback_query_id) {
+        void invokeBackend('telegram_answer_callback_query', {
+          botToken: token,
+          callbackQueryId: upd.callback_query_id,
+          text: callbackToast || null,
+        }).catch(() => {});
+      }
+
+      if (upd.is_callback && upd.message_id > 0) {
+        try {
+          await invokeBackend('telegram_edit_message_text', {
+            botToken: token,
+            chatId: upd.chat_id,
+            messageId: upd.message_id,
+            text: built.text,
+            replyMarkup: built.replyMarkup,
+          });
+          return;
+        } catch {
+          // Fallback to send_message if message is too old / uneditable
+        }
+      }
+
+      await invokeBackend('telegram_send_message', {
+        botToken: token,
+        chatId: upd.chat_id,
+        text: built.text,
+        replyMarkup: built.replyMarkup,
+      }).catch(() => {});
+    };
+
     const pollLoop = async () => {
       while (!cancelled) {
         try {
@@ -5521,6 +6365,8 @@ export default function App() {
               from_name: string | null;
               text: string;
               date_unix: number;
+              callback_query_id?: string | null;
+              is_callback?: boolean;
             }>;
           }>('telegram_poll_updates', {
             botToken: token,
@@ -5531,6 +6377,7 @@ export default function App() {
           if (cancelled) break;
           if (pollRes && typeof pollRes.next_offset === 'number' && pollRes.next_offset > 0) {
             telegramPollOffsetRef.current = pollRes.next_offset;
+            saveSavedTelegramOffset(token, pollRes.next_offset);
           }
           const updates = pollRes?.messages ?? [];
           if (Array.isArray(updates) && updates.length > 0) {
@@ -5539,64 +6386,389 @@ export default function App() {
                 continue;
               }
               const parsed = parseIncomingTelegramReply(upd.text || '');
+              const allProjects = projectsRef.current;
               const curProj =
-                projectsRef.current.find((p) => p.id === activeProjectId) || projectsRef.current[0];
+                allProjects.find((p) => p.id === activeProjectIdRef.current) || allProjects[0];
 
-              if (parsed.type === 'status') {
+              if (parsed.type === 'menu') {
+                await replyOrEditMenu(upd, parsed.view ?? 'main');
+              } else if (parsed.type === 'help') {
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: null,
+                  }).catch(() => {});
+                }
+                void invokeBackend('telegram_send_message', {
+                  botToken: token,
+                  chatId: upd.chat_id,
+                  text: formatTelegramHelpText(),
+                  replyMarkup: {
+                    inline_keyboard: [[{ text: '🎛 Открыть меню', callback_data: 'mw:menu' }]],
+                  },
+                }).catch(() => {});
+              } else if (parsed.type === 'status') {
                 const statusText = [
                   `📊 Статус mwai v${currentVersion}`,
                   `Проект: ${curProj?.name || '—'} (${(curProj?.policy || 'auto').toUpperCase()})`,
                   `Watch: ${curProj?.watchState?.running ? `активен (${curProj.watchState.checkCount} проверок)` : 'остановлен'}`,
+                  `CI: ${curProj?.ciWatch?.statusText || 'не отслеживается'}`,
                   `Активных запросов: ${activeSlotsRef.current.length}`,
                 ].join('\n');
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: 'Статус обновлён',
+                  }).catch(() => {});
+                }
                 void invokeBackend('telegram_send_message', {
                   botToken: token,
                   chatId: upd.chat_id,
                   text: statusText,
+                  replyMarkup: buildTriggerQuickActionsMarkup(),
                 }).catch(() => {});
+              } else if (parsed.type === 'set_policy') {
+                if (curProj) {
+                  const nextPolicy = parsed.policy;
+                  const nextProjects = projectsRef.current.map((p) =>
+                    p.id === curProj.id ? { ...p, policy: nextPolicy } : p,
+                  );
+                  projectsRef.current = nextProjects;
+                  setProjects(nextProjects);
+                  persistProjectPolicyToDisk(curProj.id, nextPolicy);
+                  setMode('agent');
+                  appendLog(
+                    'info',
+                    'telegram::command',
+                    `Telegram переключил политику «${curProj.name}» → ${nextPolicy.toUpperCase()}`,
+                  );
+                  await replyOrEditMenu(
+                    upd,
+                    'main',
+                    `✓ Режим проекта «${curProj.name}» переключён на ${nextPolicy.toUpperCase()}.`,
+                    `Режим: ${nextPolicy.toUpperCase()}`,
+                  );
+                }
+              } else if (parsed.type === 'watch_toggle') {
+                if (curProj) {
+                  const willRun = !Boolean(curProj.watchState?.running);
+                  handleToggleWatchRunning(curProj.id);
+                  await replyOrEditMenu(
+                    upd,
+                    'main',
+                    willRun
+                      ? `▶ Авто-Watch для «${curProj.name}» запущен.`
+                      : `⏹ Авто-Watch для «${curProj.name}» остановлен.`,
+                    willRun ? 'Watch запущен' : 'Watch остановлен',
+                  );
+                }
+              } else if (parsed.type === 'list_projects') {
+                await replyOrEditMenu(upd, 'projects');
+              } else if (parsed.type === 'select_project') {
+                const q = parsed.query.trim();
+                const idx = Number(q);
+                let matched =
+                  Number.isInteger(idx) && idx >= 1 && idx <= allProjects.length
+                    ? allProjects[idx - 1]
+                    : allProjects.find((p) => p.name.toLowerCase() === q.toLowerCase()) ||
+                      allProjects.find((p) => p.name.toLowerCase().includes(q.toLowerCase()));
+                if (matched) {
+                  activeProjectIdRef.current = matched.id;
+                  setActiveProjectId(matched.id);
+                  setMode('agent');
+                  appendLog('info', 'telegram::command', `Telegram выбрал проект «${matched.name}»`);
+                  await replyOrEditMenu(
+                    upd,
+                    'main',
+                    `✓ Активный проект: ${matched.name} (${matched.policy.toUpperCase()})`,
+                    `Проект: ${matched.name}`,
+                    matched.id,
+                  );
+                } else {
+                  if (upd.is_callback && upd.callback_query_id) {
+                    void invokeBackend('telegram_answer_callback_query', {
+                      botToken: token,
+                      callbackQueryId: upd.callback_query_id,
+                      text: 'Проект не найден',
+                    }).catch(() => {});
+                  }
+                  void invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: `Проект «${q}» не найден. Откройте /projects для выбора из списка.`,
+                  }).catch(() => {});
+                }
+              } else if (parsed.type === 'list_actions') {
+                await replyOrEditMenu(upd, 'actions');
+              } else if (parsed.type === 'sync_menu_commands') {
+                const syncMsg = await handleSyncTelegramCommands(token).catch((e) =>
+                  formatError(e, 'Ошибка синхронизации команд'),
+                );
+                await replyOrEditMenu(upd, 'actions', syncMsg, 'Команды обновлены');
+              } else if (parsed.type === 'ci_check') {
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: 'Проверяю CI…',
+                  }).catch(() => {});
+                }
+                if (curProj) {
+                  let ciShort = curProj.ciWatch?.statusText || 'Нет активного запуска CI.';
+                  let ciFull = '';
+                  let ciFailed = false;
+                  try {
+                    const ciRes = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                      projectId: curProj.id,
+                      policy: 'watch',
+                      toolName: 'git_ci_status',
+                      args: {
+                        ...(curProj.remoteRepo ? { repo: curProj.remoteRepo } : {}),
+                        wait: false,
+                      },
+                      allowLocalShell: false,
+                      shellApproved: false,
+                      trustedAutoRelease: false,
+                      gitService: settingsRef.current.gitService || 'github',
+                      gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                      gitServiceToken: settingsRef.current.gitServiceToken || null,
+                    });
+                    if (ciRes?.summary) {
+                      const parsedCi = parseCiToolOutcome(ciRes.summary, ciRes.output, ciRes.status);
+                      ciFailed = parsedCi.phase === 'failure';
+                      ciShort = summarizeForTelegramMessage(ciRes.summary, 240);
+                      ciFull = ciRes.output || '';
+                    }
+                  } catch (err) {
+                    ciShort = formatError(err, 'Ошибка проверки CI');
+                  }
+                  const ciMsgLines = [`🚀 CI · ${curProj.name}`, `Итог: ${ciShort}`];
+                  if (ciFailed) {
+                    ciMsgLines.push('Ожидается от вас: проверьте лог и отправьте команду на исправление.');
+                  }
+                  await invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: ciMsgLines.join('\n'),
+                    replyMarkup: buildTriggerQuickActionsMarkup(),
+                  }).catch(() => {});
+                  if (tg.attachMarkdownDigest && ciFull.trim()) {
+                    await invokeBackend('telegram_send_document', {
+                      botToken: token,
+                      chatId: upd.chat_id,
+                      filename: `${sanitizeProjectSlug(curProj.name)}-ci-status.md`,
+                      content: `# CI · ${curProj.name}\n\n${ciShort}\n\n\`\`\`\n${ciFull.slice(0, 12000)}\n\`\`\`\n`,
+                      caption: `Подробности CI: ${curProj.name}`,
+                    }).catch(() => {});
+                  }
+                }
+              } else if (parsed.type === 'compact') {
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: 'Сжимаю контекст…',
+                  }).catch(() => {});
+                }
+                setMode('agent');
+                runManualScopeCompaction({
+                  scopeType: 'agent',
+                  scopeId: curProj?.id,
+                  fromRemoteHost: true,
+                });
+                void invokeBackend('telegram_send_message', {
+                  botToken: token,
+                  chatId: upd.chat_id,
+                  text: `🗜 Запущено сжатие контекста для «${curProj?.name || 'чата'}».`,
+                  replyMarkup: buildTriggerQuickActionsMarkup(),
+                }).catch(() => {});
+              } else if (parsed.type === 'run_action') {
+                const rawCmd = parsed.command.trim();
+                const normalizedCmd = rawCmd.startsWith('/') ? rawCmd : `/${rawCmd}`;
+                const resolved = resolveCustomSlashCommand(
+                  normalizedCmd,
+                  slashCommandsRef.current,
+                );
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: resolved ? `Запуск ${resolved.command}` : 'Команда не найдена',
+                  }).catch(() => {});
+                }
+                if (!resolved) {
+                  void invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: `Команда «${normalizedCmd}» не найдена. Откройте /actions.`,
+                  }).catch(() => {});
+                } else if (resolved.kind === 'prompt') {
+                  setMode('agent');
+                  void invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: `⚡ Запущено ${resolved.command} для «${curProj?.name || 'проекта'}».`,
+                  }).catch(() => {});
+                  handleSendMessage({
+                    text: resolved.prompt,
+                    noContext: false,
+                    tempContext: false,
+                    attachments: [],
+                    sourceDevice: 'Telegram',
+                    fromRemoteClient: true,
+                  });
+                } else if (curProj) {
+                  if (isReadOnlyAgentPolicy(curProj.policy)) {
+                    void invokeBackend('telegram_send_message', {
+                      botToken: token,
+                      chatId: upd.chat_id,
+                      text: `🔒 ${resolved.command} заблокирована (режим ${curProj.policy.toUpperCase()}).\nОжидается от вас: переключите в /build или /auto.`,
+                      replyMarkup: buildTriggerQuickActionsMarkup(),
+                    }).catch(() => {});
+                  } else {
+                    const guard = assessShellCommand(resolved.script, {
+                      policy: curProj.policy,
+                      allowLocalShellTool: Boolean(settingsRef.current.allowLocalShellTool),
+                      source: 'agent',
+                    });
+                    if (guard.decision !== 'allow') {
+                      void invokeBackend('telegram_send_message', {
+                        botToken: token,
+                        chatId: upd.chat_id,
+                        text: `⚠️ ${resolved.command} заблокирована: ${guard.reason}\nОжидается от вас: выполните команду в приложении mwai.`,
+                      }).catch(() => {});
+                    } else {
+                      void invokeBackend('telegram_send_message', {
+                        botToken: token,
+                        chatId: upd.chat_id,
+                        text: `⚡ Выполняю ${resolved.command} (${curProj.name})…`,
+                      }).catch(() => {});
+                      executeShellCommandForProject(curProj.id, resolved.script, {
+                        onComplete: (res) => {
+                          const out = (res.output || '').trim() || '(без вывода)';
+                          const shortOut = summarizeForTelegramMessage(out, 240);
+                          const isErr = (res.exitCode ?? 0) !== 0;
+                          const lines = [
+                            `${isErr ? '❌' : '✅'} ${resolved.command} (код ${res.exitCode ?? 0})`,
+                            `Итог: ${shortOut}`,
+                          ];
+                          if (isErr) {
+                            lines.push('Ожидается от вас: проверьте ошибку.');
+                          }
+                          void invokeBackend('telegram_send_message', {
+                            botToken: token,
+                            chatId: upd.chat_id,
+                            text: lines.join('\n'),
+                            replyMarkup: buildTriggerQuickActionsMarkup(),
+                          }).catch(() => {});
+                          if (tg.attachMarkdownDigest && out.length > 260) {
+                            void invokeBackend('telegram_send_document', {
+                              botToken: token,
+                              chatId: upd.chat_id,
+                              filename: `${sanitizeProjectSlug(curProj.name)}-${resolved.command.replace(/[^a-z0-9_-]/gi, '')}.md`,
+                              content: `# ${resolved.command}\n\n\`\`\`\n${out.slice(0, 12000)}\n\`\`\`\n`,
+                              caption: `Вывод ${resolved.command}`,
+                            }).catch(() => {});
+                          }
+                        },
+                      });
+                    }
+                  }
+                }
               } else if (parsed.type === 'stop') {
                 if (curProj?.watchState?.running) {
-                  handleToggleWatchRunning(curProj.id);
+                  handleToggleWatchRunning(curProj.id, true);
                 }
-                for (const slot of activeSlotsRef.current) {
-                  stopRequest(slot.requestId);
+                stopScopeExecution(modeRef.current, curProj?.id || activeProjectIdRef.current);
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: 'Остановлено',
+                  }).catch(() => {});
                 }
                 void invokeBackend('telegram_send_message', {
                   botToken: token,
                   chatId: upd.chat_id,
                   text: '⏹ Активные задачи и режим Watch остановлены.',
+                  replyMarkup: buildTriggerQuickActionsMarkup(),
                 }).catch(() => {});
               } else if (parsed.type === 'watch_check') {
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: 'Проверка Watch…',
+                  }).catch(() => {});
+                }
                 if (curProj) {
-                  await runWatchCheckForProject(curProj.id, false);
+                  await runWatchCheckForProject(curProj.id, false, true);
                   const fresh = projectsRef.current.find((p) => p.id === curProj.id);
+                  const shortWatch = summarizeForTelegramMessage(
+                    fresh?.watchState?.lastSummary || 'Сводка обновлена.',
+                    240,
+                  );
                   void invokeBackend('telegram_send_message', {
                     botToken: token,
                     chatId: upd.chat_id,
-                    text: `👁️ Проверка Watch для «${curProj.name}» завершена:\n${fresh?.watchState?.lastSummary || 'Сводка обновлена.'}`,
+                    text: `👁️ Watch · ${curProj.name}\nИтог: ${shortWatch}`,
+                    replyMarkup: buildTriggerQuickActionsMarkup(),
                   }).catch(() => {});
                 }
               } else if (parsed.type === 'plan') {
+                let noticeLine = '';
+                if (parsed.switchPolicy && curProj && curProj.policy !== 'plan') {
+                  const nextProjects = projectsRef.current.map((p) =>
+                    p.id === curProj.id ? { ...p, policy: 'plan' as AgentPolicy } : p,
+                  );
+                  projectsRef.current = nextProjects;
+                  setProjects(nextProjects);
+                  persistProjectPolicyToDisk(curProj.id, 'plan');
+                  setMode('agent');
+                  noticeLine = `🧭 Режим «${curProj.name}» → PLAN\n`;
+                }
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: null,
+                  }).catch(() => {});
+                }
                 const planMd = curProj
                   ? formatPlanMarkdown(curProj.name, curProj.plan)
                   : 'Нет активного проекта.';
+                const planShort = summarizeForTelegramMessage(planMd, 320);
                 void invokeBackend('telegram_send_message', {
                   botToken: token,
                   chatId: upd.chat_id,
-                  text: planMd.slice(0, 3800),
+                  text: `${noticeLine}📋 План · ${curProj?.name || '—'}\nИтог: ${planShort}`.slice(0, 1200),
+                  replyMarkup: buildTriggerQuickActionsMarkup(),
                 }).catch(() => {});
+                if (tg.attachMarkdownDigest && curProj?.plan) {
+                  void invokeBackend('telegram_send_document', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    filename: `${sanitizeProjectSlug(curProj.name)}-plan.md`,
+                    content: planMd,
+                    caption: `План проекта ${curProj.name}`,
+                  }).catch(() => {});
+                }
               } else if (parsed.type === 'prompt' && parsed.text) {
                 appendLog('info', 'telegram::reply', `Получен ответ из Telegram: ${parsed.text.slice(0, 120)}`);
                 void invokeBackend('telegram_send_message', {
                   botToken: token,
                   chatId: upd.chat_id,
-                  text: `📨 Принято в mwai (${curProj?.name || 'чат'}): ${parsed.text.slice(0, 200)}`,
+                  text: `📨 Принято в «${curProj?.name || 'чат'}» (${parsed.text.slice(0, 80)}${parsed.text.length > 80 ? '…' : ''}).`,
                 }).catch(() => {});
                 handleSendMessage({
-                  text: `[Telegram] ${parsed.text}`,
+                  text: parsed.text,
                   noContext: false,
                   tempContext: false,
                   attachments: [],
+                  sourceDevice: 'Telegram',
+                  fromRemoteClient: true,
                 });
               }
             }
@@ -5618,7 +6790,6 @@ export default function App() {
     settings.telegramConfig?.interactivePollingEnabled,
     settings.telegramConfig?.botToken,
     settings.telegramConfig?.targetChatId,
-    activeProjectId,
   ]);
 
   const handleSendMessage = (payload: {
@@ -5627,7 +6798,28 @@ export default function App() {
     tempContext: boolean;
     attachments: AttachmentItem[];
     interrupt?: boolean;
+    sourceDevice?: string;
+    fromRemoteClient?: boolean;
+    overrideScopeType?: AppMode;
+    overrideScopeId?: string;
+    overrideProviderId?: string;
+    overrideModel?: string;
+    overrideReasoningEffort?: ReasoningEffort;
   }) => {
+    const scopeType = payload.overrideScopeType ?? modeRef.current;
+    const scopeId =
+      payload.overrideScopeId ??
+      (scopeType === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current);
+    const targetChat =
+      chatsRef.current.find((c) => c.id === scopeId) || activeChat;
+    const targetProject =
+      projectsRef.current.find((p) => p.id === scopeId) || activeProject;
+    const providerIdToUse = payload.overrideProviderId || selectedProviderIdRef.current;
+    const provider =
+      providersRef.current.find((p) => p.id === providerIdToUse) || providersRef.current[0] || providers[0];
+    const effectiveModel = payload.overrideModel || selectedModelRef.current;
+    const effectiveEffort = payload.overrideReasoningEffort || reasoningEffortRef.current;
+
     let effectiveText = payload.text;
     if (effectiveText.startsWith('/')) {
       const slashRes = handleSlashCommand(effectiveText);
@@ -5637,15 +6829,74 @@ export default function App() {
       }
     }
 
+    // Remote client mode: ALWAYS execute on Host (no local LLM requests!) and tag with client device label.
+    if (isRemoteClientConnected() && !payload.fromRemoteClient && isTauriRuntime()) {
+      const remoteHost = settingsRef.current.remoteConnectedHost!.trim();
+      const deviceLabel = payload.sourceDevice || getClientDeviceLabel();
+      const userMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const remoteUserMsg: MessageItem = {
+        id: userMsgId,
+        role: 'user',
+        content: effectiveText,
+        createdAt: formatTime(),
+        inContext: !payload.noContext && !payload.tempContext,
+        temporaryContext: payload.tempContext,
+        attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+        sourceDevice: deviceLabel,
+      };
+      updateMessagesForScope(scopeType, scopeId, (prev) => [
+        ...clearInterruptedFlags(prev),
+        remoteUserMsg,
+      ]);
+      markScopeRun(scopeType, scopeId, `Отправлено на хост (${deviceLabel})…`);
+
+      void (async () => {
+        try {
+          await invokeBackend('remote_execute_command', {
+            targetUrl: remoteHost,
+            token: remoteTokenRef.current || null,
+            deviceLabel,
+            command: {
+              id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              kind: 'send_prompt',
+              scope_type: scopeType,
+              scope_id: scopeId,
+              content: effectiveText,
+              provider_id: provider.id,
+              model: effectiveModel,
+              reasoning_effort: effectiveEffort,
+              source_device: deviceLabel,
+            },
+          });
+          appendLog(
+            'info',
+            'remote::client',
+            `Запрос делегирован хосту (${deviceLabel}) → ${scopeType}:${scopeId}`,
+          );
+          window.setTimeout(() => void handleSyncRemoteWorkspace(), 450);
+        } catch (err) {
+          const msg = formatError(err, 'Не удалось отправить команду на хост');
+          appendLog('error', 'remote::client', msg);
+          showToast(msg);
+        } finally {
+          clearScopeRun(scopeType, scopeId);
+        }
+      })();
+      return;
+    }
+
     if (payload.interrupt) {
-      cancelScopeRun(mode, currentScopeId);
-      if (currentScopeSlot) {
-        stopRequest(currentScopeSlot.requestId);
+      cancelScopeRun(scopeType, scopeId);
+      const matchingSlot = activeSlotsRef.current.find(
+        (s) => s.scopeType === scopeType && s.scopeId === scopeId,
+      );
+      if (matchingSlot) {
+        stopRequest(matchingSlot.requestId);
       }
     }
-    if (mode === 'agent' && activeProject.ciWatch) {
+    if (scopeType === 'agent' && targetProject.ciWatch) {
       setProjects((prev) =>
-        prev.map((p) => (p.id === activeProject.id ? { ...p, ciWatch: null } : p)),
+        prev.map((p) => (p.id === targetProject.id ? { ...p, ciWatch: null } : p)),
       );
       appendLog(
         'info',
@@ -5654,31 +6905,28 @@ export default function App() {
       );
     }
 
-    const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
-    const check = canAcquireProviderSlot(provider, activeSlots);
+    const check = canAcquireProviderSlot(provider, activeSlotsRef.current);
     if (!check.allowed) {
       showToast(check.reason || 'Провайдер занят');
       return;
     }
-    setRecentModels((prev) => recordRecentModel(prev, provider.id, selectedModel));
+    setRecentModels((prev) => recordRecentModel(prev, provider.id, effectiveModel));
 
-    const scopeType = mode;
-    const scopeId = currentScopeId;
-    const scopeTitle = scopeType === 'chat' ? activeChat.title : activeProject.name;
+    const scopeTitle = scopeType === 'chat' ? targetChat.title : targetProject.name;
     taskStartedAtRef.current[getScopeRunKey(scopeType, scopeId)] = Date.now();
     const userMsgId = `u-${Date.now()}`;
     const assistantMsgId = `a-${Date.now() + 1}`;
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
     // Auto-title new chat on first prompt
-    if (scopeType === 'chat' && activeChat.autoTitled && activeChat.messages.length === 0) {
+    if (scopeType === 'chat' && targetChat.autoTitled && targetChat.messages.length === 0) {
       const nextTitle = autoGenerateChatTitle(effectiveText || payload.attachments[0]?.name || 'Новый чат');
       setChats((prev) =>
         prev.map((c) => (c.id === scopeId ? { ...c, title: nextTitle, autoTitled: false } : c)),
       );
     }
 
-    const prevScopeMsgs = scopeType === 'chat' ? activeChat.messages : activeProject.messages;
+    const prevScopeMsgs = scopeType === 'chat' ? targetChat.messages : targetProject.messages;
     const interruptedTail = findLastResumableInterrupt(prevScopeMsgs);
     const modelUserText = interruptedTail
       ? buildInterruptedContinuationInstruction({
@@ -5695,15 +6943,16 @@ export default function App() {
       inContext: !payload.noContext && !payload.tempContext,
       temporaryContext: payload.tempContext,
       attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+      ...(payload.sourceDevice ? { sourceDevice: payload.sourceDevice } : {}),
     };
 
     const isAgentPlanBlocked =
       scopeType === 'agent' &&
-      (activeProject.policy === 'plan' || activeProject.policy === 'watch') &&
+      (targetProject.policy === 'plan' || targetProject.policy === 'watch') &&
       /(исправ|запиш|удал|edit|write|commit|push|создай файл)/i.test(effectiveText);
 
     const plannedTool = isAgentPlanBlocked ? 'project_edit_file' : 'project_read_file';
-    const toolAllowed = isAgentToolAllowed(activeProject.policy, plannedTool);
+    const toolAllowed = isAgentToolAllowed(targetProject.policy, plannedTool);
 
     const previewWebNote =
       settings.webSearchEnabled && effectiveText.trim()
@@ -5721,20 +6970,19 @@ export default function App() {
 
     const fullResponseText =
       scopeType === 'chat'
-        ? `${previewResumePrefix}Ответ сформирован моделью **${selectedModel}** (${provider.name}, reasoning: \`${reasoningEffort}\`).\n\nВы запросили: *«${effectiveText || 'анализ вложений'}»*.${previewAttNote}${previewWebNote}\n\n${
-            activeChat.systemPrompt
+        ? `${previewResumePrefix}Ответ сформирован моделью **${effectiveModel}** (${provider.name}, reasoning: \`${effectiveEffort}\`).\n\nВы запросили: *«${effectiveText || 'анализ вложений'}»*.${previewAttNote}${previewWebNote}\n\n${
+            targetChat.systemPrompt
               ? `Учтён внутренний системный промпт этого чата.\n\n`
               : ''
           }Этот поток выполняется независимо: вы можете прямо сейчас переключиться в другой чат или в режим **Агент** и запустить параллельную задачу.`
         : !toolAllowed
-          ? `${previewResumePrefix}Режим **Plan** активно заблокировал мутирующий вызов \`${plannedTool}\`.\n\n### Предложенный план действий\n1. Проанализировать затронутые модули проекта \`${activeProject.name}\`.\n2. После переключения политики в **Auto** или **Build** применить правки с последующей проверкой \`cargo check\`.`
-          : `${previewResumePrefix}Шаг выполнен в проекте **${activeProject.name}** (политика \`${activeProject.policy}\`).${previewAttNote}${previewWebNote}\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${activeProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
+          ? `${previewResumePrefix}Режим **Plan** активно заблокировал мутирующий вызов \`${plannedTool}\`.\n\n### Предложенный план действий\n1. Проанализировать затронутые модули проекта \`${targetProject.name}\`.\n2. После переключения политики в **Auto** или **Build** применить правки с последующей проверкой \`cargo check\`.`
+          : `${previewResumePrefix}Шаг выполнен в проекте **${targetProject.name}** (политика \`${targetProject.policy}\`).${previewAttNote}${previewWebNote}\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${targetProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
 
     const isNativeChatStream = isTauriRuntime() && scopeType === 'chat';
     const isNativeAgentLoop = isTauriRuntime() && scopeType === 'agent';
 
     if (isNativeAgentLoop) {
-      const targetProject = activeProject;
       const baseStep = targetProject.messages.length;
       const agentSystemPrompt = buildFreshAgentSystemPrompt(targetProject);
       const conversation = buildOpenAiMessages(
@@ -5755,24 +7003,24 @@ export default function App() {
         baseStep,
         conversation,
         provider,
-        modelId: selectedModel,
-        effort: reasoningEffort,
+        modelId: effectiveModel,
+        effort: effectiveEffort,
         noContext: payload.noContext,
         tempContext: payload.tempContext,
       });
       return;
     }
 
-    const thinkingText = isNativeChatStream || reasoningEffort === 'none'
+    const thinkingText = isNativeChatStream || effectiveEffort === 'none'
       ? undefined
       : scopeType === 'chat'
         ? `Режим Чат (${provider.name}): агентные инструменты не подключаются, формирую прямой структурированный ответ.`
-        : `Режим Агент (${activeProject.name}, политика ${activeProject.policy}): проверяю разрешённые инструменты и формирую пошаговую карточку.`;
+        : `Режим Агент (${targetProject.name}, политика ${targetProject.policy}): проверяю разрешённые инструменты и формирую пошаговую карточку.`;
 
     const assistantMsg: MessageItem = {
       id: assistantMsgId,
       role: 'assistant',
-      model: selectedModel,
+      model: effectiveModel,
       providerId: provider.id,
       createdAt: formatTime(),
       inContext: !payload.noContext,
@@ -5924,7 +7172,7 @@ export default function App() {
 
           const chatSystemPrompt = buildChatSystemPromptFromTemplate({
             baseTemplate: curSettings.promptTemplates?.chatBaseTemplate,
-            chatSystemPrompt: activeChat.systemPrompt,
+            chatSystemPrompt: targetChat.systemPrompt,
             chatToolsSpec,
             currentDate: runtimeCtx.currentDate,
             currentDateTime: runtimeCtx.currentDateTime,
@@ -5932,8 +7180,19 @@ export default function App() {
             envCapabilities: runtimeCtx.envCapabilities,
           });
 
-          const conversation = buildOpenAiMessages(
-            clearInterruptedFlags(activeChat.messages),
+          const chatEffectiveCtxLength = resolveEffectiveContextLength({
+            modelOverride: curSettings.modelContextOverrides?.[`${provider.id}::${effectiveModel}`],
+            capabilityContextLength: resolveModelCapability(
+              capabilityCacheRef.current,
+              provider,
+              effectiveModel,
+            ).contextLength,
+            providerContextLength: provider.contextLength,
+          });
+
+          let workingChatMessages = clearInterruptedFlags(targetChat.messages);
+          let conversation = buildOpenAiMessages(
+            workingChatMessages,
             modelUserText,
             chatSystemPrompt,
             {
@@ -5943,6 +7202,60 @@ export default function App() {
               webSearchContext,
             },
           );
+
+          const chatThresholdPct = curSettings.autoCompactThresholdPct ?? 78;
+          if (
+            !payload.noContext &&
+            shouldTriggerAutoCompact({
+              messages: workingChatMessages,
+              contextLength: chatEffectiveCtxLength,
+              thresholdPct: chatThresholdPct,
+              extraSystemChars: chatSystemPrompt.length,
+              conversationTokensEstimate: estimateConversationTokens(conversation),
+            })
+          ) {
+            const activeCount = workingChatMessages.filter((m) => m.inContext || m.temporaryContext).length;
+            const dynamicKeepRecent = Math.max(2, Math.min(6, activeCount - 2));
+            const { older } = extractCompactionCandidates(workingChatMessages, dynamicKeepRecent);
+            if (older.length > 0) {
+              markScopeRun(scopeType, scopeId, 'Сжатие контекста чата…');
+              const llmSummary = await runQuickLlmTextCompletion(
+                buildCompactionSummaryPrompt(older, undefined),
+                provider,
+                effectiveModel,
+                15000,
+              );
+              const compactRes = runThreeStageCompaction({
+                messages: workingChatMessages,
+                keepRecent: dynamicKeepRecent,
+                llmSummaryText: llmSummary || undefined,
+                nowTime: formatTime(),
+              });
+              if (compactRes.stats.summarizedMessages > 0) {
+                workingChatMessages = compactRes.messages;
+                updateMessagesForScope(scopeType, scopeId, (prev) => [
+                  ...compactRes.messages,
+                  ...prev.filter((m) => m.id === userMsgId || m.id === assistantMsgId),
+                ]);
+                conversation = buildOpenAiMessages(
+                  compactRes.messages,
+                  modelUserText,
+                  chatSystemPrompt,
+                  {
+                    noContext: payload.noContext,
+                    tempContext: payload.tempContext,
+                    attachments: payload.attachments,
+                    webSearchContext,
+                  },
+                );
+                appendLog(
+                  'info',
+                  'agent::compact',
+                  `Авто-сжатие чата (${llmSummary ? 'ИИ' : 'экстрактивно'}): ~${compactRes.stats.estimatedTokensBefore} → ~${compactRes.stats.estimatedTokensAfter} ток.`,
+                );
+              }
+            }
+          }
 
           const hasAnyChatTool = chatToolsParts.length > 0;
           const recordedToolCalls: NonNullable<MessageItem['toolCalls']> = [];
@@ -5960,44 +7273,79 @@ export default function App() {
             );
             const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
               providerId: provider.id,
-              model: selectedModel,
+              model: effectiveModel,
               messages: conversation,
-              reasoningEffort,
+              reasoningEffort: effectiveEffort,
               generationParams: toRustGenerationParams(),
               scopeId,
             });
             if (!started) throw new Error('Не удалось запустить поток LLM');
 
             const nativeReqId = started.request_id;
-            setActiveSlots((prev) => [
-              ...prev,
+            activeSlotsRef.current = [
+              ...activeSlotsRef.current,
               {
                 requestId: nativeReqId,
                 providerId: provider.id,
-                model: selectedModel,
+                model: effectiveModel,
                 scopeType,
                 scopeId,
                 scopeTitle,
                 startedAt: Date.now(),
               },
-            ]);
+            ];
+            setActiveSlots(activeSlotsRef.current);
             if (step === 0) {
               appendLog(
                 'info',
                 'llm::stream',
-                `Запущен реальный поток ${selectedModel} (${provider.name}) в «${scopeTitle}»`,
+                `Запущен реальный поток ${effectiveModel} (${provider.name}) в «${scopeTitle}»`,
               );
             }
 
             const finalSnap = await new Promise<StreamSnapshot>((resolve) => {
               let settled = false;
+              const settleResolve = (val: StreamSnapshot) => {
+                if (settled) return;
+                settled = true;
+                streamResolversRef.current.delete(nativeReqId);
+                streamLatestSnapRef.current.delete(nativeReqId);
+                clearInterval(pollTimer);
+                streamTimersRef.current.delete(nativeReqId);
+                const unlisten = streamUnlistenRef.current.get(nativeReqId);
+                if (unlisten) {
+                  unlisten();
+                  streamUnlistenRef.current.delete(nativeReqId);
+                }
+                activeSlotsRef.current = activeSlotsRef.current.filter(
+                  (s) => s.requestId !== nativeReqId,
+                );
+                setActiveSlots(activeSlotsRef.current);
+                resolve(val);
+              };
+              streamResolversRef.current.set(nativeReqId, (s) => {
+                settleResolve(
+                  s ?? {
+                    request_id: nativeReqId,
+                    status: 'stopped',
+                    content: '',
+                    reasoning: '',
+                    error: null,
+                    tokens_used: 0,
+                    tok_per_sec: 0,
+                    usage: { finish_reason: 'stopped' },
+                  },
+                );
+              });
+
               const applySnap = (snap: StreamSnapshot) => {
-                if (snap.request_id !== nativeReqId) return;
+                if (snap.request_id !== nativeReqId || settled) return;
+                streamLatestSnapRef.current.set(nativeReqId, snap);
                 const mappedUsage = mapRustUsageToUi(snap.usage, {
                   tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
                   tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
                   providerName: provider.name,
-                  modelId: selectedModel,
+                  modelId: effectiveModel,
                 });
                 const liveVisible = hasAnyChatTool
                   ? stripCompleteToolCallTags(snap.content)
@@ -6025,19 +7373,25 @@ export default function App() {
                   ),
                 );
 
-                if (snap.status !== 'streaming' && !settled) {
-                  settled = true;
-                  clearInterval(pollTimer);
-                  streamTimersRef.current.delete(nativeReqId);
-                  const unlisten = streamUnlistenRef.current.get(nativeReqId);
-                  if (unlisten) {
-                    unlisten();
-                    streamUnlistenRef.current.delete(nativeReqId);
-                  }
-                  setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
-                  resolve(snap);
+                if (snap.status !== 'streaming') {
+                  settleResolve(snap);
                 }
               };
+
+              if (isScopeRunCancelled(scopeType, scopeId)) {
+                void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
+                settleResolve({
+                  request_id: nativeReqId,
+                  status: 'stopped',
+                  content: '',
+                  reasoning: '',
+                  error: null,
+                  tokens_used: 0,
+                  tok_per_sec: 0,
+                  usage: { finish_reason: 'stopped' },
+                });
+                return;
+              }
 
               void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applySnap).then(
                 (unlisten) => {
@@ -6067,8 +7421,8 @@ export default function App() {
               setCapabilityCache((prev) =>
                 learnCapabilityFromResponse(prev, {
                   providerId: provider.id,
-                  modelId: selectedModel,
-                  requestedEffort: reasoningEffort,
+                  modelId: effectiveModel,
+                  requestedEffort: effectiveEffort,
                   observedThinkingText: finalSnap.reasoning,
                   observedReasoningTokens: finalSnap.usage?.reasoning_tokens ?? undefined,
                   status: capStatus,
@@ -6112,8 +7466,8 @@ export default function App() {
               setCapabilityCache((prev) =>
                 learnCapabilityFromResponse(prev, {
                   providerId: provider.id,
-                  modelId: selectedModel,
-                  requestedEffort: reasoningEffort,
+                  modelId: effectiveModel,
+                  requestedEffort: effectiveEffort,
                   observedThinkingText: finalSnap.reasoning,
                   observedReasoningTokens: finalSnap.usage?.reasoning_tokens ?? undefined,
                   status: 'done',
@@ -6505,8 +7859,8 @@ export default function App() {
           });
           if (!started) throw new Error('Не удалось продолжить поток LLM');
           nativeReqId = started.request_id;
-          setActiveSlots((prev) => [
-            ...prev,
+          activeSlotsRef.current = [
+            ...activeSlotsRef.current,
             {
               requestId: nativeReqId,
               providerId: provider.id,
@@ -6516,12 +7870,34 @@ export default function App() {
               scopeTitle,
               startedAt: Date.now(),
             },
-          ]);
+          ];
+          setActiveSlots(activeSlotsRef.current);
 
           await new Promise<void>((resolve) => {
             let settled = false;
+            const settleResolve = () => {
+              if (settled) return;
+              settled = true;
+              streamResolversRef.current.delete(nativeReqId);
+              streamLatestSnapRef.current.delete(nativeReqId);
+              clearInterval(pollTimer);
+              streamTimersRef.current.delete(nativeReqId);
+              const unlisten = streamUnlistenRef.current.get(nativeReqId);
+              if (unlisten) {
+                unlisten();
+                streamUnlistenRef.current.delete(nativeReqId);
+              }
+              activeSlotsRef.current = activeSlotsRef.current.filter(
+                (s) => s.requestId !== nativeReqId,
+              );
+              setActiveSlots(activeSlotsRef.current);
+              resolve();
+            };
+            streamResolversRef.current.set(nativeReqId, () => settleResolve());
+
             const applySnap = (snap: StreamSnapshot) => {
-              if (snap.request_id !== nativeReqId) return;
+              if (snap.request_id !== nativeReqId || settled) return;
+              streamLatestSnapRef.current.set(nativeReqId, snap);
               const joined = baseText
                 ? `${baseText}${snap.content ? `\n\n${snap.content}` : ''}`
                 : snap.content;
@@ -6548,22 +7924,18 @@ export default function App() {
                     : m,
                 ),
               );
-              if (snap.status !== 'streaming' && !settled) {
-                settled = true;
-                clearInterval(pollTimer);
-                streamTimersRef.current.delete(nativeReqId);
-                const unlisten = streamUnlistenRef.current.get(nativeReqId);
-                if (unlisten) {
-                  unlisten();
-                  streamUnlistenRef.current.delete(nativeReqId);
-                }
-                setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+              if (snap.status !== 'streaming') {
                 if (snap.status === 'done') {
                   playUiSound('response_done', settingsRef.current.soundsEnabled);
                 }
-                resolve();
+                settleResolve();
               }
             };
+            if (isScopeRunCancelled(scopeType, scopeId)) {
+              void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
+              settleResolve();
+              return;
+            }
             void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applySnap).then((unlisten) => {
               if (settled) unlisten();
               else streamUnlistenRef.current.set(nativeReqId, unlisten);
@@ -6588,7 +7960,12 @@ export default function App() {
           });
         } catch (err) {
           if (nativeReqId) {
-            setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+            streamResolversRef.current.delete(nativeReqId);
+            streamLatestSnapRef.current.delete(nativeReqId);
+            activeSlotsRef.current = activeSlotsRef.current.filter(
+              (s) => s.requestId !== nativeReqId,
+            );
+            setActiveSlots(activeSlotsRef.current);
           }
           showToast(formatError(err, 'Не удалось продолжить ответ'));
         } finally {
@@ -6938,6 +8315,28 @@ export default function App() {
       'git::boundary',
       `Approval ${decision}: ${target?.command || approvalId}`,
     );
+    if (isRemoteClientConnected() && isTauriRuntime()) {
+      const remoteHost = settingsRef.current.remoteConnectedHost!.trim();
+      void invokeBackend('remote_resolve_approval', {
+        targetUrl: remoteHost,
+        token: remoteTokenRef.current || null,
+        projectId: projId,
+        approvalId,
+        approved: decision === 'approved',
+      })
+        .then(() => {
+          showToast(
+            decision === 'approved'
+              ? 'Одобрение передано на хост'
+              : 'Отклонение передано на хост',
+          );
+          window.setTimeout(() => void handleSyncRemoteWorkspace(), 700);
+        })
+        .catch((err) => {
+          showToast(formatError(err, 'Не удалось отправить решение на хост'));
+        });
+      return;
+    }
     if (decision === 'approved' && target?.command) {
       executeShellCommandForProject(projId, target.command);
       showToast(`Одобрено и запущено: ${target.command}`);
@@ -7103,11 +8502,45 @@ export default function App() {
       return;
     }
 
+    if (isRemoteClientConnected() && isTauriRuntime()) {
+      const remoteHost = settingsRef.current.remoteConnectedHost!.trim();
+      const deviceLabel = getClientDeviceLabel();
+      void invokeBackend('remote_execute_command', {
+        targetUrl: remoteHost,
+        token: remoteTokenRef.current || null,
+        deviceLabel,
+        command: {
+          id: `cmd-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          kind: 'pty_command',
+          scope_type: 'agent',
+          scope_id: activeProject.id,
+          command: assessment.normalizedCommand,
+          source_device: deviceLabel,
+        },
+      })
+        .then(() => {
+          window.setTimeout(() => void handleSyncRemoteWorkspace(), 700);
+        })
+        .catch((err) => {
+          showToast(formatError(err, 'Не удалось выполнить команду на хосте'));
+        });
+      return;
+    }
+
     executeShellCommandForProject(activeProject.id, assessment.normalizedCommand);
   };
 
   const handleReadProjectFile = async (relativePath: string): Promise<string | null> => {
     if (!isTauriRuntime()) return null;
+    const remoteHost = settingsRef.current.remoteConnectedHost?.trim();
+    if (remoteHost) {
+      return invokeBackend<string>('remote_read_project_file', {
+        targetUrl: remoteHost,
+        token: remoteTokenRef.current || null,
+        projectId: activeProject.id,
+        relativePath,
+      });
+    }
     return invokeBackend<string>('read_project_file', {
       projectId: activeProject.id,
       relativePath,
@@ -7118,17 +8551,31 @@ export default function App() {
     relativePath: string,
   ): Promise<ProjectFilePreviewData | null> => {
     if (!isTauriRuntime()) return null;
+    const remoteHost = settingsRef.current.remoteConnectedHost?.trim();
     try {
-      const raw = await invokeBackend<{
-        kind: 'text' | 'svg' | 'image' | 'audio';
-        mime_type: string;
-        size_bytes: number;
-        text?: string | null;
-        data_url?: string | null;
-      }>('read_project_file_preview', {
-        projectId: activeProject.id,
-        relativePath,
-      });
+      const raw = remoteHost
+        ? await invokeBackend<{
+            kind: 'text' | 'svg' | 'image' | 'audio';
+            mime_type: string;
+            size_bytes: number;
+            text?: string | null;
+            data_url?: string | null;
+          }>('remote_read_project_file_preview', {
+            targetUrl: remoteHost,
+            token: remoteTokenRef.current || null,
+            projectId: activeProject.id,
+            relativePath,
+          })
+        : await invokeBackend<{
+            kind: 'text' | 'svg' | 'image' | 'audio';
+            mime_type: string;
+            size_bytes: number;
+            text?: string | null;
+            data_url?: string | null;
+          }>('read_project_file_preview', {
+            projectId: activeProject.id,
+            relativePath,
+          });
       if (!raw) return null;
       const fallbackSvgDataUrl =
         raw.kind === 'svg' && !raw.data_url && raw.text
@@ -7360,8 +8807,22 @@ export default function App() {
             contextUsage={currentScopeContextUsage}
             taskStats={currentScopeTaskStats}
             isStreaming={isCurrentScopeBusy}
-            onRunCompact={runManualScopeCompaction}
+            onRunCompact={() => runManualScopeCompaction()}
             compactDisabled={Boolean(currentProjectCiWatch)}
+            contextLimitOverride={activeModelContextOverride ?? null}
+            providerContextLength={currentProviderForStats?.contextLength ?? 32768}
+            modelCapabilityContextLength={currentModelCap?.contextLength}
+            activeModelLabel={selectedModel}
+            onUpdateContextLimitOverride={
+              currentProviderForStats && selectedModel
+                ? (limit) =>
+                    handleUpdateModelContextOverride(
+                      currentProviderForStats.id,
+                      selectedModel,
+                      limit,
+                    )
+                : undefined
+            }
           />
         }
         onChangeMode={setMode}
@@ -7630,13 +9091,7 @@ export default function App() {
                   }))
                 }
                 onSend={handleSendMessage}
-                onStopCurrentScope={() => {
-                  cancelScopeRun(mode, currentScopeId);
-                  if (currentScopeSlot) stopRequest(currentScopeSlot.requestId);
-                  if (mode === 'agent' && activeProject.ciWatch) {
-                    cancelCiWatchForProject(activeProject.id);
-                  }
-                }}
+                onStopCurrentScope={() => stopScopeExecution(mode, currentScopeId)}
                 insertMention={composerMention}
               />
             </div>
@@ -8096,6 +9551,12 @@ export default function App() {
         remoteHostStatus={remoteHostStatus}
         remoteProbeStatus={remoteProbeStatus}
         remoteSyncState={remoteSyncState}
+        savedRemoteHosts={savedRemoteHosts}
+        onRegenerateRemoteHostToken={handleRegenerateRemoteHostToken}
+        onForgetSavedRemoteHost={handleForgetSavedRemoteHost}
+        onSyncTelegramCommands={handleSyncTelegramCommands}
+        modelContextOverrides={settings.modelContextOverrides}
+        onUpdateModelContextOverride={handleUpdateModelContextOverride}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={handleUpdateSettings}
         onQuitApp={handleQuitApp}

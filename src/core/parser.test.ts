@@ -144,12 +144,27 @@ test('stripToolCallMarkup removes raw/truncated tool tags while preserving prose
   assert.equal(exampleParsed.toolCalls.length, 0);
   assert.ok(exampleParsed.visibleText.includes('<function=git_status>'));
 
-  // Raw copy builder preserves verbatim rawContent & thinking
+  // Raw copy builder preserves verbatim rawContent & thinking + generation metadata when provided
   const rawCopy = buildRawAssistantMessageText({
     content: 'Принял',
     rawContent: realWorldMixed,
     thinking: 'Проверю git status',
+    model: 'glimmer15',
+    providerId: 'local',
+    stepNumber: 562,
+    createdAt: '23:06',
+    usage: {
+      inputTokens: 52442,
+      outputTokens: 241,
+      totalDurationMs: 49800,
+      generationMs: 1200,
+      tokPerSec: 200.8,
+      finishReason: 'stream_eof',
+    },
   });
+  assert.ok(rawCopy.includes('Модель: glimmer15 (провайдер: local)'));
+  assert.ok(rawCopy.includes('finish_reason=stream_eof'));
+  assert.ok(rawCopy.includes('prompt=52442, output=241'));
   assert.ok(rawCopy.includes('<think>\nПроверю git status\n</think>'));
   assert.ok(rawCopy.includes('<function=git_status>'));
   assert.ok(rawCopy.includes('</par'));

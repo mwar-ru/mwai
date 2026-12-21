@@ -717,6 +717,149 @@ pub fn execute_project_tool_with_trust(
     }
 }
 
+fn strip_ci_timestamp_prefix(line: &str) -> &str {
+    // GitHub Actions logs start with "2026-12-21T12:00:00.1234567Z "
+    if line.len() > 28 && line.as_bytes().get(4) == Some(&b'-') && line.as_bytes().get(10) == Some(&b'T') {
+        if let Some(pos) = line.find("Z ") {
+            if pos <= 32 {
+                return &line[pos + 2..];
+            }
+        }
+    }
+    line
+}
+
+pub fn extract_ci_log_excerpt(raw: &str, max_chars: usize) -> String {
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.is_empty() {
+        return String::new();
+    }
+
+    let mut error_indices: Vec<usize> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        let low = line.to_ascii_lowercase();
+        if low.contains("##[error]")
+            || low.contains("error:")
+            || low.contains("error •")
+            || low.contains("warning •")
+            || low.contains("info •")
+            || low.contains("fatal:")
+            || low.contains("failed:")
+            || low.contains("panicked at")
+            || low.contains("process completed with exit code")
+            || low.contains("issues found")
+            || low.contains("analyze failed")
+            || low.contains("test failed")
+        {
+            error_indices.push(idx);
+        }
+    }
+
+    let mut picked: Vec<String> = Vec::new();
+    if !error_indices.is_empty() {
+        // Pick tight windows around the first few & last few diagnostic lines
+        let mut include = vec![false; lines.len()];
+        let tail_start = lines.len().saturating_sub(25);
+        for flag in &mut include[tail_start..] {
+            *flag = true;
+        }
+        for &ei in error_indices.iter().take(40) {
+            let from = ei.saturating_sub(1);
+            let to = (ei + 2).min(lines.len());
+            for flag in &mut include[from..to] {
+                *flag = true;
+            }
+        }
+        let mut prev_included = true;
+        for (i, line) in lines.iter().enumerate() {
+            if include[i] {
+                if !prev_included && !picked.is_empty() {
+                    picked.push("…".to_string());
+                }
+                picked.push(strip_ci_timestamp_prefix(line).trim_end().to_string());
+                prev_included = true;
+            } else {
+                prev_included = false;
+            }
+        }
+    } else {
+        let start = lines.len().saturating_sub(60);
+        for line in &lines[start..] {
+            picked.push(strip_ci_timestamp_prefix(line).trim_end().to_string());
+        }
+    }
+
+    let joined = picked.join("\n");
+    if joined.chars().count() <= max_chars {
+        return joined;
+    }
+    let truncated: String = joined.chars().rev().take(max_chars).collect::<Vec<char>>().into_iter().rev().collect();
+    format!("…(обрезано сверху)…\n{truncated}")
+}
+
+async fn fetch_github_failed_job_details(
+    client: &reqwest::Client,
+    gh_api_base: &str,
+    slug: &str,
+    job_id: u64,
+    token: Option<&str>,
+) -> Vec<String> {
+    let mut details: Vec<String> = Vec::new();
+
+    // 1. Check-run annotations often have concise file:line compiler/analyzer diagnostics
+    let ann_url = format!("{gh_api_base}/repos/{slug}/check-runs/{job_id}/annotations?per_page=30");
+    let mut areq = client.get(&ann_url).header("Accept", "application/vnd.github+json");
+    if let Some(t) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        areq = areq.bearer_auth(t);
+    }
+    if let Ok(aresp) = areq.send().await {
+        if aresp.status().is_success() {
+            if let Ok(anns) = aresp.json::<Vec<Value>>().await {
+                for a in anns.iter().take(15) {
+                    let level = a.get("annotation_level").and_then(|v| v.as_str()).unwrap_or("notice");
+                    let path = a.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                    let line = a.get("start_line").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let msg = a.get("message").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if !msg.is_empty() {
+                        details.push(format!("    [{level}] {path}:{line}: {msg}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Full plain-text job logs (automatically follows 302 redirect from GitHub API)
+    let logs_url = format!("{gh_api_base}/repos/{slug}/actions/jobs/{job_id}/logs");
+    let mut lreq = client.get(&logs_url).header("Accept", "application/vnd.github+json");
+    if let Some(t) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        lreq = lreq.bearer_auth(t);
+    }
+    match lreq.send().await {
+        Ok(lresp) if lresp.status().is_success() => {
+            if let Ok(raw_text) = lresp.text().await {
+                let excerpt = extract_ci_log_excerpt(&raw_text, 4200);
+                if !excerpt.trim().is_empty() {
+                    details.push("    Лог упавшей джобы:".to_string());
+                    for line in excerpt.lines() {
+                        details.push(format!("      {line}"));
+                    }
+                }
+            }
+        }
+        Ok(lresp) => {
+            details.push(format!(
+                "    (Лог джобы #{job_id} недоступен: HTTP {}; проверьте право actions:read у токена)",
+                lresp.status()
+            ));
+        }
+        Err(err) => {
+            details.push(format!("    (Не удалось скачать лог джобы #{job_id}: {err})"));
+        }
+    }
+
+    details
+}
+
 /// Async dispatcher supporting both sandboxed file/git tools and opt-in `project_run_command`.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_project_tool_async(
@@ -996,18 +1139,43 @@ pub async fn execute_project_tool_async(
                             if let Ok(jresp) = jreq.send().await {
                                 if jresp.status().is_success() {
                                     let jobs: Vec<Value> = jresp.json().await.unwrap_or_default();
-                                    let failed_jobs: Vec<String> = jobs
+                                    let mut fail_lines: Vec<String> = Vec::new();
+                                    let mut fetched_traces = 0usize;
+                                    for j in jobs
                                         .iter()
                                         .filter(|j| is_failed_ci_state(j.get("status").and_then(|v| v.as_str()).unwrap_or("")))
-                                        .map(|j| {
-                                            let jn = j.get("name").and_then(|v| v.as_str()).unwrap_or("job");
-                                            let ju = j.get("web_url").and_then(|v| v.as_str()).unwrap_or("");
-                                            format!("  ✗ Упала джоба: {jn} {ju}")
-                                        })
-                                        .collect();
-                                    if !failed_jobs.is_empty() {
+                                    {
+                                        let jid = j.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                                        let jn = j.get("name").and_then(|v| v.as_str()).unwrap_or("job");
+                                        let ju = j.get("web_url").and_then(|v| v.as_str()).unwrap_or("");
+                                        fail_lines.push(format!("  ✗ Упала джоба: {jn} (#{jid}) {ju}"));
+                                        if jid > 0 && fetched_traces < 2 {
+                                            fetched_traces += 1;
+                                            let trace_url = format!("{service_base}/api/v4/projects/{encoded_slug}/jobs/{jid}/trace");
+                                            let mut treq = client.get(&trace_url);
+                                            if let Some(ref t) = tok {
+                                                if !t.trim().is_empty() {
+                                                    treq = treq.header("PRIVATE-TOKEN", t.trim());
+                                                }
+                                            }
+                                            if let Ok(tresp) = treq.send().await {
+                                                if tresp.status().is_success() {
+                                                    if let Ok(trace_text) = tresp.text().await {
+                                                        let excerpt = extract_ci_log_excerpt(&trace_text, 42);
+                                                        if !excerpt.trim().is_empty() {
+                                                            fail_lines.push("    Лог ошибки CI (хвост / совпадения):".to_string());
+                                                            for l in excerpt.lines() {
+                                                                fail_lines.push(format!("      {l}"));
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !fail_lines.is_empty() {
                                         lines.push(String::new());
-                                        lines.extend(failed_jobs);
+                                        lines.extend(fail_lines);
                                     }
                                 }
                             }
@@ -1026,7 +1194,7 @@ pub async fn execute_project_tool_async(
                             status: if is_failed_ci_state(latest_status) { "error" } else { "ok" }.to_string(),
                             tool_name: normalized.to_string(),
                             summary: format!("GitLab CI ({slug}): #{latest_id} — {latest_status}"),
-                            output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 6500),
+                            output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 10500),
                         };
                     }
                     Ok(resp) => {
@@ -1359,9 +1527,11 @@ pub async fn execute_project_tool_async(
                                 let jjson: Value = jresp.json().await.unwrap_or_default();
                                 if let Some(jobs) = jjson.get("jobs").and_then(|v| v.as_array()) {
                                     let mut fail_lines = Vec::new();
+                                    let mut fetched_logs_for = 0usize;
                                     for j in jobs {
                                         let jc = j.get("conclusion").and_then(|v| v.as_str()).unwrap_or("");
                                         if is_failed_ci_state(jc) {
+                                            let jid = j.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                                             let jn = j.get("name").and_then(|v| v.as_str()).unwrap_or("job");
                                             let ju = j.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
                                             let failed_steps: Vec<String> = j
@@ -1379,7 +1549,19 @@ pub async fn execute_project_tool_async(
                                             } else {
                                                 format!(" (шаги: {})", failed_steps.join(", "))
                                             };
-                                            fail_lines.push(format!("  ✗ Джоба «{jn}» [{jc}]{step_note}\n    {ju}"));
+                                            fail_lines.push(format!("  ✗ Джоба «{jn}» (#{jid}) [{jc}]{step_note}\n    {ju}"));
+                                            if jid > 0 && fetched_logs_for < 2 {
+                                                fetched_logs_for += 1;
+                                                let job_details = fetch_github_failed_job_details(
+                                                    &client,
+                                                    &gh_api_base,
+                                                    &slug,
+                                                    jid,
+                                                    tok.as_deref(),
+                                                )
+                                                .await;
+                                                fail_lines.extend(job_details);
+                                            }
                                         }
                                     }
                                     if !fail_lines.is_empty() {
@@ -1411,7 +1593,7 @@ pub async fn execute_project_tool_async(
                             "CI ({slug}): #{latest_id} — {effective_state}{}",
                             if still_running { " (ожидание)" } else { "" }
                         ),
-                        output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 7000),
+                        output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 11500),
                     };
                 }
                 Ok(resp) => {
@@ -1570,5 +1752,21 @@ mod tests {
         assert_eq!(read.output, "hello");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_extract_ci_log_excerpt_keeps_analyzer_diagnostics() {
+        let sample = [
+            "2026-12-21T10:00:00.123Z ##[group]Run flutter analyze",
+            "2026-12-21T10:00:01.000Z Analyzing mwttt...",
+            "2026-12-21T10:00:02.000Z warning • The value of the local variable 'x' isn't used • lib/main.dart:42:9 • unused_local_variable",
+            "2026-12-21T10:00:03.000Z 1 issue found. (ran in 2.0s)",
+            "2026-12-21T10:00:03.001Z ##[error]Process completed with exit code 1.",
+        ]
+        .join("\n");
+        let excerpt = extract_ci_log_excerpt(&sample, 2000);
+        assert!(excerpt.contains("unused_local_variable"));
+        assert!(excerpt.contains("Process completed with exit code 1."));
+        assert!(!excerpt.contains("2026-12-21T10:00:02.000Z "));
     }
 }

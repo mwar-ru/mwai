@@ -167,3 +167,176 @@ export function isRemoteFakeIpWarningUrl(url: string): boolean {
     return false;
   }
 }
+
+export const SAVED_REMOTE_HOSTS_STORAGE_KEY = 'mwai_saved_remote_hosts_v1';
+
+export interface SavedRemoteHostEntry {
+  endpoint: string;
+  token?: string;
+  allowRememberToken: boolean;
+  requirePassword: boolean;
+  appVersion?: string | null;
+  lastConnectedAt: string;
+}
+
+export function generateStableRemoteHostToken(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `mwai-${hex}`;
+}
+
+export function loadSavedRemoteHosts(rawJson?: string | null): SavedRemoteHostEntry[] {
+  if (!rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: SavedRemoteHostEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const endpoint = normalizeRemoteEndpoint(String((item as SavedRemoteHostEntry).endpoint || ''));
+      if (!endpoint || seen.has(endpoint)) continue;
+      seen.add(endpoint);
+      const allowRememberToken = (item as SavedRemoteHostEntry).allowRememberToken !== false;
+      const rawTok = typeof (item as SavedRemoteHostEntry).token === 'string'
+        ? (item as SavedRemoteHostEntry).token!.trim()
+        : '';
+      out.push({
+        endpoint,
+        token: allowRememberToken && rawTok ? rawTok : undefined,
+        allowRememberToken,
+        requirePassword: Boolean((item as SavedRemoteHostEntry).requirePassword),
+        appVersion:
+          typeof (item as SavedRemoteHostEntry).appVersion === 'string'
+            ? (item as SavedRemoteHostEntry).appVersion
+            : null,
+        lastConnectedAt:
+          typeof (item as SavedRemoteHostEntry).lastConnectedAt === 'string'
+            ? (item as SavedRemoteHostEntry).lastConnectedAt
+            : new Date().toISOString(),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function loadSavedRemoteHostsFromStorage(): SavedRemoteHostEntry[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    return loadSavedRemoteHosts(localStorage.getItem(SAVED_REMOTE_HOSTS_STORAGE_KEY));
+  } catch {
+    return [];
+  }
+}
+
+export function saveSavedRemoteHostsToStorage(list: SavedRemoteHostEntry[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(SAVED_REMOTE_HOSTS_STORAGE_KEY, JSON.stringify(list));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function findSavedRemoteHost(
+  list: SavedRemoteHostEntry[],
+  targetUrl: string,
+): SavedRemoteHostEntry | undefined {
+  const endpoint = normalizeRemoteEndpoint(targetUrl);
+  if (!endpoint) return undefined;
+  return list.find((h) => normalizeRemoteEndpoint(h.endpoint) === endpoint);
+}
+
+export function upsertSavedRemoteHost(
+  list: SavedRemoteHostEntry[],
+  input: {
+    endpoint: string;
+    token?: string | null;
+    allowRememberToken: boolean;
+    requirePassword: boolean;
+    appVersion?: string | null;
+  },
+): SavedRemoteHostEntry[] {
+  const endpoint = normalizeRemoteEndpoint(input.endpoint);
+  if (!endpoint) return list;
+  const existing = findSavedRemoteHost(list, endpoint);
+  const nextToken = input.allowRememberToken
+    ? input.token !== undefined
+      ? input.token?.trim() || undefined
+      : existing?.token
+    : undefined;
+
+  const updated: SavedRemoteHostEntry = {
+    endpoint,
+    token: nextToken,
+    allowRememberToken: input.allowRememberToken,
+    requirePassword: input.requirePassword,
+    appVersion: input.appVersion ?? existing?.appVersion ?? null,
+    lastConnectedAt: new Date().toISOString(),
+  };
+
+  return [updated, ...list.filter((h) => normalizeRemoteEndpoint(h.endpoint) !== endpoint)].slice(0, 12);
+}
+
+export function removeSavedRemoteHost(
+  list: SavedRemoteHostEntry[],
+  targetUrl: string,
+): SavedRemoteHostEntry[] {
+  const endpoint = normalizeRemoteEndpoint(targetUrl);
+  if (!endpoint) return list;
+  return list.filter((h) => normalizeRemoteEndpoint(h.endpoint) !== endpoint);
+}
+
+/**
+ * Formats a concise human-readable client device label such as
+ * `"Android 12.0 HD1900"` or `"Windows ПК"` for tagging messages sent
+ * from a remote client to the host workspace.
+ */
+export function detectClientDeviceLabel(opts?: {
+  customName?: string | null;
+  platform?: string | null;
+  userAgent?: string | null;
+}): string {
+  const custom = opts?.customName?.trim();
+  if (custom) return custom;
+
+  const ua =
+    opts?.userAgent ??
+    (typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+      ? navigator.userAgent
+      : '');
+
+  const androidMatch = ua.match(/Android\s+([0-9]+(?:\.[0-9]+)*)(?:\s*;\s*([^;)]+))?/i);
+  if (androidMatch) {
+    const rawVer = androidMatch[1];
+    const ver = rawVer.includes('.') ? rawVer : `${rawVer}.0`;
+    let model = (androidMatch[2] || '')
+      .replace(/\bBuild\/.*$/i, '')
+      .replace(/\bwv\b/gi, '')
+      .trim();
+    if (model === 'K' || model.length < 2) {
+      model = '';
+    }
+    return model ? `Android ${ver} ${model}` : `Android ${ver}`;
+  }
+
+  if (/iPhone/i.test(ua)) return 'iPhone';
+  if (/iPad/i.test(ua)) return 'iPad';
+
+  const plat = (opts?.platform || '').toLowerCase();
+  if (plat === 'android') return 'Android';
+  if (plat === 'windows' || /Windows/i.test(ua)) return 'Windows ПК';
+  if (plat === 'macos' || /Macintosh|Mac OS X/i.test(ua)) return 'macOS';
+  if (plat === 'linux' || (/Linux/i.test(ua) && !/Android/i.test(ua))) return 'Linux ПК';
+
+  return 'Веб-клиент';
+}

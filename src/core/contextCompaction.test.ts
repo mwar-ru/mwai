@@ -124,6 +124,28 @@ test('Stage 2 LLM compaction prompt extracts older turns and preserves Stage 3 p
     }),
     true,
   );
+
+  // Even when a brand-new loop starts (observedPromptTokens=0), latest API usage.inputTokens triggers auto-compact
+  const apiAnchoredMsgs: MessageItem[] = [
+    { ...makeMsg(1), content: 'Задача' },
+    {
+      ...makeMsg(2),
+      role: 'assistant',
+      content: 'Промежуточный ответ',
+      usage: { inputTokens: 52442, outputTokens: 25, totalTokens: 52467 },
+    },
+    { ...makeMsg(3), role: 'user', content: 'проверь сам логи' },
+  ];
+  assert.equal(
+    shouldTriggerAutoCompact({
+      messages: apiAnchoredMsgs,
+      contextLength: 65536,
+      thresholdPct: 78,
+      observedPromptTokens: 0,
+    }),
+    true,
+  );
 });
+
 
 

@@ -371,13 +371,18 @@ export interface SettingsState {
   unlimitedAgentSteps?: boolean;
   autoSelfLearn?: boolean;
   autoCompactThresholdPct?: number;
+  modelContextOverrides?: Record<string, number>;
   generationParams?: GenerationParams;
   promptTemplates?: PromptTemplatesConfig;
   webSearchEnabled: boolean;
   soundsEnabled: boolean;
   notificationsEnabled: boolean;
   remoteHostEnabled: boolean;
+  remoteHostAutoStart?: boolean;
   remoteHostPort: number;
+  remoteHostToken?: string;
+  remoteHostAllowRememberToken?: boolean;
+  remoteClientDeviceName?: string;
   remoteConnectedHost: string | null;
   platform: PlatformKind;
   autoCheckUpdates: boolean;

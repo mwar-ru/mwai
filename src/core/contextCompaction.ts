@@ -52,6 +52,40 @@ export function estimateConversationTokens(
   return total;
 }
 
+export function estimateApiAnchoredContextTokens(
+  messages: MessageItem[],
+  extraSystemChars = 2500,
+): number {
+  const inContextMessages = messages.filter((m) => m.inContext || m.temporaryContext);
+  const estimated = estimateContextTokens(messages, extraSystemChars);
+
+  let lastCompactIdx = -1;
+  for (let i = inContextMessages.length - 1; i >= 0; i--) {
+    const m = inContextMessages[i];
+    if (m.id.startsWith('compact-') || m.stepIssueLabel?.startsWith('компактификация:')) {
+      lastCompactIdx = i;
+      break;
+    }
+  }
+
+  let lastApiIdx = -1;
+  for (let i = inContextMessages.length - 1; i > lastCompactIdx; i--) {
+    const m = inContextMessages[i];
+    if (m.role === 'assistant' && typeof m.usage?.inputTokens === 'number' && m.usage.inputTokens > 0) {
+      lastApiIdx = i;
+      break;
+    }
+  }
+
+  if (lastApiIdx === -1) return estimated;
+  const anchor = inContextMessages[lastApiIdx];
+  const basePrompt = anchor.usage?.inputTokens ?? 0;
+  const anchorOut = anchor.usage?.outputTokens ?? estimateTextTokens(anchor.content);
+  const tail = inContextMessages.slice(lastApiIdx + 1);
+  const tailDelta = estimateContextTokens(tail, 0);
+  return Math.max(estimated, basePrompt + anchorOut + tailDelta);
+}
+
 export function shouldTriggerAutoCompact(params: {
   messages: MessageItem[];
   contextLength: number;
@@ -60,15 +94,18 @@ export function shouldTriggerAutoCompact(params: {
   observedPromptTokens?: number;
   conversationTokensEstimate?: number;
 }): boolean {
-  const ctxLimit = Math.max(4096, params.contextLength || 32768);
+  const ctxLimit = Math.max(2048, params.contextLength || 32768);
   const pct = Math.max(50, Math.min(95, params.thresholdPct ?? 78));
   const thresholdTokens = Math.round((ctxLimit * pct) / 100);
-  const estimated = estimateContextTokens(params.messages, params.extraSystemChars ?? 2500);
+  const extraChars = params.extraSystemChars ?? 2500;
+  const estimated = estimateContextTokens(params.messages, extraChars);
+  const apiAnchored = estimateApiAnchoredContextTokens(params.messages, extraChars);
   const observed = Math.max(0, params.observedPromptTokens ?? 0);
   const convEst = Math.max(0, params.conversationTokensEstimate ?? 0);
-  const used = Math.max(estimated, observed, convEst);
+  const used = Math.max(estimated, apiAnchored, observed, convEst);
   const activeCount = params.messages.filter((m) => m.inContext || m.temporaryContext).length;
-  const minMessages = observed >= thresholdTokens || convEst >= thresholdTokens ? 4 : 10;
+  const hasRealTelemetryOver = apiAnchored >= thresholdTokens || observed >= thresholdTokens || convEst >= thresholdTokens;
+  const minMessages = hasRealTelemetryOver ? 3 : 6;
   return activeCount >= minMessages && used >= thresholdTokens;
 }
 
@@ -76,7 +113,7 @@ export function extractCompactionCandidates(
   messages: MessageItem[],
   keepRecent = 6,
 ): { older: MessageItem[]; kept: MessageItem[] } {
-  const safeKeep = Math.max(4, Math.min(16, keepRecent));
+  const safeKeep = Math.max(2, Math.min(16, keepRecent));
   const inContext = messages.filter((m) => m.inContext || m.temporaryContext);
   if (inContext.length <= safeKeep) {
     return { older: [], kept: inContext };
@@ -134,7 +171,7 @@ export function runThreeStageCompaction(params: {
   nowTime?: string;
 }): CompactionResult {
   const { messages, plan, llmSummaryText } = params;
-  const keepRecent = Math.max(4, Math.min(16, params.keepRecent ?? 6));
+  const keepRecent = Math.max(2, Math.min(16, params.keepRecent ?? 6));
   const nowTime = params.nowTime ?? new Date().toTimeString().slice(0, 5);
   const estimatedTokensBefore = estimateContextTokens(messages);
 

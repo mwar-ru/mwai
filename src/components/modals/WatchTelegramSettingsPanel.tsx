@@ -11,6 +11,7 @@ import {
   RotateCcw,
   Send,
   ShieldCheck,
+  Terminal,
 } from 'lucide-react';
 import type { SettingsState, TelegramTriggerConfig, TriggerEventKind } from '../../types/mwai';
 import {
@@ -19,6 +20,7 @@ import {
 } from '../../core/watchKnowledge';
 import {
   createDefaultTelegramTriggerConfig,
+  TELEGRAM_BOT_COMMANDS,
   TRIGGER_EVENT_DESCRIPTORS,
 } from '../../core/triggersTelegram';
 import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
@@ -29,12 +31,14 @@ interface WatchTelegramSettingsPanelProps {
   settings: SettingsState;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onTestTelegramTrigger?: () => Promise<string>;
+  onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
 }
 
 export function WatchTelegramSettingsPanel({
   settings,
   onUpdateSettings,
   onTestTelegramTrigger,
+  onSyncTelegramCommands,
 }: WatchTelegramSettingsPanelProps) {
   const tg: TelegramTriggerConfig = {
     ...createDefaultTelegramTriggerConfig(),
@@ -50,7 +54,7 @@ export function WatchTelegramSettingsPanel({
   };
 
   const [showToken, setShowToken] = useState(false);
-  const [busyAction, setBusyAction] = useState<'verify' | 'test' | 'profile' | null>(null);
+  const [busyAction, setBusyAction] = useState<'verify' | 'test' | 'profile' | 'commands' | null>(null);
   const [statusFeedback, setStatusFeedback] = useState<{
     kind: 'ok' | 'error';
     text: string;
@@ -155,6 +159,26 @@ export function WatchTelegramSettingsPanel({
       }
     } catch (err) {
       setStatusFeedback({ kind: 'error', text: formatError(err, 'Ошибка отправки теста в Telegram') });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSyncCommands = async () => {
+    setBusyAction('commands');
+    setStatusFeedback(null);
+    try {
+      if (onSyncTelegramCommands) {
+        const msg = await onSyncTelegramCommands(tg.botToken);
+        setStatusFeedback({ kind: 'ok', text: msg });
+      } else {
+        setStatusFeedback({
+          kind: 'ok',
+          text: `Готово ${TELEGRAM_BOT_COMMANDS.length} команд Telegram-меню.`,
+        });
+      }
+    } catch (err) {
+      setStatusFeedback({ kind: 'error', text: formatError(err, 'Ошибка регистрации команд бота') });
     } finally {
       setBusyAction(null);
     }
@@ -369,6 +393,16 @@ export function WatchTelegramSettingsPanel({
             <Send className="h-3.5 w-3.5" />
             {busyAction === 'test' ? 'Отправка…' : 'Отправить тест + .md'}
           </button>
+          <button
+            type="button"
+            data-testid="tg-sync-commands-btn"
+            disabled={busyAction !== null}
+            onClick={() => void handleSyncCommands()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 dark:hover:bg-slate-800"
+          >
+            <Terminal className="h-3.5 w-3.5 text-sky-500" />
+            {busyAction === 'commands' ? 'Обновление…' : 'Обновить /команды в Telegram'}
+          </button>
           {tg.botUsername && (
             <span className="font-mono text-[0.71875rem] text-emerald-700 dark:text-emerald-400">
               Активный бот: @{tg.botUsername.replace(/^@/, '')}
@@ -458,6 +492,31 @@ export function WatchTelegramSettingsPanel({
                 </span>
               </span>
             </label>
+          </div>
+
+          <div
+            data-testid="tg-commands-guide"
+            className="rounded-lg border border-slate-200/80 bg-slate-50/75 px-3 py-2.5 space-y-1.5 dark:border-slate-800 dark:bg-slate-950/50"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-semibold text-slate-800 dark:text-slate-100">
+                Команды Telegram-бота (/menu) и формат сводок
+              </span>
+              <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                Краткий итог + «Ожидается от вас» + .md-вложение
+              </span>
+            </div>
+            <div className="grid grid-cols-1 gap-1 sm:grid-cols-2 text-[0.6875rem] text-slate-600 dark:text-slate-400">
+              {TELEGRAM_BOT_COMMANDS.slice(0, 8).map((c) => (
+                <div key={c.command} className="truncate">
+                  <code className="font-mono text-sky-700 dark:text-sky-400">/{c.command}</code> —{' '}
+                  {c.description}
+                </div>
+              ))}
+            </div>
+            <p className="text-[0.6875rem] leading-relaxed text-slate-500 dark:text-slate-400">
+              <strong>Офлайн-очередь:</strong> если хост mwai выключен, Telegram хранит входящие сообщения боту на своих серверах до <strong>24 часов</strong> — при следующем запуске mwai последовательно обработает накопившиеся команды и сообщения по сохранённому offset.
+            </p>
           </div>
         </div>
 

@@ -2,13 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildRemoteWsUrl,
+  detectClientDeviceLabel,
   extractRemoteWorkspaceCounts,
+  findSavedRemoteHost,
   formatRemoteSyncSummary,
+  generateStableRemoteHostToken,
   isFakeOrVirtualIpv4,
   isRemoteFakeIpWarningUrl,
+  loadSavedRemoteHosts,
   normalizeRemoteEndpoint,
   rankLanIpv4,
+  removeSavedRemoteHost,
   selectPreferredLanUrls,
+  upsertSavedRemoteHost,
 } from './remoteSync.ts';
 
 test('normalizeRemoteEndpoint handles bare host:port and trailing slashes', () => {
@@ -105,3 +111,79 @@ test('extractRemoteWorkspaceCounts tallies chats, projects, providers, and model
     'чатов: 1, проектов: 0, провайдеров: 2 (моделей: 4)',
   );
 });
+
+test('generateStableRemoteHostToken creates mwai-prefixed 12-hex token', () => {
+  const tok = generateStableRemoteHostToken();
+  assert.match(tok, /^mwai-[0-9a-f]{12}$/);
+});
+
+test('upsertSavedRemoteHost respects host allowRememberToken policy and clears forbidden tokens', () => {
+  let list = upsertSavedRemoteHost([], {
+    endpoint: '192.168.1.42:18480/',
+    token: 'mwai-secret123456',
+    allowRememberToken: true,
+    requirePassword: true,
+    appVersion: '0.3.1',
+  });
+  const saved = findSavedRemoteHost(list, 'http://192.168.1.42:18480');
+  assert.equal(saved?.token, 'mwai-secret123456');
+  assert.equal(saved?.allowRememberToken, true);
+
+  // When host turns off client token persistence, any previously stored token must be removed
+  list = upsertSavedRemoteHost(list, {
+    endpoint: 'http://192.168.1.42:18480',
+    token: 'mwai-secret123456',
+    allowRememberToken: false,
+    requirePassword: true,
+    appVersion: '0.3.1',
+  });
+  const forbidden = findSavedRemoteHost(list, '192.168.1.42:18480');
+  assert.equal(forbidden?.allowRememberToken, false);
+  assert.equal(forbidden?.token, undefined);
+
+  // Direct deserialization from storage also strips token if allowRememberToken is false
+  const deserialized = loadSavedRemoteHosts(
+    JSON.stringify([
+      {
+        endpoint: '10.0.0.5:18480',
+        token: 'should-not-persist',
+        allowRememberToken: false,
+        requirePassword: true,
+      },
+    ]),
+  );
+  assert.equal(deserialized[0]?.token, undefined);
+
+  list = removeSavedRemoteHost(list, 'http://192.168.1.42:18480');
+  assert.equal(list.length, 0);
+});
+
+test('detectClientDeviceLabel formats Android OS + device model (e.g. Android 12.0 HD1900) and desktop platforms', () => {
+  assert.equal(
+    detectClientDeviceLabel({
+      userAgent: 'Mozilla/5.0 (Linux; Android 12; HD1900 Build/SKQ1.210216.001; wv) AppleWebKit/537.36',
+      platform: 'android',
+    }),
+    'Android 12.0 HD1900',
+  );
+  assert.equal(
+    detectClientDeviceLabel({
+      userAgent: 'Mozilla/5.0 (Linux; Android 14.1; Pixel 8 Pro) AppleWebKit/537.36',
+      platform: 'android',
+    }),
+    'Android 14.1 Pixel 8 Pro',
+  );
+  assert.equal(
+    detectClientDeviceLabel({
+      customName: 'OnePlus 7T (дом)',
+      userAgent: 'Mozilla/5.0 (Linux; Android 12; HD1900)',
+    }),
+    'OnePlus 7T (дом)',
+  );
+  assert.equal(
+    detectClientDeviceLabel({ platform: 'windows', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64)' }),
+    'Windows ПК',
+  );
+});
+
+

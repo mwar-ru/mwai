@@ -66,10 +66,14 @@ import {
 } from '../../core/providerPresets';
 import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
 import {
+  detectClientDeviceLabel,
   formatRemoteSyncSummary,
   isRemoteFakeIpWarningUrl,
+  normalizeRemoteEndpoint,
   type RemoteSyncState,
+  type SavedRemoteHostEntry,
 } from '../../core/remoteSync';
+import { CONTEXT_WINDOW_PRESETS } from '../../core/telemetryAnalytics';
 import {
   ACCENT_PRESETS,
   WALLPAPER_OPTIONS,
@@ -122,6 +126,7 @@ export interface RemoteHostStatusUi {
   bind_addr: string;
   port: number;
   require_password: boolean;
+  allow_remember_token?: boolean;
   access_token: string | null;
   connected_clients: number;
   lan_urls: string[];
@@ -133,6 +138,7 @@ export interface RemoteProbeResultUi {
   endpoint: string;
   app_version: string | null;
   require_password: boolean;
+  allow_remember_token?: boolean;
   chats_count: number | null;
   projects_count?: number | null;
   providers_count: number | null;
@@ -162,14 +168,22 @@ interface SettingsDrawerProps {
   previousInstalledVersion?: string | null;
   manualUpdateMode: boolean;
   onTestTelegramTrigger?: () => Promise<string>;
+  onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
   pendingAndroidApkPath: string | null;
   remoteHostStatus: RemoteHostStatusUi | null;
   remoteProbeStatus: RemoteProbeResultUi | null;
   remoteSyncState?: RemoteSyncState | null;
+  savedRemoteHosts?: SavedRemoteHostEntry[];
+  modelContextOverrides?: Record<string, number>;
   systemLogFocusSeq?: number;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
+  onUpdateModelContextOverride?: (
+    providerId: string,
+    modelId: string,
+    limit: number | null,
+  ) => void;
   onAddCustomProvider: (provider: ProviderConfig, apiKey?: string) => void;
   onSaveProviderApiKey: (providerId: string, apiKey: string) => Promise<void>;
   onRefreshProviderModels: (
@@ -187,7 +201,15 @@ interface SettingsDrawerProps {
   onUpdateSlashCommand: (originalCommand: string, next: SlashCommandConfig) => void;
   onDeleteSlashCommand: (commandName: string) => void;
   onRunSlashCommand: (commandName: string) => void;
-  onToggleRemoteHost: (enabled: boolean, port: number, requirePassword: boolean) => Promise<void>;
+  onToggleRemoteHost: (
+    enabled: boolean,
+    port: number,
+    requirePassword: boolean,
+    allowRememberTokenOverride?: boolean,
+    explicitTokenOverride?: string,
+  ) => Promise<void>;
+  onRegenerateRemoteHostToken?: () => Promise<void>;
+  onForgetSavedRemoteHost?: (endpoint: string) => void;
   onConnectRemoteHost: (target: string, token?: string) => Promise<void>;
   onSyncRemoteHost?: () => Promise<void>;
   onDisconnectRemoteHost?: () => void;
@@ -249,14 +271,18 @@ export function SettingsDrawer({
   previousInstalledVersion,
   manualUpdateMode,
   onTestTelegramTrigger,
+  onSyncTelegramCommands,
   pendingAndroidApkPath,
   remoteHostStatus,
   remoteProbeStatus,
   remoteSyncState,
+  savedRemoteHosts = [],
+  modelContextOverrides,
   systemLogFocusSeq = 0,
   onClose,
   onUpdateSettings,
   onUpdateProvider,
+  onUpdateModelContextOverride,
   onAddCustomProvider,
   onSaveProviderApiKey,
   onRefreshProviderModels,
@@ -271,6 +297,8 @@ export function SettingsDrawer({
   onDeleteSlashCommand,
   onRunSlashCommand,
   onToggleRemoteHost,
+  onRegenerateRemoteHostToken,
+  onForgetSavedRemoteHost,
   onConnectRemoteHost,
   onSyncRemoteHost,
   onDisconnectRemoteHost,
@@ -411,10 +439,17 @@ export function SettingsDrawer({
   const [remoteTarget, setRemoteTarget] = useState(settings.remoteConnectedHost || '192.168.1.42:18480');
   const [remoteTokenInput, setRemoteTokenInput] = useState('');
   const [remoteRequirePass, setRemoteRequirePass] = useState(true);
+  const [remoteAllowRemember, setRemoteAllowRemember] = useState(
+    settings.remoteHostAllowRememberToken ?? true,
+  );
   const [remotePortInput, setRemotePortInput] = useState(settings.remoteHostPort || 18480);
   const [remoteHostBusy, setRemoteHostBusy] = useState(false);
+  const [remoteRegeneratingToken, setRemoteRegeneratingToken] = useState(false);
   const [remoteConnecting, setRemoteConnecting] = useState(false);
   const [tokenCopied, setTokenCopied] = useState(false);
+  const [provCtxDrafts, setProvCtxDrafts] = useState<Record<string, string>>({});
+  const [ctxOverrideModelByProv, setCtxOverrideModelByProv] = useState<Record<string, string>>({});
+  const [ctxOverrideDraftByKey, setCtxOverrideDraftByKey] = useState<Record<string, string>>({});
   const [backupNotice, setBackupNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [portableNotice, setPortableNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
@@ -873,6 +908,161 @@ export function SettingsDrawer({
                         </div>
                       )}
 
+                      <div className="space-y-2 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-950/40">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-medium text-slate-700 dark:text-slate-300">
+                            Окно контекста провайдера (n_ctx):
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              min={1024}
+                              max={2097152}
+                              step={1024}
+                              aria-label={`n_ctx для ${prov.name}`}
+                              value={provCtxDrafts[prov.id] ?? String(prov.contextLength)}
+                              onChange={(e) =>
+                                setProvCtxDrafts((prev) => ({
+                                  ...prev,
+                                  [prov.id]: e.target.value,
+                                }))
+                              }
+                              onBlur={() => {
+                                const raw = Number(provCtxDrafts[prov.id] ?? prov.contextLength);
+                                if (Number.isFinite(raw) && raw >= 1024) {
+                                  const clamped = Math.max(1024, Math.min(2097152, Math.round(raw)));
+                                  if (clamped !== prov.contextLength) {
+                                    onUpdateProvider(prov.id, { contextLength: clamped });
+                                  }
+                                }
+                                setProvCtxDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[prov.id];
+                                  return next;
+                                });
+                              }}
+                              className="w-24 rounded border border-slate-300 bg-white px-2 py-0.5 text-right font-mono text-[0.6875rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                            />
+                            <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                              tok
+                            </span>
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap gap-1">
+                          {CONTEXT_WINDOW_PRESETS.map((preset) => (
+                            <button
+                              key={preset.value}
+                              type="button"
+                              onClick={() => {
+                                setProvCtxDrafts((prev) => {
+                                  const next = { ...prev };
+                                  delete next[prov.id];
+                                  return next;
+                                });
+                                onUpdateProvider(prov.id, { contextLength: preset.value });
+                              }}
+                              className={`rounded border px-1.5 py-0.5 text-[0.625rem] font-mono font-medium transition-colors ${
+                                prov.contextLength === preset.value
+                                  ? 'mwai-accent-soft'
+                                  : 'border-slate-300 bg-white/80 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              {preset.label}
+                            </button>
+                          ))}
+                        </div>
+
+                        {prov.models.length > 0 && onUpdateModelContextOverride && (() => {
+                          const selectedModel =
+                            ctxOverrideModelByProv[prov.id] &&
+                            prov.models.includes(ctxOverrideModelByProv[prov.id])
+                              ? ctxOverrideModelByProv[prov.id]
+                              : prov.models[0];
+                          const overrideKey = `${prov.id}::${selectedModel}`;
+                          const savedOverride = modelContextOverrides?.[overrideKey];
+                          const draftVal =
+                            ctxOverrideDraftByKey[overrideKey] ??
+                            (typeof savedOverride === 'number' ? String(savedOverride) : '');
+                          return (
+                            <div className="space-y-1.5 border-t border-slate-200/70 pt-2 dark:border-slate-800">
+                              <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                Лимит контекста для отдельной модели (если у провайдера выделено меньше):
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <div className="min-w-[130px] flex-1">
+                                  <AnimatedSelect
+                                    value={selectedModel}
+                                    onChange={(val) =>
+                                      setCtxOverrideModelByProv((prev) => ({
+                                        ...prev,
+                                        [prov.id]: val,
+                                      }))
+                                    }
+                                    options={prov.models.map((m) => ({
+                                      value: m,
+                                      label:
+                                        typeof modelContextOverrides?.[`${prov.id}::${m}`] === 'number'
+                                          ? `${m} (${Math.round(modelContextOverrides[`${prov.id}::${m}`] / 1000)}k)`
+                                          : m,
+                                    }))}
+                                    size="xs"
+                                  />
+                                </div>
+                                <input
+                                  type="number"
+                                  min={1024}
+                                  max={2097152}
+                                  step={1024}
+                                  value={draftVal}
+                                  onChange={(e) =>
+                                    setCtxOverrideDraftByKey((prev) => ({
+                                      ...prev,
+                                      [overrideKey]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder={`авто (${prov.contextLength})`}
+                                  aria-label={`Лимит контекста модели ${selectedModel}`}
+                                  className="w-28 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[0.65625rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const num = Number(draftVal);
+                                    if (Number.isFinite(num) && num >= 1024) {
+                                      onUpdateModelContextOverride(
+                                        prov.id,
+                                        selectedModel,
+                                        Math.max(1024, Math.min(2097152, Math.round(num))),
+                                      );
+                                    }
+                                  }}
+                                  className="rounded border border-slate-300 bg-white px-2 py-1 text-[0.625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  Задать
+                                </button>
+                                {typeof savedOverride === 'number' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onUpdateModelContextOverride(prov.id, selectedModel, null);
+                                      setCtxOverrideDraftByKey((prev) => {
+                                        const next = { ...prev };
+                                        delete next[overrideKey];
+                                        return next;
+                                      });
+                                    }}
+                                    className="rounded border border-slate-300 px-1.5 py-1 text-[0.625rem] text-slate-500 hover:text-slate-800 dark:border-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
+                                  >
+                                    Сброс
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })()}
+                      </div>
+
                       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800/80">
                         <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
                           <input
@@ -1031,6 +1221,39 @@ export function SettingsDrawer({
                   aria-label="API-ключ нового провайдера"
                   className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                 />
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[0.6875rem]">
+                  <span className="text-slate-600 dark:text-slate-400">
+                    Окно контекста (n_ctx):
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {CONTEXT_WINDOW_PRESETS.map((preset) => (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        onClick={() => setNewProvCtx(preset.value)}
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[0.625rem] font-medium ${
+                          newProvCtx === preset.value
+                            ? 'mwai-accent-soft'
+                            : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                    <input
+                      type="number"
+                      min={1024}
+                      max={2097152}
+                      step={1024}
+                      value={newProvCtx}
+                      onChange={(e) =>
+                        setNewProvCtx(Math.max(1024, Math.min(2097152, Number(e.target.value) || 32768)))
+                      }
+                      aria-label="Окно контекста нового провайдера"
+                      className="w-24 rounded border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                    />
+                  </div>
+                </div>
                 <button
                   type="submit"
                   className="inline-flex items-center gap-1 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold"
@@ -2172,12 +2395,12 @@ export function SettingsDrawer({
                         type="number"
                         min={55}
                         max={95}
-                        value={settings.autoCompactThresholdPct ?? 82}
+                        value={settings.autoCompactThresholdPct ?? 78}
                         onChange={(e) =>
                           onUpdateSettings({
                             autoCompactThresholdPct: Math.max(
                               55,
-                              Math.min(95, Number(e.target.value) || 82),
+                              Math.min(95, Number(e.target.value) || 78),
                             ),
                           })
                         }
@@ -3359,7 +3582,18 @@ export function SettingsDrawer({
             </div>
           )}
 
-          {section === 'remote' && (
+          {section === 'remote' && (() => {
+            const effectiveAllowRemember = settings.remoteHostAllowRememberToken ?? remoteAllowRemember;
+            const hostPersistentToken =
+              remoteHostStatus?.access_token || settings.remoteHostToken || null;
+            const normalizedInputEndpoint = normalizeRemoteEndpoint(remoteTarget);
+            const matchedSavedHost = normalizedInputEndpoint
+              ? savedRemoteHosts.find(
+                  (h) => normalizeRemoteEndpoint(h.endpoint) === normalizedInputEndpoint,
+                )
+              : undefined;
+
+            return (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
               <div className="space-y-3 rounded-xl border border-slate-200 bg-white/75 p-3.5 dark:border-slate-800 dark:bg-slate-900/60">
                 <label className="flex items-start justify-between gap-3">
@@ -3369,7 +3603,7 @@ export function SettingsDrawer({
                     </div>
                     <div className="mt-0.5 text-slate-500 dark:text-slate-400">
                       Позволяет подключаться с телефона (Tauri Android или браузер PWA) по LAN /
-                      Tailscale без передачи API-ключей.
+                      Tailscale — все запросы к LLM, терминал и файлы выполняются на этом хосте.
                     </div>
                   </div>
                   <input
@@ -3380,7 +3614,12 @@ export function SettingsDrawer({
                       const nextEnabled = e.target.checked;
                       setRemoteHostBusy(true);
                       try {
-                        await onToggleRemoteHost(nextEnabled, remotePortInput, remoteRequirePass);
+                        await onToggleRemoteHost(
+                          nextEnabled,
+                          remotePortInput,
+                          remoteRequirePass,
+                          effectiveAllowRemember,
+                        );
                       } finally {
                         setRemoteHostBusy(false);
                       }
@@ -3390,33 +3629,131 @@ export function SettingsDrawer({
                   />
                 </label>
 
-                <div className="grid grid-cols-1 gap-2 border-t border-slate-200/80 pt-2.5 sm:grid-cols-2 dark:border-slate-800">
+                <div className="space-y-2 border-t border-slate-200/80 pt-2.5 dark:border-slate-800">
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <label className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-400">Порт сервера:</span>
+                      <input
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={remotePortInput}
+                        onChange={(e) => {
+                          const p = Math.max(1024, Math.min(65535, Number(e.target.value) || 18480));
+                          setRemotePortInput(p);
+                          onUpdateSettings({ remoteHostPort: p });
+                        }}
+                        aria-label="Порт Remote Host"
+                        className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </label>
+                    <label className="flex items-center justify-between gap-2">
+                      <span className="text-slate-600 dark:text-slate-400">Защита токеном:</span>
+                      <input
+                        type="checkbox"
+                        checked={remoteRequirePass}
+                        onChange={(e) => setRemoteRequirePass(e.target.checked)}
+                        className="h-4 w-4 mwai-accent-checkbox"
+                      />
+                    </label>
+                  </div>
+
                   <label className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600 dark:text-slate-400">Порт сервера:</span>
-                    <input
-                      type="number"
-                      min={1024}
-                      max={65535}
-                      value={remotePortInput}
-                      onChange={(e) => {
-                        const p = Math.max(1024, Math.min(65535, Number(e.target.value) || 18480));
-                        setRemotePortInput(p);
-                        onUpdateSettings({ remoteHostPort: p });
-                      }}
-                      aria-label="Порт Remote Host"
-                      className="w-24 rounded-md border border-slate-300 bg-white px-2 py-1 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-950"
-                    />
-                  </label>
-                  <label className="flex items-center justify-between gap-2">
-                    <span className="text-slate-600 dark:text-slate-400">Защита токеном:</span>
+                    <div>
+                      <div className="font-medium text-slate-800 dark:text-slate-200">
+                        Запускать автоматически при старте программы
+                      </div>
+                      <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                        Поднимает Remote Host при запуске mwai с тем же постоянным токеном.
+                      </div>
+                    </div>
                     <input
                       type="checkbox"
-                      checked={remoteRequirePass}
-                      onChange={(e) => setRemoteRequirePass(e.target.checked)}
+                      data-testid="remote-host-autostart-checkbox"
+                      checked={Boolean(settings.remoteHostAutoStart)}
+                      onChange={(e) =>
+                        onUpdateSettings({ remoteHostAutoStart: e.target.checked })
+                      }
+                      aria-label="Автозапуск Remote Host при старте"
+                      className="h-4 w-4 mwai-accent-checkbox"
+                    />
+                  </label>
+
+                  <label className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-medium text-slate-800 dark:text-slate-200">
+                        Разрешать клиентам запоминать токен хоста
+                      </div>
+                      <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                        Если выключить, подключённые клиенты обязаны вводить токен заново и удаляют кэш.
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      data-testid="remote-host-allow-remember-checkbox"
+                      checked={effectiveAllowRemember}
+                      onChange={async (e) => {
+                        const nextAllow = e.target.checked;
+                        setRemoteAllowRemember(nextAllow);
+                        onUpdateSettings({ remoteHostAllowRememberToken: nextAllow });
+                        if (remoteHostStatus?.running) {
+                          setRemoteHostBusy(true);
+                          try {
+                            await onToggleRemoteHost(
+                              true,
+                              remotePortInput,
+                              remoteRequirePass,
+                              nextAllow,
+                            );
+                          } finally {
+                            setRemoteHostBusy(false);
+                          }
+                        }
+                      }}
+                      aria-label="Разрешать клиентам запоминать токен"
                       className="h-4 w-4 mwai-accent-checkbox"
                     />
                   </label>
                 </div>
+
+                {hostPersistentToken && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-2 font-mono text-[0.6875rem] dark:border-slate-800 dark:bg-slate-950/70">
+                    <div className="min-w-0 flex-1 truncate text-slate-800 dark:text-slate-200">
+                      Постоянный токен: <strong data-testid="remote-host-token-value">{hostPersistentToken}</strong>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.writeText(hostPersistentToken);
+                          setTokenCopied(true);
+                          setTimeout(() => setTokenCopied(false), 1600);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-sans text-[0.625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                      >
+                        <Copy className="h-3 w-3" />
+                        {tokenCopied ? 'Скопировано' : 'Копировать'}
+                      </button>
+                      {onRegenerateRemoteHostToken && (
+                        <button
+                          type="button"
+                          disabled={remoteRegeneratingToken || remoteHostBusy}
+                          onClick={async () => {
+                            setRemoteRegeneratingToken(true);
+                            try {
+                              await onRegenerateRemoteHostToken();
+                            } finally {
+                              setRemoteRegeneratingToken(false);
+                            }
+                          }}
+                          className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-sans text-[0.625rem] font-semibold text-amber-800 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-200"
+                        >
+                          {remoteRegeneratingToken ? 'Смена…' : 'Сменить токен'}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 {remoteHostStatus?.running && (
                   <div
@@ -3431,28 +3768,6 @@ export function SettingsDrawer({
                         Клиентов WS: {remoteHostStatus.connected_clients}
                       </span>
                     </div>
-
-                    {remoteHostStatus.access_token && (
-                      <div className="flex items-center justify-between gap-2 rounded-md border border-emerald-500/25 bg-white/80 px-2.5 py-1.5 font-mono text-[0.6875rem] dark:bg-slate-950/70">
-                        <span className="truncate">
-                          Токен: <strong>{remoteHostStatus.access_token}</strong>
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (remoteHostStatus.access_token) {
-                              void navigator.clipboard?.writeText(remoteHostStatus.access_token);
-                              setTokenCopied(true);
-                              setTimeout(() => setTokenCopied(false), 1600);
-                            }
-                          }}
-                          className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[0.625rem] font-semibold text-emerald-700 hover:bg-emerald-500/15 dark:text-emerald-300"
-                        >
-                          <Copy className="h-3 w-3" />
-                          {tokenCopied ? 'Скопировано' : 'Копировать'}
-                        </button>
-                      </div>
-                    )}
 
                     {remoteHostStatus.lan_urls.length > 0 && (
                       <div className="space-y-1">
@@ -3486,6 +3801,21 @@ export function SettingsDrawer({
                 <div className="font-semibold text-slate-900 dark:text-slate-100">
                   Подключиться к удалённому хосту (LAN / Tailscale)
                 </div>
+
+                <label className="block space-y-1">
+                  <span className="text-[0.65625rem] text-slate-600 dark:text-slate-400">
+                    Имя этого устройства (отображается в сообщениях, отправленных с клиента):
+                  </span>
+                  <input
+                    type="text"
+                    value={settings.remoteClientDeviceName ?? ''}
+                    onChange={(e) => onUpdateSettings({ remoteClientDeviceName: e.target.value })}
+                    placeholder={detectClientDeviceLabel()}
+                    aria-label="Имя этого устройства"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                  />
+                </label>
+
                 <input
                   type="text"
                   value={remoteTarget}
@@ -3499,7 +3829,11 @@ export function SettingsDrawer({
                     type="password"
                     value={remoteTokenInput}
                     onChange={(e) => setRemoteTokenInput(e.target.value)}
-                    placeholder="Токен доступа (X-Mwai-Token, опционально)"
+                    placeholder={
+                      matchedSavedHost?.token && matchedSavedHost.allowRememberToken
+                        ? 'Используется запомненный токен (или введите новый)'
+                        : 'Токен доступа (X-Mwai-Token, опционально)'
+                    }
                     aria-label="Токен удалённого хоста"
                     className="flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
@@ -3522,6 +3856,66 @@ export function SettingsDrawer({
                     {remoteConnecting ? 'Проверка…' : 'Подключить'}
                   </button>
                 </div>
+
+                {savedRemoteHosts.length > 0 && (
+                  <div
+                    data-testid="saved-remote-hosts-list"
+                    className="space-y-1.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/50"
+                  >
+                    <div className="text-[0.65625rem] font-semibold text-slate-600 dark:text-slate-400">
+                      Сохранённые хосты ({savedRemoteHosts.length})
+                    </div>
+                    <div className="space-y-1">
+                      {savedRemoteHosts.map((entry) => (
+                        <div
+                          key={entry.endpoint}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-slate-200/70 bg-white/80 px-2 py-1.5 text-[0.65625rem] dark:border-slate-800 dark:bg-slate-900/70"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate font-mono font-medium text-slate-800 dark:text-slate-100">
+                              {entry.endpoint}
+                            </div>
+                            <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                              {entry.allowRememberToken
+                                ? entry.token
+                                  ? 'Токен запомнен'
+                                  : 'Без сохранённого токена'
+                                : 'Хост запретил запоминание токена'}
+                            </div>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={remoteConnecting}
+                              onClick={async () => {
+                                setRemoteTarget(entry.endpoint);
+                                setRemoteTokenInput('');
+                                setRemoteConnecting(true);
+                                try {
+                                  await onConnectRemoteHost(entry.endpoint, entry.token);
+                                } finally {
+                                  setRemoteConnecting(false);
+                                }
+                              }}
+                              className="rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                            >
+                              Подключить
+                            </button>
+                            {onForgetSavedRemoteHost && (
+                              <button
+                                type="button"
+                                onClick={() => onForgetSavedRemoteHost(entry.endpoint)}
+                                className="rounded px-1.5 py-0.5 font-semibold text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
+                              >
+                                Забыть
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {isRemoteFakeIpWarningUrl(remoteTarget) && (
                   <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[0.6875rem] text-amber-800 dark:text-amber-200">
@@ -3605,7 +3999,8 @@ export function SettingsDrawer({
                 ) : null}
               </div>
             </div>
-          )}
+            );
+          })()}
 
           {section === 'updates_logs' && (
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 items-start text-xs">
@@ -3947,6 +4342,7 @@ export function SettingsDrawer({
               settings={settings}
               onUpdateSettings={onUpdateSettings}
               onTestTelegramTrigger={onTestTelegramTrigger}
+              onSyncTelegramCommands={onSyncTelegramCommands}
             />
           )}
           </div>

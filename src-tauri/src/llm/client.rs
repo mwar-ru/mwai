@@ -66,6 +66,7 @@ pub struct StreamDelta {
     pub finish_reason: Option<String>,
     pub usage_tokens: Option<usize>,
     pub usage: Option<StreamUsageDetails>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -443,6 +444,20 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         has_usage = true;
     }
 
+    if let Some(err_val) = json.get("error") {
+        let msg = err_val
+            .get("message")
+            .and_then(|v| v.as_str())
+            .or_else(|| err_val.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| err_val.to_string());
+        if !msg.is_empty() {
+            delta.error = Some(msg);
+        }
+    }
+
     if has_usage {
         delta.usage = Some(usage);
     }
@@ -452,6 +467,7 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         && delta.finish_reason.is_none()
         && delta.usage_tokens.is_none()
         && delta.usage.is_none()
+        && delta.error.is_none()
     {
         return None;
     }
@@ -674,7 +690,8 @@ impl LlmHttpClient {
         let clamped = timeout_secs.clamp(30, 1800);
         let http = Client::builder()
             .http2_adaptive_window(true)
-            .timeout(Duration::from_secs(clamped))
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(clamped))
             .build()?;
 
         Ok(Self {
@@ -940,12 +957,13 @@ impl LlmHttpClient {
             req.send()
         };
 
+        if *cancel_rx.borrow() {
+            return Ok((true, None));
+        }
+
         let mut resp = tokio::select! {
-            _ = cancel_rx.changed() => {
-                if *cancel_rx.borrow() {
-                    return Ok((true, None));
-                }
-                return Err("Отменено".to_string());
+            _ = cancel_rx.wait_for(|v| *v) => {
+                return Ok((true, None));
             }
             res = send_request(&initial_payload) => res.map_err(|e| format!("Ошибка соединения с LLM ({url}): {e}"))?,
         };
@@ -971,11 +989,8 @@ impl LlmHttpClient {
                     obj.remove("max_tokens");
                 }
                 resp = tokio::select! {
-                    _ = cancel_rx.changed() => {
-                        if *cancel_rx.borrow() {
-                            return Ok((true, None));
-                        }
-                        return Err("Отменено".to_string());
+                    _ = cancel_rx.wait_for(|v| *v) => {
+                        return Ok((true, None));
                     }
                     res = send_request(&fallback_payload) => res.map_err(|e| format!("Ошибка соединения с LLM ({url}): {e}"))?,
                 };
@@ -1020,10 +1035,10 @@ impl LlmHttpClient {
                            final_usage: &mut Option<StreamUsageDetails>,
                            saw_done_marker: &mut bool,
                            on_delta: &mut F|
-         -> bool {
+         -> Result<bool, String> {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with(':') || line.starts_with("event:") {
-                return false;
+                return Ok(false);
             }
             let payload = if let Some(data) = line.strip_prefix("data:") {
                 data.trim()
@@ -1031,13 +1046,16 @@ impl LlmHttpClient {
                 // Support NDJSON streams (e.g. Ollama)
                 line
             } else {
-                return false;
+                return Ok(false);
             };
             if payload == "[DONE]" {
                 *saw_done_marker = true;
-                return true;
+                return Ok(true);
             }
             if let Some(delta) = parse_sse_chunk(payload) {
+                if let Some(err) = delta.error.as_deref() {
+                    return Err(format!("Ошибка LLM в потоке: {err}"));
+                }
                 if let Some(u) = delta.usage.as_ref() {
                     match final_usage {
                         Some(existing) => {
@@ -1058,15 +1076,16 @@ impl LlmHttpClient {
                 }
                 on_delta(&delta);
             }
-            false
+            Ok(false)
         };
 
         loop {
+            if *cancel_rx.borrow() {
+                return Ok((true, final_usage));
+            }
             tokio::select! {
-                _ = cancel_rx.changed() => {
-                    if *cancel_rx.borrow() {
-                        return Ok((true, final_usage));
-                    }
+                _ = cancel_rx.wait_for(|v| *v) => {
+                    return Ok((true, final_usage));
                 }
                 next_item = stream.next() => {
                     match next_item {
@@ -1076,7 +1095,7 @@ impl LlmHttpClient {
                             while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
                                 let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
                                 let line_str = String::from_utf8_lossy(&line_bytes);
-                                if handle_line(&line_str, &mut final_usage, &mut saw_done_marker, &mut on_delta) {
+                                if handle_line(&line_str, &mut final_usage, &mut saw_done_marker, &mut on_delta)? {
                                     return Ok((false, final_usage));
                                 }
                             }
@@ -1092,7 +1111,7 @@ impl LlmHttpClient {
 
         if !raw_buf.is_empty() {
             let tail = String::from_utf8_lossy(&raw_buf);
-            let _ = handle_line(&tail, &mut final_usage, &mut saw_done_marker, &mut on_delta);
+            let _ = handle_line(&tail, &mut final_usage, &mut saw_done_marker, &mut on_delta)?;
         }
 
         Ok((false, finalize_sse_eof_usage(saw_done_marker, final_usage)))
@@ -1180,6 +1199,10 @@ mod tests {
         let anthropic_raw = r#"{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi Claude"}}"#;
         let a = parse_sse_chunk(anthropic_raw).expect("anthropic");
         assert_eq!(a.content, "Hi Claude");
+
+        let err_raw = r#"{"error":{"code":500,"message":"slot failed: exceed n_ctx"}}"#;
+        let err_delta = parse_sse_chunk(err_raw).expect("error chunk");
+        assert_eq!(err_delta.error.as_deref(), Some("slot failed: exceed n_ctx"));
 
         assert!(parse_sse_chunk("[DONE]").is_none());
     }

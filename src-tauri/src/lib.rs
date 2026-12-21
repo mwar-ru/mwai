@@ -184,7 +184,7 @@ async fn start_llm_stream(
 ) -> Result<StartStreamResponse, String> {
     let request_id = format!("req-{}", Uuid::new_v4());
 
-    let (base_url, api_key, active_requests, keep_awake_active) = {
+    let (base_url, api_key, timeout_secs, active_requests, keep_awake_active) = {
         let mut guard = state.write().await;
         let provider = guard
             .providers
@@ -202,7 +202,14 @@ async fn start_llm_stream(
         let active = guard.concurrency.total_active();
         guard.keep_awake.sync(active);
         let key = guard.get_provider_api_key(&provider_id);
-        (provider.base_url, key, active, guard.keep_awake.is_active())
+        let timeout_secs = (provider.timeout_sec as u64).max(600);
+        (
+            provider.base_url,
+            key,
+            timeout_secs,
+            active,
+            guard.keep_awake.is_active(),
+        )
     };
 
     let cancel_rx = streams.register(&request_id);
@@ -215,7 +222,7 @@ async fn start_llm_stream(
             .checked_sub(std::time::Duration::from_millis(50))
             .unwrap_or_else(std::time::Instant::now);
 
-        let outcome = match LlmHttpClient::new(300) {
+        let outcome = match LlmHttpClient::new(timeout_secs) {
             Ok(client) => {
                 client
                     .stream_chat_completion(
@@ -756,12 +763,14 @@ async fn get_remote_host_status(
 
 #[tauri::command]
 async fn start_remote_host(
+    app: AppHandle,
     state: State<'_, SharedState>,
     remote_host: State<'_, SharedRemoteHost>,
     bind_addr: Option<String>,
     port: Option<u16>,
     require_password: Option<bool>,
     custom_token: Option<String>,
+    allow_remember_token: Option<bool>,
 ) -> Result<RemoteHostStatus, String> {
     remote_host
         .start(
@@ -770,6 +779,8 @@ async fn start_remote_host(
             port,
             require_password.unwrap_or(true),
             custom_token,
+            allow_remember_token.unwrap_or(true),
+            Some(app),
         )
         .await
 }
@@ -779,6 +790,26 @@ async fn stop_remote_host(
     remote_host: State<'_, SharedRemoteHost>,
 ) -> Result<RemoteHostStatus, String> {
     Ok(remote_host.stop().await)
+}
+
+#[tauri::command]
+async fn take_remote_host_commands(
+    remote_host: State<'_, SharedRemoteHost>,
+) -> Result<Vec<remote::RemoteHostCommand>, String> {
+    Ok(remote_host.take_pending_commands().await)
+}
+
+#[tauri::command]
+async fn remote_broadcast_snapshot(
+    state: State<'_, SharedState>,
+    remote_host: State<'_, SharedRemoteHost>,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let guard = state.read().await;
+    remote_host
+        .broadcast_snapshot(&guard, reason.as_deref().unwrap_or("host_sync"))
+        .await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -803,8 +834,105 @@ async fn remote_send_chat_message(
     token: Option<String>,
     chat_id: String,
     content: String,
+    source_device: Option<String>,
 ) -> Result<serde_json::Value, String> {
-    remote::send_remote_chat_message(&target_url, token.as_deref(), &chat_id, &content).await
+    remote::send_remote_chat_message(
+        &target_url,
+        token.as_deref(),
+        &chat_id,
+        &content,
+        source_device.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn remote_execute_command(
+    target_url: String,
+    token: Option<String>,
+    device_label: Option<String>,
+    command: remote::RemoteHostCommand,
+) -> Result<serde_json::Value, String> {
+    remote::send_remote_command(&target_url, token.as_deref(), device_label.as_deref(), command).await
+}
+
+#[tauri::command]
+async fn remote_set_project_policy(
+    target_url: String,
+    token: Option<String>,
+    project_id: String,
+    policy: AgentPolicy,
+) -> Result<(), String> {
+    remote::remote_set_project_policy(&target_url, token.as_deref(), &project_id, policy).await
+}
+
+#[tauri::command]
+async fn remote_resolve_approval(
+    target_url: String,
+    token: Option<String>,
+    project_id: String,
+    approval_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    remote::remote_resolve_approval(
+        &target_url,
+        token.as_deref(),
+        &project_id,
+        &approval_id,
+        approved,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn remote_create_chat(
+    target_url: String,
+    token: Option<String>,
+    title: Option<String>,
+    system_prompt: Option<String>,
+) -> Result<serde_json::Value, String> {
+    remote::remote_create_chat(
+        &target_url,
+        token.as_deref(),
+        title.as_deref(),
+        system_prompt.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn remote_list_project_files(
+    target_url: String,
+    token: Option<String>,
+    project_id: String,
+) -> Result<Vec<ProjectFileEntry>, String> {
+    remote::remote_list_project_files(&target_url, token.as_deref(), &project_id).await
+}
+
+#[tauri::command]
+async fn remote_read_project_file(
+    target_url: String,
+    token: Option<String>,
+    project_id: String,
+    relative_path: String,
+) -> Result<String, String> {
+    remote::remote_read_project_file(&target_url, token.as_deref(), &project_id, &relative_path).await
+}
+
+#[tauri::command]
+async fn remote_read_project_file_preview(
+    target_url: String,
+    token: Option<String>,
+    project_id: String,
+    relative_path: String,
+) -> Result<project::assets::ProjectFilePreviewPayload, String> {
+    remote::remote_read_project_file_preview(
+        &target_url,
+        token.as_deref(),
+        &project_id,
+        &relative_path,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1574,12 +1702,41 @@ async fn telegram_update_profile(
 }
 
 #[tauri::command]
+async fn telegram_set_my_commands(
+    bot_token: String,
+    commands: Vec<telegram::TelegramBotCommandDef>,
+) -> Result<String, String> {
+    telegram::set_my_commands(&bot_token, commands).await
+}
+
+#[tauri::command]
 async fn telegram_send_message(
     bot_token: String,
     chat_id: String,
     text: String,
+    reply_markup: Option<serde_json::Value>,
 ) -> Result<i64, String> {
-    telegram::send_message(&bot_token, &chat_id, &text).await
+    telegram::send_message(&bot_token, &chat_id, &text, reply_markup).await
+}
+
+#[tauri::command]
+async fn telegram_edit_message_text(
+    bot_token: String,
+    chat_id: String,
+    message_id: i64,
+    text: String,
+    reply_markup: Option<serde_json::Value>,
+) -> Result<(), String> {
+    telegram::edit_message_text(&bot_token, &chat_id, message_id, &text, reply_markup).await
+}
+
+#[tauri::command]
+async fn telegram_answer_callback_query(
+    bot_token: String,
+    callback_query_id: String,
+    text: Option<String>,
+) -> Result<(), String> {
+    telegram::answer_callback_query(&bot_token, &callback_query_id, text.as_deref()).await
 }
 
 #[tauri::command]
@@ -1727,9 +1884,18 @@ pub fn run() {
             get_remote_host_status,
             start_remote_host,
             stop_remote_host,
+            take_remote_host_commands,
+            remote_broadcast_snapshot,
             probe_remote_host,
             fetch_remote_workspace,
             remote_send_chat_message,
+            remote_execute_command,
+            remote_set_project_policy,
+            remote_resolve_approval,
+            remote_create_chat,
+            remote_list_project_files,
+            remote_read_project_file,
+            remote_read_project_file_preview,
             upsert_provider,
             set_provider_api_key,
             delete_provider,
@@ -1765,7 +1931,10 @@ pub fn run() {
             save_project_plan_files,
             telegram_get_me,
             telegram_update_profile,
+            telegram_set_my_commands,
             telegram_send_message,
+            telegram_edit_message_text,
+            telegram_answer_callback_query,
             telegram_send_document,
             telegram_poll_updates,
         ]);

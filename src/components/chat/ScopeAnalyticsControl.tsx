@@ -1,7 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Activity, ChevronDown, Clock, Minimize2 } from 'lucide-react';
+import { Activity, ChevronDown, Clock, Minimize2, RotateCcw } from 'lucide-react';
 import type { AppMode } from '../../types/mwai';
 import {
+  CONTEXT_WINDOW_PRESETS,
   formatElapsedCompact,
   formatTokenCountCompact,
   type ScopeContextUsage,
@@ -16,6 +17,11 @@ interface ScopeAnalyticsControlProps {
   isStreaming: boolean;
   onRunCompact: () => void;
   compactDisabled?: boolean;
+  contextLimitOverride?: number | null;
+  providerContextLength?: number;
+  modelCapabilityContextLength?: number;
+  activeModelLabel?: string;
+  onUpdateContextLimitOverride?: (limit: number | null) => void;
 }
 
 export function ScopeAnalyticsControl({
@@ -26,9 +32,19 @@ export function ScopeAnalyticsControl({
   isStreaming,
   onRunCompact,
   compactDisabled = false,
+  contextLimitOverride = null,
+  providerContextLength,
+  modelCapabilityContextLength,
+  activeModelLabel,
+  onUpdateContextLimitOverride,
 }: ScopeAnalyticsControlProps) {
   const [open, setOpen] = useState(false);
+  const [ctxDraft, setCtxDraft] = useState(() => String(contextUsage.contextLimit));
   const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setCtxDraft(String(contextLimitOverride ?? contextUsage.contextLimit));
+  }, [contextLimitOverride, contextUsage.contextLimit, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -63,6 +79,16 @@ export function ScopeAnalyticsControl({
         : 'text-emerald-600 dark:text-emerald-400';
 
   const showElapsed = taskStats.hasTask && (isStreaming || taskStats.elapsedMs > 0);
+
+  const commitCustomCtx = () => {
+    if (!onUpdateContextLimitOverride) return;
+    const parsed = Math.round(Number(ctxDraft.trim()));
+    if (!Number.isFinite(parsed) || parsed < 1024) {
+      setCtxDraft(String(contextUsage.contextLimit));
+      return;
+    }
+    onUpdateContextLimitOverride(parsed);
+  };
 
   return (
     <div ref={rootRef} className="relative flex items-center min-w-0">
@@ -125,7 +151,7 @@ export function ScopeAnalyticsControl({
           data-testid="scope-analytics-popover"
           role="dialog"
           aria-label="Сводка контекста и задачи"
-          className="fixed inset-x-3 top-11 z-50 rounded-xl border border-slate-300/80 bg-white/95 p-3.5 text-xs text-slate-800 shadow-xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-[368px] dark:border-slate-700/85 dark:bg-slate-900/95 dark:text-slate-100"
+          className="fixed inset-x-3 top-11 z-50 rounded-xl border border-slate-300/80 bg-white/95 p-3.5 text-xs text-slate-800 shadow-xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-[376px] dark:border-slate-700/85 dark:bg-slate-900/95 dark:text-slate-100"
         >
           <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-slate-200/80 pb-2 dark:border-slate-800">
             <div className="min-w-0">
@@ -162,7 +188,10 @@ export function ScopeAnalyticsControl({
               <span className="font-medium text-slate-600 dark:text-slate-300">
                 Окно контекста
               </span>
-              <span className="font-mono font-semibold tabular-nums">
+              <span
+                data-testid="scope-ctx-limit-display"
+                className="font-mono font-semibold tabular-nums"
+              >
                 {contextUsage.usedTokens.toLocaleString('ru-RU')} /{' '}
                 {contextUsage.contextLimit.toLocaleString('ru-RU')} ({contextUsage.usedPct}%)
               </span>
@@ -209,6 +238,81 @@ export function ScopeAnalyticsControl({
                 </div>
               </div>
             </div>
+
+            {onUpdateContextLimitOverride && (
+              <div className="rounded-lg border border-slate-200/80 bg-slate-50/75 px-2.5 py-2 space-y-1.5 dark:border-slate-800 dark:bg-slate-950/45">
+                <div className="flex items-center justify-between gap-2 text-[0.65625rem]">
+                  <span className="font-medium text-slate-700 dark:text-slate-300 truncate">
+                    Лимит n_ctx{activeModelLabel ? ` · ${activeModelLabel}` : ''}
+                  </span>
+                  {contextLimitOverride ? (
+                    <button
+                      type="button"
+                      data-testid="scope-ctx-auto-btn"
+                      onClick={() => onUpdateContextLimitOverride(null)}
+                      title={`Сбросить к авто (провайдер: ${providerContextLength ?? '—'}${modelCapabilityContextLength ? `, модель: ${modelCapabilityContextLength}` : ''})`}
+                      className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[0.625rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 shrink-0"
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" />
+                      Авто
+                    </button>
+                  ) : (
+                    <span className="text-[0.625rem] text-slate-500 dark:text-slate-400 shrink-0">
+                      авто
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1">
+                  {CONTEXT_WINDOW_PRESETS.map((preset) => {
+                    const isSelected = contextUsage.contextLimit === preset.value;
+                    return (
+                      <button
+                        key={preset.value}
+                        type="button"
+                        data-testid={`scope-ctx-preset-${preset.label}`}
+                        onClick={() => onUpdateContextLimitOverride(preset.value)}
+                        className={`rounded border px-1.5 py-0.5 font-mono text-[0.625rem] font-medium transition-colors ${
+                          isSelected
+                            ? 'mwai-accent-soft'
+                            : 'border-slate-300/80 bg-white/80 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="number"
+                    min={1024}
+                    max={2097152}
+                    step={1024}
+                    data-testid="scope-ctx-limit-input"
+                    aria-label="Окно контекста модели (токены)"
+                    value={ctxDraft}
+                    onChange={(e) => setCtxDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitCustomCtx();
+                      }
+                    }}
+                    className="flex-1 min-w-0 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <button
+                    type="button"
+                    data-testid="scope-ctx-apply-btn"
+                    onClick={commitCustomCtx}
+                    className="rounded border border-slate-300 bg-white px-2 py-1 text-[0.65625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    Применить
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Cumulative Stats from Last User Task */}
