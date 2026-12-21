@@ -198,6 +198,7 @@ import {
 } from './core/themeEngine';
 import { assessShellCommand, simulatePreviewShellCommand } from './core/shellGuard';
 import {
+  buildCustomCommandsPromptSection,
   buildMcpPromptSection,
   parseMcpAgentToolName,
   parseReasoningEffortArg,
@@ -221,6 +222,7 @@ interface RustMcpServerConfig {
   target: string;
   enabled: boolean;
   learned_notes?: string | null;
+  auth_token?: string | null;
 }
 
 interface RustSlashCommandDef {
@@ -228,6 +230,7 @@ interface RustSlashCommandDef {
   description: string;
   category: 'builtin' | 'custom';
   run_on_startup: boolean;
+  agent_available?: boolean;
   script?: string | null;
 }
 
@@ -1205,6 +1208,7 @@ export default function App() {
                 target: m.target,
                 enabled: m.enabled,
                 learnedNotes: m.learned_notes || undefined,
+                authToken: m.auth_token || undefined,
               })),
             );
           }
@@ -1215,6 +1219,7 @@ export default function App() {
                 description: c.description,
                 category: c.category,
                 runOnStartup: c.run_on_startup,
+                agentAvailable: Boolean(c.agent_available),
                 script: c.script || undefined,
               })),
             );
@@ -1935,6 +1940,7 @@ export default function App() {
     target: srv.target,
     enabled: srv.enabled,
     learned_notes: srv.learnedNotes || null,
+    auth_token: srv.authToken || null,
   });
 
   const persistSlashCommandsToRust = (nextCommands: SlashCommandConfig[]) => {
@@ -1944,6 +1950,7 @@ export default function App() {
       description: c.description,
       category: c.category,
       run_on_startup: Boolean(c.runOnStartup),
+      agent_available: Boolean(c.agentAvailable),
       script: c.script || null,
     }));
     void invokeBackend('save_slash_commands', { commands: payload }).catch((err) => {
@@ -1971,6 +1978,27 @@ export default function App() {
     }
     appendLog('info', 'mcp', `Добавлен MCP-сервер «${server.name}» (${server.transport})`);
     showToast(`MCP-сервер «${server.name}» добавлен`);
+  };
+
+  const handleUpdateMcp = (mcpId: string, patch: Partial<McpServerConfig>) => {
+    setMcpServers((prev) => {
+      const next = prev.map((m) => (m.id === mcpId ? { ...m, ...patch } : m));
+      const updated = next.find((m) => m.id === mcpId);
+      if (updated && isTauriRuntime()) {
+        void invokeBackend('upsert_mcp_server', { server: mapUiMcpToRust(updated) }).catch((err) => {
+          appendLog('warn', 'mcp', formatError(err, 'Не удалось обновить MCP-сервер'));
+        });
+      }
+      return next;
+    });
+    if (patch.target !== undefined || patch.transport !== undefined || patch.authToken !== undefined) {
+      setMcpProbes((prev) => {
+        const next = { ...prev };
+        delete next[mcpId];
+        return next;
+      });
+    }
+    showToast('Настройки MCP-сервера сохранены');
   };
 
   const handleDeleteMcp = (mcpId: string) => {
@@ -2049,6 +2077,16 @@ export default function App() {
     });
     appendLog('info', 'slash', `Добавлена пользовательская команда ${cmd.command}`);
     showToast(`Команда ${cmd.command} добавлена`);
+  };
+
+  const handleUpdateSlashCommand = (originalCommand: string, updated: SlashCommandConfig) => {
+    setSlashCommands((prev) => {
+      const next = prev.map((c) => (c.command === originalCommand ? updated : c));
+      persistSlashCommandsToRust(next);
+      return next;
+    });
+    appendLog('info', 'slash', `Обновлена пользовательская команда ${updated.command}`);
+    showToast(`Команда ${updated.command} обновлена`);
   };
 
   const handleDeleteSlashCommand = (commandName: string) => {
@@ -2497,6 +2535,7 @@ export default function App() {
       allowLocalShellTool: curSettings.allowLocalShellTool,
       webSearchEnabled: curSettings.webSearchEnabled,
       mcpPromptSection: buildMcpPromptSection(mcpServers, toolsByServer),
+      customCommandsPromptSection: buildCustomCommandsPromptSection(slashCommands),
       baseTemplate: curSettings.promptTemplates?.agentBaseTemplate,
       agentsMdContent: proj.agentsMdContent,
       plan: proj.plan,
@@ -4622,9 +4661,11 @@ export default function App() {
         onDeleteProvider={handleDeleteProvider}
         onToggleMcp={handleToggleMcp}
         onAddMcp={handleAddMcp}
+        onUpdateMcp={handleUpdateMcp}
         onDeleteMcp={handleDeleteMcp}
         onProbeMcp={handleProbeMcp}
         onAddSlashCommand={handleAddSlashCommand}
+        onUpdateSlashCommand={handleUpdateSlashCommand}
         onDeleteSlashCommand={handleDeleteSlashCommand}
         onRunSlashCommand={(cmdName) => {
           setSettingsOpen(false);

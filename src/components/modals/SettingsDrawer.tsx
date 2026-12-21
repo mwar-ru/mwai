@@ -8,6 +8,8 @@ import {
   Cpu,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileDown,
   FolderGit2,
   Globe,
@@ -15,6 +17,7 @@ import {
   KeyRound,
   Maximize2,
   Palette,
+  Pencil,
   Play,
   Plus,
   Power,
@@ -29,6 +32,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  getMcpExampleInfo,
   normalizeSlashCommandName,
   resolveCustomSlashCommand,
   validateMcpServerDraft,
@@ -151,9 +155,11 @@ interface SettingsDrawerProps {
   onDeleteProvider: (providerId: string) => void;
   onToggleMcp: (mcpId: string) => void;
   onAddMcp: (server: McpServerConfig) => void;
+  onUpdateMcp: (mcpId: string, patch: Partial<McpServerConfig>) => void;
   onDeleteMcp: (mcpId: string) => void;
   onProbeMcp: (mcpId: string) => Promise<McpProbeResult>;
   onAddSlashCommand: (cmd: SlashCommandConfig) => void;
+  onUpdateSlashCommand: (originalCommand: string, next: SlashCommandConfig) => void;
   onDeleteSlashCommand: (commandName: string) => void;
   onRunSlashCommand: (commandName: string) => void;
   onToggleRemoteHost: (enabled: boolean, port: number, requirePassword: boolean) => Promise<void>;
@@ -217,9 +223,11 @@ export function SettingsDrawer({
   onDeleteProvider,
   onToggleMcp,
   onAddMcp,
+  onUpdateMcp,
   onDeleteMcp,
   onProbeMcp,
   onAddSlashCommand,
+  onUpdateSlashCommand,
   onDeleteSlashCommand,
   onRunSlashCommand,
   onToggleRemoteHost,
@@ -271,9 +279,21 @@ export function SettingsDrawer({
   const [newMcpName, setNewMcpName] = useState('');
   const [newMcpTransport, setNewMcpTransport] = useState<'http_sse' | 'stdio'>('http_sse');
   const [newMcpTarget, setNewMcpTarget] = useState('http://127.0.0.1:8090/mcp');
+  const [newMcpToken, setNewMcpToken] = useState('');
+  const [showNewMcpToken, setShowNewMcpToken] = useState(false);
   const [newMcpNotes, setNewMcpNotes] = useState('');
   const [newMcpError, setNewMcpError] = useState<string | null>(null);
   const [probingMcpId, setProbingMcpId] = useState<string | null>(null);
+
+  // MCP inline edit state
+  const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
+  const [editMcpName, setEditMcpName] = useState('');
+  const [editMcpTransport, setEditMcpTransport] = useState<'http_sse' | 'stdio'>('http_sse');
+  const [editMcpTarget, setEditMcpTarget] = useState('');
+  const [editMcpToken, setEditMcpToken] = useState('');
+  const [showEditMcpToken, setShowEditMcpToken] = useState(false);
+  const [editMcpNotes, setEditMcpNotes] = useState('');
+  const [editMcpError, setEditMcpError] = useState<string | null>(null);
 
   // Custom slash command form state
   const [newSlashKind, setNewSlashKind] = useState<'shell' | 'prompt'>('shell');
@@ -281,14 +301,54 @@ export function SettingsDrawer({
   const [newSlashDesc, setNewSlashDesc] = useState('');
   const [newSlashScript, setNewSlashScript] = useState('');
   const [newSlashStartup, setNewSlashStartup] = useState(false);
+  const [newSlashAgentAvailable, setNewSlashAgentAvailable] = useState(true);
   const [newSlashError, setNewSlashError] = useState<string | null>(null);
+
+  // Inline edit state for custom slash / shell commands
+  const [editingCmdKey, setEditingCmdKey] = useState<string | null>(null);
+  const [editCmdKind, setEditCmdKind] = useState<'shell' | 'prompt'>('shell');
+  const [editCmdName, setEditCmdName] = useState('');
+  const [editCmdDesc, setEditCmdDesc] = useState('');
+  const [editCmdScript, setEditCmdScript] = useState('');
+  const [editCmdStartup, setEditCmdStartup] = useState(false);
+  const [editCmdAgentAvailable, setEditCmdAgentAvailable] = useState(false);
+  const [editCmdError, setEditCmdError] = useState<string | null>(null);
 
   // Quick shell command form state in agent_git
   const [agentCmdAlias, setAgentCmdAlias] = useState('');
   const [agentCmdShell, setAgentCmdShell] = useState('');
   const [agentCmdDesc, setAgentCmdDesc] = useState('');
   const [agentCmdStartup, setAgentCmdStartup] = useState(false);
+  const [agentCmdAgentAvailable, setAgentCmdAgentAvailable] = useState(true);
   const [agentCmdError, setAgentCmdError] = useState<string | null>(null);
+
+  const startEditMcp = (mcp: McpServerConfig) => {
+    setEditingMcpId(mcp.id);
+    setEditMcpName(mcp.name);
+    setEditMcpTransport(mcp.transport);
+    setEditMcpTarget(mcp.target);
+    setEditMcpToken(mcp.authToken || '');
+    setShowEditMcpToken(false);
+    setEditMcpNotes(mcp.learnedNotes || '');
+    setEditMcpError(null);
+  };
+
+  const startEditCommand = (cmd: SlashCommandConfig) => {
+    const resolved = resolveCustomSlashCommand(cmd.command, slashCommands);
+    const isShell = resolved?.kind === 'shell';
+    setEditingCmdKey(cmd.command);
+    setEditCmdKind(isShell ? 'shell' : 'prompt');
+    setEditCmdName(cmd.command);
+    setEditCmdDesc(cmd.description);
+    setEditCmdScript(
+      isShell
+        ? (cmd.script || '').replace(/^(?:sh|shell|cmd):/i, '').trim()
+        : cmd.script || '',
+    );
+    setEditCmdStartup(Boolean(cmd.runOnStartup));
+    setEditCmdAgentAvailable(Boolean(cmd.agentAvailable));
+    setEditCmdError(null);
+  };
 
   // Remote host / client state
   const [remoteTarget, setRemoteTarget] = useState(settings.remoteConnectedHost || '192.168.1.42:18480');
@@ -950,98 +1010,242 @@ export function SettingsDrawer({
                 {mcpServers.map((mcp) => {
                   const probe = mcpProbes[mcp.id];
                   const isProbing = probingMcpId === mcp.id;
+                  const exampleInfo = getMcpExampleInfo(mcp);
+                  const isEditing = editingMcpId === mcp.id;
                   return (
                     <div
                       key={mcp.id}
                       data-testid={`mcp-card-${mcp.id}`}
                       className="space-y-2 rounded-xl border border-slate-200 bg-white/75 p-3 dark:border-slate-800 dark:bg-slate-900/60"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                              {mcp.name}
-                            </span>
-                            <span className="rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:text-slate-300">
-                              {mcp.transport === 'http_sse' ? 'HTTP/SSE' : 'stdio'}
-                            </span>
+                      {isEditing ? (
+                        <form
+                          data-testid={`mcp-edit-form-${mcp.id}`}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            const err = validateMcpServerDraft({
+                              name: editMcpName,
+                              transport: editMcpTransport,
+                              target: editMcpTarget,
+                            });
+                            if (err) {
+                              setEditMcpError(err);
+                              return;
+                            }
+                            onUpdateMcp(mcp.id, {
+                              name: editMcpName.trim(),
+                              transport: editMcpTransport,
+                              target: editMcpTarget.trim(),
+                              authToken: editMcpToken.trim() || undefined,
+                              learnedNotes: editMcpNotes.trim() || undefined,
+                            });
+                            setEditingMcpId(null);
+                            setEditMcpError(null);
+                          }}
+                          className="space-y-2"
+                        >
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                            <input
+                              type="text"
+                              value={editMcpName}
+                              onChange={(e) => setEditMcpName(e.target.value)}
+                              placeholder="Название MCP-сервера"
+                              aria-label="Редактировать название MCP"
+                              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs sm:col-span-2 dark:border-slate-700 dark:bg-slate-950"
+                            />
+                            <AnimatedSelect<'http_sse' | 'stdio'>
+                              value={editMcpTransport}
+                              onChange={setEditMcpTransport}
+                              ariaLabel="Редактировать транспорт MCP"
+                              size="sm"
+                              options={[
+                                { value: 'http_sse', label: 'HTTP / SSE' },
+                                ...(isDesktop ? [{ value: 'stdio' as const, label: 'stdio (ПК)' }] : []),
+                              ]}
+                            />
                           </div>
-                          <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                            {mcp.target}
-                          </div>
-                          {mcp.learnedNotes && (
-                            <div className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
-                              {mcp.learnedNotes}
+                          <input
+                            type="text"
+                            value={editMcpTarget}
+                            onChange={(e) => setEditMcpTarget(e.target.value)}
+                            placeholder={
+                              editMcpTransport === 'http_sse'
+                                ? 'http://127.0.0.1:8090/mcp'
+                                : 'npx -y @modelcontextprotocol/server-filesystem .'
+                            }
+                            aria-label="Редактировать адрес или команду MCP"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                          />
+                          {editMcpTransport === 'http_sse' && (
+                            <div className="relative">
+                              <input
+                                type={showEditMcpToken ? 'text' : 'password'}
+                                value={editMcpToken}
+                                onChange={(e) => setEditMcpToken(e.target.value)}
+                                placeholder="Bearer-токен авторизации (опционально)"
+                                aria-label="Токен авторизации MCP"
+                                autoComplete="off"
+                                className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-2.5 pr-9 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => setShowEditMcpToken((v) => !v)}
+                                aria-label={showEditMcpToken ? 'Скрыть токен' : 'Показать токен'}
+                                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                              >
+                                {showEditMcpToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                              </button>
                             </div>
                           )}
-                        </div>
-                        <div className="flex shrink-0 items-center gap-1.5">
-                          <button
-                            type="button"
-                            disabled={isProbing}
-                            onClick={async () => {
-                              setProbingMcpId(mcp.id);
-                              try {
-                                await onProbeMcp(mcp.id);
-                              } finally {
-                                setProbingMcpId(null);
-                              }
-                            }}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
-                          >
-                            <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
-                            Проверить
-                          </button>
                           <input
-                            type="checkbox"
-                            checked={mcp.enabled}
-                            onChange={() => onToggleMcp(mcp.id)}
-                            aria-label={`Включить MCP ${mcp.name}`}
-                            className="h-4 w-4 mwai-accent-checkbox"
+                            type="text"
+                            value={editMcpNotes}
+                            onChange={(e) => setEditMcpNotes(e.target.value)}
+                            placeholder="Назначение / подсказка агенту (опционально)"
+                            aria-label="Редактировать заметку MCP"
+                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                           />
-                          <button
-                            type="button"
-                            aria-label={`Удалить MCP ${mcp.name}`}
-                            onClick={() => onDeleteMcp(mcp.id)}
-                            className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {probe && (
-                        <div
-                          className={`rounded-lg px-2.5 py-2 text-[11px] ${
-                            probe.ok
-                              ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
-                              : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                          }`}
-                        >
-                          {probe.ok ? (
-                            <div className="space-y-1">
-                              <div className="font-semibold">
-                                Подключено ({probe.server_name || mcp.name}
-                                {probe.protocol_version ? ` · v${probe.protocol_version}` : ''}) — инструментов: {probe.tools.length}
-                              </div>
-                              {probe.tools.length > 0 && (
-                                <div className="flex flex-wrap gap-1 pt-0.5">
-                                  {probe.tools.slice(0, 8).map((t) => (
-                                    <span
-                                      key={t.name}
-                                      title={t.description}
-                                      className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
-                                    >
-                                      {t.name}
+                          {editMcpError && (
+                            <div className="text-[11px] text-rose-600 dark:text-rose-400">{editMcpError}</div>
+                          )}
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="submit"
+                              data-testid={`mcp-edit-save-${mcp.id}`}
+                              className="rounded-lg mwai-accent-btn px-3 py-1 text-xs font-semibold"
+                            >
+                              Сохранить
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingMcpId(null);
+                                setEditMcpError(null);
+                              }}
+                              className="rounded-lg border border-slate-300 px-3 py-1 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                            >
+                              Отмена
+                            </button>
+                          </div>
+                        </form>
+                      ) : (
+                        <>
+                          <div className="space-y-1.5">
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                                    {mcp.name}
+                                  </span>
+                                  <span className="rounded border border-slate-300 px-1.5 py-0.5 font-mono text-[10px] text-slate-600 dark:border-slate-700 dark:text-slate-300">
+                                    {mcp.transport === 'http_sse' ? 'HTTP/SSE' : 'stdio'}
+                                  </span>
+                                  {mcp.authToken?.trim() && (
+                                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                      Bearer
                                     </span>
-                                  ))}
+                                  )}
+                                  {exampleInfo && (
+                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                                      пример (не встроен)
+                                    </span>
+                                  )}
                                 </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={isProbing}
+                                  onClick={async () => {
+                                    setProbingMcpId(mcp.id);
+                                    try {
+                                      await onProbeMcp(mcp.id);
+                                    } finally {
+                                      setProbingMcpId(null);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                                >
+                                  <RefreshCw className={`h-3 w-3 ${isProbing ? 'animate-spin' : ''}`} />
+                                  Проверить
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`mcp-edit-btn-${mcp.id}`}
+                                  aria-label={`Редактировать MCP ${mcp.name}`}
+                                  title="Редактировать"
+                                  onClick={() => startEditMcp(mcp)}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <input
+                                  type="checkbox"
+                                  checked={mcp.enabled}
+                                  onChange={() => onToggleMcp(mcp.id)}
+                                  aria-label={`Включить MCP ${mcp.name}`}
+                                  className="h-4 w-4 mwai-accent-checkbox"
+                                />
+                                <button
+                                  type="button"
+                                  aria-label={`Удалить MCP ${mcp.name}`}
+                                  onClick={() => onDeleteMcp(mcp.id)}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <div className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400" title={mcp.target}>
+                              {mcp.target}
+                            </div>
+                            {mcp.learnedNotes && (!exampleInfo || !mcp.learnedNotes.trim().startsWith('Пример ')) && (
+                              <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                                {mcp.learnedNotes}
+                              </div>
+                            )}
+                            {exampleInfo && (
+                              <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[10.5px] leading-relaxed text-amber-900 dark:text-amber-200">
+                                <div className="font-medium">{exampleInfo.purpose}</div>
+                                <div className="opacity-90">{exampleInfo.requirement}</div>
+                              </div>
+                            )}
+                          </div>
+
+                          {probe && (
+                            <div
+                              className={`rounded-lg px-2.5 py-2 text-[11px] ${
+                                probe.ok
+                                  ? 'bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                                  : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                              }`}
+                            >
+                              {probe.ok ? (
+                                <div className="space-y-1">
+                                  <div className="font-semibold">
+                                    Подключено ({probe.server_name || mcp.name}
+                                    {probe.protocol_version ? ` · v${probe.protocol_version}` : ''}) — инструментов: {probe.tools.length}
+                                  </div>
+                                  {probe.tools.length > 0 && (
+                                    <div className="flex flex-wrap gap-1 pt-0.5">
+                                      {probe.tools.slice(0, 8).map((t) => (
+                                        <span
+                                          key={t.name}
+                                          title={t.description}
+                                          className="rounded bg-white/80 px-1.5 py-0.5 font-mono text-[10px] text-slate-800 dark:bg-slate-950/70 dark:text-slate-200"
+                                        >
+                                          {t.name}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
+                              ) : (
+                                <div>Ошибка проверки: {probe.error || 'сервер недоступен'}</div>
                               )}
                             </div>
-                          ) : (
-                            <div>Ошибка проверки: {probe.error || 'сервер недоступен'}</div>
                           )}
-                        </div>
+                        </>
                       )}
                     </div>
                   );
@@ -1067,9 +1271,12 @@ export function SettingsDrawer({
                       transport: newMcpTransport,
                       target: newMcpTarget.trim(),
                       enabled: true,
+                      authToken: newMcpToken.trim() || undefined,
                       learnedNotes: newMcpNotes.trim() || undefined,
                     });
                     setNewMcpName('');
+                    setNewMcpToken('');
+                    setShowNewMcpToken(false);
                     setNewMcpNotes('');
                   }}
                   className="space-y-2 rounded-xl border border-dashed border-slate-300 p-3 dark:border-slate-700"
@@ -1116,6 +1323,28 @@ export function SettingsDrawer({
                     aria-label="Адрес или команда MCP"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
+                  {newMcpTransport === 'http_sse' && (
+                    <div className="relative">
+                      <input
+                        type={showNewMcpToken ? 'text' : 'password'}
+                        value={newMcpToken}
+                        onChange={(e) => setNewMcpToken(e.target.value)}
+                        placeholder="Bearer-токен авторизации (опционально)"
+                        aria-label="Bearer-токен нового MCP"
+                        data-testid="new-mcp-token-input"
+                        autoComplete="off"
+                        className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-2.5 pr-9 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowNewMcpToken((v) => !v)}
+                        aria-label={showNewMcpToken ? 'Скрыть токен' : 'Показать токен'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                      >
+                        {showNewMcpToken ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                      </button>
+                    </div>
+                  )}
                   <input
                     type="text"
                     value={newMcpNotes}
@@ -1143,55 +1372,206 @@ export function SettingsDrawer({
                   Слэш-команды ({slashCommands.length})
                 </h3>
                 <div className="divide-y divide-slate-200/80 rounded-xl border border-slate-200 bg-white/75 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/60">
-                  {slashCommands.map((cmd) => (
-                    <div
-                      key={cmd.command}
-                      className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
-                            {cmd.command}
-                          </span>
-                          {cmd.category === 'custom' && (
-                            <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                              пользовательская
-                            </span>
-                          )}
-                          {cmd.runOnStartup && (
-                            <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                              автостарт
-                            </span>
-                          )}
-                        </div>
-                        <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
-                          {cmd.description}
-                          {cmd.script ? ` · ${cmd.script}` : ''}
-                        </div>
+                  {slashCommands.map((cmd) => {
+                    const isEditingCmd = editingCmdKey === cmd.command;
+                    return (
+                      <div key={cmd.command} className="px-3 py-2 text-xs">
+                        {isEditingCmd ? (
+                          <form
+                            data-testid={`cmd-edit-form-${cmd.command.replace('/', '')}`}
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const rawScript = editCmdScript.trim();
+                              const resolvedScript =
+                                editCmdKind === 'shell'
+                                  ? rawScript
+                                    ? `sh:${rawScript.replace(/^(?:sh|shell|cmd):/i, '').trim()}`
+                                    : ''
+                                  : rawScript;
+                              const err = validateSlashCommandDraft(
+                                {
+                                  command: editCmdName,
+                                  description: editCmdDesc,
+                                  script: resolvedScript,
+                                },
+                                slashCommands,
+                                cmd.command,
+                              );
+                              if (err) {
+                                setEditCmdError(err);
+                                return;
+                              }
+                              const normalized = normalizeSlashCommandName(editCmdName);
+                              onUpdateSlashCommand(cmd.command, {
+                                command: normalized,
+                                description:
+                                  editCmdDesc.trim() ||
+                                  (editCmdKind === 'shell' ? 'Shell-команда' : 'Пользовательская команда'),
+                                category: 'custom',
+                                runOnStartup: editCmdStartup,
+                                agentAvailable: editCmdAgentAvailable,
+                                script: resolvedScript,
+                              });
+                              setEditingCmdKey(null);
+                              setEditCmdError(null);
+                            }}
+                            className="space-y-2"
+                          >
+                            <div className="flex items-center gap-0.5 self-start rounded-lg bg-slate-200/80 p-0.5 w-fit dark:bg-slate-900">
+                              <button
+                                type="button"
+                                onClick={() => setEditCmdKind('shell')}
+                                className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${
+                                  editCmdKind === 'shell'
+                                    ? 'mwai-accent-soft shadow-xs'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                Shell
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setEditCmdKind('prompt')}
+                                className={`rounded-md px-2 py-0.5 text-[10.5px] font-medium ${
+                                  editCmdKind === 'prompt'
+                                    ? 'mwai-accent-soft shadow-xs'
+                                    : 'text-slate-600 dark:text-slate-400'
+                                }`}
+                              >
+                                Промпт
+                              </button>
+                            </div>
+                            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                              <input
+                                type="text"
+                                value={editCmdName}
+                                onChange={(e) => setEditCmdName(e.target.value)}
+                                aria-label="Редактировать имя команды"
+                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                              />
+                              <input
+                                type="text"
+                                value={editCmdDesc}
+                                onChange={(e) => setEditCmdDesc(e.target.value)}
+                                aria-label="Редактировать описание команды"
+                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                              />
+                            </div>
+                            <input
+                              type="text"
+                              value={editCmdScript}
+                              onChange={(e) => setEditCmdScript(e.target.value)}
+                              aria-label="Редактировать скрипт или шаблон"
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                            />
+                            <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-700 dark:text-slate-300">
+                              <label className="flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={editCmdStartup}
+                                  onChange={(e) => setEditCmdStartup(e.target.checked)}
+                                  className="h-3.5 w-3.5 mwai-accent-checkbox"
+                                />
+                                Автозапуск
+                              </label>
+                              <label className="flex items-center gap-1.5">
+                                <input
+                                  type="checkbox"
+                                  checked={editCmdAgentAvailable}
+                                  onChange={(e) => setEditCmdAgentAvailable(e.target.checked)}
+                                  className="h-3.5 w-3.5 mwai-accent-checkbox"
+                                />
+                                Доступна агенту
+                              </label>
+                            </div>
+                            {editCmdError && (
+                              <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                {editCmdError}
+                              </div>
+                            )}
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="submit"
+                                className="rounded-lg mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold"
+                              >
+                                Сохранить
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingCmdKey(null);
+                                  setEditCmdError(null);
+                                }}
+                                className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              >
+                                Отмена
+                              </button>
+                            </div>
+                          </form>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+                                  {cmd.command}
+                                </span>
+                                {cmd.category === 'custom' && (
+                                  <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                    пользовательская
+                                  </span>
+                                )}
+                                {cmd.category === 'custom' && cmd.agentAvailable && (
+                                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                    для агента
+                                  </span>
+                                )}
+                                {cmd.runOnStartup && (
+                                  <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                    автостарт
+                                  </span>
+                                )}
+                              </div>
+                              <div className="truncate text-[11px] text-slate-500 dark:text-slate-400">
+                                {cmd.description}
+                                {cmd.script ? ` · ${cmd.script}` : ''}
+                              </div>
+                            </div>
+                            {cmd.category === 'custom' && (
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => onRunSlashCommand(cmd.command)}
+                                  title={`Выполнить ${cmd.command}`}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  <Play className="h-3 w-3" />
+                                  Запуск
+                                </button>
+                                <button
+                                  type="button"
+                                  data-testid={`cmd-edit-btn-${cmd.command.replace('/', '')}`}
+                                  aria-label={`Редактировать команду ${cmd.command}`}
+                                  title="Редактировать"
+                                  onClick={() => startEditCommand(cmd)}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Удалить команду ${cmd.command}`}
+                                  onClick={() => onDeleteSlashCommand(cmd.command)}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        )}
                       </div>
-                      {cmd.category === 'custom' && (
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => onRunSlashCommand(cmd.command)}
-                            title={`Выполнить ${cmd.command}`}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                          >
-                            <Play className="h-3 w-3" />
-                            Запуск
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Удалить команду ${cmd.command}`}
-                            onClick={() => onDeleteSlashCommand(cmd.command)}
-                            className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
 
                 {/* Add Custom Slash Command Form */}
@@ -1226,12 +1606,14 @@ export function SettingsDrawer({
                         (newSlashKind === 'shell' ? 'Shell-команда' : 'Пользовательская команда'),
                       category: 'custom',
                       runOnStartup: newSlashStartup,
+                      agentAvailable: newSlashAgentAvailable,
                       script: resolvedScript,
                     });
                     setNewSlashName('');
                     setNewSlashDesc('');
                     setNewSlashScript('');
                     setNewSlashStartup(false);
+                    setNewSlashAgentAvailable(true);
                   }}
                   className="space-y-2 rounded-xl border border-dashed border-slate-300 p-3 dark:border-slate-700"
                 >
@@ -1294,15 +1676,26 @@ export function SettingsDrawer({
                     aria-label="Действие или шаблон слэш-команды"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
-                  <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300">
-                    <input
-                      type="checkbox"
-                      checked={newSlashStartup}
-                      onChange={(e) => setNewSlashStartup(e.target.checked)}
-                      className="h-4 w-4 mwai-accent-checkbox"
-                    />
-                    Выполнять автоматически при запуске (run_on_startup)
-                  </label>
+                  <div className="flex flex-wrap items-center gap-4">
+                    <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={newSlashStartup}
+                        onChange={(e) => setNewSlashStartup(e.target.checked)}
+                        className="h-4 w-4 mwai-accent-checkbox"
+                      />
+                      Автозапуск при старте
+                    </label>
+                    <label className="flex items-center gap-2 text-[11.5px] text-slate-700 dark:text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={newSlashAgentAvailable}
+                        onChange={(e) => setNewSlashAgentAvailable(e.target.checked)}
+                        className="h-4 w-4 mwai-accent-checkbox"
+                      />
+                      Доступна агенту
+                    </label>
+                  </div>
                   {newSlashError && (
                     <div className="text-[11px] text-rose-600 dark:text-rose-400">
                       {newSlashError}
@@ -1615,46 +2008,178 @@ export function SettingsDrawer({
 
                 {customShellCommands.length > 0 && (
                   <div className="divide-y divide-slate-200/80 rounded-lg border border-slate-200 bg-white/80 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/60">
-                    {customShellCommands.map((cmd) => (
-                      <div
-                        key={cmd.command}
-                        className="flex items-center justify-between gap-2 px-3 py-2"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
-                              {cmd.command}
-                            </span>
-                            {cmd.runOnStartup && (
-                              <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                                автостарт
-                              </span>
-                            )}
-                          </div>
-                          <div className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                            $ {cmd.shellScript}
-                          </div>
+                    {customShellCommands.map((cmd) => {
+                      const fullCmd = slashCommands.find((c) => c.command === cmd.command);
+                      const isEditingAgentCmd = editingCmdKey === `agent:${cmd.command}`;
+                      return (
+                        <div key={cmd.command} className="px-3 py-2">
+                          {isEditingAgentCmd && fullCmd ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                const cleanShell = editCmdScript
+                                  .trim()
+                                  .replace(/^(?:sh|shell|cmd):/i, '')
+                                  .trim();
+                                const scriptValue = cleanShell ? `sh:${cleanShell}` : '';
+                                const err = validateSlashCommandDraft(
+                                  {
+                                    command: editCmdName,
+                                    description: editCmdDesc.trim() || cleanShell,
+                                    script: scriptValue,
+                                  },
+                                  slashCommands,
+                                  fullCmd.command,
+                                );
+                                if (err) {
+                                  setEditCmdError(err);
+                                  return;
+                                }
+                                onUpdateSlashCommand(fullCmd.command, {
+                                  command: normalizeSlashCommandName(editCmdName),
+                                  description: editCmdDesc.trim() || cleanShell,
+                                  category: 'custom',
+                                  runOnStartup: editCmdStartup,
+                                  agentAvailable: editCmdAgentAvailable,
+                                  script: scriptValue,
+                                });
+                                setEditingCmdKey(null);
+                                setEditCmdError(null);
+                              }}
+                              className="space-y-2"
+                            >
+                              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                                <input
+                                  type="text"
+                                  value={editCmdName}
+                                  onChange={(e) => setEditCmdName(e.target.value)}
+                                  aria-label="Редактировать алиас shell-команды"
+                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                                />
+                                <input
+                                  type="text"
+                                  value={editCmdDesc}
+                                  onChange={(e) => setEditCmdDesc(e.target.value)}
+                                  aria-label="Редактировать описание shell-команды"
+                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
+                                />
+                              </div>
+                              <input
+                                type="text"
+                                value={editCmdScript}
+                                onChange={(e) => setEditCmdScript(e.target.value)}
+                                aria-label="Редактировать текст shell-команды"
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                              />
+                              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-700 dark:text-slate-300">
+                                <label className="flex items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={editCmdStartup}
+                                    onChange={(e) => setEditCmdStartup(e.target.checked)}
+                                    className="h-3.5 w-3.5 mwai-accent-checkbox"
+                                  />
+                                  Автозапуск
+                                </label>
+                                <label className="flex items-center gap-1.5">
+                                  <input
+                                    type="checkbox"
+                                    checked={editCmdAgentAvailable}
+                                    onChange={(e) => setEditCmdAgentAvailable(e.target.checked)}
+                                    className="h-3.5 w-3.5 mwai-accent-checkbox"
+                                  />
+                                  Доступна агенту
+                                </label>
+                              </div>
+                              {editCmdError && (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  {editCmdError}
+                                </div>
+                              )}
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="submit"
+                                  className="rounded-lg mwai-accent-btn px-2.5 py-1 text-[11px] font-semibold"
+                                >
+                                  Сохранить
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCmdKey(null);
+                                    setEditCmdError(null);
+                                  }}
+                                  className="rounded-lg border border-slate-300 px-2.5 py-1 text-[11px] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                >
+                                  Отмена
+                                </button>
+                              </div>
+                            </form>
+                          ) : (
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
+                                    {cmd.command}
+                                  </span>
+                                  {fullCmd?.agentAvailable && (
+                                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                                      для агента
+                                    </span>
+                                  )}
+                                  {cmd.runOnStartup && (
+                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                      автостарт
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="truncate font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                                  $ {cmd.shellScript}
+                                </div>
+                              </div>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => onRunSlashCommand(cmd.command)}
+                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                                >
+                                  <Play className="h-3 w-3" />
+                                  Запуск
+                                </button>
+                                {fullCmd && (
+                                  <button
+                                    type="button"
+                                    aria-label={`Редактировать shell-команду ${cmd.command}`}
+                                    title="Редактировать"
+                                    onClick={() => {
+                                      setEditingCmdKey(`agent:${fullCmd.command}`);
+                                      setEditCmdKind('shell');
+                                      setEditCmdName(fullCmd.command);
+                                      setEditCmdDesc(fullCmd.description);
+                                      setEditCmdScript(cmd.shellScript);
+                                      setEditCmdStartup(Boolean(fullCmd.runOnStartup));
+                                      setEditCmdAgentAvailable(Boolean(fullCmd.agentAvailable));
+                                      setEditCmdError(null);
+                                    }}
+                                    className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  aria-label={`Удалить shell-команду ${cmd.command}`}
+                                  onClick={() => onDeleteSlashCommand(cmd.command)}
+                                  className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
-                        <div className="flex shrink-0 items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => onRunSlashCommand(cmd.command)}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                          >
-                            <Play className="h-3 w-3" />
-                            Запуск
-                          </button>
-                          <button
-                            type="button"
-                            aria-label={`Удалить shell-команду ${cmd.command}`}
-                            onClick={() => onDeleteSlashCommand(cmd.command)}
-                            className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
@@ -1690,12 +2215,14 @@ export function SettingsDrawer({
                       description: agentCmdDesc.trim() || cleanShell,
                       category: 'custom',
                       runOnStartup: agentCmdStartup,
+                      agentAvailable: agentCmdAgentAvailable,
                       script: scriptValue,
                     });
                     setAgentCmdAlias('');
                     setAgentCmdShell('');
                     setAgentCmdDesc('');
                     setAgentCmdStartup(false);
+                    setAgentCmdAgentAvailable(true);
                     setAgentCmdError(null);
                   }}
                   className="space-y-2 rounded-lg border border-dashed border-slate-300 p-2.5 dark:border-slate-700"
@@ -1730,15 +2257,26 @@ export function SettingsDrawer({
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex items-center gap-2 text-[11px] text-slate-700 dark:text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={agentCmdStartup}
-                        onChange={(e) => setAgentCmdStartup(e.target.checked)}
-                        className="h-4 w-4 mwai-accent-checkbox"
-                      />
-                      Выполнять при запуске
-                    </label>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={agentCmdStartup}
+                          onChange={(e) => setAgentCmdStartup(e.target.checked)}
+                          className="h-4 w-4 mwai-accent-checkbox"
+                        />
+                        При запуске
+                      </label>
+                      <label className="flex items-center gap-1.5 text-[11px] text-slate-700 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={agentCmdAgentAvailable}
+                          onChange={(e) => setAgentCmdAgentAvailable(e.target.checked)}
+                          className="h-4 w-4 mwai-accent-checkbox"
+                        />
+                        Доступна агенту
+                      </label>
+                    </div>
                     <button
                       type="submit"
                       className="inline-flex items-center gap-1 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold"

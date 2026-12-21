@@ -122,7 +122,8 @@ fn compute_dir_fingerprint(dir: &Path) -> u64 {
                         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                         .map(|d| d.as_millis() as u64)
                         .unwrap_or(0);
-                    let name = entry.file_name().to_string_lossy();
+                    let file_name = entry.file_name();
+                    let name = file_name.to_string_lossy();
                     for b in name.bytes() {
                         hash ^= b as u64;
                         hash = hash.wrapping_mul(1099511628211);

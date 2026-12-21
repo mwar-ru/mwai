@@ -488,19 +488,20 @@ export const SEED_PROJECTS: ProjectSession[] = [
 
 export const SEED_MCP_SERVERS: McpServerConfig[] = [
   {
-    id: 'mcp-fs',
-    name: 'Local Rust Workspace (stdio)',
-    transport: 'stdio',
-    target: 'npx -y @modelcontextprotocol/server-filesystem',
-    enabled: true,
-    learnedNotes: 'Используйте относительные пути внутри корня проекта.',
+    id: 'mcp-1',
+    name: 'Local Docs MCP',
+    transport: 'http_sse',
+    target: 'http://127.0.0.1:8787/mcp',
+    enabled: false,
+    learnedNotes: 'Пример HTTP/SSE MCP-сервера поиска по локальной документации (требуется запущенный внешний сервер на порту 8787).',
   },
   {
-    id: 'mcp-docs',
-    name: 'Tauri & Rust Docs (HTTP/SSE)',
-    transport: 'http_sse',
-    target: 'http://127.0.0.1:8787/sse',
-    enabled: true,
+    id: 'mcp-2',
+    name: 'Filesystem Analyzer (stdio)',
+    transport: 'stdio',
+    target: 'npx -y @modelcontextprotocol/server-filesystem',
+    enabled: false,
+    learnedNotes: 'Пример stdio MCP-сервера для анализа файлов (работает на ПК и требует Node.js / npx).',
   },
 ];
 
@@ -523,6 +524,7 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
     description: 'Автозапуск локального llama-swap при старте',
     category: 'custom',
     runOnStartup: true,
+    agentAvailable: false,
     script: 'llama-swap --config config.yaml --listen 127.0.0.1:8080',
   },
   {
@@ -530,6 +532,7 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
     description: 'Быстрый статус ветки и изменений',
     category: 'custom',
     runOnStartup: false,
+    agentAvailable: true,
     script: 'sh:git status -sb',
   },
 ];

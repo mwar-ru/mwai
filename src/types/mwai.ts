@@ -251,6 +251,7 @@ export interface McpServerConfig {
   target: string;
   enabled: boolean;
   learnedNotes?: string;
+  authToken?: string;
 }
 
 export interface SlashCommandConfig {
@@ -258,6 +259,7 @@ export interface SlashCommandConfig {
   description: string;
   category: 'builtin' | 'custom';
   runOnStartup?: boolean;
+  agentAvailable?: boolean;
   script?: string;
 }
 

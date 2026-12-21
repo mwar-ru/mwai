@@ -246,6 +246,12 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                     .get("learned_notes")
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
+                auth_token: item
+                    .get("auth_token")
+                    .or_else(|| item.get("token"))
+                    .or_else(|| item.get("api_key"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
             });
             report.mcp_servers_imported += 1;
         }
@@ -276,6 +282,11 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                 category: "custom".to_string(),
                 run_on_startup: item
                     .get("run_on_startup")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                agent_available: item
+                    .get("agent_available")
+                    .or_else(|| item.get("available_to_agent"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
                 script: item

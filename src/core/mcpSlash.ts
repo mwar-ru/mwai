@@ -48,6 +48,7 @@ export function validateMcpServerDraft(draft: {
 export function validateSlashCommandDraft(
   draft: { command: string; description: string; script: string },
   existing: SlashCommandConfig[],
+  ignoreCommand?: string,
 ): string | null {
   const normalized = normalizeSlashCommandName(draft.command);
   if (!normalized || normalized.length < 2) {
@@ -56,7 +57,13 @@ export function validateSlashCommandDraft(
   if (!/^\/[a-z0-9_-]+$/i.test(normalized)) {
     return 'Имя команды может содержать только латиницу, цифры, «-» и «_»';
   }
-  if (existing.some((c) => c.command.toLowerCase() === normalized)) {
+  const ignoreLower = ignoreCommand?.trim().toLowerCase();
+  if (
+    existing.some((c) => {
+      const lower = c.command.toLowerCase();
+      return lower === normalized && lower !== ignoreLower;
+    })
+  ) {
     return `Команда ${normalized} уже существует`;
   }
   if (!draft.script.trim()) {
@@ -131,6 +138,40 @@ export function parseMcpAgentToolName(
   };
 }
 
+export interface McpExampleInfo {
+  isExample: boolean;
+  purpose: string;
+  requirement: string;
+}
+
+export function getMcpExampleInfo(server: McpServerConfig): McpExampleInfo | null {
+  const id = server.id.toLowerCase();
+  const target = server.target.toLowerCase();
+  if (
+    id === 'mcp-1' ||
+    id === 'mcp-docs' ||
+    target.includes('127.0.0.1:8787')
+  ) {
+    return {
+      isExample: true,
+      purpose: 'Пример внешнего HTTP/SSE сервера поиска по локальной документации.',
+      requirement: 'Не встроен в mwai: должен быть запущен отдельно на порту 8787 (или измените адрес/удалите запись).',
+    };
+  }
+  if (
+    id === 'mcp-2' ||
+    id === 'mcp-fs' ||
+    target.includes('@modelcontextprotocol/server-filesystem')
+  ) {
+    return {
+      isExample: true,
+      purpose: 'Пример внешнего stdio MCP-сервера для анализа файловой системы проекта.',
+      requirement: 'Не встроен в mwai: работает только на ПК и требует установленный Node.js (npx) в PATH.',
+    };
+  }
+  return null;
+}
+
 export function buildMcpPromptSection(
   servers: McpServerConfig[],
   toolsByServer: Record<string, McpToolInfo[]>,
@@ -141,7 +182,8 @@ export function buildMcpPromptSection(
   const lines: string[] = ['', 'Подключённые MCP-серверы:'];
   for (const srv of enabled) {
     const tools = toolsByServer[srv.id] || [];
-    lines.push(`- ${srv.name} (id=${srv.id}, ${srv.transport})`);
+    const authLabel = srv.authToken?.trim() ? ', auth: Bearer' : '';
+    lines.push(`- ${srv.name} (id=${srv.id}, ${srv.transport}${authLabel})`);
     if (srv.learnedNotes?.trim()) {
       lines.push(`  Заметка: ${srv.learnedNotes.trim()}`);
     }
@@ -152,6 +194,31 @@ export function buildMcpPromptSection(
     }
   }
   return lines.join('\n');
+}
+
+export function buildCustomCommandsPromptSection(
+  commands: SlashCommandConfig[],
+): string {
+  const available = commands.filter(
+    (c) => c.category === 'custom' && c.agentAvailable && c.script?.trim(),
+  );
+  if (available.length === 0) return '';
+
+  const lines: string[] = ['Пользовательские команды, доступные агенту:'];
+  for (const cmd of available) {
+    const resolved = resolveCustomSlashCommand(cmd.command, commands);
+    if (!resolved) continue;
+    if (resolved.kind === 'shell') {
+      lines.push(
+        `- ${cmd.command} (shell): ${cmd.description} — выполняй через project_run_command: \`${resolved.script}\``,
+      );
+    } else {
+      lines.push(
+        `- ${cmd.command} (шаблон): ${cmd.description} — инструкция: ${resolved.prompt.slice(0, 160)}`,
+      );
+    }
+  }
+  return lines.length > 1 ? lines.join('\n') : '';
 }
 
 export function simulatePreviewMcpProbe(server: McpServerConfig): McpProbeResult {

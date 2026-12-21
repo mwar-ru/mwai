@@ -69,6 +69,7 @@ export function buildAgentToolsSpec(params: {
   trustedAutoRelease?: boolean;
   autoSelfLearn?: boolean;
   mcpPromptSection?: string;
+  customCommandsPromptSection?: string;
 }): string {
   const {
     policy,
@@ -77,6 +78,7 @@ export function buildAgentToolsSpec(params: {
     trustedAutoRelease,
     autoSelfLearn = true,
     mcpPromptSection,
+    customCommandsPromptSection,
   } = params;
 
   const shellLine =
@@ -135,6 +137,7 @@ export function buildAgentToolsSpec(params: {
     searchLine,
     ...memoryLines,
     ...(mcpPromptSection?.trim() ? ['', mcpPromptSection.trim()] : []),
+    ...(customCommandsPromptSection?.trim() ? ['', customCommandsPromptSection.trim()] : []),
   ].join('\n');
 }
 
@@ -153,6 +156,7 @@ export function buildAgentSystemPrompt(params: {
   selfLearningRules?: SelfLearningRule[];
   baseTemplate?: string;
   mcpPromptSection?: string;
+  customCommandsPromptSection?: string;
   currentDate?: string;
 }): string {
   const {
@@ -170,6 +174,7 @@ export function buildAgentSystemPrompt(params: {
     selfLearningRules = [],
     baseTemplate,
     mcpPromptSection,
+    customCommandsPromptSection,
     currentDate,
   } = params;
 
@@ -185,6 +190,7 @@ export function buildAgentSystemPrompt(params: {
     trustedAutoRelease,
     autoSelfLearn,
     mcpPromptSection,
+    customCommandsPromptSection,
   });
 
   const template = baseTemplate?.trim() || DEFAULT_AGENT_BASE_TEMPLATE;

@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildCustomCommandsPromptSection,
   buildMcpPromptSection,
+  getMcpExampleInfo,
   normalizeSlashCommandName,
   parseMcpAgentToolName,
   parseReasoningEffortArg,
@@ -84,3 +86,44 @@ test('parseReasoningEffortArg validates allowed levels', () => {
   assert.equal(parseReasoningEffortArg('none'), 'none');
   assert.equal(parseReasoningEffortArg('ultra'), null);
 });
+
+test('validateSlashCommandDraft supports editing existing command via ignoreCommand', () => {
+  const existing: SlashCommandConfig[] = [
+    { command: '/check', description: 'Check', category: 'custom', script: 'sh:npm test' },
+    { command: '/help', description: 'Help', category: 'builtin' },
+  ];
+  assert.ok(validateSlashCommandDraft({ command: '/check', description: 'Check 2', script: 'sh:npm test' }, existing));
+  assert.equal(validateSlashCommandDraft({ command: '/check', description: 'Check 2', script: 'sh:npm test' }, existing, '/check'), null);
+  assert.ok(validateSlashCommandDraft({ command: '/help', description: 'Help', script: 'sh:echo 1' }, existing, '/check'));
+});
+
+test('getMcpExampleInfo explains seeded examples and buildMcpPromptSection never leaks Bearer token', () => {
+  const srv: McpServerConfig = {
+    id: 'mcp-1',
+    name: 'Local Docs MCP',
+    transport: 'http_sse',
+    target: 'http://127.0.0.1:8787/mcp',
+    enabled: true,
+    authToken: 'super-secret-token-123',
+  };
+  const info = getMcpExampleInfo(srv);
+  assert.ok(info?.isExample);
+  assert.match(info!.requirement, /8787/);
+
+  const prompt = buildMcpPromptSection([srv], {});
+  assert.match(prompt, /auth: Bearer/);
+  assert.ok(!prompt.includes('super-secret-token-123'));
+});
+
+test('buildCustomCommandsPromptSection includes only agentAvailable custom commands', () => {
+  const cmds: SlashCommandConfig[] = [
+    { command: '/git-check', description: 'Статус git', category: 'custom', agentAvailable: true, script: 'sh:git status -sb' },
+    { command: '/private', description: 'Приватный', category: 'custom', agentAvailable: false, script: 'sh:echo secret' },
+    { command: '/help', description: 'Help', category: 'builtin', agentAvailable: true },
+  ];
+  const section = buildCustomCommandsPromptSection(cmds);
+  assert.match(section, /\/git-check/);
+  assert.match(section, /git status -sb/);
+  assert.ok(!section.includes('/private'));
+});
+

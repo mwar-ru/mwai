@@ -127,8 +127,17 @@
   accent-color: var(--mwai-accent);
 }
 
+html.dark {
+  color-scheme: dark;
+}
+
+html:not(.dark) {
+  color-scheme: light;
+}
+
 .mwai-accent-checkbox {
   accent-color: var(--mwai-accent);
+  cursor: pointer;
 }
 
 .mwai-focus-ring:focus-within {

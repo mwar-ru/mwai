@@ -21,6 +21,8 @@ pub struct McpServerConfig {
     pub enabled: bool,
     #[serde(default, alias = "learned_notes_md")]
     pub learned_notes: Option<String>,
+    #[serde(default, alias = "token", alias = "api_key")]
+    pub auth_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +145,7 @@ async fn http_jsonrpc_post(
     client: &Client,
     url: &str,
     session_id: Option<&str>,
+    auth_token: Option<&str>,
     payload: &serde_json::Value,
 ) -> Result<(serde_json::Value, Option<String>), String> {
     let mut req = client
@@ -153,10 +156,27 @@ async fn http_jsonrpc_post(
     if let Some(sid) = session_id {
         req = req.header("Mcp-Session-Id", sid);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Ошибка подключения к MCP ({url}): {e}"))?;
+    if let Some(raw_tok) = auth_token {
+        let tok = raw_tok.trim();
+        if !tok.is_empty() {
+            let header_val = if tok.to_ascii_lowercase().starts_with("bearer ") {
+                tok.to_string()
+            } else {
+                format!("Bearer {tok}")
+            };
+            req = req.header("Authorization", header_val);
+        }
+    }
+    let resp = req.send().await.map_err(|e| {
+        let is_local = url.contains("127.0.0.1") || url.contains("localhost");
+        if is_local && e.is_connect() {
+            format!(
+                "Ошибка подключения к MCP ({url}): локальный сервер не отвечает на этом порту. Убедитесь, что он запущен отдельно (или отредактируйте/удалите пример)."
+            )
+        } else {
+            format!("Ошибка подключения к MCP ({url}): {e}")
+        }
+    })?;
     let next_sid = resp
         .headers()
         .get("mcp-session-id")
@@ -210,7 +230,8 @@ async fn probe_http_mcp(server: &McpServerConfig) -> McpProbeResult {
         }
     });
 
-    let (init_val, session_id) = match http_jsonrpc_post(&client, url, None, &init_payload).await {
+    let auth_tok = server.auth_token.as_deref();
+    let (init_val, session_id) = match http_jsonrpc_post(&client, url, None, auth_tok, &init_payload).await {
         Ok(res) => res,
         Err(err) => {
             return McpProbeResult {
@@ -240,7 +261,7 @@ async fn probe_http_mcp(server: &McpServerConfig) -> McpProbeResult {
         "params": {}
     });
 
-    match http_jsonrpc_post(&client, url, session_id.as_deref(), &list_payload).await {
+    match http_jsonrpc_post(&client, url, session_id.as_deref(), auth_tok, &list_payload).await {
         Ok((list_val, _)) => McpProbeResult {
             server_id: server.id.clone(),
             ok: true,
@@ -287,7 +308,8 @@ async fn call_http_mcp(
             "clientInfo": { "name": "mwai", "version": env!("CARGO_PKG_VERSION") }
         }
     });
-    let session_id = http_jsonrpc_post(&client, url, None, &init_payload)
+    let auth_tok = server.auth_token.as_deref();
+    let session_id = http_jsonrpc_post(&client, url, None, auth_tok, &init_payload)
         .await
         .ok()
         .and_then(|(_, sid)| sid);
@@ -302,7 +324,7 @@ async fn call_http_mcp(
         }
     });
 
-    match http_jsonrpc_post(&client, url, session_id.as_deref(), &call_payload).await {
+    match http_jsonrpc_post(&client, url, session_id.as_deref(), auth_tok, &call_payload).await {
         Ok((val, _)) => extract_call_output(&val),
         Err(err) => McpCallResult {
             ok: false,
@@ -348,9 +370,15 @@ async fn run_stdio_exchange(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Не удалось запустить stdio MCP «{program}»: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "Не удалось запустить stdio MCP «{program}»: программа не найдена в PATH. Установите Node.js/нужный CLI или укажите полный путь до исполняемого файла."
+            )
+        } else {
+            format!("Не удалось запустить stdio MCP «{program}»: {e}")
+        }
+    })?;
 
     let mut stdin = child
         .stdin
@@ -527,8 +555,9 @@ pub fn default_mcp_servers() -> Vec<McpServerConfig> {
             transport: McpTransport::HttpSse,
             target: "http://127.0.0.1:8787/mcp".to_string(),
             args: Vec::new(),
-            enabled: true,
-            learned_notes: Some("Используйте search_docs для поиска по внутренним спецификациям.".to_string()),
+            enabled: false,
+            learned_notes: Some("Пример внешнего HTTP/SSE MCP-сервера для поиска по локальной документации (не встроен в mwai — требует запущенного сервера на порту 8787).".to_string()),
+            auth_token: None,
         },
         McpServerConfig {
             id: "mcp-2".to_string(),
@@ -537,7 +566,8 @@ pub fn default_mcp_servers() -> Vec<McpServerConfig> {
             target: "npx -y @modelcontextprotocol/server-filesystem".to_string(),
             args: Vec::new(),
             enabled: false,
-            learned_notes: Some("Доступен на ПК через локальный stdio-транспорт.".to_string()),
+            learned_notes: Some("Пример внешнего stdio MCP-сервера для анализа файлов (не встроен в mwai — работает на ПК и требует установленный Node.js / npx).".to_string()),
+            auth_token: None,
         },
     ]
 }
