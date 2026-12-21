@@ -1068,6 +1068,7 @@ fn lan_ipv4_priority(ip: Ipv4Addr) -> u8 {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 fn extract_ipv4s_from_text(text: &str) -> Vec<Ipv4Addr> {
     let mut found = Vec::new();
     for raw in text.split(|c: char| !c.is_ascii_digit() && c != '.') {
