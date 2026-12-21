@@ -240,6 +240,7 @@ export interface ProjectSession {
   approvals: ApprovalRequest[];
   ptyLines: string[];
   plan?: ProjectTaskPlan | null;
+  ciWatch?: import('../core/ciWatcher').ProjectCiWatch | null;
 }
 
 export interface ActiveRequestSlot {

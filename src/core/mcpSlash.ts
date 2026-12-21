@@ -187,25 +187,115 @@ export function getMcpExampleInfo(server: McpServerConfig): McpExampleInfo | nul
   return null;
 }
 
+function formatMcpToolParamsHint(schema?: Record<string, unknown>): string {
+  if (!schema || typeof schema !== 'object') return '{}';
+  const props = schema.properties;
+  if (!props || typeof props !== 'object' || Array.isArray(props)) return '{}';
+  const required = new Set(
+    Array.isArray(schema.required) ? schema.required.map((r) => String(r)) : [],
+  );
+  const entries = Object.entries(props as Record<string, unknown>).slice(0, 8);
+  if (entries.length === 0) return '{}';
+  const parts = entries.map(([key, val]) => {
+    const rec = val && typeof val === 'object' ? (val as Record<string, unknown>) : {};
+    const typeLabel = typeof rec.type === 'string' ? rec.type : 'any';
+    return `${key}${required.has(key) ? '*' : ''}: ${typeLabel}`;
+  });
+  return `{ ${parts.join(', ')} }`;
+}
+
+export function queryLikelyTargetsMcp(
+  query: string,
+  servers: McpServerConfig[],
+  toolsByServer: Record<string, McpToolInfo[]>,
+): boolean {
+  const qLower = query.trim().toLowerCase();
+  if (!qLower) return false;
+  const enabled = servers.filter((s) => s.enabled);
+  if (enabled.length === 0) return false;
+
+  const personalTaskHints = [
+    'моя задача',
+    'мои задачи',
+    'последняя задача',
+    'в тасках',
+    'в задачах',
+    'таск-трекер',
+    'таск-менеджер',
+    'tasky',
+    'тикет',
+    'доск',
+    'спринт',
+    'бэклог',
+    'backlog',
+    'my task',
+    'last task',
+    'our tasks',
+    'команды',
+    'организац',
+  ];
+  if (personalTaskHints.some((h) => qLower.includes(h))) {
+    return true;
+  }
+
+  for (const srv of enabled) {
+    const nameLower = srv.name.trim().toLowerCase();
+    if (nameLower.length >= 3 && qLower.includes(nameLower)) return true;
+
+    const noteTokens = (srv.learnedNotes || '')
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}_-]+/u)
+      .filter((t) => t.length >= 5);
+    let matches = 0;
+    for (const tok of noteTokens) {
+      const stem = tok.slice(0, Math.min(tok.length, 5));
+      if (stem.length >= 4 && qLower.includes(stem)) {
+        matches += 1;
+        if (matches >= 2) return true;
+      }
+    }
+
+    const tools = toolsByServer[srv.id] || [];
+    for (const tool of tools) {
+      const tLower = tool.name.toLowerCase().replace(/_/g, ' ');
+      if (tLower.length >= 5 && qLower.includes(tLower)) return true;
+    }
+  }
+  return false;
+}
+
 export function buildMcpPromptSection(
   servers: McpServerConfig[],
   toolsByServer: Record<string, McpToolInfo[]>,
+  options?: { includeCallFormat?: boolean },
 ): string {
   const enabled = servers.filter((s) => s.enabled);
   if (enabled.length === 0) return '';
 
-  const lines: string[] = ['', 'Подключённые MCP-серверы:'];
+  const lines: string[] = [
+    'Подключённые MCP-серверы (обязательно используй их, если вопрос касается описанных ниже данных/сервисов — НЕ утверждай, что у тебя нет доступа, и НЕ подменяй их веб-поиском!):',
+  ];
+  if (options?.includeCallFormat) {
+    lines.push(
+      'Формат вызова инструмента: <tool_call>{"name": "ИМЯ_ИНСТРУМЕНТА", "args": {...}}</tool_call>',
+    );
+  }
   for (const srv of enabled) {
     const tools = toolsByServer[srv.id] || [];
     const authLabel = srv.authToken?.trim() ? ', auth: Bearer' : '';
     lines.push(`- ${srv.name} (id=${srv.id}, ${srv.transport}${authLabel})`);
     if (srv.learnedNotes?.trim()) {
-      lines.push(`  Заметка: ${srv.learnedNotes.trim()}`);
+      lines.push(`  Описание и правила использования: ${srv.learnedNotes.trim()}`);
     }
-    for (const tool of tools.slice(0, 12)) {
-      lines.push(
-        `  - mcp::${srv.id}::${tool.name} — ${tool.description || 'MCP инструмент'}`,
-      );
+    if (tools.length === 0) {
+      lines.push('  (Инструменты ещё не загружены или сервер не ответил на tools/list.)');
+    } else {
+      for (const tool of tools.slice(0, 24)) {
+        const paramsHint = formatMcpToolParamsHint(tool.input_schema);
+        lines.push(
+          `  - mcp::${srv.id}::${tool.name} ${paramsHint} — ${tool.description || 'MCP инструмент'}`,
+        );
+      }
     }
   }
   return lines.join('\n');

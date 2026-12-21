@@ -7,6 +7,8 @@ export interface FeedMessageBounds {
 export interface FeedNavState {
   prevIndex: number | null;
   nextIndex: number | null;
+  /** True when already on the last message but the bottom of the feed is still below the viewport. */
+  nextGoesToBottom: boolean;
   canStepPrev: boolean;
   canStepNext: boolean;
   canJumpBottom: boolean;
@@ -50,7 +52,8 @@ export function findPrevMessageIndex(scrollTop: number, items: FeedMessageBounds
 
 /**
  * Computes the target message index for the top "next message (↓)" button,
- * or null when already at the bottom or aligned with the last message.
+ * or null when there is no next message below (in which case `nextGoesToBottom`
+ * handles scrolling smoothly to the end of the feed if not already at bottom).
  */
 export function findNextMessageIndex(
   scrollTop: number,
@@ -65,12 +68,7 @@ export function findNextMessageIndex(
   }
 
   const nextBelow = items.find((m) => m.top > scrollTop + TOP_ALIGN_TOLERANCE);
-  if (nextBelow) {
-    return nextBelow.index;
-  }
-
-  const last = items[items.length - 1];
-  return last.bottom > scrollTop + viewportHeight + 8 ? last.index : null;
+  return nextBelow ? nextBelow.index : null;
 }
 
 export function computeFeedNavState(params: {
@@ -81,14 +79,17 @@ export function computeFeedNavState(params: {
 }): FeedNavState {
   const { scrollTop, viewportHeight, scrollHeight, items } = params;
   const distanceFromBottom = scrollHeight - viewportHeight - scrollTop;
+  const canJumpBottom = distanceFromBottom > BOTTOM_TOLERANCE;
   const prevIndex = findPrevMessageIndex(scrollTop, items);
   const nextIndex = findNextMessageIndex(scrollTop, viewportHeight, scrollHeight, items);
+  const nextGoesToBottom = nextIndex === null && canJumpBottom && items.length > 0;
 
   return {
     prevIndex,
     nextIndex,
+    nextGoesToBottom,
     canStepPrev: prevIndex !== null,
-    canStepNext: nextIndex !== null,
-    canJumpBottom: distanceFromBottom > BOTTOM_TOLERANCE,
+    canStepNext: nextIndex !== null || nextGoesToBottom,
+    canJumpBottom,
   };
 }

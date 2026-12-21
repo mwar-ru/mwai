@@ -68,7 +68,7 @@ export function buildPollinationsProvider(): ProviderConfig {
     isOnline: true,
     allowParallel: true,
     maxConcurrent: 3,
-    models: [POLLINATIONS_DEFAULT_MODEL, 'openai', 'mistral', 'deepseek'],
+    models: [POLLINATIONS_DEFAULT_MODEL, 'openai'],
     favoriteModels: [POLLINATIONS_DEFAULT_MODEL],
     contextLength: 32768,
     reasoningEfforts: ['none', 'low', 'medium'],

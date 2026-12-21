@@ -217,6 +217,9 @@ interface SettingsDrawerProps {
   onApplyGitIdentity: (
     authorName: string,
     authorEmail: string,
+    service?: string,
+    serviceUrl?: string,
+    serviceToken?: string,
   ) => Promise<{ ok: boolean; summary: string }>;
 }
 
@@ -1958,6 +1961,9 @@ export function SettingsDrawer({
                           const res = await onApplyGitIdentity(
                             settings.gitAuthorName ?? '',
                             settings.gitAuthorEmail ?? '',
+                            settings.gitService ?? 'github',
+                            settings.gitServiceUrl ?? '',
+                            settings.gitServiceToken ?? '',
                           );
                           setGitIdentityNotice({ ok: res.ok, text: res.summary });
                         } finally {
@@ -1967,7 +1973,7 @@ export function SettingsDrawer({
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
-                      {gitIdentityBusy ? 'Применяю…' : 'Применить user.name / email в Git'}
+                      {gitIdentityBusy ? 'Проверяю подключение…' : 'Применить и проверить подключение'}
                     </button>
                   </div>
                   {gitIdentityNotice && (

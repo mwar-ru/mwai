@@ -188,8 +188,44 @@ async fn http_jsonrpc_post(
         let snippet: String = body.chars().take(220).collect();
         return Err(format!("MCP HTTP {status}: {snippet}"));
     }
+    if status.as_u16() == 202 && body.trim().is_empty() {
+        return Ok((serde_json::json!({ "jsonrpc": "2.0", "result": {} }), next_sid));
+    }
     let parsed = parse_jsonrpc_body(&body)?;
     Ok((parsed, next_sid))
+}
+
+async fn http_send_initialized_notification(
+    client: &Client,
+    url: &str,
+    session_id: Option<&str>,
+    auth_token: Option<&str>,
+) {
+    let notif = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let mut req = client
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("Content-Type", "application/json")
+        .json(&notif);
+    if let Some(sid) = session_id {
+        req = req.header("Mcp-Session-Id", sid);
+    }
+    if let Some(raw_tok) = auth_token {
+        let tok = raw_tok.trim();
+        if !tok.is_empty() {
+            let header_val = if tok.to_ascii_lowercase().starts_with("bearer ") {
+                tok.to_string()
+            } else {
+                format!("Bearer {tok}")
+            };
+            req = req.header("Authorization", header_val);
+        }
+    }
+    let _ = req.send().await;
 }
 
 async fn probe_http_mcp(server: &McpServerConfig) -> McpProbeResult {
@@ -254,6 +290,8 @@ async fn probe_http_mcp(server: &McpServerConfig) -> McpProbeResult {
         .and_then(|v| v.as_str())
         .map(ToString::to_string);
 
+    http_send_initialized_notification(&client, url, session_id.as_deref(), auth_tok).await;
+
     let list_payload = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 2,
@@ -313,6 +351,7 @@ async fn call_http_mcp(
         .await
         .ok()
         .and_then(|(_, sid)| sid);
+    http_send_initialized_notification(&client, url, session_id.as_deref(), auth_tok).await;
 
     let call_payload = serde_json::json!({
         "jsonrpc": "2.0",

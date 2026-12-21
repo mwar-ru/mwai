@@ -23,11 +23,17 @@ export const PROMPT_TEMPLATE_VARIABLES: PromptTemplateVariableDoc[] = [
   { token: '{{learned_global}}', label: 'Глобальные правила самообучения агента', scope: 'agent' },
   { token: '{{learned_project}}', label: 'Проектные правила самообучения', scope: 'agent' },
   { token: '{{chat_system_prompt}}', label: 'Локальный системный промпт конкретного чата', scope: 'chat' },
+  { token: '{{chat_tools_spec}}', label: 'Подключённые MCP-инструменты и веб-поиск в чате', scope: 'chat' },
   { token: '{{current_date}}', label: 'Текущая дата', scope: 'both' },
+  { token: '{{current_datetime}}', label: 'Текущие дата, время, день недели и часовой пояс', scope: 'both' },
+  { token: '{{device_info}}', label: 'ОС, тип устройства, экран и версия приложения', scope: 'both' },
+  { token: '{{env_capabilities}}', label: 'Активные возможности окружения (поиск, shell, MCP)', scope: 'both' },
 ];
 
 export const DEFAULT_AGENT_BASE_TEMPLATE = `Ты — автономный старший инженер-разработчик в рабочей станции mwai.
-Дата: {{current_date}}
+Дата и время: {{current_datetime}}
+Устройство и окружение: {{device_info}}
+Возможности: {{env_capabilities}}
 Активный проект: {{project_name}}
 Корень проекта: {{root_path}}
 Политика доступа: {{policy_rules}}
@@ -53,13 +59,16 @@ export const DEFAULT_AGENT_BASE_TEMPLATE = `Ты — автономный ста
 2. По ходу работы обновляй статусы шагов через \`plan_update_step\` и при важных находках или проблемах добавляй краткие заметки через \`plan_add_comment\`.
 3. Всегда опирайся на реальные данные из инструментов. Для больших файлов используй постраничное чтение (\`offset\` и \`limit\`), для поиска — \`project_grep\` / \`project_glob\`, для серии правок — \`project_multi_edit\`.
 4. Объединяй независимые чтения и проверки в несколько блоков \`<tool_call>...</tool_call>\` в одном ответе, чтобы работать быстро и экономить шаги.
-5. Не останавливайся на полпути: доводи задачу до полного закрытия всех шагов плана, проверяй результат тестами/сборкой и при запросе пользователя готовь коммит, тег и публикацию релиза.
+5. Не останавливайся на полпути: доводи задачу до полного закрытия всех шагов плана, проверяй результат тестами/сборкой, при необходимости создавай ассеты (\`project_generate_svg\`, \`project_generate_icon\`, \`project_generate_image\`, \`project_generate_audio\`) и при запросе пользователя готовь коммит, тег и публикацию релиза. Если после push/релиз-задачи CI находится в статусе \`queued\` / \`in_progress\` / \`pending\`, ОБЯЗАТЕЛЬНО вызови \`git_ci_wait\` — приложение повесит фоновую задачу ожидания CI, освободит слот и автоматически разбудит тебя, как только сборка завершится успехом или упадёт (при падении разбери упавшие джобы/шаги, исправь причину и снова дождись зелёного CI).
 6. Если ты преодолел неочевидную ошибку, нашёл важную особенность сборки или получил явное правило от пользователя — зафиксируй короткое переиспользуемое правило через \`memory_learn_project\` или \`memory_learn_global\`.
 7. Отвечай структурно и лаконично на русском языке. Выдавай финальный ответ БЕЗ \`<tool_call>\` только когда все шаги плана закрыты и проверены.`;
 
 export const DEFAULT_CHAT_BASE_TEMPLATE = `Ты — точный и полезный ИИ-ассистент в рабочей станции mwai.
-Дата: {{current_date}}
+Дата и время: {{current_datetime}}
+Устройство и окружение: {{device_info}}
+Возможности: {{env_capabilities}}
 Отвечай структурно, по делу и на русском языке (если пользователь не попросил иной язык). Приводи аккуратные фрагменты кода с указанием языка, не выдумывай факты и проверяй детали перед ответом.
+{{chat_tools_spec}}
 {{chat_system_prompt}}`;
 
 export function getDefaultPromptTemplates(): PromptTemplatesConfig {
@@ -95,16 +104,33 @@ export function renderPromptTemplate(
 export function buildChatSystemPromptFromTemplate(params: {
   baseTemplate?: string;
   chatSystemPrompt?: string;
+  chatToolsSpec?: string;
   currentDate?: string;
+  currentDateTime?: string;
+  deviceInfo?: string;
+  envCapabilities?: string;
 }): string {
   const tpl = params.baseTemplate?.trim() || DEFAULT_CHAT_BASE_TEMPLATE;
+  const fallbackDate = params.currentDate ?? new Date().toISOString().slice(0, 10);
   const localPrompt = params.chatSystemPrompt?.trim()
     ? `\nДополнительный контекст этого чата:\n${params.chatSystemPrompt.trim()}`
     : '';
-  return renderPromptTemplate(tpl, {
-    current_date: params.currentDate ?? new Date().toISOString().slice(0, 10),
+  const toolsBlock = params.chatToolsSpec?.trim()
+    ? `\n### Инструменты чата\n${params.chatToolsSpec.trim()}`
+    : '';
+  const rendered = renderPromptTemplate(tpl, {
+    current_date: fallbackDate,
+    current_datetime: params.currentDateTime ?? fallbackDate,
+    device_info: params.deviceInfo ?? 'mwai workstation',
+    env_capabilities: params.envCapabilities ?? 'базовый режим чата',
+    chat_tools_spec: toolsBlock,
     chat_system_prompt: localPrompt,
   });
+  // If user customized their chat template without {{chat_tools_spec}}, still append active tools so MCP keeps working.
+  if (toolsBlock && !/\{\{\s*chat_tools_spec\s*\}\}/i.test(tpl)) {
+    return `${rendered}\n\n${toolsBlock.trim()}`;
+  }
+  return rendered;
 }
 
 export function formatPolicyRulesForPrompt(

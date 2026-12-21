@@ -3,13 +3,18 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_AGENT_PANEL_ORDER,
   MAX_COMBINED_SIDE_WIDTH_RATIO,
+  MIN_HEALTHY_FEED_WIDTH_PX,
   clampDesktopColumnWidths,
   getActiveDesktopPanelTabs,
+  getViewportLayoutTier,
+  getWidthsForTier,
   isVerticalLayoutViewport,
   isWideMultiColumnViewport,
+  parsePersistedColumnWidthProfiles,
   parsePersistedDesktopColumnWidths,
   parsePersistedUiNavState,
   reorderAgentPanelOrder,
+  resolveAgentPanelLayout,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
   sanitizeAgentPanelOrder,
@@ -123,3 +128,57 @@ test('reorderAgentPanelOrder and sanitizeAgentPanelOrder drive desktop column or
   assert.deepEqual(getActiveDesktopPanelTabs(panels, true, moved), ['preview', 'plan', 'terminal']);
   assert.deepEqual(getActiveDesktopPanelTabs(panels, false, moved), ['preview']);
 });
+
+test('per-viewport-tier profiles preserve 32:9 sizes independently and reflow to 2x2 or single on smaller screens', () => {
+  assert.equal(getViewportLayoutTier(3440, 1440), 'ultrawide');
+  assert.equal(getViewportLayoutTier(1920, 1080), 'wide');
+  assert.equal(getViewportLayoutTier(1440, 900), 'desktop');
+  assert.equal(getViewportLayoutTier(1024, 768), 'compact');
+
+  const profiles = parsePersistedColumnWidthProfiles(
+    JSON.stringify({
+      ultrawide: { sidebar: 320, plan: 480, files: 460, terminal: 620, preview: 680 },
+      desktop: { sidebar: 210, plan: 260, files: 250, terminal: 280, preview: 300 },
+    }),
+  );
+  const ultraWidths = getWidthsForTier(profiles, 'ultrawide', 3440, ['plan', 'files', 'terminal', 'preview']);
+  assert.equal(ultraWidths.preview, 680);
+  // Wide has no saved profile -> falls back to sane wide defaults
+  const wideWidths = getWidthsForTier(profiles, 'wide', 1920, ['plan', 'files']);
+  assert.equal(wideWidths.sidebar, 248);
+
+  // On 32:9, 4 open panels render side-by-side columns with healthy feed
+  const ultraLayout = resolveAgentPanelLayout({
+    viewportWidth: 3440,
+    viewportHeight: 1440,
+    openTabs: ['plan', 'files', 'terminal', 'preview'],
+    widths: ultraWidths,
+  });
+  assert.equal(ultraLayout.mode, 'columns');
+  assert.equal(ultraLayout.visibleTabs.length, 4);
+  const ultraUsed = ultraLayout.sidebarWidthPx + Object.values(ultraLayout.panelWidths).reduce((s, n) => s + (n ?? 0), 0);
+  assert.ok(3440 - ultraUsed >= MIN_HEALTHY_FEED_WIDTH_PX);
+
+  // On 1440px laptop with 4 panels from ultrawide, reflows into 2x2 grid while protecting the feed
+  const laptopLayout = resolveAgentPanelLayout({
+    viewportWidth: 1440,
+    viewportHeight: 900,
+    openTabs: ['plan', 'files', 'terminal', 'preview'],
+    widths: ultraWidths,
+  });
+  assert.equal(laptopLayout.mode, 'grid2x2');
+  assert.equal(laptopLayout.gridCols, 2);
+  assert.deepEqual(laptopLayout.visibleTabs, ['plan', 'files', 'terminal', 'preview']);
+  assert.ok(1440 - laptopLayout.sidebarWidthPx - (laptopLayout.gridWidthPx ?? 0) >= MIN_HEALTHY_FEED_WIDTH_PX);
+
+  // On narrow desktop, falls back cleanly to single panel
+  const narrowLayout = resolveAgentPanelLayout({
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    openTabs: ['plan', 'files', 'terminal', 'preview'],
+    widths: ultraWidths,
+  });
+  assert.equal(narrowLayout.mode, 'grid2x2');
+  assert.ok(1280 - narrowLayout.sidebarWidthPx - (narrowLayout.gridWidthPx ?? 0) >= MIN_HEALTHY_FEED_WIDTH_PX);
+});
+

@@ -408,6 +408,28 @@ async fn read_project_file(
 }
 
 #[tauri::command]
+async fn read_project_file_preview(
+    state: State<'_, SharedState>,
+    project_id: String,
+    relative_path: String,
+) -> Result<project::assets::ProjectFilePreviewPayload, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    tokio::task::spawn_blocking(move || {
+        project::assets::read_project_file_preview_sandboxed(&root_path, &relative_path)
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения предпросмотра файла: {e}"))?
+}
+
+#[tauri::command]
 async fn write_project_file(
     state: State<'_, SharedState>,
     project_id: String,
@@ -472,6 +494,9 @@ async fn execute_agent_tool(
     allow_local_shell: Option<bool>,
     shell_approved: Option<bool>,
     trusted_auto_release: Option<bool>,
+    git_service: Option<String>,
+    git_service_url: Option<String>,
+    git_service_token: Option<String>,
 ) -> Result<AgentToolExecutionResult, String> {
     let (root_path, git_dir_override) = {
         let guard = state.read().await;
@@ -491,6 +516,9 @@ async fn execute_agent_tool(
         allow_local_shell.unwrap_or(false),
         shell_approved.unwrap_or(false),
         trusted_auto_release.unwrap_or(false),
+        git_service.as_deref(),
+        git_service_url.as_deref(),
+        git_service_token.as_deref(),
     )
     .await)
 }
@@ -840,6 +868,127 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_path_in_system(app: AppHandle, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Путь не указан".to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = &app;
+        let target = std::path::Path::new(trimmed);
+        if !target.exists() {
+            return Err(format!("Путь не найден: {trimmed}"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let win_path = trimmed.replace('/', "\\");
+            if target.is_dir() {
+                std::process::Command::new("explorer.exe")
+                    .arg(&win_path)
+                    .stdin(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Не удалось открыть папку в проводнике: {e}"))?;
+            } else {
+                std::process::Command::new("cmd.exe")
+                    .args(["/C", "start", ""])
+                    .arg(&win_path)
+                    .stdin(std::process::Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .map_err(|e| format!("Не удалось открыть файл в системе: {e}"))?;
+            }
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(target)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть путь: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(target)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть путь: {e}"))?;
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        Err("Открытие локальных файлов в проводнике недоступно на Android.".to_string())
+    }
+}
+
+#[tauri::command]
+fn reveal_in_file_manager(path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Путь не указан".to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let target = std::path::Path::new(trimmed);
+        if !target.exists() {
+            return Err(format!("Путь не найден: {trimmed}"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let win_path = trimmed.replace('/', "\\");
+            let mut cmd = std::process::Command::new("explorer.exe");
+            cmd.stdin(std::process::Stdio::null());
+            if target.is_file() {
+                cmd.arg(format!("/select,{win_path}"));
+            } else {
+                cmd.arg(&win_path);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut cmd = std::process::Command::new("open");
+            cmd.stdin(std::process::Stdio::null());
+            if target.is_file() {
+                cmd.arg("-R").arg(target);
+            } else {
+                cmd.arg(target);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("Не удалось открыть Finder: {e}"))?;
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let dir = if target.is_dir() {
+                target
+            } else {
+                target.parent().unwrap_or(target)
+            };
+            std::process::Command::new("xdg-open")
+                .arg(dir)
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .map_err(|e| format!("Не удалось открыть файловый менеджер: {e}"))?;
+            return Ok(());
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        Err("Проводник недоступен на Android.".to_string())
+    }
+}
+
+#[tauri::command]
 fn toggle_fullscreen(app: AppHandle) -> Result<bool, String> {
     #[cfg(not(target_os = "android"))]
     {
@@ -1013,36 +1162,106 @@ async fn write_text_file_abs(path: String, content: String) -> Result<(), String
     .map_err(|e| format!("Ошибка записи файла: {e}"))?
 }
 
+#[cfg(not(target_os = "android"))]
+fn hidden_git_cmd(repo: &str, git_dir: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    if !git_dir.is_empty() {
+        cmd.arg(format!("--git-dir={git_dir}"));
+        if !repo.is_empty() {
+            cmd.arg(format!("--work-tree={repo}"));
+        }
+    } else if !repo.is_empty() {
+        cmd.arg("-C").arg(repo);
+    }
+    cmd
+}
+
+#[cfg(not(target_os = "android"))]
+fn parse_git_remote_host_slug(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let scheme = if trimmed.starts_with("https://") {
+            "https://"
+        } else {
+            "http://"
+        };
+        if let Some((host, path)) = rest.split_once('/') {
+            let slug = path
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .to_string();
+            return (Some(format!("{scheme}{host}")), slug);
+        }
+    }
+    if let Some(at_pos) = trimmed.find('@') {
+        let after_at = &trimmed[at_pos + 1..];
+        if let Some((host, path)) = after_at.split_once(':') {
+            let slug = path
+                .trim_start_matches('/')
+                .trim_end_matches('/')
+                .trim_end_matches(".git")
+                .to_string();
+            return (Some(format!("https://{host}")), slug);
+        }
+    }
+    (None, String::new())
+}
+
 #[tauri::command]
 async fn apply_git_identity(
     root_path: Option<String>,
     git_dir_override: Option<String>,
     author_name: String,
     author_email: String,
+    git_service: Option<String>,
+    git_service_url: Option<String>,
+    git_service_token: Option<String>,
 ) -> Result<String, String> {
     #[cfg(not(target_os = "android"))]
     {
         let name = author_name.trim().to_string();
         let email = author_email.trim().to_string();
-        if name.is_empty() && email.is_empty() {
-            return Err("Укажите имя или email автора Git".to_string());
-        }
-        tokio::task::spawn_blocking(move || {
-            let repo = root_path.unwrap_or_default().trim().to_string();
-            let git_dir = git_dir_override.unwrap_or_default().trim().to_string();
-            let use_global = repo.is_empty() && git_dir.is_empty();
+        let service = git_service
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let service_url = git_service_url
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let token = git_service_token.unwrap_or_default().trim().to_string();
 
-            let mut applied: Vec<String> = Vec::new();
-            for (key, value) in [("user.name", name.as_str()), ("user.email", email.as_str())] {
+        if name.is_empty() && email.is_empty() && token.is_empty() {
+            return Err("Укажите имя, email автора Git или токен доступа сервиса.".to_string());
+        }
+
+        let repo = root_path.unwrap_or_default().trim().to_string();
+        let git_dir = git_dir_override.unwrap_or_default().trim().to_string();
+        let repo_c = repo.clone();
+        let git_dir_c = git_dir.clone();
+        let name_c = name.clone();
+        let email_c = email.clone();
+
+        let (applied, remote_url) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, String), String> {
+            let use_global = repo_c.is_empty() && git_dir_c.is_empty();
+            let mut applied_items: Vec<String> = Vec::new();
+
+            for (key, value) in [("user.name", name_c.as_str()), ("user.email", email_c.as_str())] {
                 if value.is_empty() {
                     continue;
                 }
-                let mut cmd = std::process::Command::new("git");
-                if !git_dir.is_empty() {
-                    cmd.arg("--git-dir").arg(&git_dir);
-                } else if !repo.is_empty() {
-                    cmd.arg("-C").arg(&repo);
-                }
+                let mut cmd = hidden_git_cmd(&repo_c, &git_dir_c);
                 cmd.arg("config");
                 if use_global {
                     cmd.arg("--global");
@@ -1058,17 +1277,206 @@ async fn apply_git_identity(
                         stderr.trim()
                     ));
                 }
-                applied.push(format!("{key}={value}"));
+
+                // Read back to confirm the value was actually applied.
+                let mut verify_cmd = hidden_git_cmd(&repo_c, &git_dir_c);
+                verify_cmd.arg("config");
+                if use_global {
+                    verify_cmd.arg("--global");
+                }
+                verify_cmd.args(["--get", key]);
+                let v_out = verify_cmd
+                    .output()
+                    .map_err(|e| format!("Не удалось проверить {key}: {e}"))?;
+                let actual = String::from_utf8_lossy(&v_out.stdout).trim().to_string();
+                if !v_out.status.success() || actual != value {
+                    return Err(format!(
+                        "Проверка {key} не прошла: ожидалось «{value}», прочитано «{actual}»."
+                    ));
+                }
+                applied_items.push(format!("{key}={actual}"));
             }
-            let scope = if use_global { "глобально" } else { "для репозитория" };
-            Ok(format!("Применено {scope}: {}", applied.join(", ")))
+
+            let mut remote_cmd = hidden_git_cmd(&repo_c, &git_dir_c);
+            remote_cmd.args(["remote", "get-url", "origin"]);
+            let remote_out = remote_cmd.output().ok();
+            let origin_url = remote_out
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+
+            Ok((applied_items, origin_url))
         })
         .await
-        .map_err(|e| format!("Ошибка настройки Git: {e}"))?
+        .map_err(|e| format!("Ошибка настройки Git: {e}"))??;
+
+        let scope = if repo.is_empty() && git_dir.is_empty() {
+            "глобально"
+        } else {
+            "для репозитория"
+        };
+        let mut summary_parts: Vec<String> = Vec::new();
+        if !applied.is_empty() {
+            summary_parts.push(format!("Применено и проверено {scope}: {}", applied.join(", ")));
+        }
+
+        // Verify hosting API credentials (if token provided) and/or remote repository connectivity.
+        let (origin_base, origin_slug) = parse_git_remote_host_slug(&remote_url);
+        let effective_service = if !service.is_empty() && service != "custom" {
+            service
+        } else {
+            let low = remote_url.to_ascii_lowercase();
+            if low.contains("gitlab") {
+                "gitlab".to_string()
+            } else if low.contains("gitea") || low.contains("forgejo") || low.contains("codeberg.org") {
+                "gitea".to_string()
+            } else if low.contains("bitbucket.org") {
+                "bitbucket".to_string()
+            } else {
+                "github".to_string()
+            }
+        };
+
+        let base_url = if !service_url.is_empty() {
+            service_url
+        } else if let Some(ob) = origin_base {
+            ob
+        } else {
+            match effective_service.as_str() {
+                "gitlab" => "https://gitlab.com".to_string(),
+                "gitea" => "https://codeberg.org".to_string(),
+                "bitbucket" => "https://api.bitbucket.org".to_string(),
+                _ => "https://api.github.com".to_string(),
+            }
+        };
+
+        if !token.is_empty() {
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(12))
+                .user_agent(concat!("mwai-desktop/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|e| format!("Ошибка HTTP-клиента проверки Git-сервиса: {e}"))?;
+
+            let (api_url, req) = match effective_service.as_str() {
+                "gitlab" => {
+                    let url = format!("{base_url}/api/v4/user");
+                    (url.clone(), client.get(url).header("PRIVATE-TOKEN", &token))
+                }
+                "gitea" | "forgejo" => {
+                    let url = format!("{base_url}/api/v1/user");
+                    (
+                        url.clone(),
+                        client
+                            .get(url)
+                            .header("Authorization", format!("token {token}")),
+                    )
+                }
+                "bitbucket" => {
+                    let api_base = if base_url.contains("api.bitbucket.org") {
+                        base_url.clone()
+                    } else {
+                        "https://api.bitbucket.org".to_string()
+                    };
+                    let url = format!("{api_base}/2.0/user");
+                    (url.clone(), client.get(url).bearer_auth(&token))
+                }
+                _ => {
+                    let api_base = if base_url == "https://github.com"
+                        || base_url == "http://github.com"
+                        || base_url.is_empty()
+                    {
+                        "https://api.github.com".to_string()
+                    } else if base_url.contains("api.github.com") {
+                        base_url.clone()
+                    } else {
+                        format!("{base_url}/api/v3")
+                    };
+                    let url = format!("{api_base}/user");
+                    (
+                        url.clone(),
+                        client
+                            .get(url)
+                            .header("Accept", "application/vnd.github+json")
+                            .bearer_auth(&token),
+                    )
+                }
+            };
+
+            let resp = req.send().await.map_err(|e| {
+                format!("Git config применён, но не удалось подключиться к {effective_service} ({api_url}): {e}")
+            })?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                return Err(format!(
+                    "Git config применён, но проверка токена {effective_service} завершилась ошибкой HTTP {code}. Проверьте токен, права доступа (scopes) и URL сервиса."
+                ));
+            }
+            let user_json: serde_json::Value = resp.json().await.unwrap_or_default();
+            let login = user_json
+                .get("login")
+                .or_else(|| user_json.get("username"))
+                .or_else(|| user_json.get("display_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("аккаунт подтверждён");
+            summary_parts.push(format!("Подключение к {effective_service} подтверждено: {login}"));
+        }
+
+        if !remote_url.is_empty() {
+            let repo_c = repo.clone();
+            let git_dir_c = git_dir.clone();
+            let ls_res = tokio::task::spawn_blocking(move || {
+                let mut cmd = hidden_git_cmd(&repo_c, &git_dir_c);
+                cmd.args(["ls-remote", "--exit-code", "origin", "HEAD"]);
+                cmd.output()
+            })
+            .await
+            .map_err(|e| format!("Ошибка проверки remote origin: {e}"))?;
+
+            match ls_res {
+                Ok(out) if out.status.success() => {
+                    let label = if !origin_slug.is_empty() {
+                        origin_slug
+                    } else {
+                        remote_url.clone()
+                    };
+                    summary_parts.push(format!("origin доступен ({label})"));
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    let detail = if stderr.is_empty() {
+                        format!("код {}", out.status.code().unwrap_or(-1))
+                    } else {
+                        stderr
+                    };
+                    return Err(format!(
+                        "Git config применён, но проверка удалённого репозитория origin ({remote_url}) не прошла: {detail}"
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "Git config применён, но не удалось проверить origin ({remote_url}): {e}"
+                    ));
+                }
+            }
+        }
+
+        Ok(if summary_parts.is_empty() {
+            "Параметры Git применены и проверены.".to_string()
+        } else {
+            summary_parts.join(" · ")
+        })
     }
     #[cfg(target_os = "android")]
     {
-        let _ = (root_path, git_dir_override, author_name, author_email);
+        let _ = (
+            root_path,
+            git_dir_override,
+            author_name,
+            author_email,
+            git_service,
+            git_service_url,
+            git_service_token,
+        );
         Err("Локальная команда git недоступна на Android.".to_string())
     }
 }
@@ -1171,6 +1579,7 @@ pub fn run() {
             set_project_policy,
             list_project_files,
             read_project_file,
+            read_project_file_preview,
             write_project_file,
             search_project_text,
             execute_agent_tool,
@@ -1220,6 +1629,8 @@ pub fn run() {
             download_and_install_update,
             get_update_progress,
             open_external_url,
+            open_path_in_system,
+            reveal_in_file_manager,
             toggle_fullscreen,
             pick_directory,
             pick_file,

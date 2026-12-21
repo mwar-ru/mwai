@@ -10,22 +10,31 @@ import { resolveBackAction, type BackNavigationSource } from './core/backStack';
 import { matchGlobalHotkey } from './core/hotkeys';
 import {
   DEFAULT_AGENT_PANEL_ORDER,
+  DEFAULT_COLUMN_WIDTHS_BY_TIER,
   DEFAULT_DESKTOP_COLUMN_WIDTHS,
+  MIN_GRID_TOTAL_WIDTH_PX,
+  MIN_HEALTHY_FEED_WIDTH_PX,
+  UI_COLUMNS_PROFILES_STORAGE_KEY,
   UI_COLUMNS_STORAGE_KEY,
   UI_NAV_STATE_STORAGE_KEY,
   clampDesktopColumnWidths,
   getActiveDesktopPanelTabs,
+  getViewportLayoutTier,
+  getWidthsForTier,
   isVerticalLayoutViewport,
   isWideMultiColumnViewport,
-  parsePersistedDesktopColumnWidths,
+  parsePersistedColumnWidthProfiles,
   parsePersistedUiNavState,
   reorderAgentPanelOrder,
+  resolveAgentPanelLayout,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
   sanitizeAgentPanelOrder,
   type AgentDesktopPanels,
   type AgentPanelKey,
+  type ColumnWidthProfiles,
   type DesktopColumnWidths,
+  type DesktopLayoutTier,
 } from './core/uiLayout';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
@@ -64,11 +73,21 @@ import { TopBar } from './components/TopBar';
 import { Sidebar } from './components/Sidebar';
 import { MessageFeed } from './components/chat/MessageFeed';
 import { Composer } from './components/chat/Composer';
+import { ContextMenuProvider } from './components/ui/ContextMenu';
 import {
   AgentSidePanel,
   AgentWorkspaceBar,
   type AgentSidePanelTab,
 } from './components/agent/AgentWorkspaceBar';
+import {
+  normalizeAssetPreviewFromRaw,
+  type ProjectFilePreviewData,
+} from './core/assetPreview';
+import {
+  buildCiResumePrompt,
+  parseCiToolOutcome,
+  type ProjectCiWatch,
+} from './core/ciWatcher';
 import {
   formatError,
   invokeBackend,
@@ -209,7 +228,11 @@ import {
   computeRootFontSizePx,
   resolveUiScale,
 } from './core/themeEngine';
-import { assessShellCommand, simulatePreviewShellCommand } from './core/shellGuard';
+import {
+  assessShellCommand,
+  filterPsReadLineNoise,
+  simulatePreviewShellCommand,
+} from './core/shellGuard';
 import {
   buildRemoteWsUrl,
   extractRemoteWorkspaceCounts,
@@ -223,12 +246,14 @@ import {
   buildMcpPromptSection,
   parseMcpAgentToolName,
   parseReasoningEffortArg,
+  queryLikelyTargetsMcp,
   resolveCustomSlashCommand,
   simulatePreviewMcpProbe,
   type McpCallResult,
   type McpProbeResult,
   type McpToolInfo,
 } from './core/mcpSlash';
+import { buildRuntimeContextSummary } from './core/runtimeContext';
 import {
   formatWebSearchContext,
   simulatePreviewWebSearch,
@@ -469,6 +494,12 @@ export default function App() {
   }, [selfLearningRules]);
 
   const [activeSlots, setActiveSlots] = useState<ActiveRequestSlot[]>([]);
+  const activeSlotsRef = useRef<ActiveRequestSlot[]>(activeSlots);
+  activeSlotsRef.current = activeSlots;
+  const providersRef = useRef<ProviderConfig[]>(providers);
+  providersRef.current = providers;
+  const ciPollingInFlightRef = useRef<Set<string>>(new Set());
+  const [composerMention, setComposerMention] = useState<{ text: string; seq: number } | null>(null);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
   const [agentSideTabDesktop, setAgentSideTabDesktop] = useState<AgentSidePanelTab>(() =>
     resolveInitialAgentSideTab(initial.agentSideTabDesktop, false),
@@ -483,13 +514,53 @@ export default function App() {
     resolveInitialAgentSideTab(initial.agentSideTabDesktop, initialVertical),
   );
   const [isResizingColumn, setIsResizingColumn] = useState(false);
-  const [columnWidths, setColumnWidths] = useState<DesktopColumnWidths>(() => {
+  const [viewportSize, setViewportSize] = useState<{ width: number; height: number }>(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1440,
+    height: typeof window !== 'undefined' ? window.innerHeight : 900,
+  }));
+  const [columnProfiles, setColumnProfiles] = useState<ColumnWidthProfiles>(() => {
     try {
-      return parsePersistedDesktopColumnWidths(localStorage.getItem(UI_COLUMNS_STORAGE_KEY));
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 1440;
+      const vh = typeof window !== 'undefined' ? window.innerHeight : 900;
+      const tier = getViewportLayoutTier(vw, vh);
+      const initTier: DesktopLayoutTier = tier === 'compact' ? 'wide' : tier;
+      return parsePersistedColumnWidthProfiles(
+        localStorage.getItem(UI_COLUMNS_PROFILES_STORAGE_KEY),
+        localStorage.getItem(UI_COLUMNS_STORAGE_KEY),
+        initTier,
+      );
     } catch {
-      return DEFAULT_DESKTOP_COLUMN_WIDTHS;
+      return {};
     }
   });
+  const currentViewportTier = getViewportLayoutTier(viewportSize.width, viewportSize.height);
+  const activeDesktopTier: DesktopLayoutTier =
+    currentViewportTier === 'compact' ? 'desktop' : currentViewportTier;
+  const columnWidths: DesktopColumnWidths = useMemo(
+    () => getWidthsForTier(columnProfiles, activeDesktopTier, viewportSize.width),
+    [columnProfiles, activeDesktopTier, viewportSize.width],
+  );
+  const setColumnWidths = (
+    updater:
+      | DesktopColumnWidths
+      | ((prev: DesktopColumnWidths) => DesktopColumnWidths),
+  ) => {
+    setColumnProfiles((prev) => {
+      const cur = prev[activeDesktopTier] ?? DEFAULT_COLUMN_WIDTHS_BY_TIER[activeDesktopTier];
+      const next = typeof updater === 'function' ? updater(cur) : updater;
+      return { ...prev, [activeDesktopTier]: next };
+    });
+  };
+  const [gridWidthByTier, setGridWidthByTier] = useState<Partial<Record<DesktopLayoutTier, number>>>(
+    () => {
+      try {
+        const raw = localStorage.getItem('mwai_ui_grid_widths_v1');
+        return raw ? (JSON.parse(raw) as Partial<Record<DesktopLayoutTier, number>>) : {};
+      } catch {
+        return {};
+      }
+    },
+  );
   const [agentLimitReachedByProject, setAgentLimitReachedByProject] = useState<
     Record<string, boolean>
   >({});
@@ -531,6 +602,10 @@ export default function App() {
     Record<string, { running: boolean; shellName: string }>
   >({});
   const [mcpProbes, setMcpProbes] = useState<Record<string, McpProbeResult>>({});
+  const mcpProbesRef = useRef<Record<string, McpProbeResult>>(mcpProbes);
+  mcpProbesRef.current = mcpProbes;
+  const mcpServersRef = useRef<McpServerConfig[]>(mcpServers);
+  mcpServersRef.current = mcpServers;
   const [remoteHostStatus, setRemoteHostStatus] = useState<RemoteHostStatusUi | null>(null);
   const [remoteProbeStatus, setRemoteProbeStatus] = useState<RemoteProbeResultUi | null>(null);
   const [remoteSyncState, setRemoteSyncState] = useState<RemoteSyncState | null>(null);
@@ -561,8 +636,11 @@ export default function App() {
   // Track vertical vs desktop & wide multi-column layout reactively
   useEffect(() => {
     const handleResize = () => {
-      const nextVertical = isVerticalLayoutViewport(window.innerWidth, window.innerHeight);
-      const nextWide = isWideMultiColumnViewport(window.innerWidth, window.innerHeight);
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      setViewportSize({ width: vw, height: vh });
+      const nextVertical = isVerticalLayoutViewport(vw, vh);
+      const nextWide = isWideMultiColumnViewport(vw, vh);
       setIsWideMultiColumn(nextWide);
       setIsVerticalLayout((prevVertical) => {
         if (prevVertical !== nextVertical) {
@@ -575,14 +653,23 @@ export default function App() {
     return () => window.removeEventListener('resize', handleResize);
   }, [agentSideTabDesktop]);
 
-  // Persist resizable desktop column widths
+  // Persist per-viewport-tier column width profiles + legacy key for current tier
   useEffect(() => {
     try {
+      localStorage.setItem(UI_COLUMNS_PROFILES_STORAGE_KEY, JSON.stringify(columnProfiles));
       localStorage.setItem(UI_COLUMNS_STORAGE_KEY, JSON.stringify(columnWidths));
     } catch {
       // Ignore storage errors
     }
-  }, [columnWidths]);
+  }, [columnProfiles, columnWidths]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mwai_ui_grid_widths_v1', JSON.stringify(gridWidthByTier));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [gridWidthByTier]);
 
   const startColumnResize = (
     which: keyof DesktopColumnWidths,
@@ -603,11 +690,7 @@ export default function App() {
     const isRightSidePanel = which !== 'sidebar';
     const openRightTabs =
       mode === 'agent' && !isVerticalLayout
-        ? isWideMultiColumn
-          ? getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder)
-          : agentSideTab !== 'none'
-            ? [agentSideTab]
-            : []
+        ? getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder)
         : [];
 
     setIsResizingColumn(true);
@@ -1006,6 +1089,20 @@ export default function App() {
     showToast(`Экспортирован файл ${filename}`);
   };
 
+  const handleExportChatMarkdownById = (chatId: string) => {
+    const target = chats.find((c) => c.id === chatId);
+    if (!target) return;
+    const md = exportChatToMarkdown(target);
+    const rawName = target.title
+      .toLowerCase()
+      .replace(/[^a-z0-9а-яё_-]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    const filename = `mwai-chat-${rawName || 'export'}.md`;
+    triggerTextFileDownload(filename, md, 'text/markdown;charset=utf-8');
+    showToast(`Экспортирован файл ${filename}`);
+  };
+
   const handleExportWorkspaceBackup = () => {
     const json = buildWorkspaceBackupJson({
       appVersion: currentVersion,
@@ -1175,15 +1272,18 @@ export default function App() {
   const handleApplyGitIdentity = async (
     authorName: string,
     authorEmail: string,
+    service?: string,
+    serviceUrl?: string,
+    serviceToken?: string,
   ): Promise<{ ok: boolean; summary: string }> => {
-    if (!authorName.trim() && !authorEmail.trim()) {
-      return { ok: false, summary: 'Укажите имя или email автора Git.' };
+    if (!authorName.trim() && !authorEmail.trim() && !(serviceToken || '').trim()) {
+      return { ok: false, summary: 'Укажите имя, email автора Git или токен сервиса.' };
     }
     if (!isTauriRuntime()) {
       return {
         ok: false,
         summary:
-          'Сохранено в настройках. Применение git config user.name/email на диске выполняется в десктопной версии Tauri.',
+          'Сохранено в настройках. Применение git config и живая проверка подключения к Git-сервису выполняются в десктопной версии Tauri.',
       };
     }
     try {
@@ -1193,12 +1293,15 @@ export default function App() {
           gitDirOverride: activeProject?.gitDirOverride || null,
           authorName,
           authorEmail,
-        })) ?? 'Параметры Git применены';
+          gitService: service || settings.gitService || 'github',
+          gitServiceUrl: serviceUrl ?? settings.gitServiceUrl ?? null,
+          gitServiceToken: serviceToken ?? settings.gitServiceToken ?? null,
+        })) ?? 'Параметры Git применены и проверены';
       showToast(msg);
       appendLog('info', 'git::identity', msg);
       return { ok: true, summary: msg };
     } catch (err) {
-      const msg = formatError(err, 'Не удалось применить user.name / email в Git');
+      const msg = formatError(err, 'Ошибка применения или проверки подключения Git');
       appendLog('error', 'git::identity', msg);
       return { ok: false, summary: msg };
     }
@@ -1459,6 +1562,14 @@ export default function App() {
             const rawMapped = snap.providers.map(mapRustProviderToUi);
             const ensured = ensurePollinationsProvider(rawMapped);
             const mapped = ensured.providers;
+            if (ensured.added) {
+              const pollinations = mapped.find((p) => p.id === POLLINATIONS_PROVIDER_ID);
+              if (pollinations) {
+                void invokeBackend('upsert_provider', {
+                  provider: mapUiProviderToRust(pollinations),
+                }).catch(() => {});
+              }
+            }
             setProviders(mapped);
             setSelectedProviderId((prev) =>
               rawMapped.length === 0
@@ -1510,18 +1621,19 @@ export default function App() {
           ) {
             setSelfLearningRules(snap.self_learning_rules);
           }
+          let loadedMcpServers: McpServerConfig[] = [];
           if (!cancelled && Array.isArray(snap?.mcp_servers) && snap.mcp_servers.length > 0) {
-            setMcpServers(
-              snap.mcp_servers.map((m) => ({
-                id: m.id,
-                name: m.name,
-                transport: m.transport,
-                target: m.target,
-                enabled: m.enabled,
-                learnedNotes: m.learned_notes || undefined,
-                authToken: m.auth_token || undefined,
-              })),
-            );
+            loadedMcpServers = snap.mcp_servers.map((m) => ({
+              id: m.id,
+              name: m.name,
+              transport: m.transport,
+              target: m.target,
+              enabled: m.enabled,
+              learnedNotes: m.learned_notes || undefined,
+              authToken: m.auth_token || undefined,
+            }));
+            setMcpServers(loadedMcpServers);
+            mcpServersRef.current = loadedMcpServers;
           }
           if (!cancelled && Array.isArray(snap?.slash_commands) && snap.slash_commands.length > 0) {
             setSlashCommands(
@@ -1537,6 +1649,49 @@ export default function App() {
             );
           }
           hydratedFromDiskRef.current = true;
+          // Auto-probe enabled remote HTTP/SSE MCP servers in the background so Chat & Agent see their tools immediately.
+          const autoProbeTargets = loadedMcpServers.filter(
+            (m) => m.enabled && m.transport === 'http_sse' && /^https?:\/\//i.test(m.target.trim()),
+          );
+          if (!cancelled && autoProbeTargets.length > 0) {
+            void (async () => {
+              const probeEntries = await Promise.allSettled(
+                autoProbeTargets.map(async (srv) => {
+                  const res = await invokeBackend<McpProbeResult>('probe_mcp_server', {
+                    server: mapUiMcpToRust(srv),
+                  });
+                  return { srv, res };
+                }),
+              );
+              if (cancelled) return;
+              const updates: Record<string, McpProbeResult> = {};
+              for (const item of probeEntries) {
+                if (item.status === 'fulfilled' && item.value.res) {
+                  updates[item.value.srv.id] = item.value.res;
+                  if (item.value.res.ok) {
+                    appendLog(
+                      'info',
+                      'mcp::auto-probe',
+                      `${item.value.srv.name}: загружено инструментов ${item.value.res.tools.length}`,
+                    );
+                  } else if (item.value.res.error) {
+                    appendLog(
+                      'warn',
+                      'mcp::auto-probe',
+                      `${item.value.srv.name}: ${item.value.res.error}`,
+                    );
+                  }
+                }
+              }
+              if (Object.keys(updates).length > 0) {
+                setMcpProbes((prev) => {
+                  const next = { ...prev, ...updates };
+                  mcpProbesRef.current = next;
+                  return next;
+                });
+              }
+            })();
+          }
           const remoteStat = await invokeBackend<RemoteHostStatusUi>('get_remote_host_status').catch(
             () => null,
           );
@@ -1762,7 +1917,7 @@ export default function App() {
 
   // Poll live Tauri PTY output while terminal panel is visible and session is active
   const activePtyState = ptySessions[activeProject.id];
-  const isTerminalVisibleInDesktop = isWideMultiColumn
+  const isTerminalVisibleInDesktop = !isVerticalLayout
     ? agentDesktopPanels.terminal
     : agentSideTab === 'terminal';
   useEffect(() => {
@@ -2336,20 +2491,44 @@ export default function App() {
   };
 
   const handleAddMcp = (server: McpServerConfig) => {
-    setMcpServers((prev) => [...prev, server]);
+    setMcpServers((prev) => {
+      const next = [...prev, server];
+      mcpServersRef.current = next;
+      return next;
+    });
     if (isTauriRuntime()) {
       void invokeBackend('upsert_mcp_server', { server: mapUiMcpToRust(server) }).catch((err) => {
         appendLog('warn', 'mcp', formatError(err, 'Не удалось сохранить MCP-сервер'));
       });
+      if (server.enabled && server.transport === 'http_sse' && /^https?:\/\//i.test(server.target.trim())) {
+        void invokeBackend<McpProbeResult>('probe_mcp_server', {
+          server: mapUiMcpToRust(server),
+        })
+          .then((res) => {
+            if (!res) return;
+            setMcpProbes((prev) => {
+              const next = { ...prev, [server.id]: res };
+              mcpProbesRef.current = next;
+              return next;
+            });
+            if (res.ok) {
+              appendLog('info', 'mcp::auto-probe', `${server.name}: инструментов ${res.tools.length}`);
+            }
+          })
+          .catch(() => {});
+      }
     }
     appendLog('info', 'mcp', `Добавлен MCP-сервер «${server.name}» (${server.transport})`);
     showToast(`MCP-сервер «${server.name}» добавлен`);
   };
 
   const handleUpdateMcp = (mcpId: string, patch: Partial<McpServerConfig>) => {
+    let updatedServer: McpServerConfig | undefined;
     setMcpServers((prev) => {
       const next = prev.map((m) => (m.id === mcpId ? { ...m, ...patch } : m));
+      mcpServersRef.current = next;
       const updated = next.find((m) => m.id === mcpId);
+      updatedServer = updated;
       if (updated && isTauriRuntime()) {
         void invokeBackend('upsert_mcp_server', { server: mapUiMcpToRust(updated) }).catch((err) => {
           appendLog('warn', 'mcp', formatError(err, 'Не удалось обновить MCP-сервер'));
@@ -2361,8 +2540,29 @@ export default function App() {
       setMcpProbes((prev) => {
         const next = { ...prev };
         delete next[mcpId];
+        mcpProbesRef.current = next;
         return next;
       });
+      if (
+        isTauriRuntime() &&
+        updatedServer?.enabled &&
+        updatedServer.transport === 'http_sse' &&
+        /^https?:\/\//i.test(updatedServer.target.trim())
+      ) {
+        const srv = updatedServer;
+        void invokeBackend<McpProbeResult>('probe_mcp_server', {
+          server: mapUiMcpToRust(srv),
+        })
+          .then((res) => {
+            if (!res) return;
+            setMcpProbes((prev) => {
+              const next = { ...prev, [srv.id]: res };
+              mcpProbesRef.current = next;
+              return next;
+            });
+          })
+          .catch(() => {});
+      }
     }
     showToast('Настройки MCP-сервера сохранены');
   };
@@ -3216,10 +3416,23 @@ export default function App() {
   const buildFreshAgentSystemPrompt = (proj: ProjectSession) => {
     const filesSummary = proj.files.map((f) => f.path);
     const toolsByServer: Record<string, McpToolInfo[]> = {};
-    for (const [sid, probe] of Object.entries(mcpProbes)) {
+    for (const [sid, probe] of Object.entries(mcpProbesRef.current)) {
       if (probe.ok) toolsByServer[sid] = probe.tools;
     }
     const curSettings = settingsRef.current;
+    const runtimeCtx = buildRuntimeContextSummary({
+      platform: curSettings.platform,
+      isTauri: isTauriRuntime(),
+      viewportWidth: typeof window !== 'undefined' ? window.innerWidth : undefined,
+      viewportHeight: typeof window !== 'undefined' ? window.innerHeight : undefined,
+      mode: 'agent',
+      appVersion: currentVersion,
+      webSearchEnabled: curSettings.webSearchEnabled,
+      allowLocalShellTool: curSettings.allowLocalShellTool,
+      mcpServers: mcpServersRef.current,
+      toolsByServer,
+      activeProjectName: proj.name,
+    });
     return buildAgentSystemPrompt({
       projectName: proj.name,
       rootPath: proj.rootPath,
@@ -3227,7 +3440,7 @@ export default function App() {
       filesSummary,
       allowLocalShellTool: curSettings.allowLocalShellTool,
       webSearchEnabled: curSettings.webSearchEnabled,
-      mcpPromptSection: buildMcpPromptSection(mcpServers, toolsByServer),
+      mcpPromptSection: buildMcpPromptSection(mcpServersRef.current, toolsByServer),
       customCommandsPromptSection: buildCustomCommandsPromptSection(slashCommands),
       baseTemplate: curSettings.promptTemplates?.agentBaseTemplate,
       agentsMdContent: proj.agentsMdContent,
@@ -3236,6 +3449,10 @@ export default function App() {
       projectId: proj.id,
       trustedAutoRelease: Boolean(proj.trustedAutoRelease),
       autoSelfLearn: curSettings.autoSelfLearn ?? true,
+      currentDate: runtimeCtx.currentDate,
+      currentDateTime: runtimeCtx.currentDateTime,
+      deviceInfo: runtimeCtx.deviceInfo,
+      envCapabilities: runtimeCtx.envCapabilities,
     });
   };
 
@@ -3824,6 +4041,9 @@ export default function App() {
                 allowLocalShell: settingsRef.current.allowLocalShellTool,
                 shellApproved: false,
                 trustedAutoRelease: Boolean(curProj.trustedAutoRelease),
+                gitService: settingsRef.current.gitService || 'github',
+                gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                gitServiceToken: settingsRef.current.gitServiceToken || null,
               });
               execResult = res || {
                 status: 'error',
@@ -3884,6 +4104,9 @@ export default function App() {
                 allowLocalShell: settingsRef.current.allowLocalShellTool,
                 shellApproved: false,
                 trustedAutoRelease: Boolean(curProj.trustedAutoRelease),
+                gitService: settingsRef.current.gitService || 'github',
+                gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                gitServiceToken: settingsRef.current.gitServiceToken || null,
               });
               execResult = res || {
                 status: 'error',
@@ -3946,6 +4169,84 @@ export default function App() {
               : m,
           ),
         );
+
+        // Non-blocking suspended CI wait: park agent and hand off to background CI watcher
+        if (
+          (tc.name === 'git_ci_wait' || (tc.name === 'git_ci_status' && Boolean(tc.args?.wait))) &&
+          !Boolean(tc.args?.blocking)
+        ) {
+          const parsedCi = parseCiToolOutcome(
+            execResult.summary,
+            execResult.output,
+            execResult.status,
+          );
+          if (parsedCi.phase === 'pending') {
+            const rawPoll = Number(
+              tc.args?.poll_interval_sec ?? tc.args?.pollIntervalSec ?? 20,
+            );
+            const pollIntervalSec = Number.isFinite(rawPoll)
+              ? Math.max(8, Math.min(120, Math.round(rawPoll)))
+              : 20;
+            const watch: ProjectCiWatch = {
+              id: `ci-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              projectId: scopeId,
+              repo:
+                typeof tc.args?.repo === 'string' && tc.args.repo.trim()
+                  ? tc.args.repo.trim()
+                  : undefined,
+              branch:
+                (typeof tc.args?.branch === 'string' && tc.args.branch.trim()) ||
+                parsedCi.branch ||
+                curProj.gitBranch,
+              runId:
+                typeof tc.args?.run_id === 'number'
+                  ? tc.args.run_id
+                  : parsedCi.runId,
+              service: settingsRef.current.gitService || 'github',
+              statusText: parsedCi.statusLabel,
+              phase: 'pending',
+              pollIntervalSec,
+              pollCount: 1,
+              startedAt: Date.now(),
+              lastCheckedAt: Date.now(),
+              lastSummary: execResult.summary,
+              lastOutput: execResult.output.slice(0, 4000),
+              webUrl: parsedCi.webUrl,
+              providerId: provider.id,
+              model: modelId,
+            };
+            setProjects((prev) =>
+              prev.map((p) => (p.id === scopeId ? { ...p, ciWatch: watch } : p)),
+            );
+            updateMessagesForScope(scopeType, scopeId, (prev) => [
+              ...prev,
+              {
+                id: `ci-watch-${Date.now()}`,
+                role: 'user',
+                isSystemTrigger: true,
+                systemTriggerSummary: `⏳ Фоновое ожидание CI${watch.runId ? ` #${watch.runId}` : ''} (каждые ${watch.pollIntervalSec}с) — слот ИИ освобождён, продолжит автоматически`,
+                content: `Сборка CI ещё выполняется (${watch.statusText}). Агент приостановлен и не занимает слот модели; фоновая задача проверяет статус каждые ${watch.pollIntervalSec} сек и автоматически возобновит работу сразу после завершения сборки.`,
+                createdAt: formatTime(),
+                inContext: false,
+                temporaryContext: false,
+              },
+            ]);
+            appendLog(
+              'info',
+              'agent::ci_watch',
+              `Запущено фоновое ожидание CI для ${curProj.name}${watch.runId ? ` #${watch.runId}` : ''} (интервал ${watch.pollIntervalSec}с)`,
+            );
+            showToast(
+              `Ожидание CI переведено в фон (каждые ${watch.pollIntervalSec}с) — агент продолжит автоматически`,
+            );
+            completedCleanly = true;
+            break;
+          }
+        }
+      }
+
+      if (completedCleanly) {
+        break;
       }
 
       const stepMutated = hasMutatingFileTool(completedCards);
@@ -4099,6 +4400,232 @@ export default function App() {
       attachments: [],
     });
   };
+
+  const cancelCiWatchForProject = (projectId: string) => {
+    setProjects((prev) =>
+      prev.map((p) => (p.id === projectId ? { ...p, ciWatch: null } : p)),
+    );
+    appendLog('info', 'agent::ci_watch', `Фоновое ожидание CI отменено пользователем`);
+    showToast('Фоновое ожидание CI отменено');
+  };
+
+  const pollCiWatchForProject = async (projectId: string, manual = false) => {
+    if (ciPollingInFlightRef.current.has(projectId)) return;
+    const targetProject = projectsRef.current.find((p) => p.id === projectId);
+    const watch = targetProject?.ciWatch;
+    if (!targetProject || !watch) return;
+
+    ciPollingInFlightRef.current.add(projectId);
+    try {
+      let res: AgentToolExecutionResult | null = null;
+      if (isTauriRuntime()) {
+        res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+          projectId: targetProject.id,
+          policy: targetProject.policy,
+          toolName: 'git_ci_status',
+          args: {
+            ...(watch.repo ? { repo: watch.repo } : {}),
+            ...(watch.branch ? { branch: watch.branch } : {}),
+            ...(typeof watch.runId === 'number' ? { run_id: watch.runId } : {}),
+            wait: false,
+          },
+          allowLocalShell: false,
+          shellApproved: false,
+          trustedAutoRelease: Boolean(targetProject.trustedAutoRelease),
+          gitService: settingsRef.current.gitService || 'github',
+          gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+          gitServiceToken: settingsRef.current.gitServiceToken || null,
+        });
+      }
+
+      if (!res) {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId && p.ciWatch
+              ? {
+                  ...p,
+                  ciWatch: {
+                    ...p.ciWatch,
+                    pollCount: p.ciWatch.pollCount + 1,
+                    lastCheckedAt: Date.now(),
+                  },
+                }
+              : p,
+          ),
+        );
+        if (manual) showToast('Проверка CI доступна в нативном приложении');
+        return;
+      }
+
+      const parsed = parseCiToolOutcome(res.summary, res.output, res.status);
+      if (parsed.phase === 'pending' || parsed.phase === 'unknown') {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId && p.ciWatch
+              ? {
+                  ...p,
+                  ciWatch: {
+                    ...p.ciWatch,
+                    runId: parsed.runId ?? p.ciWatch.runId,
+                    branch: parsed.branch ?? p.ciWatch.branch,
+                    webUrl: parsed.webUrl ?? p.ciWatch.webUrl,
+                    statusText: parsed.statusLabel,
+                    pollCount: p.ciWatch.pollCount + 1,
+                    lastCheckedAt: Date.now(),
+                    lastSummary: res!.summary,
+                    lastOutput: res!.output.slice(0, 4000),
+                  },
+                }
+              : p,
+          ),
+        );
+        if (manual) {
+          showToast(`CI ещё выполняется (${parsed.statusLabel})`);
+        }
+        return;
+      }
+
+      // CI finished (success or failure)! Check if provider slot is free to resume agent.
+      const provider =
+        providersRef.current.find((p) => p.id === (watch.providerId || selectedProviderId)) ||
+        providersRef.current[0];
+      const slotCheck = provider
+        ? canAcquireProviderSlot(provider, activeSlotsRef.current)
+        : { allowed: false, activeCount: 1, limit: 1 };
+      const projectBusy = activeSlotsRef.current.some(
+        (s) => s.scopeType === 'agent' && s.scopeId === projectId,
+      );
+
+      if (!provider || !slotCheck.allowed || projectBusy) {
+        // Retry shortly once slot is free
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId && p.ciWatch
+              ? {
+                  ...p,
+                  ciWatch: {
+                    ...p.ciWatch,
+                    statusText:
+                      parsed.phase === 'success'
+                        ? 'CI зелёный · ждём свободный слот ИИ'
+                        : 'CI упал · ждём свободный слот ИИ',
+                    lastCheckedAt: Date.now(),
+                  },
+                }
+              : p,
+          ),
+        );
+        return;
+      }
+
+      // Clear watch and wake up agent!
+      setProjects((prev) =>
+        prev.map((p) => (p.id === projectId ? { ...p, ciWatch: null } : p)),
+      );
+
+      const isSuccess = parsed.phase === 'success';
+      playUiSound(
+        isSuccess ? 'response_done' : 'approval_needed',
+        settingsRef.current.soundsEnabled,
+      );
+      dispatchDesktopNotification(
+        isSuccess ? `mwai · CI зелёный (${targetProject.name})` : `mwai · CI упал (${targetProject.name})`,
+        res.summary,
+        settingsRef.current.notificationsEnabled,
+      );
+      appendLog(
+        isSuccess ? 'info' : 'warn',
+        'agent::ci_watch',
+        `CI завершён (${parsed.phase}) для ${targetProject.name} — автоматически возобновляю агента`,
+      );
+
+      const resumePrompt = buildCiResumePrompt({
+        phase: parsed.phase,
+        runId: parsed.runId ?? watch.runId,
+        branch: parsed.branch ?? watch.branch,
+        summary: res.summary,
+        output: res.output,
+      });
+
+      const freshProject = projectsRef.current.find((p) => p.id === projectId) || targetProject;
+      const agentSystemPrompt = buildFreshAgentSystemPrompt(freshProject);
+      const conversation = buildOpenAiMessages(
+        freshProject.messages,
+        resumePrompt,
+        agentSystemPrompt,
+        { noContext: false, tempContext: false, attachments: [] },
+      );
+
+      updateMessagesForScope('agent', projectId, (prev) => [
+        ...prev,
+        {
+          id: `ci-done-${Date.now()}`,
+          role: 'user',
+          isSystemTrigger: true,
+          systemTriggerSummary: isSuccess
+            ? `✓ Фоновый CI: сборка${watch.runId ? ` #${watch.runId}` : ''} успешна — агент продолжает работу`
+            : `✗ Фоновый CI: сборка${watch.runId ? ` #${watch.runId}` : ''} упала — агент анализирует и чинит ошибку`,
+          content: resumePrompt,
+          createdAt: formatTime(),
+          inContext: true,
+          temporaryContext: false,
+        },
+      ]);
+
+      const modelToUse =
+        watch.model ||
+        (provider.models.includes(selectedModel) ? selectedModel : provider.models[0]) ||
+        selectedModel;
+
+      void runNativeAgentLoop({
+        targetProject: freshProject,
+        baseStep: freshProject.messages.length + 1,
+        conversation,
+        provider,
+        modelId: modelToUse,
+        effort: reasoningEffort,
+        noContext: false,
+        tempContext: false,
+      });
+    } catch (err) {
+      const msg = formatError(err, 'Ошибка проверки статуса CI');
+      appendLog('warn', 'agent::ci_watch', msg);
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId && p.ciWatch
+            ? {
+                ...p,
+                ciWatch: {
+                  ...p.ciWatch,
+                  pollCount: p.ciWatch.pollCount + 1,
+                  lastCheckedAt: Date.now(),
+                },
+              }
+            : p,
+        ),
+      );
+      if (manual) showToast(msg);
+    } finally {
+      ciPollingInFlightRef.current.delete(projectId);
+    }
+  };
+
+  useEffect(() => {
+    const hasWatch = projects.some((p) => Boolean(p.ciWatch));
+    if (!hasWatch) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      for (const proj of projectsRef.current) {
+        if (!proj.ciWatch) continue;
+        const intervalMs = Math.max(8, proj.ciWatch.pollIntervalSec) * 1000;
+        if (now - proj.ciWatch.lastCheckedAt >= intervalMs) {
+          void pollCiWatchForProject(proj.id, false);
+        }
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projects]);
 
   const handleSendMessage = (payload: {
     text: string;
@@ -4261,12 +4788,84 @@ export default function App() {
 
     updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, userMsg, assistantMsg]);
 
-    // Real OpenAI-compatible SSE streaming in native Tauri runtime (Chat mode)
+    // Real OpenAI-compatible SSE streaming in native Tauri runtime (Chat mode with MCP + web_search tool loop)
     if (isTauriRuntime() && scopeType === 'chat') {
       void (async () => {
+        const MAX_CHAT_TOOL_STEPS = 6;
         try {
+          // Ensure enabled HTTP/SSE MCP servers are probed once before constructing the Chat prompt
+          const enabledHttpMcp = mcpServersRef.current.filter(
+            (m) =>
+              m.enabled &&
+              m.transport === 'http_sse' &&
+              /^https?:\/\//i.test(m.target.trim()) &&
+              !mcpProbesRef.current[m.id]?.ok,
+          );
+          if (enabledHttpMcp.length > 0) {
+            const settled = await Promise.allSettled(
+              enabledHttpMcp.map(async (srv) => {
+                const res = await invokeBackend<McpProbeResult>('probe_mcp_server', {
+                  server: mapUiMcpToRust(srv),
+                });
+                return { srv, res };
+              }),
+            );
+            const probeUpdates: Record<string, McpProbeResult> = {};
+            for (const entry of settled) {
+              if (entry.status === 'fulfilled' && entry.value.res) {
+                probeUpdates[entry.value.srv.id] = entry.value.res;
+                if (entry.value.res.ok) {
+                  appendLog(
+                    'info',
+                    'mcp::auto-probe',
+                    `${entry.value.srv.name}: загружено инструментов ${entry.value.res.tools.length}`,
+                  );
+                } else if (entry.value.res.error) {
+                  appendLog(
+                    'warn',
+                    'mcp::auto-probe',
+                    `${entry.value.srv.name}: ${entry.value.res.error}`,
+                  );
+                }
+              }
+            }
+            if (Object.keys(probeUpdates).length > 0) {
+              setMcpProbes((prev) => {
+                const next = { ...prev, ...probeUpdates };
+                mcpProbesRef.current = next;
+                return next;
+              });
+            }
+          }
+
+          const toolsByServer: Record<string, McpToolInfo[]> = {};
+          for (const [sid, probe] of Object.entries(mcpProbesRef.current)) {
+            if (probe.ok) toolsByServer[sid] = probe.tools;
+          }
+
+          const curSettings = settingsRef.current;
+          const mcpSection = buildMcpPromptSection(mcpServersRef.current, toolsByServer, {
+            includeCallFormat: true,
+          });
+          const chatToolsParts: string[] = [];
+          if (curSettings.webSearchEnabled) {
+            chatToolsParts.push(
+              'Доступен живой веб-поиск: <tool_call>{"name": "web_search", "args": {"query": "поисковый запрос"}}</tool_call> — используй только для актуальных новостей и публичных данных из интернета.',
+            );
+          }
+          if (mcpSection) {
+            chatToolsParts.push(mcpSection);
+          }
+          const chatToolsSpec = chatToolsParts.join('\n\n');
+
+          // Do not inject irrelevant web search results when the query likely targets an active MCP server (e.g. Tasky).
+          const targetsMcp = queryLikelyTargetsMcp(
+            effectiveText,
+            mcpServersRef.current,
+            toolsByServer,
+          );
           let webSearchContext: string | undefined;
-          if (settings.webSearchEnabled && effectiveText.trim()) {
+          if (curSettings.webSearchEnabled && effectiveText.trim() && !targetsMcp) {
             try {
               const searchRes = await runLiveWebSearch(effectiveText);
               if (searchRes.hits.length > 0) {
@@ -4286,11 +4885,30 @@ export default function App() {
             }
           }
 
-          const chatSystemPrompt = buildChatSystemPromptFromTemplate({
-            baseTemplate: settingsRef.current.promptTemplates?.chatBaseTemplate,
-            chatSystemPrompt: activeChat.systemPrompt,
+          const runtimeCtx = buildRuntimeContextSummary({
+            platform: curSettings.platform,
+            isTauri: isTauriRuntime(),
+            viewportWidth: typeof window !== 'undefined' ? window.innerWidth : undefined,
+            viewportHeight: typeof window !== 'undefined' ? window.innerHeight : undefined,
+            mode: 'chat',
+            appVersion: currentVersion,
+            webSearchEnabled: curSettings.webSearchEnabled,
+            allowLocalShellTool: curSettings.allowLocalShellTool,
+            mcpServers: mcpServersRef.current,
+            toolsByServer,
           });
-          const openAiMessages = buildOpenAiMessages(
+
+          const chatSystemPrompt = buildChatSystemPromptFromTemplate({
+            baseTemplate: curSettings.promptTemplates?.chatBaseTemplate,
+            chatSystemPrompt: activeChat.systemPrompt,
+            chatToolsSpec,
+            currentDate: runtimeCtx.currentDate,
+            currentDateTime: runtimeCtx.currentDateTime,
+            deviceInfo: runtimeCtx.deviceInfo,
+            envCapabilities: runtimeCtx.envCapabilities,
+          });
+
+          const conversation = buildOpenAiMessages(
             activeChat.messages,
             effectiveText,
             chatSystemPrompt,
@@ -4302,83 +4920,129 @@ export default function App() {
             },
           );
 
-          const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
-            providerId: provider.id,
-            model: selectedModel,
-            messages: openAiMessages,
-            reasoningEffort,
-            generationParams: toRustGenerationParams(),
-            scopeId,
-          });
-          if (!started) throw new Error('Не удалось запустить поток LLM');
+          const hasAnyChatTool = chatToolsParts.length > 0;
+          const recordedToolCalls: NonNullable<MessageItem['toolCalls']> = [];
 
-          const nativeReqId = started.request_id;
-          setActiveSlots((prev) => [
-            ...prev,
-            {
-              requestId: nativeReqId,
+          const stripCompleteToolCallTags = (text: string) =>
+            text
+              .replace(/<(?:tool_call|mcp_call|api_call)>[\s\S]*?<\/(?:tool_call|mcp_call|api_call)>/gi, '')
+              .replace(/<(?:tool_call|mcp_call|api_call)>[\s\S]*$/i, '')
+              .trim();
+
+          for (let step = 0; step < MAX_CHAT_TOOL_STEPS; step++) {
+            const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
               providerId: provider.id,
               model: selectedModel,
-              scopeType,
+              messages: conversation,
+              reasoningEffort,
+              generationParams: toRustGenerationParams(),
               scopeId,
-              scopeTitle,
-              startedAt: Date.now(),
-            },
-          ]);
-          appendLog(
-            'info',
-            'llm::stream',
-            `Запущен реальный поток ${selectedModel} (${provider.name}) в «${scopeTitle}»`,
-          );
+            });
+            if (!started) throw new Error('Не удалось запустить поток LLM');
 
-          let chatStreamSettled = false;
-          const applyChatSnap = (snap: StreamSnapshot) => {
-            if (snap.request_id !== nativeReqId) return;
-            const mappedUsage = mapRustUsageToUi(snap.usage, {
-              tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
-              tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
-              providerName: provider.name,
-              modelId: selectedModel,
+            const nativeReqId = started.request_id;
+            setActiveSlots((prev) => [
+              ...prev,
+              {
+                requestId: nativeReqId,
+                providerId: provider.id,
+                model: selectedModel,
+                scopeType,
+                scopeId,
+                scopeTitle,
+                startedAt: Date.now(),
+              },
+            ]);
+            if (step === 0) {
+              appendLog(
+                'info',
+                'llm::stream',
+                `Запущен реальный поток ${selectedModel} (${provider.name}) в «${scopeTitle}»`,
+              );
+            }
+
+            const finalSnap = await new Promise<StreamSnapshot>((resolve) => {
+              let settled = false;
+              const applySnap = (snap: StreamSnapshot) => {
+                if (snap.request_id !== nativeReqId) return;
+                const mappedUsage = mapRustUsageToUi(snap.usage, {
+                  tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
+                  tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
+                  providerName: provider.name,
+                  modelId: selectedModel,
+                });
+                const liveVisible = hasAnyChatTool
+                  ? stripCompleteToolCallTags(snap.content)
+                  : snap.content;
+
+                updateMessagesForScope(scopeType, scopeId, (prev) =>
+                  prev.map((m) =>
+                    m.id === assistantMsgId
+                      ? {
+                          ...m,
+                          content:
+                            snap.status === 'error'
+                              ? `${liveVisible}\n\n**Ошибка LLM:** ${snap.error || 'неизвестный сбой'}`.trim()
+                              : liveVisible,
+                          thinking: snap.reasoning || m.thinking,
+                          interrupted: snap.status === 'stopped',
+                          tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
+                          tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
+                          usage: mappedUsage ?? m.usage,
+                          toolCalls:
+                            recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                        }
+                      : m,
+                  ),
+                );
+
+                if (snap.status !== 'streaming' && !settled) {
+                  settled = true;
+                  clearInterval(pollTimer);
+                  streamTimersRef.current.delete(nativeReqId);
+                  const unlisten = streamUnlistenRef.current.get(nativeReqId);
+                  if (unlisten) {
+                    unlisten();
+                    streamUnlistenRef.current.delete(nativeReqId);
+                  }
+                  setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+                  resolve(snap);
+                }
+              };
+
+              void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applySnap).then(
+                (unlisten) => {
+                  if (settled) unlisten();
+                  else streamUnlistenRef.current.set(nativeReqId, unlisten);
+                },
+              );
+
+              const pollTimer = setInterval(async () => {
+                if (settled) return;
+                try {
+                  const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+                    requestId: nativeReqId,
+                  });
+                  if (snap) applySnap(snap);
+                } catch {
+                  // Ignore transient poll error
+                }
+              }, 110);
+
+              streamTimersRef.current.set(nativeReqId, pollTimer);
             });
 
-            updateMessagesForScope(scopeType, scopeId, (prev) =>
-              prev.map((m) =>
-                m.id === assistantMsgId
-                  ? {
-                      ...m,
-                      content:
-                        snap.status === 'error'
-                          ? `${snap.content}\n\n**Ошибка LLM:** ${snap.error || 'неизвестный сбой'}`.trim()
-                          : snap.content,
-                      thinking: snap.reasoning || m.thinking,
-                      interrupted: snap.status === 'stopped',
-                      tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
-                      tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
-                      usage: mappedUsage ?? m.usage,
-                    }
-                  : m,
-              ),
-            );
-
-            if (snap.status !== 'streaming' && !chatStreamSettled) {
-              chatStreamSettled = true;
-              clearInterval(pollTimer);
-              streamTimersRef.current.delete(nativeReqId);
-              const unlisten = streamUnlistenRef.current.get(nativeReqId);
-              if (unlisten) {
-                unlisten();
-                streamUnlistenRef.current.delete(nativeReqId);
-              }
-              setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
-              const finalStatus = snap.status;
+            if (finalSnap.status !== 'done') {
+              const capStatus: 'error' | 'stopped' =
+                finalSnap.status === 'error' ? 'error' : 'stopped';
               setCapabilityCache((prev) =>
                 learnCapabilityFromResponse(prev, {
                   providerId: provider.id,
                   modelId: selectedModel,
                   requestedEffort: reasoningEffort,
-                  observedThinkingText: snap.reasoning,
-                  observedReasoningTokens: snap.usage?.reasoning_tokens ?? undefined,
-                  status: finalStatus,
+                  observedThinkingText: finalSnap.reasoning,
+                  observedReasoningTokens: finalSnap.usage?.reasoning_tokens ?? undefined,
+                  status: capStatus,
                 }),
               );
               setChats((prev) => {
@@ -4386,41 +5050,177 @@ export default function App() {
                 if (finished) persistChatToDisk(finished);
                 return prev;
               });
-              if (snap.status === 'error' && snap.error) {
-                appendLog('error', 'llm::stream', snap.error);
-                playUiSound('error', settings.soundsEnabled);
-                showToast(`Ошибка LLM: ${snap.error}`);
-              } else if (snap.status === 'done') {
-                playUiSound('response_done', settings.soundsEnabled);
-                dispatchDesktopNotification(
-                  `mwai · ${scopeTitle}`,
-                  'Ответ модели готов',
-                  settings.notificationsEnabled,
-                );
+              if (finalSnap.status === 'error' && finalSnap.error) {
+                appendLog('error', 'llm::stream', finalSnap.error);
+                playUiSound('error', settingsRef.current.soundsEnabled);
+                showToast(`Ошибка LLM: ${finalSnap.error}`);
               }
+              break;
             }
-          };
 
-          void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyChatSnap).then(
-            (unlisten) => {
-              if (chatStreamSettled) unlisten();
-              else streamUnlistenRef.current.set(nativeReqId, unlisten);
-            },
-          );
+            const parsedStep = hasAnyChatTool
+              ? extractAgentToolCalls(finalSnap.content)
+              : { toolCalls: [], visibleText: finalSnap.content, thinking: '', hasTruncatedToolCall: false };
 
-          const pollTimer = setInterval(async () => {
-            if (chatStreamSettled) return;
-            try {
-              const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
-                requestId: nativeReqId,
+            if (parsedStep.toolCalls.length === 0 || step === MAX_CHAT_TOOL_STEPS - 1) {
+              const finalText = parsedStep.visibleText || finalSnap.content;
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        content: finalText,
+                        thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
+                        toolCalls:
+                          recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                      }
+                    : m,
+                ),
+              );
+              setCapabilityCache((prev) =>
+                learnCapabilityFromResponse(prev, {
+                  providerId: provider.id,
+                  modelId: selectedModel,
+                  requestedEffort: reasoningEffort,
+                  observedThinkingText: finalSnap.reasoning,
+                  observedReasoningTokens: finalSnap.usage?.reasoning_tokens ?? undefined,
+                  status: 'done',
+                }),
+              );
+              setChats((prev) => {
+                const finished = prev.find((c) => c.id === scopeId);
+                if (finished) persistChatToDisk(finished);
+                return prev;
               });
-              if (snap) applyChatSnap(snap);
-            } catch {
-              // Ignore transient poll error
+              playUiSound('response_done', settingsRef.current.soundsEnabled);
+              dispatchDesktopNotification(
+                `mwai · ${scopeTitle}`,
+                'Ответ модели готов',
+                settingsRef.current.notificationsEnabled,
+              );
+              break;
             }
-          }, 110);
 
-          streamTimersRef.current.set(nativeReqId, pollTimer);
+            // Execute requested MCP / web_search tool calls and feed results back to the model
+            const resultBlocks: string[] = [];
+            for (const tc of parsedStep.toolCalls) {
+              const callId = `chat-tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+              const argsText = JSON.stringify(tc.args ?? {}, null, 2);
+              const pendingEntry = {
+                id: callId,
+                toolName: tc.name,
+                timestamp: formatFullTime(),
+                status: 'running' as const,
+                summary: `Вызов ${tc.name}…`,
+                argsPreview: JSON.stringify(tc.args ?? {}).slice(0, 140),
+                argsText,
+              };
+              recordedToolCalls.push(pendingEntry);
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId ? { ...m, toolCalls: [...recordedToolCalls] } : m,
+                ),
+              );
+
+              let execResult: AgentToolExecutionResult;
+              const mcpParsed = parseMcpAgentToolName(tc.name);
+              if (mcpParsed) {
+                try {
+                  const mcpRes = await invokeBackend<McpCallResult>('call_mcp_tool', {
+                    serverId: mcpParsed.serverId,
+                    toolName: mcpParsed.mcpToolName,
+                    arguments: tc.args,
+                  });
+                  execResult = mcpRes
+                    ? {
+                        status: mcpRes.ok && !mcpRes.is_error ? 'ok' : 'error',
+                        tool_name: tc.name,
+                        summary: mcpRes.ok
+                          ? `MCP ${mcpParsed.mcpToolName} выполнен`
+                          : `Ошибка MCP ${mcpParsed.mcpToolName}`,
+                        output: mcpRes.output,
+                      }
+                    : {
+                        status: 'error',
+                        tool_name: tc.name,
+                        summary: 'Пустой ответ MCP-сервера',
+                        output: '',
+                      };
+                } catch (err) {
+                  execResult = {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: `Ошибка MCP ${mcpParsed.mcpToolName}`,
+                    output: formatError(err, 'unknown MCP error'),
+                  };
+                }
+              } else if (tc.name === 'web_search') {
+                const query = String(tc.args?.query || effectiveText || '').trim();
+                if (!query) {
+                  execResult = {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: 'Пустой поисковый запрос',
+                    output: 'Передайте параметр query.',
+                  };
+                } else {
+                  try {
+                    const searchRes = await runLiveWebSearch(query);
+                    execResult = {
+                      status: searchRes.hits.length > 0 ? 'ok' : 'error',
+                      tool_name: tc.name,
+                      summary: `Поиск «${query}»: найдено ${searchRes.hits.length} (${searchRes.engine})`,
+                      output:
+                        searchRes.hits.length > 0
+                          ? formatWebSearchContext(searchRes)
+                          : 'По запросу ничего не найдено.',
+                    };
+                  } catch (err) {
+                    execResult = {
+                      status: 'error',
+                      tool_name: tc.name,
+                      summary: `Ошибка поиска «${query}»`,
+                      output: formatError(err, 'offline'),
+                    };
+                  }
+                }
+              } else {
+                execResult = {
+                  status: 'blocked',
+                  tool_name: tc.name,
+                  summary: 'Инструмент недоступен в режиме Чат',
+                  output: 'В режиме Чат доступны только подключённые MCP-инструменты и web_search.',
+                };
+              }
+
+              const idx = recordedToolCalls.findIndex((c) => c.id === callId);
+              if (idx >= 0) {
+                recordedToolCalls[idx] = {
+                  ...recordedToolCalls[idx],
+                  status: execResult.status === 'ok' ? 'ok' : execResult.status === 'blocked' ? 'blocked' : 'error',
+                  summary: execResult.summary,
+                  outputText: execResult.output.slice(0, 6000),
+                };
+              }
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId ? { ...m, toolCalls: [...recordedToolCalls] } : m,
+                ),
+              );
+              appendLog(
+                execResult.status === 'ok' ? 'info' : 'warn',
+                'chat::tool',
+                `${tc.name}: ${execResult.summary}`,
+              );
+              resultBlocks.push(formatToolResultMessage(execResult));
+            }
+
+            conversation.push({ role: 'assistant', content: finalSnap.content });
+            conversation.push({
+              role: 'user',
+              content: `${resultBlocks.join('\n\n')}\n\nИспользуй полученные результаты инструментов выше, чтобы точно ответить на вопрос пользователя на русском языке.`,
+            });
+          }
         } catch (err) {
           const msg = formatError(err, 'Ошибка запуска LLM');
           updateMessagesForScope(scopeType, scopeId, (prev) =>
@@ -4431,7 +5231,7 @@ export default function App() {
             ),
           );
           appendLog('error', 'llm::stream', msg);
-          playUiSound('error', settings.soundsEnabled);
+          playUiSound('error', settingsRef.current.soundsEnabled);
           showToast(msg);
         }
       })();
@@ -4635,7 +5435,9 @@ export default function App() {
             command: trimmed,
             timeoutSecs: 60,
           });
-          const rawOutput = (out?.combined || '').trim();
+          const rawOutput = filterPsReadLineNoise(
+            (out?.combined || [out?.stdout || '', out?.stderr || ''].filter(Boolean).join('\n')).trim(),
+          );
           const exitCode = typeof out?.exit_code === 'number' ? out.exit_code : 0;
           const lines = rawOutput
             ? rawOutput.split('\n').slice(0, 120)
@@ -4989,6 +5791,93 @@ export default function App() {
     });
   };
 
+  const handleReadProjectFilePreview = async (
+    relativePath: string,
+  ): Promise<ProjectFilePreviewData | null> => {
+    if (!isTauriRuntime()) return null;
+    try {
+      const raw = await invokeBackend<{
+        kind: 'text' | 'svg' | 'image' | 'audio';
+        mime_type: string;
+        size_bytes: number;
+        text?: string | null;
+        data_url?: string | null;
+      }>('read_project_file_preview', {
+        projectId: activeProject.id,
+        relativePath,
+      });
+      if (!raw) return null;
+      return {
+        kind: raw.kind,
+        mimeType: raw.mime_type,
+        sizeBytes: raw.size_bytes,
+        text: raw.text ?? undefined,
+        dataUrl: raw.data_url ?? undefined,
+      };
+    } catch {
+      const text = await handleReadProjectFile(relativePath);
+      return text !== null ? normalizeAssetPreviewFromRaw(relativePath, text) : null;
+    }
+  };
+
+  const joinProjectPath = (rootPath: string, relativePath: string): string => {
+    const sep = rootPath.includes('\\') ? '\\' : '/';
+    const cleanRoot = rootPath.replace(/[\\/]+$/, '');
+    const cleanRel = relativePath.replace(/^[\\/]+/, '').replace(/[\\/]+/g, sep);
+    return cleanRoot ? `${cleanRoot}${sep}${cleanRel}` : cleanRel;
+  };
+
+  const handleOpenPathInSystem = (fullPath: string) => {
+    if (!isTauriRuntime()) {
+      navigator.clipboard?.writeText(fullPath).catch(() => {});
+      showToast(`Путь скопирован (системный запуск доступен на ПК): ${fullPath}`);
+      return;
+    }
+    void invokeBackend('open_path_in_system', { path: fullPath }).catch((err) => {
+      showToast(formatError(err, 'Не удалось открыть путь в системе'));
+    });
+  };
+
+  const handleRevealPathInFileManager = (fullPath: string) => {
+    if (!isTauriRuntime()) {
+      navigator.clipboard?.writeText(fullPath).catch(() => {});
+      showToast(`Путь скопирован (проводник доступен на ПК): ${fullPath}`);
+      return;
+    }
+    void invokeBackend('reveal_in_file_manager', { path: fullPath }).catch((err) => {
+      showToast(formatError(err, 'Не удалось открыть путь в проводнике'));
+    });
+  };
+
+  const handleMentionProjectPath = (relativePath: string) => {
+    setComposerMention((prev) => ({
+      text: `@${relativePath}`,
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  };
+
+  const handleDeleteProject = (projectId: string) => {
+    if (projects.length <= 1) {
+      showToast('Нельзя удалить единственный проект');
+      return;
+    }
+    const target = projects.find((p) => p.id === projectId);
+    setProjects((prev) => {
+      const next = prev.filter((p) => p.id !== projectId);
+      if (next.length === 0) return prev;
+      if (activeProjectId === projectId) {
+        setActiveProjectId(next[0].id);
+      }
+      return next;
+    });
+    if (isTauriRuntime()) {
+      void invokeBackend('remove_project', { projectId }).catch((err) => {
+        appendLog('warn', 'project::remove', formatError(err, 'Не удалось удалить проект из списка'));
+      });
+    }
+    showToast(`Проект «${target?.name || projectId}» удалён из списка`);
+  };
+
   const handleGodotImport = async (
     rawJson: string,
   ): Promise<{ ok: true; report: GodotImportReport } | { ok: false; error: string }> => {
@@ -5094,6 +5983,7 @@ export default function App() {
   const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
 
   return (
+    <ContextMenuProvider>
     <div className="mwai-app-shell mwai-wallpaper-host flex h-dvh w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
       <TopBar
         mode={mode}
@@ -5136,8 +6026,21 @@ export default function App() {
           onCreateChat={handleCreateChat}
           onEditChat={setEditingChat}
           onDeleteChat={handleDeleteChat}
+          onExportChatMarkdown={handleExportChatMarkdownById}
           onSelectProject={setActiveProjectId}
           onCreateProject={() => setProjectPickerOpen(true)}
+          onOpenProjectFolderInExplorer={(proj) => handleOpenPathInSystem(proj.rootPath)}
+          onConfigureProject={(proj) => {
+            setActiveProjectId(proj.id);
+            setMode('agent');
+            setProjectPickerOpen(true);
+          }}
+          onRefreshProject={(projectId) => {
+            const target = projects.find((p) => p.id === projectId);
+            void hydrateProjectDetails(projectId);
+            showToast(`Обновлены файлы и Git для «${target?.name || projectId}»`);
+          }}
+          onDeleteProject={handleDeleteProject}
           onStopRequest={stopRequest}
         />
 
@@ -5208,7 +6111,7 @@ export default function App() {
             <AgentWorkspaceBar
               project={activeProject}
               sideTab={agentSideTab}
-              isWideMultiColumn={isWideMultiColumn}
+              isWideMultiColumn={!isVerticalLayout}
               desktopPanels={agentDesktopPanels}
               panelOrder={agentPanelOrder}
               pinnedFiles={pinnedFiles}
@@ -5226,6 +6129,13 @@ export default function App() {
               onTogglePinFiles={() => setPinnedFiles((v) => !v)}
               onResolveApproval={handleResolveApproval}
               onSwitchProjectPrompt={() => setProjectPickerOpen(true)}
+              onCheckCiWatchNow={() => {
+                void pollCiWatchForProject(activeProject.id, true);
+              }}
+              onCancelCiWatch={() => cancelCiWatchForProject(activeProject.id)}
+              onOpenExternalUrl={(url) => {
+                void handleOpenExternalUrl(url);
+              }}
             />
           )}
 
@@ -5316,6 +6226,7 @@ export default function App() {
                 onStopCurrentScope={() => {
                   if (currentScopeSlot) stopRequest(currentScopeSlot.requestId);
                 }}
+                insertMention={composerMention}
               />
             </div>
 
@@ -5340,6 +6251,20 @@ export default function App() {
                 onSendCtrlC={handleSendPtyCtrlC}
                 onClearPty={handleClearPty}
                 onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                onReadProjectFilePreview={
+                  isTauriRuntime() ? handleReadProjectFilePreview : undefined
+                }
+                onOpenProjectPathInSystem={(rel) =>
+                  handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
+                }
+                onRevealProjectPathInExplorer={(rel) =>
+                  handleRevealPathInFileManager(joinProjectPath(activeProject.rootPath, rel))
+                }
+                onMentionProjectPath={handleMentionProjectPath}
+                onRefreshProjectFiles={() => {
+                  void hydrateProjectDetails(activeProject.id);
+                  showToast('Дерево файлов обновлено');
+                }}
                 onAddPlanComment={handleAddPlanComment}
                 onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
                 onCreateManualPlan={handleCreateManualPlan}
@@ -5356,14 +6281,157 @@ export default function App() {
             {mode === 'agent' &&
               !isVerticalLayout &&
               (() => {
-                const openTabs = isWideMultiColumn
-                  ? getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder)
-                  : agentSideTab !== 'none'
-                    ? [agentSideTab]
-                    : [];
-                return openTabs.map((panelTab) => {
+                const openTabs = getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder);
+                const layout = resolveAgentPanelLayout({
+                  viewportWidth: viewportSize.width,
+                  viewportHeight: viewportSize.height,
+                  openTabs,
+                  widths: columnWidths,
+                });
+
+                if (layout.visibleTabs.length === 0) return null;
+
+                if (layout.mode === 'grid2x2') {
+                  const maxGrid = Math.max(
+                    MIN_GRID_TOTAL_WIDTH_PX,
+                    Math.min(
+                      Math.round(viewportSize.width * 0.6),
+                      viewportSize.width - layout.sidebarWidthPx - MIN_HEALTHY_FEED_WIDTH_PX,
+                    ),
+                  );
+                  const savedGrid = gridWidthByTier[activeDesktopTier];
+                  const gridWidthPx = Math.max(
+                    MIN_GRID_TOTAL_WIDTH_PX,
+                    Math.min(savedGrid ?? layout.gridWidthPx ?? 560, maxGrid),
+                  );
+                  const startGridResize = (e: React.PointerEvent<HTMLDivElement>) => {
+                    if (e.button !== 0 && e.pointerType === 'mouse') return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const startX = e.clientX;
+                    const startW = gridWidthPx;
+                    setIsResizingColumn(true);
+                    document.body.style.cursor = 'col-resize';
+                    document.body.style.userSelect = 'none';
+                    let done = false;
+                    const cleanup = () => {
+                      if (done) return;
+                      done = true;
+                      setIsResizingColumn(false);
+                      document.body.style.cursor = '';
+                      document.body.style.userSelect = '';
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', cleanup);
+                      window.removeEventListener('pointercancel', cleanup);
+                      window.removeEventListener('mouseup', cleanup);
+                      window.removeEventListener('blur', cleanup);
+                    };
+                    const onMove = (me: PointerEvent) => {
+                      if (me.pointerType === 'mouse' && me.buttons === 0) {
+                        cleanup();
+                        return;
+                      }
+                      const nextW = Math.max(
+                        MIN_GRID_TOTAL_WIDTH_PX,
+                        Math.min(startW - (me.clientX - startX), maxGrid),
+                      );
+                      setGridWidthByTier((prev) => ({
+                        ...prev,
+                        [activeDesktopTier]: Math.round(nextW),
+                      }));
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', cleanup);
+                    window.addEventListener('pointercancel', cleanup);
+                    window.addEventListener('mouseup', cleanup);
+                    window.addEventListener('blur', cleanup);
+                  };
+
+                  return (
+                    <React.Fragment key={`${activeProject.id}-grid2x2`}>
+                      <div
+                        role="separator"
+                        aria-orientation="vertical"
+                        aria-label="Изменить ширину сетки панелей"
+                        data-testid="resize-handle-agent-grid"
+                        onPointerDown={startGridResize}
+                        onDoubleClick={() =>
+                          setGridWidthByTier((prev) => {
+                            const next = { ...prev };
+                            delete next[activeDesktopTier];
+                            return next;
+                          })
+                        }
+                        title="Потяните для изменения ширины сетки 2×2 (двойной клик — сброс)"
+                        className="group relative z-20 hidden xl:flex w-2.5 -mx-0.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-transparent transition-colors hover:bg-sky-500/20 active:bg-sky-500/35"
+                      >
+                        <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
+                      </div>
+                      <div
+                        data-testid="agent-panel-grid-2x2"
+                        style={{ width: `${gridWidthPx}px` }}
+                        className={`grid h-full shrink-0 grid-cols-2 min-h-0 overflow-hidden ${
+                          layout.visibleTabs.length > 2 ? 'grid-rows-2' : 'grid-rows-1'
+                        }`}
+                      >
+                        {layout.visibleTabs.map((panelTab) => (
+                          <AgentSidePanel
+                            key={`${activeProject.id}-grid-${panelTab}`}
+                            project={activeProject}
+                            tab={panelTab}
+                            isOverlay={false}
+                            fillContainer
+                            platform={settings.platform}
+                            isTauri={isTauriRuntime()}
+                            isAgentRunning={Boolean(currentScopeSlot)}
+                            ptyRunning={Boolean(activePtyState?.running)}
+                            ptyShellName={activePtyState?.shellName || ''}
+                            slashCommands={slashCommands}
+                            onAddSlashCommand={handleAddSlashCommand}
+                            onDeleteSlashCommand={handleDeleteSlashCommand}
+                            onClose={() => handleToggleDesktopPanel(panelTab)}
+                            onRunPtyCommand={handleRunPtyCommand}
+                            onStartPty={handleStartPtySession}
+                            onStopPty={handleStopPtySession}
+                            onSendCtrlC={handleSendPtyCtrlC}
+                            onClearPty={handleClearPty}
+                            onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                            onReadProjectFilePreview={
+                              isTauriRuntime() ? handleReadProjectFilePreview : undefined
+                            }
+                            onOpenProjectPathInSystem={(rel) =>
+                              handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
+                            }
+                            onRevealProjectPathInExplorer={(rel) =>
+                              handleRevealPathInFileManager(
+                                joinProjectPath(activeProject.rootPath, rel),
+                              )
+                            }
+                            onMentionProjectPath={handleMentionProjectPath}
+                            onRefreshProjectFiles={() => {
+                              void hydrateProjectDetails(activeProject.id);
+                              showToast('Дерево файлов обновлено');
+                            }}
+                            onAddPlanComment={handleAddPlanComment}
+                            onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                            onCreateManualPlan={handleCreateManualPlan}
+                            onClearPlan={handleClearPlan}
+                            onTogglePreviewServer={(start) => {
+                              void handleTogglePreviewServer(start);
+                            }}
+                            onOpenExternalUrl={(url) => {
+                              void handleOpenExternalUrl(url);
+                            }}
+                          />
+                        ))}
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+
+                return layout.visibleTabs.map((panelTab) => {
                   const widthKey = panelTab;
-                  const panelWidth = columnWidths[widthKey];
+                  const panelWidth = layout.panelWidths[widthKey] ?? columnWidths[widthKey];
                   return (
                     <React.Fragment key={`${activeProject.id}-${panelTab}`}>
                       <div
@@ -5375,10 +6443,13 @@ export default function App() {
                         onDoubleClick={() =>
                           setColumnWidths((prev) =>
                             clampDesktopColumnWidths(
-                              { ...prev, [widthKey]: DEFAULT_DESKTOP_COLUMN_WIDTHS[widthKey] },
-                              window.innerWidth,
+                              {
+                                ...prev,
+                                [widthKey]: DEFAULT_COLUMN_WIDTHS_BY_TIER[activeDesktopTier][widthKey],
+                              },
+                              viewportSize.width,
                               widthKey,
-                              openTabs,
+                              layout.visibleTabs,
                             ),
                           )
                         }
@@ -5387,44 +6458,56 @@ export default function App() {
                       >
                         <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
                       </div>
-                    <AgentSidePanel
-                      project={activeProject}
-                      tab={panelTab}
-                      isOverlay={false}
-                      widthPx={panelWidth}
-                      platform={settings.platform}
-                      isTauri={isTauriRuntime()}
-                      isAgentRunning={Boolean(currentScopeSlot)}
-                      ptyRunning={Boolean(activePtyState?.running)}
-                      ptyShellName={activePtyState?.shellName || ''}
-                      slashCommands={slashCommands}
-                      onAddSlashCommand={handleAddSlashCommand}
-                      onDeleteSlashCommand={handleDeleteSlashCommand}
-                      onClose={() =>
-                        isWideMultiColumn
-                          ? handleToggleDesktopPanel(panelTab)
-                          : handleChangeAgentSideTab('none')
-                      }
-                      onRunPtyCommand={handleRunPtyCommand}
-                      onStartPty={handleStartPtySession}
-                      onStopPty={handleStopPtySession}
-                      onSendCtrlC={handleSendPtyCtrlC}
-                      onClearPty={handleClearPty}
-                      onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
-                      onAddPlanComment={handleAddPlanComment}
-                      onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
-                      onCreateManualPlan={handleCreateManualPlan}
-                      onClearPlan={handleClearPlan}
-                      onTogglePreviewServer={(start) => {
-                        void handleTogglePreviewServer(start);
-                      }}
-                      onOpenExternalUrl={(url) => {
-                        void handleOpenExternalUrl(url);
-                      }}
-                    />
-                  </React.Fragment>
-                );
-              });
+                      <AgentSidePanel
+                        project={activeProject}
+                        tab={panelTab}
+                        isOverlay={false}
+                        widthPx={panelWidth}
+                        platform={settings.platform}
+                        isTauri={isTauriRuntime()}
+                        isAgentRunning={Boolean(currentScopeSlot)}
+                        ptyRunning={Boolean(activePtyState?.running)}
+                        ptyShellName={activePtyState?.shellName || ''}
+                        slashCommands={slashCommands}
+                        onAddSlashCommand={handleAddSlashCommand}
+                        onDeleteSlashCommand={handleDeleteSlashCommand}
+                        onClose={() => handleToggleDesktopPanel(panelTab)}
+                        onRunPtyCommand={handleRunPtyCommand}
+                        onStartPty={handleStartPtySession}
+                        onStopPty={handleStopPtySession}
+                        onSendCtrlC={handleSendPtyCtrlC}
+                        onClearPty={handleClearPty}
+                        onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                        onReadProjectFilePreview={
+                          isTauriRuntime() ? handleReadProjectFilePreview : undefined
+                        }
+                        onOpenProjectPathInSystem={(rel) =>
+                          handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
+                        }
+                        onRevealProjectPathInExplorer={(rel) =>
+                          handleRevealPathInFileManager(
+                            joinProjectPath(activeProject.rootPath, rel),
+                          )
+                        }
+                        onMentionProjectPath={handleMentionProjectPath}
+                        onRefreshProjectFiles={() => {
+                          void hydrateProjectDetails(activeProject.id);
+                          showToast('Дерево файлов обновлено');
+                        }}
+                        onAddPlanComment={handleAddPlanComment}
+                        onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                        onCreateManualPlan={handleCreateManualPlan}
+                        onClearPlan={handleClearPlan}
+                        onTogglePreviewServer={(start) => {
+                          void handleTogglePreviewServer(start);
+                        }}
+                        onOpenExternalUrl={(url) => {
+                          void handleOpenExternalUrl(url);
+                        }}
+                      />
+                    </React.Fragment>
+                  );
+                });
               })()}
           </div>
         </main>
@@ -5607,5 +6690,6 @@ export default function App() {
         </div>
       )}
     </div>
+    </ContextMenuProvider>
   );
 }

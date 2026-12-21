@@ -4,6 +4,7 @@ import {
   Bot,
   CheckCircle2,
   Circle,
+  Copy,
   CornerDownLeft,
   ListChecks,
   Loader2,
@@ -15,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { PlanStepStatus, ProjectTaskPlan } from '../../types/mwai';
 import { getUnreadUserPlanComments, summarizePlanProgress } from '../../core/agentPlan';
+import { useContextMenuBinder } from '../ui/ContextMenu';
 
 interface AgentPlanPanelProps {
   plan?: ProjectTaskPlan;
@@ -67,6 +69,7 @@ export function AgentPlanPanel({
   const [generalComment, setGeneralComment] = useState('');
   const [replyingStepId, setReplyingStepId] = useState<string | null>(null);
   const [stepCommentDraft, setStepCommentDraft] = useState('');
+  const bindContextMenu = useContextMenuBinder();
 
   // Quick manual plan builder state when empty
   const [showManualBuilder, setShowManualBuilder] = useState(false);
@@ -245,6 +248,51 @@ export function AgentPlanPanel({
             <div
               key={step.id}
               data-testid={`plan-step-${step.id}`}
+              {...bindContextMenu(() => ({
+                title: `Шаг ${index + 1}`,
+                items: [
+                  {
+                    id: 'step-comment',
+                    label: 'Комментировать шаг',
+                    icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
+                    onSelect: () => {
+                      setReplyingStepId(step.id);
+                      setStepCommentDraft('');
+                    },
+                  },
+                  {
+                    id: 'step-done',
+                    label: 'Отметить выполненным',
+                    icon: <CheckCircle2 className="h-3.5 w-3.5" />,
+                    disabled: step.status === 'done',
+                    dividerBefore: true,
+                    onSelect: () => onUpdateStepStatus(step.id, 'done'),
+                  },
+                  {
+                    id: 'step-progress',
+                    label: 'Поставить «В работе»',
+                    icon: <Loader2 className="h-3.5 w-3.5" />,
+                    disabled: step.status === 'in_progress',
+                    onSelect: () => onUpdateStepStatus(step.id, 'in_progress'),
+                  },
+                  {
+                    id: 'step-pending',
+                    label: 'Вернуть в «Ожидает»',
+                    icon: <Circle className="h-3.5 w-3.5" />,
+                    disabled: step.status === 'pending',
+                    onSelect: () => onUpdateStepStatus(step.id, 'pending'),
+                  },
+                  {
+                    id: 'step-copy',
+                    label: 'Скопировать текст шага',
+                    icon: <Copy className="h-3.5 w-3.5" />,
+                    dividerBefore: true,
+                    onSelect: () => {
+                      navigator.clipboard?.writeText(step.title).catch(() => {});
+                    },
+                  },
+                ],
+              }))}
               className={`rounded-xl border p-2.5 transition-colors ${
                 step.status === 'in_progress'
                   ? 'border-sky-400/70 bg-sky-50/55 dark:border-sky-500/50 dark:bg-sky-950/25'

@@ -230,6 +230,227 @@ export function clampDesktopColumnWidths(
   return next;
 }
 
+export type ViewportLayoutTier = 'compact' | 'desktop' | 'wide' | 'ultrawide';
+export type DesktopLayoutTier = Exclude<ViewportLayoutTier, 'compact'>;
+export type ColumnWidthProfiles = Partial<Record<DesktopLayoutTier, DesktopColumnWidths>>;
+
+export const UI_COLUMNS_PROFILES_STORAGE_KEY = 'mwai_ui_columns_profiles_v3';
+export const ULTRAWIDE_MIN_WIDTH = 2400;
+export const MIN_HEALTHY_FEED_WIDTH_PX = 420;
+export const MIN_GRID_TOTAL_WIDTH_PX = 460;
+
+export const DEFAULT_COLUMN_WIDTHS_BY_TIER: Record<DesktopLayoutTier, DesktopColumnWidths> = {
+  desktop: {
+    sidebar: 228,
+    plan: 290,
+    files: 280,
+    terminal: 320,
+    preview: 340,
+  },
+  wide: {
+    sidebar: 248,
+    plan: 320,
+    files: 300,
+    terminal: 360,
+    preview: 400,
+  },
+  ultrawide: {
+    sidebar: 280,
+    plan: 400,
+    files: 380,
+    terminal: 480,
+    preview: 520,
+  },
+};
+
+export function getViewportLayoutTier(width: number, height: number): ViewportLayoutTier {
+  if (isVerticalLayoutViewport(width, height)) return 'compact';
+  if (width >= ULTRAWIDE_MIN_WIDTH) return 'ultrawide';
+  if (width >= 1600) return 'wide';
+  return 'desktop';
+}
+
+export function getWidthsForTier(
+  profiles: ColumnWidthProfiles,
+  tier: DesktopLayoutTier,
+  viewportWidth: number,
+  openRightTabs?: AgentPanelKey[],
+): DesktopColumnWidths {
+  const saved = profiles[tier];
+  const base = saved ?? DEFAULT_COLUMN_WIDTHS_BY_TIER[tier];
+  return clampDesktopColumnWidths(base, viewportWidth, undefined, openRightTabs);
+}
+
+export function parsePersistedColumnWidthProfiles(
+  profilesRaw: string | null | undefined,
+  legacyRaw?: string | null,
+  initialTier: DesktopLayoutTier = 'wide',
+): ColumnWidthProfiles {
+  const out: ColumnWidthProfiles = {};
+  if (profilesRaw) {
+    try {
+      const parsed = JSON.parse(profilesRaw) as Record<string, Partial<DesktopColumnWidths>>;
+      for (const tier of ['desktop', 'wide', 'ultrawide'] as const) {
+        if (parsed && parsed[tier] && typeof parsed[tier] === 'object') {
+          const refWidth = tier === 'ultrawide' ? 2800 : tier === 'wide' ? 1920 : 1440;
+          out[tier] = clampDesktopColumnWidths(parsed[tier], refWidth);
+        }
+      }
+    } catch {
+      // Ignore corrupt profiles JSON
+    }
+  }
+  if (!out[initialTier] && legacyRaw) {
+    const refWidth = initialTier === 'ultrawide' ? 2800 : initialTier === 'wide' ? 1920 : 1440;
+    const migrated = parsePersistedDesktopColumnWidths(legacyRaw);
+    out[initialTier] = clampDesktopColumnWidths(migrated, refWidth);
+  }
+  return out;
+}
+
+export interface AgentPanelLayoutResolution {
+  mode: 'overlay' | 'columns' | 'grid2x2' | 'single' | 'hidden';
+  tier: ViewportLayoutTier;
+  sidebarWidthPx: number;
+  visibleTabs: AgentPanelKey[];
+  hiddenTabs: AgentPanelKey[];
+  panelWidths: Partial<Record<AgentPanelKey, number>>;
+  gridWidthPx?: number;
+  gridCols?: 1 | 2;
+}
+
+/**
+ * Computes a guaranteed-readable desktop layout across hot resizes (e.g. 32:9 -> laptop):
+ * - Never crushes the main chat/agent feed below MIN_HEALTHY_FEED_WIDTH_PX (when possible).
+ * - Uses full side-by-side columns when all open panels fit comfortably.
+ * - Automatically reflows 2-4 open panels into a compact 2x2 cell grid when columns would overflow.
+ * - Falls back to a single panel or hides panels cleanly on very narrow desktop windows.
+ */
+export function resolveAgentPanelLayout(params: {
+  viewportWidth: number;
+  viewportHeight: number;
+  openTabs: AgentPanelKey[];
+  widths: DesktopColumnWidths;
+}): AgentPanelLayoutResolution {
+  const { viewportWidth, viewportHeight, openTabs, widths } = params;
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1440;
+  const tier = getViewportLayoutTier(safeVw, viewportHeight);
+
+  if (tier === 'compact') {
+    return {
+      mode: 'overlay',
+      tier,
+      sidebarWidthPx: 0,
+      visibleTabs: [],
+      hiddenTabs: openTabs,
+      panelWidths: {},
+    };
+  }
+
+  const minSidebar = 196;
+  const minPanel = 220;
+  const sidebarWidthPx = Math.max(
+    minSidebar,
+    Math.min(widths.sidebar, Math.min(440, Math.round(safeVw * 0.25))),
+  );
+
+  if (openTabs.length === 0) {
+    return {
+      mode: 'columns',
+      tier,
+      sidebarWidthPx,
+      visibleTabs: [],
+      hiddenTabs: [],
+      panelWidths: {},
+    };
+  }
+
+  const maxRightBudget = Math.max(0, safeVw - sidebarWidthPx - MIN_HEALTHY_FEED_WIDTH_PX);
+  const clampedColWidths = clampDesktopColumnWidths(
+    { ...widths, sidebar: sidebarWidthPx },
+    safeVw,
+    undefined,
+    openTabs,
+  );
+  const sumMinNeeded = openTabs.length * minPanel + Math.max(0, openTabs.length - 1) * 8;
+
+  // 1. Full side-by-side columns fit while keeping a healthy feed
+  if (sumMinNeeded <= maxRightBudget) {
+    const panelWidths: Partial<Record<AgentPanelKey, number>> = {};
+    // Ensure total rendered widths never squeeze the feed below MIN_HEALTHY_FEED_WIDTH_PX
+    let used = 0;
+    const order = openTabs.map((t) => ({ key: t, val: clampedColWidths[t] }));
+    for (const item of order) used += item.val;
+    let excess = used - maxRightBudget;
+    if (excess > 0) {
+      for (let i = order.length - 1; i >= 0 && excess > 0; i--) {
+        const canTrim = Math.max(0, order[i].val - minPanel);
+        const trim = Math.min(canTrim, excess);
+        order[i].val -= trim;
+        excess -= trim;
+      }
+    }
+    for (const item of order) panelWidths[item.key] = item.val;
+    return {
+      mode: openTabs.length === 1 ? 'single' : 'columns',
+      tier,
+      sidebarWidthPx: Math.min(sidebarWidthPx, safeVw - MIN_HEALTHY_FEED_WIDTH_PX - order.reduce((s, o) => s + o.val, 0)),
+      visibleTabs: openTabs,
+      hiddenTabs: [],
+      panelWidths,
+    };
+  }
+
+  // 2. If 2+ panels don't fit side-by-side, reflow them into a crisp 2x2 cell grid on the right
+  if (openTabs.length >= 2 && maxRightBudget >= MIN_GRID_TOTAL_WIDTH_PX) {
+    const preferredGrid = Math.max(
+      MIN_GRID_TOTAL_WIDTH_PX,
+      Math.round(
+        openTabs.reduce((s, t) => s + widths[t], 0) / 2,
+      ),
+    );
+    const gridWidthPx = Math.max(
+      MIN_GRID_TOTAL_WIDTH_PX,
+      Math.min(preferredGrid, maxRightBudget, Math.round(safeVw * 0.56)),
+    );
+    return {
+      mode: 'grid2x2',
+      tier,
+      sidebarWidthPx,
+      visibleTabs: openTabs.slice(0, 4),
+      hiddenTabs: openTabs.slice(4),
+      panelWidths: {},
+      gridWidthPx,
+      gridCols: 2,
+    };
+  }
+
+  // 3. Narrow desktop: show single primary tab if it fits comfortably with a readable feed
+  if (maxRightBudget >= minPanel) {
+    const first = openTabs[0];
+    return {
+      mode: 'single',
+      tier,
+      sidebarWidthPx,
+      visibleTabs: [first],
+      hiddenTabs: openTabs.slice(1),
+      panelWidths: {
+        [first]: Math.max(minPanel, Math.min(widths[first], maxRightBudget)),
+      },
+    };
+  }
+
+  // 4. Last resort: hide right panels so chat/agent feed stays usable
+  return {
+    mode: 'hidden',
+    tier,
+    sidebarWidthPx,
+    visibleTabs: [],
+    hiddenTabs: openTabs,
+    panelWidths: {},
+  };
+}
+
 export function parsePersistedDesktopColumnWidths(raw: string | null | undefined): DesktopColumnWidths {
   if (!raw) return DEFAULT_DESKTOP_COLUMN_WIDTHS;
   try {

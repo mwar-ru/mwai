@@ -483,6 +483,42 @@ fn drain_decoded_shell_stream(buf: &mut Vec<u8>) -> String {
 const WINDOWS_UTF8_PREAMBLE: &str =
     "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding;";
 
+/// Preamble for hidden background commands: loads user `$PROFILE` functions (e.g. `llama-bg`)
+/// while suppressing interactive `Set-PSReadLineOption` errors caused by redirected pipes.
+#[cfg(target_os = "windows")]
+const WINDOWS_BG_PREAMBLE: &str =
+    "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; function Set-PSReadLineOption { } function Set-PSReadLineKeyHandler { } if ($PROFILE -and (Test-Path -LiteralPath $PROFILE)) { try { . $PROFILE 2>$null 3>$null 4>$null 5>$null 6>$null | Out-Null } catch {} }; Remove-Item Function:\\Set-PSReadLineOption,Function:\\Set-PSReadLineKeyHandler -ErrorAction SilentlyContinue;";
+
+/// Strips noisy PowerShell `Set-PSReadLineOption` redirected-handle errors from output.
+pub fn filter_psreadline_noise(input: &str) -> String {
+    let mut kept = Vec::new();
+    let mut skipping_block = false;
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Set-PSReadLineOption:")
+            || trimmed.starts_with("Set-PSReadLineKeyHandler:")
+        {
+            skipping_block = true;
+            continue;
+        }
+        if skipping_block {
+            if trimmed.is_empty()
+                || trimmed.starts_with("Line |")
+                || trimmed.starts_with('|')
+                || trimmed.contains("Set-PSReadLineOption")
+                || trimmed.contains("Set-PSReadLineKeyHandler")
+                || trimmed.chars().all(|c| c == '~' || c == '|' || c == ' ')
+                || trimmed.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false)
+            {
+                continue;
+            }
+            skipping_block = false;
+        }
+        kept.push(line);
+    }
+    kept.join("\n").trim().to_string()
+}
+
 #[cfg(target_os = "windows")]
 fn find_windows_pwsh() -> Option<String> {
     if let Some(path_var) = std::env::var_os("PATH") {
@@ -576,9 +612,10 @@ pub async fn run_oneshot_shell_command(
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let exe = find_windows_pwsh().unwrap_or_else(|| "powershell.exe".to_string());
-        let wrapped = format!("{WINDOWS_UTF8_PREAMBLE}\n{trimmed}");
+        let wrapped = format!("{WINDOWS_BG_PREAMBLE}\n{trimmed}");
         let mut c = tokio::process::Command::new(exe);
-        c.args(["-NoLogo", "-NonInteractive", "-Command", &wrapped]);
+        c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", &wrapped]);
+        c.env("TERM", "dumb");
         // CREATE_NO_WINDOW: keep background commands completely hidden (no flashing console).
         c.creation_flags(0x0800_0000);
         c
@@ -595,6 +632,7 @@ pub async fn run_oneshot_shell_command(
     };
 
     cmd.current_dir(root)
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
@@ -603,8 +641,8 @@ pub async fn run_oneshot_shell_command(
     let fut = cmd.output();
     match tokio::time::timeout(std::time::Duration::from_secs(clamped_timeout), fut).await {
         Ok(Ok(output)) => {
-            let stdout = strip_ansi_escape_codes(&decode_shell_bytes(&output.stdout));
-            let stderr = strip_ansi_escape_codes(&decode_shell_bytes(&output.stderr));
+            let stdout = filter_psreadline_noise(&strip_ansi_escape_codes(&decode_shell_bytes(&output.stdout)));
+            let stderr = filter_psreadline_noise(&strip_ansi_escape_codes(&decode_shell_bytes(&output.stderr)));
             let exit_code = output.status.code().unwrap_or(-1);
             let combined = if stderr.trim().is_empty() {
                 stdout.clone()
@@ -754,5 +792,19 @@ mod tests {
         let bytes = [0x88u8, 0xAC, 0xEF]; // "Имя" in CP866
         let decoded: String = bytes.iter().map(|&b| decode_cp866_byte(b)).collect();
         assert_eq!(decoded, "Имя");
+    }
+
+    #[test]
+    fn test_filter_psreadline_noise() {
+        let raw = "AI Server уже запущен -> http://localhost:8080\n\
+Set-PSReadLineOption: C:\\Users\\mwarr\\OneDrive\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1:7\n\
+Line |\n\
+   7 |  Set-PSReadLineOption -PredictionViewStyle ListView\n\
+     |  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n\
+     | Неверный дескриптор.\n";
+        assert_eq!(
+            filter_psreadline_noise(raw),
+            "AI Server уже запущен -> http://localhost:8080"
+        );
     }
 }

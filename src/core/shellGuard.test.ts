@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   assessShellCommand,
+  filterPsReadLineNoise,
   shouldCollapseShellOutput,
   simulatePreviewShellCommand,
   stripAnsiCodes,
@@ -12,6 +13,24 @@ describe('stripAnsiCodes', () => {
   it('strips CSI color codes, OSC titles, and normalizes line breaks', () => {
     const raw = '\u001b]0;mwai-shell\u0007\u001b[32m✓ Finished\u001b[0m\r\n\u001b[1;34mmain\u001b[0m\r';
     assert.equal(stripAnsiCodes(raw), '✓ Finished\nmain');
+  });
+});
+
+describe('filterPsReadLineNoise', () => {
+  it('removes PSReadLine redirected-handle errors while keeping real command output', () => {
+    const raw = [
+      'AI Server уже запущен -> http://localhost:8080',
+      'Set-PSReadLineOption: C:\\Users\\test\\Documents\\PowerShell\\Microsoft.PowerShell_profile.ps1:7',
+      'Line |',
+      '   7 |  Set-PSReadLineOption -PredictionViewStyle ListView',
+      '     |  ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~',
+      '     | Неверный дескриптор.',
+      'Готово.',
+    ].join('\r\n');
+    assert.equal(
+      filterPsReadLineNoise(raw),
+      'AI Server уже запущен -> http://localhost:8080\nГотово.',
+    );
   });
 });
 

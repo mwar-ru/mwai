@@ -27,6 +27,7 @@ import { matchGlobalHotkey } from '../../core/hotkeys';
 import { getFeedSearchAriaLabel } from '../../core/platformCopy';
 import { shouldCollapseShellOutput } from '../../core/shellGuard';
 import { MarkdownRenderer } from './MarkdownRenderer';
+import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 
 interface MessageFeedProps {
   messages: MessageItem[];
@@ -123,6 +124,9 @@ export function MessageFeed({
   const contentRef = useRef<HTMLDivElement>(null);
   const isPinnedToBottomRef = useRef(true);
   const programmaticScrollUntilRef = useRef(0);
+  const lastProgrammaticTopRef = useRef(0);
+  const userScrollCooldownUntilRef = useRef(0);
+  const touchStartYRef = useRef<number | null>(null);
   const lastUserMsgIdRef = useRef<string | null>(
     [...messages].reverse().find((m) => m.role === 'user')?.id ?? null,
   );
@@ -164,9 +168,11 @@ export function MessageFeed({
       )
     : messages;
 
+  const bindContextMenu = useContextMenuBinder();
   const [navState, setNavState] = useState<FeedNavState>({
     prevIndex: null,
     nextIndex: null,
+    nextGoesToBottom: false,
     canStepPrev: false,
     canStepNext: false,
     canJumpBottom: false,
@@ -195,9 +201,17 @@ export function MessageFeed({
     const el = scrollRef.current;
     if (!el) return;
     const distanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
-    const inProgrammaticScroll = Date.now() < programmaticScrollUntilRef.current;
-    if (!inProgrammaticScroll) {
-      isPinnedToBottomRef.current = distanceFromBottom <= 56;
+    const now = Date.now();
+    const inProgrammaticScroll = now < programmaticScrollUntilRef.current;
+    const userScrolledAboveProgrammatic =
+      el.scrollTop < lastProgrammaticTopRef.current - 6;
+
+    if (userScrolledAboveProgrammatic && distanceFromBottom > 28) {
+      // User moved upward even while a streaming update ran — unlock immediately.
+      isPinnedToBottomRef.current = false;
+      programmaticScrollUntilRef.current = 0;
+    } else if (!inProgrammaticScroll) {
+      isPinnedToBottomRef.current = distanceFromBottom <= 28;
     } else if (distanceFromBottom <= 8) {
       isPinnedToBottomRef.current = true;
     }
@@ -212,19 +226,66 @@ export function MessageFeed({
     );
   }, [collectMessageBounds]);
 
+  const handleUserWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      isPinnedToBottomRef.current = false;
+      programmaticScrollUntilRef.current = 0;
+      userScrollCooldownUntilRef.current = Date.now() + 260;
+    }
+  }, []);
+
+  const handleUserTouchStart = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    touchStartYRef.current = e.touches[0]?.clientY ?? null;
+  }, []);
+
+  const handleUserTouchMove = useCallback((e: React.TouchEvent<HTMLDivElement>) => {
+    const startY = touchStartYRef.current;
+    const curY = e.touches[0]?.clientY;
+    if (startY !== null && typeof curY === 'number' && curY - startY > 4) {
+      // Finger dragging downward = scrolling feed upward.
+      isPinnedToBottomRef.current = false;
+      programmaticScrollUntilRef.current = 0;
+      userScrollCooldownUntilRef.current = Date.now() + 300;
+    }
+  }, []);
+
+  const handleUserPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const el = scrollRef.current;
+    if (!el) return;
+    // Detect scrollbar thumb interaction on the right edge.
+    const rect = el.getBoundingClientRect();
+    if (e.clientX >= rect.right - 20) {
+      programmaticScrollUntilRef.current = 0;
+      userScrollCooldownUntilRef.current = Date.now() + 400;
+    }
+  }, []);
+
   const stickToBottomIfPinned = useCallback(
     (smooth = false, force = false) => {
       const el = scrollRef.current;
       if (!el) return;
       if (!force && !isPinnedToBottomRef.current) return;
-      programmaticScrollUntilRef.current = Date.now() + (smooth ? 480 : 140);
+      if (!force && Date.now() < userScrollCooldownUntilRef.current) return;
+      const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      lastProgrammaticTopRef.current = targetTop;
+      programmaticScrollUntilRef.current = Date.now() + (smooth ? 420 : 60);
       if (smooth) {
         el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
       } else {
         el.scrollTop = el.scrollHeight;
       }
       requestAnimationFrame(() => {
-        if (scrollRef.current && isPinnedToBottomRef.current && !smooth) {
+        if (
+          scrollRef.current &&
+          isPinnedToBottomRef.current &&
+          !smooth &&
+          Date.now() >= userScrollCooldownUntilRef.current
+        ) {
+          const nextTarget = Math.max(
+            0,
+            scrollRef.current.scrollHeight - scrollRef.current.clientHeight,
+          );
+          lastProgrammaticTopRef.current = nextTarget;
           scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
         }
         updateScrollState();
@@ -233,7 +294,7 @@ export function MessageFeed({
     [updateScrollState],
   );
 
-  // Observe both container & inner content height so streaming growth auto-scrolls smoothly
+  // Observe both container & inner content height so streaming growth auto-scrolls only when pinned
   useEffect(() => {
     const el = scrollRef.current;
     const inner = contentRef.current;
@@ -242,8 +303,12 @@ export function MessageFeed({
     const ro =
       typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
-            if (isPinnedToBottomRef.current) {
-              programmaticScrollUntilRef.current = Date.now() + 140;
+            if (
+              isPinnedToBottomRef.current &&
+              Date.now() >= userScrollCooldownUntilRef.current
+            ) {
+              lastProgrammaticTopRef.current = Math.max(0, el.scrollHeight - el.clientHeight);
+              programmaticScrollUntilRef.current = Date.now() + 60;
               el.scrollTop = el.scrollHeight;
             }
             updateScrollState();
@@ -274,10 +339,9 @@ export function MessageFeed({
 
     if (newUserMessageSent) {
       isPinnedToBottomRef.current = true;
+      userScrollCooldownUntilRef.current = 0;
       stickToBottomIfPinned(false, true);
-    } else if (added && isPinnedToBottomRef.current) {
-      stickToBottomIfPinned(false, false);
-    } else if (isPinnedToBottomRef.current) {
+    } else if (isPinnedToBottomRef.current && Date.now() >= userScrollCooldownUntilRef.current) {
       stickToBottomIfPinned(false, false);
     }
   }, [
@@ -374,13 +438,19 @@ export function MessageFeed({
               <ArrowUp className="h-3.5 w-3.5" />
             </button>
           )}
-          {navState.canStepNext && navState.nextIndex !== null && (
+          {navState.canStepNext && (navState.nextIndex !== null || navState.nextGoesToBottom) && (
             <button
               type="button"
               data-testid="feed-nav-next"
-              onClick={() => scrollToMessageIndex(navState.nextIndex!)}
+              onClick={() => {
+                if (navState.nextIndex !== null) {
+                  scrollToMessageIndex(navState.nextIndex);
+                } else {
+                  scrollToBottom();
+                }
+              }}
               aria-label="Следующее сообщение"
-              title="На 1 сообщение вниз"
+              title={navState.nextGoesToBottom ? 'В конец ленты' : 'На 1 сообщение вниз'}
               className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-lg border mwai-chrome text-slate-700 shadow-sm hover:opacity-95 dark:text-slate-200 mwai-anim-pop-down-in"
             >
               <ArrowDown className="h-3.5 w-3.5" />
@@ -392,6 +462,10 @@ export function MessageFeed({
       <div
         ref={scrollRef}
         onScroll={updateScrollState}
+        onWheel={handleUserWheel}
+        onTouchStart={handleUserTouchStart}
+        onTouchMove={handleUserTouchMove}
+        onPointerDown={handleUserPointerDown}
         className="flex-1 overflow-y-auto px-3 py-3 sm:px-5 min-w-0"
         data-testid="message-feed"
       >
@@ -440,6 +514,58 @@ export function MessageFeed({
                   data-feed-msg-index={idx}
                   data-role={isTrigger ? 'trigger' : isUser ? 'user' : 'assistant'}
                   className={cardClasses}
+                  {...bindContextMenu(() => {
+                    const selected = window.getSelection()?.toString().trim() ?? '';
+                    const menuItems: ContextMenuItem[] = [];
+                    if (selected) {
+                      menuItems.push({
+                        id: 'copy-selection',
+                        label: 'Копировать выделенное',
+                        icon: <Copy className="h-3.5 w-3.5" />,
+                        shortcut: 'Ctrl+C',
+                        onSelect: () => {
+                          navigator.clipboard?.writeText(selected).catch(() => {});
+                        },
+                      });
+                    }
+                    menuItems.push(
+                      {
+                        id: 'copy-msg',
+                        label: 'Копировать сообщение',
+                        icon: <Copy className="h-3.5 w-3.5" />,
+                        onSelect: () => handleCopy(msg),
+                      },
+                      {
+                        id: 'toggle-perm-ctx',
+                        label: msg.inContext
+                          ? 'Убрать из постоянного контекста'
+                          : 'Включить в постоянный контекст',
+                        icon: <Check className="h-3.5 w-3.5" />,
+                        dividerBefore: true,
+                        onSelect: () => onToggleContext(msg.id, 'permanent'),
+                      },
+                      {
+                        id: 'toggle-temp-ctx',
+                        label: msg.temporaryContext
+                          ? 'Снять временный контекст'
+                          : 'Добавить во временный контекст',
+                        icon: <Clock className="h-3.5 w-3.5" />,
+                        onSelect: () => onToggleContext(msg.id, 'temporary'),
+                      },
+                      {
+                        id: 'delete-msg',
+                        label: 'Удалить сообщение',
+                        icon: <Trash2 className="h-3.5 w-3.5" />,
+                        danger: true,
+                        dividerBefore: true,
+                        onSelect: () => onDeleteMessage(msg.id),
+                      },
+                    );
+                    return {
+                      title: isTrigger ? 'Системное событие' : isUser ? 'Ваше сообщение' : msg.model || 'Ответ модели',
+                      items: menuItems,
+                    };
+                  })}
                 >
                   {/* Quiet metadata header (zero-pill discipline) */}
                   <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[0.71875rem] text-slate-500 dark:text-slate-400">

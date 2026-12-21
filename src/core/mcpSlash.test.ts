@@ -7,6 +7,7 @@ import {
   normalizeSlashCommandName,
   parseMcpAgentToolName,
   parseReasoningEffortArg,
+  queryLikelyTargetsMcp,
   resolveCustomSlashCommand,
   simulatePreviewMcpProbe,
   validateMcpServerDraft,
@@ -129,3 +130,54 @@ test('buildCustomCommandsPromptSection includes only agentAvailable custom comma
   assert.ok(!section.includes('/private'));
 });
 
+test('buildMcpPromptSection includes parameter hints, description label, and call format when requested', () => {
+  const srv: McpServerConfig = {
+    id: 'tasky',
+    name: 'Tasky',
+    transport: 'http_sse',
+    target: 'https://api.tasky.online/mcp',
+    enabled: true,
+    learnedNotes: 'MCP облачного таск-менеджера Команды F5',
+  };
+  const section = buildMcpPromptSection(
+    [srv],
+    {
+      tasky: [
+        {
+          name: 'list_tasks',
+          description: 'Получить список задач',
+          input_schema: {
+            type: 'object',
+            properties: {
+              project_id: { type: 'string' },
+              limit: { type: 'number' },
+            },
+            required: ['project_id'],
+          },
+        },
+      ],
+    },
+    { includeCallFormat: true },
+  );
+  assert.match(section, /Описание и правила использования: MCP облачного таск-менеджера Команды F5/);
+  assert.match(section, /<tool_call>/);
+  assert.match(section, /mcp::tasky::list_tasks \{ project_id\*: string, limit: number \}/);
+  assert.match(section, /НЕ утверждай, что у тебя нет доступа/);
+});
+
+test('queryLikelyTargetsMcp detects Russian task queries and server name/notes matches', () => {
+  const servers: McpServerConfig[] = [
+    {
+      id: 'tasky',
+      name: 'Tasky',
+      transport: 'http_sse',
+      target: 'https://api.tasky.online/mcp',
+      enabled: true,
+      learnedNotes: 'MCP облачного таск-менеджера Команды F5',
+    },
+  ];
+  assert.equal(queryLikelyTargetsMcp('какая у меня последняя задача в тасках была', servers, {}), true);
+  assert.equal(queryLikelyTargetsMcp('покажи задачи через Tasky', servers, {}), true);
+  assert.equal(queryLikelyTargetsMcp('какая столица Франции', servers, {}), false);
+  assert.equal(queryLikelyTargetsMcp('какая у меня последняя задача', [{ ...servers[0], enabled: false }], {}), false);
+});

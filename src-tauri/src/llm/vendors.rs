@@ -26,8 +26,6 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             models: vec![
                 "openai-fast".to_string(),
                 "openai".to_string(),
-                "mistral".to_string(),
-                "deepseek".to_string(),
             ],
             context_length: 32768,
             reasoning_efforts: vec!["none".into(), "low".into(), "medium".into()],

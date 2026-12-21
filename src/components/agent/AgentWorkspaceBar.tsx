@@ -1,15 +1,23 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  AtSign,
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
+  Copy,
   ExternalLink,
+  Eye,
   FileCode2,
   Folder,
   FolderOpen,
   Globe,
+  Image as ImageIcon,
   ListChecks,
+  Loader2,
+  Maximize2,
+  Minimize2,
   Pin,
   Play,
   Plus,
@@ -19,6 +27,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  Volume2,
   X,
 } from 'lucide-react';
 import type {
@@ -30,6 +39,12 @@ import type {
   SlashCommandConfig,
 } from '../../types/mwai';
 import { summarizePlanProgress } from '../../core/agentPlan';
+import {
+  classifyProjectAsset,
+  formatBytesCompact,
+  normalizeAssetPreviewFromRaw,
+  type ProjectFilePreviewData,
+} from '../../core/assetPreview';
 import { AgentPlanPanel } from './AgentPlanPanel';
 import {
   normalizeSlashCommandName,
@@ -39,6 +54,7 @@ import {
 import { isDesktopPlatform } from '../../core/platformCopy';
 import { tokenizeCodeLines } from '../../core/syntaxHighlight';
 import { HighlightedTokenList } from '../chat/MarkdownRenderer';
+import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 
 import {
   DEFAULT_AGENT_PANEL_ORDER,
@@ -47,6 +63,13 @@ import {
   type AgentSidePanelTab,
 } from '../../core/uiLayout';
 export type { AgentSidePanelTab };
+
+function joinDisplayPath(rootPath: string, relativePath: string): string {
+  const sep = rootPath.includes('\\') ? '\\' : '/';
+  const cleanRoot = rootPath.replace(/[\\/]+$/, '');
+  const cleanRel = relativePath.replace(/^[\\/]+/, '').replace(/[\\/]+/g, sep);
+  return cleanRoot ? `${cleanRoot}${sep}${cleanRel}` : cleanRel;
+}
 
 interface AgentWorkspaceBarProps {
   project: ProjectSession;
@@ -62,6 +85,9 @@ interface AgentWorkspaceBarProps {
   onTogglePinFiles: () => void;
   onResolveApproval: (approvalId: string, decision: 'approved' | 'rejected') => void;
   onSwitchProjectPrompt: () => void;
+  onCheckCiWatchNow?: () => void;
+  onCancelCiWatch?: () => void;
+  onOpenExternalUrl?: (url: string) => void;
 }
 
 export function AgentWorkspaceBar({
@@ -78,6 +104,9 @@ export function AgentWorkspaceBar({
   onTogglePinFiles,
   onResolveApproval,
   onSwitchProjectPrompt,
+  onCheckCiWatchNow,
+  onCancelCiWatch,
+  onOpenExternalUrl,
 }: AgentWorkspaceBarProps) {
   const [draggedTab, setDraggedTab] = useState<AgentPanelKey | null>(null);
   const [dragOverTab, setDragOverTab] = useState<AgentPanelKey | null>(null);
@@ -294,6 +323,65 @@ export function AgentWorkspaceBar({
         </div>
       )}
 
+      {/* Suspended background CI watcher banner */}
+      {project.ciWatch && (
+        <div
+          data-testid="agent-ci-watch-banner"
+          className="flex flex-wrap items-center justify-between gap-2 border-t border-sky-300/80 bg-sky-50/90 px-4 py-2 text-xs text-sky-950 dark:border-sky-500/40 dark:bg-sky-950/35 dark:text-sky-100 sm:px-6"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <Loader2 className="mt-0.5 h-4 w-4 shrink-0 animate-spin text-sky-600 dark:text-sky-400" />
+            <div className="min-w-0">
+              <div className="font-semibold">
+                Ожидание сборки CI
+                {project.ciWatch.runId ? ` #${project.ciWatch.runId}` : ''}
+                {project.ciWatch.branch ? ` (${project.ciWatch.branch})` : ''}
+                {project.ciWatch.statusText ? ` · ${project.ciWatch.statusText}` : ''}
+              </div>
+              <div className="mt-0.5 text-[0.71875rem] opacity-85">
+                Агент приостановлен и не занимает слот ИИ · проверка каждые{' '}
+                {project.ciWatch.pollIntervalSec}с (проверок: {project.ciWatch.pollCount}) ·
+                продолжит автоматически после завершения.
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {project.ciWatch.webUrl && onOpenExternalUrl && (
+              <button
+                type="button"
+                onClick={() => onOpenExternalUrl(project.ciWatch!.webUrl!)}
+                className="inline-flex items-center gap-1 rounded-md border border-sky-300 bg-white/90 px-2.5 py-1 font-medium text-sky-900 hover:bg-sky-100 dark:border-sky-700/70 dark:bg-slate-900 dark:text-sky-200 dark:hover:bg-sky-950/60 whitespace-nowrap"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                CI
+              </button>
+            )}
+            {onCheckCiWatchNow && (
+              <button
+                type="button"
+                data-testid="ci-watch-check-now"
+                onClick={onCheckCiWatchNow}
+                className="inline-flex items-center gap-1 rounded-md bg-sky-600 px-2.5 py-1 font-medium text-white hover:bg-sky-500 whitespace-nowrap"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Проверить сейчас
+              </button>
+            )}
+            {onCancelCiWatch && (
+              <button
+                type="button"
+                data-testid="ci-watch-cancel"
+                onClick={onCancelCiWatch}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white/90 px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+              >
+                <X className="h-3.5 w-3.5" />
+                Отменить
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Pending RepoBoundaryLock / dangerous action banners */}
       {pendingApprovals.map((appr) => {
         const isDanger = appr.severity === 'danger';
@@ -349,6 +437,7 @@ interface AgentSidePanelProps {
   project: ProjectSession;
   tab: AgentSidePanelTab;
   isOverlay?: boolean;
+  fillContainer?: boolean;
   widthPx?: number;
   platform: SettingsState['platform'];
   isTauri: boolean;
@@ -365,6 +454,11 @@ interface AgentSidePanelProps {
   onSendCtrlC: () => void;
   onClearPty: () => void;
   onReadProjectFile?: (relativePath: string) => Promise<string | null>;
+  onReadProjectFilePreview?: (relativePath: string) => Promise<ProjectFilePreviewData | null>;
+  onOpenProjectPathInSystem?: (relativePath: string) => void;
+  onRevealProjectPathInExplorer?: (relativePath: string) => void;
+  onMentionProjectPath?: (relativePath: string) => void;
+  onRefreshProjectFiles?: () => void;
   onAddPlanComment?: (text: string, stepId?: string) => void;
   onUpdatePlanStepStatus?: (stepId: string, status: PlanStepStatus) => void;
   onCreateManualPlan?: (goal: string, steps: string[]) => void;
@@ -377,20 +471,94 @@ function FileTreeItem({
   node,
   depth,
   selectedPath,
+  projectRootPath,
+  desktop,
+  bindContextMenu,
   onSelect,
+  onOpenInSystem,
+  onRevealInExplorer,
+  onMentionPath,
+  onRefreshTree,
 }: {
   node: ProjectFileNode;
   depth: number;
   selectedPath: string | null;
+  projectRootPath: string;
+  desktop: boolean;
+  bindContextMenu: ReturnType<typeof useContextMenuBinder>;
   onSelect: (node: ProjectFileNode) => void;
+  onOpenInSystem?: (relativePath: string) => void;
+  onRevealInExplorer?: (relativePath: string) => void;
+  onMentionPath?: (relativePath: string) => void;
+  onRefreshTree?: () => void;
 }) {
   const [open, setOpen] = useState(true);
+  const fullPath = joinDisplayPath(projectRootPath, node.path);
+
   if (node.kind === 'dir') {
+    const folderMenu = bindContextMenu(() => {
+      const items: ContextMenuItem[] = [
+        {
+          id: 'dir-toggle',
+          label: open ? 'Свернуть папку' : 'Развернуть папку',
+          icon: open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />,
+          onSelect: () => setOpen((o) => !o),
+        },
+      ];
+      if (desktop && onOpenInSystem) {
+        items.push({
+          id: 'dir-open-os',
+          label: 'Открыть папку в проводнике',
+          icon: <FolderOpen className="h-3.5 w-3.5" />,
+          onSelect: () => onOpenInSystem(node.path),
+        });
+      }
+      items.push(
+        {
+          id: 'dir-copy-rel',
+          label: 'Скопировать относительный путь',
+          icon: <Copy className="h-3.5 w-3.5" />,
+          dividerBefore: true,
+          onSelect: () => {
+            navigator.clipboard?.writeText(node.path).catch(() => {});
+          },
+        },
+        {
+          id: 'dir-copy-abs',
+          label: 'Скопировать полный путь',
+          icon: <Copy className="h-3.5 w-3.5" />,
+          onSelect: () => {
+            navigator.clipboard?.writeText(fullPath).catch(() => {});
+          },
+        },
+      );
+      if (onMentionPath) {
+        items.push({
+          id: 'dir-mention',
+          label: 'Упомянуть в запросе (@путь)',
+          icon: <AtSign className="h-3.5 w-3.5" />,
+          onSelect: () => onMentionPath(node.path),
+        });
+      }
+      if (onRefreshTree) {
+        items.push({
+          id: 'dir-refresh',
+          label: 'Обновить дерево файлов',
+          icon: <RefreshCw className="h-3.5 w-3.5" />,
+          dividerBefore: true,
+          onSelect: () => onRefreshTree(),
+        });
+      }
+      return { title: node.name, items };
+    });
+
     return (
       <div>
         <button
           type="button"
+          data-testid={`file-tree-node-${node.path}`}
           onClick={() => setOpen((o) => !o)}
+          {...folderMenu}
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
           className="flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/60"
         >
@@ -405,17 +573,83 @@ function FileTreeItem({
               node={child}
               depth={depth + 1}
               selectedPath={selectedPath}
+              projectRootPath={projectRootPath}
+              desktop={desktop}
+              bindContextMenu={bindContextMenu}
               onSelect={onSelect}
+              onOpenInSystem={onOpenInSystem}
+              onRevealInExplorer={onRevealInExplorer}
+              onMentionPath={onMentionPath}
+              onRefreshTree={onRefreshTree}
             />
           ))}
       </div>
     );
   }
+
   const active = selectedPath === node.path;
+  const assetKind = classifyProjectAsset(node.name).kind;
+  const fileMenu = bindContextMenu(() => {
+    const items: ContextMenuItem[] = [
+      {
+        id: 'file-preview',
+        label: 'Просмотреть в mwai',
+        icon: <Eye className="h-3.5 w-3.5" />,
+        onSelect: () => onSelect(node),
+      },
+    ];
+    if (desktop && onOpenInSystem) {
+      items.push({
+        id: 'file-open-os',
+        label: 'Открыть в системной программе',
+        icon: <ExternalLink className="h-3.5 w-3.5" />,
+        onSelect: () => onOpenInSystem(node.path),
+      });
+    }
+    if (desktop && onRevealInExplorer) {
+      items.push({
+        id: 'file-reveal',
+        label: 'Показать в проводнике',
+        icon: <FolderOpen className="h-3.5 w-3.5" />,
+        onSelect: () => onRevealInExplorer(node.path),
+      });
+    }
+    items.push(
+      {
+        id: 'file-copy-rel',
+        label: 'Скопировать относительный путь',
+        icon: <Copy className="h-3.5 w-3.5" />,
+        dividerBefore: true,
+        onSelect: () => {
+          navigator.clipboard?.writeText(node.path).catch(() => {});
+        },
+      },
+      {
+        id: 'file-copy-abs',
+        label: 'Скопировать полный путь',
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onSelect: () => {
+          navigator.clipboard?.writeText(fullPath).catch(() => {});
+        },
+      },
+    );
+    if (onMentionPath) {
+      items.push({
+        id: 'file-mention',
+        label: 'Упомянуть в запросе (@путь)',
+        icon: <AtSign className="h-3.5 w-3.5" />,
+        onSelect: () => onMentionPath(node.path),
+      });
+    }
+    return { title: node.name, items };
+  });
+
   return (
     <button
       type="button"
+      data-testid={`file-tree-node-${node.path}`}
       onClick={() => onSelect(node)}
+      {...fileMenu}
       style={{ paddingLeft: `${depth * 12 + 22}px` }}
       className={`flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs ${
         active
@@ -423,7 +657,13 @@ function FileTreeItem({
           : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800/60'
       }`}
     >
-      <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+      {assetKind === 'image' || assetKind === 'svg' ? (
+        <ImageIcon className="h-3.5 w-3.5 shrink-0 text-sky-500 dark:text-sky-400" />
+      ) : assetKind === 'audio' ? (
+        <Volume2 className="h-3.5 w-3.5 shrink-0 text-violet-500 dark:text-violet-400" />
+      ) : (
+        <FileCode2 className="h-3.5 w-3.5 shrink-0" />
+      )}
       <span className="truncate font-mono">{node.name}</span>
     </button>
   );
@@ -433,6 +673,7 @@ export function AgentSidePanel({
   project,
   tab,
   isOverlay = false,
+  fillContainer = false,
   widthPx,
   platform,
   isTauri,
@@ -449,6 +690,11 @@ export function AgentSidePanel({
   onSendCtrlC,
   onClearPty,
   onReadProjectFile,
+  onReadProjectFilePreview,
+  onOpenProjectPathInSystem,
+  onRevealProjectPathInExplorer,
+  onMentionProjectPath,
+  onRefreshProjectFiles,
   onAddPlanComment,
   onUpdatePlanStepStatus,
   onCreateManualPlan,
@@ -456,13 +702,17 @@ export function AgentSidePanel({
   onTogglePreviewServer,
   onOpenExternalUrl,
 }: AgentSidePanelProps) {
+  const bindContextMenu = useContextMenuBinder();
   const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
   const [previewNonce, setPreviewNonce] = useState(0);
   const [liveReload, setLiveReload] = useState(true);
   const [lastReloadAt, setLastReloadAt] = useState<string | null>(null);
   const previewFingerprintRef = useRef<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<ProjectFileNode | null>(null);
-  const [loadedContent, setLoadedContent] = useState<string | null>(null);
+  const [loadedPreview, setLoadedPreview] = useState<ProjectFilePreviewData | null>(null);
+  const [svgViewMode, setSvgViewMode] = useState<'visual' | 'code'>('visual');
+  const [imageZoomMode, setImageZoomMode] = useState<'fit' | 'actual'>('fit');
+  const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
 
@@ -515,11 +765,13 @@ export function AgentSidePanel({
     const timer = window.setTimeout(() => setRenderedTab('none'), 160);
     return () => window.clearTimeout(timer);
   }, [tab, isOverlay]);
-  const fileText = loadedContent ?? selectedFile?.content ?? '// Пустой файл';
+  const fileText = loadedPreview?.text ?? selectedFile?.content ?? '// Пустой файл';
   const highlightedFileLines = useMemo(() => {
     if (!selectedFile) return [];
-    return tokenizeCodeLines(fileText, selectedFile.language, selectedFile.path).lines;
-  }, [fileText, selectedFile]);
+    if (loadedPreview && loadedPreview.kind !== 'text' && loadedPreview.kind !== 'svg') return [];
+    const lang = loadedPreview?.kind === 'svg' ? 'xml' : selectedFile.language;
+    return tokenizeCodeLines(fileText, lang, selectedFile.path).lines;
+  }, [fileText, selectedFile, loadedPreview]);
   const [ptyInput, setPtyInput] = useState('');
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
@@ -558,20 +810,32 @@ export function AgentSidePanel({
   const handleSelectFile = async (node: ProjectFileNode) => {
     setSelectedFile(node);
     setFileError(null);
+    setImageDims(null);
+    setSvgViewMode('visual');
+    setImageZoomMode('fit');
     if (node.content !== undefined) {
-      setLoadedContent(node.content);
+      setLoadedPreview(normalizeAssetPreviewFromRaw(node.path, node.content, node.sizeBytes));
       return;
     }
-    if (!onReadProjectFile) {
-      setLoadedContent(null);
+    if (!onReadProjectFilePreview && !onReadProjectFile) {
+      setLoadedPreview(null);
       return;
     }
     setLoadingFile(true);
     try {
-      const content = await onReadProjectFile(node.path);
-      setLoadedContent(content);
+      if (onReadProjectFilePreview) {
+        const preview = await onReadProjectFilePreview(node.path);
+        setLoadedPreview(preview);
+      } else if (onReadProjectFile) {
+        const content = await onReadProjectFile(node.path);
+        setLoadedPreview(
+          content !== null
+            ? normalizeAssetPreviewFromRaw(node.path, content, node.sizeBytes)
+            : null,
+        );
+      }
     } catch (err) {
-      setLoadedContent(null);
+      setLoadedPreview(null);
       setFileError(
         typeof err === 'string'
           ? err
@@ -613,13 +877,15 @@ export function AgentSidePanel({
       aria-label="Инструментальная панель агента"
       data-testid={isOverlay ? 'agent-side-panel-overlay' : `agent-side-panel-${activeTab}`}
       data-overlay={isOverlay ? 'true' : 'false'}
-      style={!isOverlay && widthPx ? { width: `${widthPx}px` } : undefined}
+      style={!isOverlay && !fillContainer && widthPx ? { width: `${widthPx}px` } : undefined}
       className={
         isOverlay
           ? `relative z-10 flex max-h-[calc(100%-56px)] w-full flex-col rounded-b-2xl border-b border-slate-300/90 bg-white/97 backdrop-blur-xl shadow-2xl overflow-hidden dark:border-slate-700/90 dark:bg-slate-950/97 ${
               isClosingOverlay ? 'mwai-anim-sheet-down-out pointer-events-none' : 'mwai-anim-sheet-down-in'
             }`
-          : `mwai-sidebar flex h-full shrink-0 flex-col border-l ${widthPx ? '' : 'w-[390px]'}`
+          : fillContainer
+            ? 'mwai-sidebar flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden border-l border-t border-slate-300/60 dark:border-slate-800/80'
+            : `mwai-sidebar flex h-full shrink-0 flex-col border-l ${widthPx ? '' : 'w-[390px]'}`
       }
     >
       <div className="flex shrink-0 items-center justify-between border-b border-slate-300/70 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
@@ -632,14 +898,27 @@ export function AgentSidePanel({
                 ? 'Интерактивный терминал (PTY)'
                 : 'HTML-демо (.mwai_preview/)'}
         </span>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Скрыть панель агента"
-          className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
+        <div className="flex items-center gap-1">
+          {activeTab === 'files' && onRefreshProjectFiles && (
+            <button
+              type="button"
+              onClick={onRefreshProjectFiles}
+              title="Обновить дерево файлов"
+              aria-label="Обновить дерево файлов"
+              className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Скрыть панель агента"
+            className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       </div>
 
       {activeTab === 'plan' && (
@@ -667,9 +946,16 @@ export function AgentSidePanel({
                   node={node}
                   depth={0}
                   selectedPath={selectedFile?.path || null}
+                  projectRootPath={project.rootPath}
+                  desktop={desktop}
+                  bindContextMenu={bindContextMenu}
                   onSelect={(n) => {
                     void handleSelectFile(n);
                   }}
+                  onOpenInSystem={onOpenProjectPathInSystem}
+                  onRevealInExplorer={onRevealProjectPathInExplorer}
+                  onMentionPath={onMentionProjectPath}
+                  onRefreshTree={onRefreshProjectFiles}
                 />
               ))
             )}
@@ -677,15 +963,176 @@ export function AgentSidePanel({
           <div className="flex-1 overflow-auto p-3">
             {selectedFile ? (
               <div>
-                <div className="mb-2 font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                  {selectedFile.path}
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                    <span className="font-mono text-[0.6875rem] text-slate-600 dark:text-slate-300 truncate">
+                      {selectedFile.path}
+                    </span>
+                    {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes) && (
+                      <span className="font-mono text-[0.65625rem] text-slate-400 dark:text-slate-500">
+                        · {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes)}
+                      </span>
+                    )}
+                    {imageDims &&
+                      (loadedPreview?.kind === 'image' ||
+                        (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) && (
+                        <span className="font-mono text-[0.65625rem] text-slate-400 dark:text-slate-500">
+                          · {imageDims.w}×{imageDims.h}px
+                        </span>
+                      )}
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {loadedPreview?.kind === 'svg' && (
+                      <div
+                        role="group"
+                        aria-label="Режим просмотра SVG"
+                        className="inline-flex items-center rounded-md border border-slate-300/80 bg-slate-100 p-0.5 text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
+                      >
+                        <button
+                          type="button"
+                          data-testid="asset-svg-mode-visual"
+                          aria-pressed={svgViewMode === 'visual'}
+                          onClick={() => setSvgViewMode('visual')}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                            svgViewMode === 'visual'
+                              ? 'mwai-accent-soft'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          <Eye className="h-3 w-3" />
+                          Визуально
+                        </button>
+                        <button
+                          type="button"
+                          data-testid="asset-svg-mode-code"
+                          aria-pressed={svgViewMode === 'code'}
+                          onClick={() => setSvgViewMode('code')}
+                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                            svgViewMode === 'code'
+                              ? 'mwai-accent-soft'
+                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                          }`}
+                        >
+                          <Code2 className="h-3 w-3" />
+                          Код
+                        </button>
+                      </div>
+                    )}
+                    {(loadedPreview?.kind === 'image' ||
+                      (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) && (
+                      <button
+                        type="button"
+                        data-testid="asset-zoom-toggle"
+                        onClick={() =>
+                          setImageZoomMode((m) => (m === 'fit' ? 'actual' : 'fit'))
+                        }
+                        title={
+                          imageZoomMode === 'fit'
+                            ? 'Показать в масштабе 1:1'
+                            : 'Вписать в область просмотра'
+                        }
+                        className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 text-[0.6875rem] font-medium text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        {imageZoomMode === 'fit' ? (
+                          <>
+                            <Maximize2 className="h-3 w-3" />
+                            1:1
+                          </>
+                        ) : (
+                          <>
+                            <Minimize2 className="h-3 w-3" />
+                            Вписать
+                          </>
+                        )}
+                      </button>
+                    )}
+                    {desktop && onOpenProjectPathInSystem && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenProjectPathInSystem(selectedFile.path)}
+                        title="Открыть в системной программе"
+                        aria-label="Открыть в системной программе"
+                        className="rounded border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <ExternalLink className="h-3 w-3" />
+                      </button>
+                    )}
+                    {desktop && onRevealProjectPathInExplorer && (
+                      <button
+                        type="button"
+                        onClick={() => onRevealProjectPathInExplorer(selectedFile.path)}
+                        title="Показать в проводнике"
+                        aria-label="Показать в проводнике"
+                        className="rounded border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <FolderOpen className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
                 </div>
+
                 {loadingFile ? (
                   <p className="text-xs text-slate-500 dark:text-slate-400">Чтение файла…</p>
                 ) : fileError ? (
                   <p className="text-xs text-rose-600 dark:text-rose-400">{fileError}</p>
+                ) : (loadedPreview?.kind === 'image' ||
+                    (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) &&
+                  loadedPreview.dataUrl ? (
+                  <div
+                    className="flex min-h-[180px] items-center justify-center overflow-auto rounded-xl border border-slate-300/80 p-4 dark:border-slate-800 bg-[length:16px_16px] bg-[image:linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16)),linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16))] bg-[position:0_0,8px_8px]"
+                  >
+                    <img
+                      src={loadedPreview.dataUrl}
+                      alt={selectedFile.name}
+                      data-testid={
+                        loadedPreview.kind === 'svg'
+                          ? 'asset-svg-visual-preview'
+                          : 'asset-image-preview'
+                      }
+                      onLoad={(e) => {
+                        const img = e.currentTarget;
+                        if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                          setImageDims({ w: img.naturalWidth, h: img.naturalHeight });
+                        }
+                      }}
+                      className={
+                        imageZoomMode === 'fit'
+                          ? 'max-h-[300px] max-w-full object-contain drop-shadow-sm'
+                          : 'max-w-none drop-shadow-sm'
+                      }
+                    />
+                  </div>
+                ) : loadedPreview?.kind === 'audio' && loadedPreview.dataUrl ? (
+                  <div className="space-y-3 rounded-xl border border-slate-300/80 bg-slate-100/80 p-4 dark:border-slate-800 dark:bg-slate-900/70">
+                    <div className="flex items-center gap-2.5 text-xs">
+                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-600 dark:text-violet-300">
+                        <Volume2 className="h-4 w-4" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                          {selectedFile.name}
+                        </div>
+                        <div className="font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                          {loadedPreview.mimeType}
+                          {formatBytesCompact(loadedPreview.sizeBytes)
+                            ? ` · ${formatBytesCompact(loadedPreview.sizeBytes)}`
+                            : ''}
+                        </div>
+                      </div>
+                    </div>
+                    <audio
+                      controls
+                      preload="metadata"
+                      src={loadedPreview.dataUrl}
+                      data-testid="asset-audio-preview"
+                      className="w-full"
+                    />
+                  </div>
                 ) : (
-                  <pre className="rounded-lg border border-slate-300/80 bg-[#edf2f7] py-2 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto">
+                  <pre
+                    data-testid="asset-code-preview"
+                    className="rounded-lg border border-slate-300/80 bg-[#edf2f7] py-2 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto"
+                  >
                     {highlightedFileLines.map((rowTokens, idx) => (
                       <div key={idx} className="flex px-3">
                         <span className="mr-3 w-7 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
@@ -701,7 +1148,7 @@ export function AgentSidePanel({
               </div>
             ) : (
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Выберите файл в дереве выше для быстрого просмотра содержимого.
+                Выберите файл или ассет (PNG, ICO, SVG, WAV/MP3, код) в дереве выше для просмотра.
               </p>
             )}
           </div>
@@ -944,7 +1391,71 @@ export function AgentSidePanel({
             </div>
           ) : (
             <>
-              <div className="flex-1 overflow-y-auto p-3 space-y-1">
+              <div
+                data-testid="pty-output-area"
+                {...bindContextMenu(() => {
+                  const sel = window.getSelection()?.toString() ?? '';
+                  const items: ContextMenuItem[] = [];
+                  if (sel.trim()) {
+                    items.push({
+                      id: 'pty-copy-sel',
+                      label: 'Копировать выделенное',
+                      icon: <Copy className="h-3.5 w-3.5" />,
+                      shortcut: 'Ctrl+C',
+                      onSelect: () => {
+                        navigator.clipboard?.writeText(sel).catch(() => {});
+                      },
+                    });
+                  }
+                  if (project.ptyLines.length > 0) {
+                    items.push({
+                      id: 'pty-copy-all',
+                      label: 'Копировать весь вывод',
+                      icon: <Copy className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        navigator.clipboard?.writeText(project.ptyLines.join('\n')).catch(() => {});
+                      },
+                    });
+                  }
+                  items.push({
+                    id: 'pty-clear',
+                    label: 'Очистить терминал',
+                    icon: <Trash2 className="h-3.5 w-3.5" />,
+                    dividerBefore: items.length > 0,
+                    onSelect: onClearPty,
+                  });
+                  items.push({
+                    id: 'pty-start-restart',
+                    label: ptyRunning ? 'Перезапустить PTY' : 'Запустить PTY',
+                    icon: ptyRunning ? (
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    ) : (
+                      <Play className="h-3.5 w-3.5" />
+                    ),
+                    dividerBefore: true,
+                    onSelect: onStartPty,
+                  });
+                  if (ptyRunning) {
+                    items.push(
+                      {
+                        id: 'pty-ctrl-c',
+                        label: 'Отправить Ctrl+C',
+                        icon: <Terminal className="h-3.5 w-3.5" />,
+                        onSelect: onSendCtrlC,
+                      },
+                      {
+                        id: 'pty-stop',
+                        label: 'Остановить PTY',
+                        icon: <Square className="h-3.5 w-3.5" />,
+                        danger: true,
+                        onSelect: onStopPty,
+                      },
+                    );
+                  }
+                  return { title: 'Терминал (PTY)', items };
+                })}
+                className="flex-1 overflow-y-auto p-3 space-y-1"
+              >
                 {project.ptyLines.length === 0 ? (
                   <div className="text-slate-500">
                     Буфер пуст. Введите команду ниже (например, <span className="text-slate-300">git status</span> или <span className="text-slate-300">help</span>).
@@ -1001,7 +1512,53 @@ export function AgentSidePanel({
 
       {activeTab === 'preview' && (
         <div className="flex flex-1 flex-col min-h-0">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 px-3 py-2 text-[0.6875rem] dark:border-slate-800">
+          <div
+            {...bindContextMenu(() => {
+              const items: ContextMenuItem[] = [
+                {
+                  id: 'preview-refresh',
+                  label: 'Обновить превью',
+                  icon: <RefreshCw className="h-3.5 w-3.5" />,
+                  onSelect: () => setPreviewNonce((n) => n + 1),
+                },
+              ];
+              if (project.previewUrl && onOpenExternalUrl) {
+                items.push({
+                  id: 'preview-open-browser',
+                  label: 'Открыть в браузере',
+                  icon: <ExternalLink className="h-3.5 w-3.5" />,
+                  onSelect: () => onOpenExternalUrl(project.previewUrl!),
+                });
+              }
+              if (project.previewUrl) {
+                items.push({
+                  id: 'preview-copy-url',
+                  label: 'Скопировать URL превью',
+                  icon: <Copy className="h-3.5 w-3.5" />,
+                  onSelect: () => {
+                    navigator.clipboard?.writeText(project.previewUrl!).catch(() => {});
+                  },
+                });
+              }
+              if (onTogglePreviewServer) {
+                items.push({
+                  id: 'preview-toggle',
+                  label: project.previewRunning
+                    ? 'Остановить сервер превью'
+                    : 'Запустить сервер превью',
+                  icon: project.previewRunning ? (
+                    <Square className="h-3.5 w-3.5" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5" />
+                  ),
+                  dividerBefore: true,
+                  onSelect: () => onTogglePreviewServer(!project.previewRunning),
+                });
+              }
+              return { title: 'HTML-демо', items };
+            })}
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 px-3 py-2 text-[0.6875rem] dark:border-slate-800"
+          >
             <div className="flex min-w-0 items-center gap-1.5 font-mono text-slate-600 dark:text-slate-400">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${

@@ -43,6 +43,13 @@ pub fn is_tool_allowed(policy: AgentPolicy, tool_name: &str) -> bool {
             | "project_edit_file"
             | "project_multi_edit"
             | "project_delete_file"
+            | "project_generate_svg"
+            | "project_generate_image"
+            | "project_generate_icon"
+            | "project_generate_png"
+            | "project_generate_ico"
+            | "project_generate_audio"
+            | "project_generate_wav"
             | "project_run_command"
             | "git_commit"
             | "git_tag"
@@ -613,11 +620,94 @@ pub fn execute_project_tool_with_trust(
                 },
             }
         }
+        "project_generate_svg" => {
+            let Some(path) = arg_str(args, &["path", "file", "file_path"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр path".to_string(),
+                    output: "Ожидается {\"path\": \"assets/logo.svg\", \"svg\": \"<svg ...>...</svg>\"}".to_string(),
+                };
+            };
+            let Some(svg) = arg_str(args, &["svg", "content", "markup"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр svg".to_string(),
+                    output: "Ожидается строка с разметкой <svg ...>...</svg>.".to_string(),
+                };
+            };
+            match project::assets::generate_svg_asset_sandboxed(root_path, path, svg) {
+                Ok(msg) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Сгенерирован SVG {path}"),
+                    output: msg,
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка генерации SVG {path}"),
+                    output: err,
+                },
+            }
+        }
+        "project_generate_image"
+        | "project_generate_icon"
+        | "project_generate_png"
+        | "project_generate_ico" => {
+            let Some(path) = arg_str(args, &["path", "file", "file_path"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр path".to_string(),
+                    output: "Ожидается {\"path\": \"assets/icon.png\", \"width\": 256, \"shape\": \"squircle\", \"background\": \"#0ea5e9\", \"symbol\": \"MW\"}".to_string(),
+                };
+            };
+            match project::assets::generate_raster_asset_sandboxed(root_path, path, args) {
+                Ok(msg) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Сгенерирован растровый ассет {path}"),
+                    output: msg,
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка генерации изображения {path}"),
+                    output: err,
+                },
+            }
+        }
+        "project_generate_audio" | "project_generate_wav" => {
+            let Some(path) = arg_str(args, &["path", "file", "file_path"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр path".to_string(),
+                    output: "Ожидается {\"path\": \"assets/notify.wav\", \"preset\": \"chime|success|error|click|notification|levelup|beep\"}".to_string(),
+                };
+            };
+            match project::assets::generate_wav_asset_sandboxed(root_path, path, args) {
+                Ok(msg) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Сгенерирован аудио-ассет {path}"),
+                    output: msg,
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка генерации аудио {path}"),
+                    output: err,
+                },
+            }
+        }
         other => AgentToolExecutionResult {
             status: "error".to_string(),
             tool_name: other.to_string(),
             summary: format!("Неизвестный инструмент: {other}"),
-            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, git_status, git_diff, git_log, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, project_run_command, web_search".to_string(),
+            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, project_generate_svg, project_generate_image, project_generate_icon, project_generate_audio, git_status, git_diff, git_log, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, git_ci_wait, project_run_command, web_search".to_string(),
         },
     }
 }
@@ -633,6 +723,9 @@ pub async fn execute_project_tool_async(
     allow_local_shell: bool,
     shell_approved: bool,
     trusted_auto_release: bool,
+    git_service: Option<&str>,
+    git_service_url: Option<&str>,
+    git_service_token: Option<&str>,
 ) -> AgentToolExecutionResult {
     let normalized = tool_name.trim();
     if normalized == "web_search" {
@@ -677,7 +770,7 @@ pub async fn execute_project_tool_async(
             },
         };
     }
-    if normalized == "git_ci_status" {
+    if normalized == "git_ci_status" || normalized == "git_ci_wait" {
         let remote_url = project::run_git_args(
             root_path,
             git_dir_override,
@@ -685,11 +778,42 @@ pub async fn execute_project_tool_async(
         )
         .unwrap_or_default();
         let trimmed_remote = remote_url.trim();
-        let explicit_service = arg_str(args, &["service"]).map(|s| s.to_ascii_lowercase());
+        let explicit_service = arg_str(args, &["service"])
+            .or_else(|| git_service.filter(|s| !s.trim().is_empty() && s.trim() != "custom"))
+            .map(|s| s.trim().to_ascii_lowercase());
         let explicit_base = arg_str(args, &["service_url"])
+            .or_else(|| git_service_url.filter(|s| !s.trim().is_empty()))
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
         let explicit_repo = arg_str(args, &["repo"]).map(ToString::to_string);
+        let ui_token = git_service_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        // Default git_ci_wait uses non-blocking background watcher handoff so the LLM slot stays free.
+        // Set blocking=true only if synchronous in-tool polling is explicitly requested.
+        let should_wait = args
+            .get("blocking")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || (normalized == "git_ci_status"
+                && args.get("wait").and_then(|v| v.as_bool()).unwrap_or(false));
+        let target_run_id = args.get("run_id").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+        });
+        let branch_filter = arg_str(args, &["branch"]).map(|s| s.trim().to_string());
+        let max_wait_secs = args
+            .get("max_wait_secs")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(15, 900))
+            .unwrap_or(300);
+        let poll_interval_secs = args
+            .get("poll_interval_secs")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(5, 60))
+            .unwrap_or(15);
 
         let detected_service = explicit_service.unwrap_or_else(|| {
             let low = trimmed_remote.to_ascii_lowercase();
@@ -746,7 +870,7 @@ pub async fn execute_project_tool_async(
             .unwrap_or(5);
 
         let client = match reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(12))
+            .timeout(std::time::Duration::from_secs(15))
             .user_agent(concat!("mwai-agent/", env!("CARGO_PKG_VERSION")))
             .build()
         {
@@ -770,276 +894,546 @@ pub async fn execute_project_tool_async(
                 _ => "https://github.com".to_string(),
             });
 
-        if detected_service == "gitlab" {
-            let encoded_slug = slug.replace('/', "%2F");
-            let api_url = format!(
-                "{service_base}/api/v4/projects/{encoded_slug}/pipelines?per_page={limit}"
-            );
-            let mut req = client.get(&api_url);
-            if let Ok(tok) = std::env::var("GITLAB_TOKEN") {
-                let clean = tok.trim();
-                if !clean.is_empty() {
-                    req = req.header("PRIVATE-TOKEN", clean);
-                }
-            }
-            return match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let runs: Vec<Value> = resp.json().await.unwrap_or_default();
-                    if runs.is_empty() {
-                        return AgentToolExecutionResult {
-                            status: "ok".to_string(),
-                            tool_name: normalized.to_string(),
-                            summary: format!("GitLab CI ({slug}): пайплайнов пока нет"),
-                            output: format!("{service_base}/{slug}/-/pipelines"),
-                        };
-                    }
-                    let lines: Vec<String> = runs
-                        .iter()
-                        .take(limit as usize)
-                        .map(|r| {
-                            let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                            let ref_name = r.get("ref").and_then(|v| v.as_str()).unwrap_or("-");
-                            let id = r.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let url = r.get("web_url").and_then(|v| v.as_str()).unwrap_or("");
-                            format!("- [{status}] #{id} ({ref_name})\n  {url}")
-                        })
-                        .collect();
-                    let latest = runs[0].get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
-                    AgentToolExecutionResult {
-                        status: "ok".to_string(),
-                        tool_name: normalized.to_string(),
-                        summary: format!("GitLab CI ({slug}): последний пайплайн — {latest}"),
-                        output: truncate_output(lines.join("\n"), 6000),
-                    }
-                }
-                Ok(resp) => AgentToolExecutionResult {
-                    status: "error".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("GitLab API вернул HTTP {}", resp.status()),
-                    output: format!("Проверьте вручную: {service_base}/{slug}/-/pipelines"),
-                },
-                Err(err) => AgentToolExecutionResult {
-                    status: "error".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("Сетевая ошибка GitLab CI ({slug})"),
-                    output: err.to_string(),
-                },
-            };
-        }
+        let is_pending_ci_state = |s: &str| -> bool {
+            let low = s.trim().to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "queued"
+                    | "in_progress"
+                    | "waiting"
+                    | "requested"
+                    | "pending"
+                    | "running"
+                    | "created"
+                    | "preparing"
+                    | "scheduled"
+                    | "manual"
+                    | "building"
+            )
+        };
+        let is_failed_ci_state = |s: &str| -> bool {
+            let low = s.trim().to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "failure" | "failed" | "timed_out" | "cancelled" | "canceled" | "action_required" | "error" | "stopped"
+            )
+        };
 
-        if detected_service == "gitea" || detected_service == "forgejo" {
-            let api_url = format!(
-                "{service_base}/api/v1/repos/{slug}/actions/runs?limit={limit}"
-            );
-            let mut req = client.get(&api_url);
-            if let Ok(tok) = std::env::var("GITEA_TOKEN") {
-                let clean = tok.trim();
-                if !clean.is_empty() {
-                    req = req.header("Authorization", format!("token {clean}"));
-                }
-            }
-            return match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let json: Value = resp.json().await.unwrap_or_default();
-                    let runs = json
-                        .get("workflow_runs")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if runs.is_empty() {
-                        return AgentToolExecutionResult {
-                            status: "ok".to_string(),
-                            tool_name: normalized.to_string(),
-                            summary: format!("Gitea/Forgejo Actions ({slug}): запусков пока нет"),
-                            output: format!("{service_base}/{slug}/actions"),
-                        };
-                    }
-                    let lines: Vec<String> = runs
-                        .iter()
-                        .take(limit as usize)
-                        .map(|r| {
-                            let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                            let conclusion = r.get("conclusion").and_then(|v| v.as_str()).unwrap_or("pending");
-                            let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
-                            let url = r.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
-                            format!("- [{status}/{conclusion}] {name}\n  {url}")
-                        })
-                        .collect();
-                    let latest = runs[0]
-                        .get("conclusion")
-                        .and_then(|v| v.as_str())
-                        .or_else(|| runs[0].get("status").and_then(|v| v.as_str()))
-                        .unwrap_or("unknown");
-                    AgentToolExecutionResult {
-                        status: "ok".to_string(),
-                        tool_name: normalized.to_string(),
-                        summary: format!("Gitea/Forgejo CI ({slug}): последний запуск — {latest}"),
-                        output: truncate_output(lines.join("\n"), 6000),
-                    }
-                }
-                Ok(resp) => AgentToolExecutionResult {
-                    status: "error".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("Gitea/Forgejo API вернул HTTP {}", resp.status()),
-                    output: format!("Проверьте вручную: {service_base}/{slug}/actions"),
-                },
-                Err(err) => AgentToolExecutionResult {
-                    status: "error".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("Сетевая ошибка Gitea/Forgejo CI ({slug})"),
-                    output: err.to_string(),
-                },
-            };
-        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_wait_secs);
+        let mut polls = 0u32;
 
-        if detected_service == "bitbucket" {
-            let api_url = format!(
-                "https://api.bitbucket.org/2.0/repositories/{slug}/pipelines/?sort=-created_on&pagelen={limit}"
-            );
-            let mut req = client.get(&api_url);
-            if let Ok(tok) = std::env::var("BITBUCKET_TOKEN") {
-                let clean = tok.trim();
-                if !clean.is_empty() {
-                    req = req.bearer_auth(clean);
+        loop {
+            polls += 1;
+
+            if detected_service == "gitlab" {
+                let encoded_slug = slug.replace('/', "%2F");
+                let api_url = if let Some(rid) = target_run_id {
+                    format!("{service_base}/api/v4/projects/{encoded_slug}/pipelines/{rid}")
+                } else if let Some(ref br) = branch_filter {
+                    format!("{service_base}/api/v4/projects/{encoded_slug}/pipelines?ref={br}&per_page={limit}")
+                } else {
+                    format!("{service_base}/api/v4/projects/{encoded_slug}/pipelines?per_page={limit}")
+                };
+                let mut req = client.get(&api_url);
+                let tok = ui_token
+                    .clone()
+                    .or_else(|| std::env::var("GITLAB_TOKEN").ok());
+                if let Some(ref t) = tok {
+                    let clean = t.trim();
+                    if !clean.is_empty() {
+                        req = req.header("PRIVATE-TOKEN", clean);
+                    }
                 }
-            }
-            return match req.send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let json: Value = resp.json().await.unwrap_or_default();
-                    let runs = json
-                        .get("values")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    if runs.is_empty() {
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let runs: Vec<Value> = if target_run_id.is_some() {
+                            resp.json::<Value>().await.ok().into_iter().collect()
+                        } else {
+                            resp.json().await.unwrap_or_default()
+                        };
+                        if runs.is_empty() {
+                            if should_wait && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                                continue;
+                            }
+                            return AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: normalized.to_string(),
+                                summary: format!("GitLab CI ({slug}): пайплайнов пока нет"),
+                                output: format!("{service_base}/{slug}/-/pipelines"),
+                            };
+                        }
+                        let latest_status = runs[0].get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let latest_id = runs[0].get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if should_wait && is_pending_ci_state(latest_status) && std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                            continue;
+                        }
+                        let mut lines: Vec<String> = runs
+                            .iter()
+                            .take(limit as usize)
+                            .map(|r| {
+                                let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                                let ref_name = r.get("ref").and_then(|v| v.as_str()).unwrap_or("-");
+                                let id = r.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let url = r.get("web_url").and_then(|v| v.as_str()).unwrap_or("");
+                                format!("- [{status}] #{id} ({ref_name})\n  {url}")
+                            })
+                            .collect();
+                        if is_failed_ci_state(latest_status) && latest_id > 0 {
+                            let jobs_url = format!("{service_base}/api/v4/projects/{encoded_slug}/pipelines/{latest_id}/jobs");
+                            let mut jreq = client.get(&jobs_url);
+                            if let Some(ref t) = tok {
+                                if !t.trim().is_empty() {
+                                    jreq = jreq.header("PRIVATE-TOKEN", t.trim());
+                                }
+                            }
+                            if let Ok(jresp) = jreq.send().await {
+                                if jresp.status().is_success() {
+                                    let jobs: Vec<Value> = jresp.json().await.unwrap_or_default();
+                                    let failed_jobs: Vec<String> = jobs
+                                        .iter()
+                                        .filter(|j| is_failed_ci_state(j.get("status").and_then(|v| v.as_str()).unwrap_or("")))
+                                        .map(|j| {
+                                            let jn = j.get("name").and_then(|v| v.as_str()).unwrap_or("job");
+                                            let ju = j.get("web_url").and_then(|v| v.as_str()).unwrap_or("");
+                                            format!("  ✗ Упала джоба: {jn} {ju}")
+                                        })
+                                        .collect();
+                                    if !failed_jobs.is_empty() {
+                                        lines.push(String::new());
+                                        lines.extend(failed_jobs);
+                                    }
+                                }
+                            }
+                        }
+                        let state_tag = if is_failed_ci_state(latest_status) {
+                            "[CI_STATE:failure]"
+                        } else if is_pending_ci_state(latest_status) {
+                            "[CI_STATE:pending]"
+                        } else {
+                            "[CI_STATE:success]"
+                        };
+                        if should_wait && is_pending_ci_state(latest_status) {
+                            lines.push(format!("\nТаймаут ожидания ({max_wait_secs} с, опросов: {polls}): пайплайн ещё {latest_status}."));
+                        }
                         return AgentToolExecutionResult {
-                            status: "ok".to_string(),
+                            status: if is_failed_ci_state(latest_status) { "error" } else { "ok" }.to_string(),
                             tool_name: normalized.to_string(),
-                            summary: format!("Bitbucket Pipelines ({slug}): запусков пока нет"),
-                            output: format!("https://bitbucket.org/{slug}/pipelines"),
+                            summary: format!("GitLab CI ({slug}): #{latest_id} — {latest_status}"),
+                            output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 6500),
                         };
                     }
-                    let lines: Vec<String> = runs
-                        .iter()
-                        .take(limit as usize)
-                        .map(|r| {
-                            let state = r
-                                .get("state")
+                    Ok(resp) => {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("GitLab API вернул HTTP {}", resp.status()),
+                            output: format!("Проверьте вручную: {service_base}/{slug}/-/pipelines"),
+                        };
+                    }
+                    Err(err) => {
+                        if should_wait && std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                            continue;
+                        }
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Сетевая ошибка GitLab CI ({slug})"),
+                            output: err.to_string(),
+                        };
+                    }
+                }
+            }
+
+            if detected_service == "gitea" || detected_service == "forgejo" {
+                let api_url = format!("{service_base}/api/v1/repos/{slug}/actions/runs?limit={limit}");
+                let mut req = client.get(&api_url);
+                let tok = ui_token
+                    .clone()
+                    .or_else(|| std::env::var("GITEA_TOKEN").ok());
+                if let Some(ref t) = tok {
+                    let clean = t.trim();
+                    if !clean.is_empty() {
+                        req = req.header("Authorization", format!("token {clean}"));
+                    }
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let json: Value = resp.json().await.unwrap_or_default();
+                        let runs = json
+                            .get("workflow_runs")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        if runs.is_empty() {
+                            if should_wait && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                                continue;
+                            }
+                            return AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: normalized.to_string(),
+                                summary: format!("Gitea/Forgejo Actions ({slug}): запусков пока нет"),
+                                output: format!("{service_base}/{slug}/actions"),
+                            };
+                        }
+                        let target = target_run_id
+                            .and_then(|rid| runs.iter().find(|r| r.get("id").and_then(|v| v.as_u64()) == Some(rid)))
+                            .unwrap_or(&runs[0]);
+                        let raw_status = target.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let raw_conc = target.get("conclusion").and_then(|v| v.as_str()).unwrap_or("");
+                        let latest_state = if !raw_conc.is_empty() { raw_conc } else { raw_status };
+                        if should_wait && is_pending_ci_state(latest_state) && std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                            continue;
+                        }
+                        let mut lines: Vec<String> = runs
+                            .iter()
+                            .take(limit as usize)
+                            .map(|r| {
+                                let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                                let conclusion = r.get("conclusion").and_then(|v| v.as_str()).unwrap_or("pending");
+                                let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
+                                let url = r.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                                format!("- [{status}/{conclusion}] {name}\n  {url}")
+                            })
+                            .collect();
+                        let state_tag = if is_failed_ci_state(latest_state) {
+                            "[CI_STATE:failure]"
+                        } else if is_pending_ci_state(latest_state) {
+                            "[CI_STATE:pending]"
+                        } else {
+                            "[CI_STATE:success]"
+                        };
+                        if should_wait && is_pending_ci_state(latest_state) {
+                            lines.push(format!("\nТаймаут ожидания ({max_wait_secs} с, опросов: {polls}): запуск ещё {latest_state}."));
+                        }
+                        return AgentToolExecutionResult {
+                            status: if is_failed_ci_state(latest_state) { "error" } else { "ok" }.to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Gitea/Forgejo CI ({slug}): {latest_state}"),
+                            output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 6000),
+                        };
+                    }
+                    Ok(resp) => {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Gitea/Forgejo API вернул HTTP {}", resp.status()),
+                            output: format!("Проверьте вручную: {service_base}/{slug}/actions"),
+                        };
+                    }
+                    Err(err) => {
+                        if should_wait && std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                            continue;
+                        }
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Сетевая ошибка Gitea/Forgejo CI ({slug})"),
+                            output: err.to_string(),
+                        };
+                    }
+                }
+            }
+
+            if detected_service == "bitbucket" {
+                let api_url = format!(
+                    "https://api.bitbucket.org/2.0/repositories/{slug}/pipelines/?sort=-created_on&pagelen={limit}"
+                );
+                let mut req = client.get(&api_url);
+                let tok = ui_token
+                    .clone()
+                    .or_else(|| std::env::var("BITBUCKET_TOKEN").ok());
+                if let Some(ref t) = tok {
+                    let clean = t.trim();
+                    if !clean.is_empty() {
+                        req = req.bearer_auth(clean);
+                    }
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let json: Value = resp.json().await.unwrap_or_default();
+                        let runs = json
+                            .get("values")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        if runs.is_empty() {
+                            if should_wait && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                                continue;
+                            }
+                            return AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: normalized.to_string(),
+                                summary: format!("Bitbucket Pipelines ({slug}): запусков пока нет"),
+                                output: format!("https://bitbucket.org/{slug}/pipelines"),
+                            };
+                        }
+                        let state_of = |r: &Value| -> String {
+                            r.get("state")
                                 .and_then(|s| s.get("result"))
                                 .and_then(|x| x.get("name"))
                                 .or_else(|| r.get("state").and_then(|s| s.get("name")))
                                 .and_then(|v| v.as_str())
-                                .unwrap_or("?");
-                            let num = r.get("build_number").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let branch = r
-                                .get("target")
-                                .and_then(|t| t.get("ref_name"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("-");
-                            format!("- [{state}] #{num} ({branch})")
-                        })
-                        .collect();
-                    AgentToolExecutionResult {
-                        status: "ok".to_string(),
-                        tool_name: normalized.to_string(),
-                        summary: format!("Bitbucket CI ({slug}): получено {} запусков", lines.len()),
-                        output: truncate_output(lines.join("\n"), 6000),
+                                .unwrap_or("?")
+                                .to_string()
+                        };
+                        let latest_state = state_of(&runs[0]);
+                        if should_wait && is_pending_ci_state(&latest_state) && std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                            continue;
+                        }
+                        let mut lines: Vec<String> = runs
+                            .iter()
+                            .take(limit as usize)
+                            .map(|r| {
+                                let state = state_of(r);
+                                let num = r.get("build_number").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let branch = r
+                                    .get("target")
+                                    .and_then(|t| t.get("ref_name"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("-");
+                                format!("- [{state}] #{num} ({branch})")
+                            })
+                            .collect();
+                        let state_tag = if is_failed_ci_state(&latest_state) {
+                            "[CI_STATE:failure]"
+                        } else if is_pending_ci_state(&latest_state) {
+                            "[CI_STATE:pending]"
+                        } else {
+                            "[CI_STATE:success]"
+                        };
+                        if should_wait && is_pending_ci_state(&latest_state) {
+                            lines.push(format!("\nТаймаут ожидания ({max_wait_secs} с, опросов: {polls}): запуск ещё {latest_state}."));
+                        }
+                        return AgentToolExecutionResult {
+                            status: if is_failed_ci_state(&latest_state) { "error" } else { "ok" }.to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Bitbucket CI ({slug}): {latest_state}"),
+                            output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 6000),
+                        };
+                    }
+                    Ok(resp) => {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Bitbucket API вернул HTTP {}", resp.status()),
+                            output: format!("Проверьте вручную: https://bitbucket.org/{slug}/pipelines"),
+                        };
+                    }
+                    Err(err) => {
+                        if should_wait && std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                            continue;
+                        }
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Сетевая ошибка Bitbucket CI ({slug})"),
+                            output: err.to_string(),
+                        };
                     }
                 }
-                Ok(resp) => AgentToolExecutionResult {
-                    status: "error".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("Bitbucket API вернул HTTP {}", resp.status()),
-                    output: format!("Проверьте вручную: https://bitbucket.org/{slug}/pipelines"),
-                },
-                Err(err) => AgentToolExecutionResult {
-                    status: "error".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("Сетевая ошибка Bitbucket CI ({slug})"),
-                    output: err.to_string(),
-                },
-            };
-        }
-
-        // Default: GitHub Actions
-        let api_url = format!("https://api.github.com/repos/{slug}/actions/runs?per_page={limit}");
-        let mut req = client
-            .get(&api_url)
-            .header("Accept", "application/vnd.github+json");
-        if let Ok(tok) = std::env::var("GITHUB_TOKEN") {
-            let clean_tok = tok.trim();
-            if !clean_tok.is_empty() {
-                req = req.bearer_auth(clean_tok);
             }
-        }
-        return match req.send().await {
-            Ok(resp) if resp.status().is_success() => {
-                let json: Value = resp.json().await.unwrap_or_default();
-                let runs = json
-                    .get("workflow_runs")
-                    .and_then(|v| v.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                if runs.is_empty() {
-                    return AgentToolExecutionResult {
-                        status: "ok".to_string(),
-                        tool_name: normalized.to_string(),
-                        summary: format!("CI ({slug}): запусков пока нет"),
-                        output: format!("https://github.com/{slug}/actions"),
-                    };
+
+            // Default: GitHub Actions
+            let gh_api_base = if service_base == "https://github.com"
+                || service_base == "http://github.com"
+                || service_base.is_empty()
+            {
+                "https://api.github.com".to_string()
+            } else if service_base.contains("api.github.com") {
+                service_base.clone()
+            } else {
+                format!("{service_base}/api/v3")
+            };
+            let api_url = if let Some(rid) = target_run_id {
+                format!("{gh_api_base}/repos/{slug}/actions/runs/{rid}")
+            } else if let Some(ref br) = branch_filter {
+                format!("{gh_api_base}/repos/{slug}/actions/runs?branch={br}&per_page={limit}")
+            } else {
+                format!("{gh_api_base}/repos/{slug}/actions/runs?per_page={limit}")
+            };
+            let mut req = client
+                .get(&api_url)
+                .header("Accept", "application/vnd.github+json");
+            let tok = ui_token
+                .clone()
+                .or_else(|| std::env::var("GITHUB_TOKEN").ok());
+            if let Some(ref t) = tok {
+                let clean_tok = t.trim();
+                if !clean_tok.is_empty() {
+                    req = req.bearer_auth(clean_tok);
                 }
-                let mut lines: Vec<String> = Vec::new();
-                for r in runs.iter().take(limit as usize) {
-                    let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
-                    let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                    let conclusion = r
+            }
+            match req.send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    let json: Value = resp.json().await.unwrap_or_default();
+                    let runs: Vec<Value> = if target_run_id.is_some() {
+                        vec![json]
+                    } else {
+                        json.get("workflow_runs")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default()
+                    };
+                    if runs.is_empty() {
+                        if should_wait && std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                            continue;
+                        }
+                        return AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("CI ({slug}): запусков пока нет"),
+                            output: format!("https://github.com/{slug}/actions"),
+                        };
+                    }
+                    let latest = &runs[0];
+                    let latest_id = latest.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let latest_status = latest.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                    let latest_conclusion = latest
                         .get("conclusion")
                         .and_then(|v| v.as_str())
-                        .unwrap_or("pending");
-                    let branch = r
-                        .get("head_branch")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("-");
-                    let title = r
-                        .get("display_title")
-                        .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let url = r.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
-                    lines.push(format!(
-                        "- [{status}/{conclusion}] {name} ({branch}) — {title}\n  {url}"
-                    ));
+                    let effective_state = if !latest_conclusion.is_empty() {
+                        latest_conclusion
+                    } else {
+                        latest_status
+                    };
+                    if should_wait
+                        && (is_pending_ci_state(latest_status) || (latest_status != "completed" && latest_conclusion.is_empty()))
+                        && std::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                        continue;
+                    }
+
+                    let mut lines: Vec<String> = Vec::new();
+                    for r in runs.iter().take(limit as usize) {
+                        let id = r.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
+                        let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                        let conclusion = r
+                            .get("conclusion")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("pending");
+                        let branch = r
+                            .get("head_branch")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-");
+                        let title = r
+                            .get("display_title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let url = r.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                        lines.push(format!(
+                            "- [{status}/{conclusion}] #{id} {name} ({branch}) — {title}\n  {url}"
+                        ));
+                    }
+
+                    // Fetch failing job & step details automatically when CI fails so the agent can fix immediately.
+                    if is_failed_ci_state(effective_state) && latest_id > 0 {
+                        let jobs_url = format!("{gh_api_base}/repos/{slug}/actions/runs/{latest_id}/jobs?per_page=20");
+                        let mut jreq = client
+                            .get(&jobs_url)
+                            .header("Accept", "application/vnd.github+json");
+                        if let Some(ref t) = tok {
+                            if !t.trim().is_empty() {
+                                jreq = jreq.bearer_auth(t.trim());
+                            }
+                        }
+                        if let Ok(jresp) = jreq.send().await {
+                            if jresp.status().is_success() {
+                                let jjson: Value = jresp.json().await.unwrap_or_default();
+                                if let Some(jobs) = jjson.get("jobs").and_then(|v| v.as_array()) {
+                                    let mut fail_lines = Vec::new();
+                                    for j in jobs {
+                                        let jc = j.get("conclusion").and_then(|v| v.as_str()).unwrap_or("");
+                                        if is_failed_ci_state(jc) {
+                                            let jn = j.get("name").and_then(|v| v.as_str()).unwrap_or("job");
+                                            let ju = j.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                                            let failed_steps: Vec<String> = j
+                                                .get("steps")
+                                                .and_then(|v| v.as_array())
+                                                .map(|arr| {
+                                                    arr.iter()
+                                                        .filter(|st| is_failed_ci_state(st.get("conclusion").and_then(|v| v.as_str()).unwrap_or("")))
+                                                        .filter_map(|st| st.get("name").and_then(|v| v.as_str()).map(ToString::to_string))
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            let step_note = if failed_steps.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" (шаги: {})", failed_steps.join(", "))
+                                            };
+                                            fail_lines.push(format!("  ✗ Джоба «{jn}» [{jc}]{step_note}\n    {ju}"));
+                                        }
+                                    }
+                                    if !fail_lines.is_empty() {
+                                        lines.push("\nУпавшие джобы:".to_string());
+                                        lines.extend(fail_lines);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    let still_running = latest_status != "completed" && latest_conclusion.is_empty();
+                    let state_tag = if is_failed_ci_state(effective_state) {
+                        "[CI_STATE:failure]"
+                    } else if still_running || is_pending_ci_state(latest_status) {
+                        "[CI_STATE:pending]"
+                    } else {
+                        "[CI_STATE:success]"
+                    };
+                    if should_wait && still_running {
+                        lines.push(format!(
+                            "\nТаймаут ожидания ({max_wait_secs} с, опросов: {polls}): запуск #{latest_id} всё ещё {latest_status}."
+                        ));
+                    }
+                    return AgentToolExecutionResult {
+                        status: if is_failed_ci_state(effective_state) { "error" } else { "ok" }.to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!(
+                            "CI ({slug}): #{latest_id} — {effective_state}{}",
+                            if still_running { " (ожидание)" } else { "" }
+                        ),
+                        output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 7000),
+                    };
                 }
-                let latest = &runs[0];
-                let latest_state = latest
-                    .get("conclusion")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| latest.get("status").and_then(|v| v.as_str()))
-                    .unwrap_or("unknown");
-                AgentToolExecutionResult {
-                    status: "ok".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("CI ({slug}): последний запуск — {latest_state}"),
-                    output: truncate_output(lines.join("\n"), 6000),
+                Ok(resp) => {
+                    let code = resp.status();
+                    return AgentToolExecutionResult {
+                        status: "error".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("GitHub Actions API вернул HTTP {code}"),
+                        output: format!(
+                            "Не удалось получить список запусков для {slug}. Проверьте вручную: https://github.com/{slug}/actions"
+                        ),
+                    };
+                }
+                Err(err) => {
+                    if should_wait && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                        continue;
+                    }
+                    return AgentToolExecutionResult {
+                        status: "error".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("Сетевая ошибка при проверке CI ({slug})"),
+                        output: format!("{err}\nhttps://github.com/{slug}/actions"),
+                    };
                 }
             }
-            Ok(resp) => {
-                let code = resp.status();
-                AgentToolExecutionResult {
-                    status: "error".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("GitHub Actions API вернул HTTP {code}"),
-                    output: format!(
-                        "Не удалось получить список запусков для {slug}. Проверьте вручную: https://github.com/{slug}/actions"
-                    ),
-                }
-            }
-            Err(err) => AgentToolExecutionResult {
-                status: "error".to_string(),
-                tool_name: normalized.to_string(),
-                summary: format!("Сетевая ошибка при проверке CI ({slug})"),
-                output: format!("{err}\nhttps://github.com/{slug}/actions"),
-            },
-        };
+        }
     }
     if normalized != "project_run_command" {
         return execute_project_tool_with_trust(

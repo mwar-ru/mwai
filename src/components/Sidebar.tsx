@@ -1,9 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Copy,
+  Download,
   FolderGit2,
+  FolderOpen,
   FolderPlus,
   MessageSquarePlus,
   Pencil,
+  RefreshCw,
+  Settings2,
   Sun,
   Trash2,
   X,
@@ -14,6 +19,7 @@ import type {
   ChatSession,
   ProjectSession,
 } from '../types/mwai';
+import { useContextMenuBinder, type ContextMenuItem } from './ui/ContextMenu';
 
 interface SidebarProps {
   openMobile: boolean;
@@ -32,6 +38,11 @@ interface SidebarProps {
   onDeleteChat: (chatId: string) => void;
   onSelectProject: (projectId: string) => void;
   onCreateProject: () => void;
+  onExportChatMarkdown?: (chatId: string) => void;
+  onOpenProjectFolderInExplorer?: (project: ProjectSession) => void;
+  onConfigureProject?: (project: ProjectSession) => void;
+  onRefreshProject?: (projectId: string) => void;
+  onDeleteProject?: (projectId: string) => void;
   onStopRequest: (requestId: string) => void;
   widthPx?: number;
 }
@@ -53,10 +64,16 @@ export function Sidebar({
   onDeleteChat,
   onSelectProject,
   onCreateProject,
+  onExportChatMarkdown,
+  onOpenProjectFolderInExplorer,
+  onConfigureProject,
+  onRefreshProject,
+  onDeleteProject,
   onStopRequest,
   widthPx,
 }: SidebarProps) {
   const [renderedMobile, setRenderedMobile] = useState(openMobile);
+  const bindContextMenu = useContextMenuBinder();
 
   useEffect(() => {
     if (openMobile) {
@@ -127,6 +144,45 @@ export function Sidebar({
               return (
                 <div
                   key={chat.id}
+                  data-testid={`sidebar-chat-${chat.id}`}
+                  {...bindContextMenu(() => {
+                    const items: ContextMenuItem[] = [
+                      {
+                        id: 'chat-open',
+                        label: 'Открыть чат',
+                        icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
+                        onSelect: () => {
+                          onSelectChat(chat.id);
+                          onCloseMobile();
+                        },
+                      },
+                      {
+                        id: 'chat-edit',
+                        label: 'Название и системный промпт',
+                        icon: <Pencil className="h-3.5 w-3.5" />,
+                        onSelect: () => onEditChat(chat),
+                      },
+                    ];
+                    if (onExportChatMarkdown) {
+                      items.push({
+                        id: 'chat-export-md',
+                        label: 'Экспорт в Markdown',
+                        icon: <Download className="h-3.5 w-3.5" />,
+                        onSelect: () => onExportChatMarkdown(chat.id),
+                      });
+                    }
+                    if (chats.length > 1) {
+                      items.push({
+                        id: 'chat-delete',
+                        label: 'Удалить чат',
+                        icon: <Trash2 className="h-3.5 w-3.5" />,
+                        danger: true,
+                        dividerBefore: true,
+                        onSelect: () => onDeleteChat(chat.id),
+                      });
+                    }
+                    return { title: chat.title, items };
+                  })}
                   className={`group flex items-start justify-between gap-1 rounded-lg border px-2.5 py-2 transition-colors ${
                     isSelected
                       ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
@@ -197,10 +253,68 @@ export function Sidebar({
                 <button
                   key={proj.id}
                   type="button"
+                  data-testid={`sidebar-project-${proj.id}`}
                   onClick={() => {
                     onSelectProject(proj.id);
                     onCloseMobile();
                   }}
+                  {...bindContextMenu(() => {
+                    const items: ContextMenuItem[] = [
+                      {
+                        id: 'proj-open',
+                        label: 'Открыть проект',
+                        icon: <FolderGit2 className="h-3.5 w-3.5" />,
+                        onSelect: () => {
+                          onSelectProject(proj.id);
+                          onCloseMobile();
+                        },
+                      },
+                    ];
+                    if (onOpenProjectFolderInExplorer) {
+                      items.push({
+                        id: 'proj-explorer',
+                        label: 'Открыть папку в проводнике',
+                        icon: <FolderOpen className="h-3.5 w-3.5" />,
+                        onSelect: () => onOpenProjectFolderInExplorer(proj),
+                      });
+                    }
+                    items.push({
+                      id: 'proj-copy-path',
+                      label: 'Скопировать путь папки',
+                      icon: <Copy className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        navigator.clipboard?.writeText(proj.rootPath).catch(() => {});
+                      },
+                    });
+                    if (onRefreshProject) {
+                      items.push({
+                        id: 'proj-refresh',
+                        label: 'Обновить дерево файлов и Git',
+                        icon: <RefreshCw className="h-3.5 w-3.5" />,
+                        dividerBefore: true,
+                        onSelect: () => onRefreshProject(proj.id),
+                      });
+                    }
+                    if (onConfigureProject) {
+                      items.push({
+                        id: 'proj-config',
+                        label: 'Настроить папку и --git-dir',
+                        icon: <Settings2 className="h-3.5 w-3.5" />,
+                        onSelect: () => onConfigureProject(proj),
+                      });
+                    }
+                    if (onDeleteProject && projects.length > 1) {
+                      items.push({
+                        id: 'proj-delete',
+                        label: 'Убрать проект из списка',
+                        icon: <Trash2 className="h-3.5 w-3.5" />,
+                        danger: true,
+                        dividerBefore: true,
+                        onSelect: () => onDeleteProject(proj.id),
+                      });
+                    }
+                    return { title: proj.name, items };
+                  })}
                   className={`flex w-full flex-col rounded-lg border px-2.5 py-2 text-left transition-colors ${
                     isSelected
                       ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'

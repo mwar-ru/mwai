@@ -57,6 +57,7 @@ interface ComposerProps {
   }) => void;
   onStopCurrentScope: () => void;
   platform?: PlatformKind;
+  insertMention?: { text: string; seq: number } | null;
 }
 
 export function Composer({
@@ -81,12 +82,23 @@ export function Composer({
   onSend,
   onStopCurrentScope,
   platform = 'windows',
+  insertMention = null,
 }: ComposerProps) {
   const [text, setText] = useState('');
   const [noContext, setNoContext] = useState(false);
   const [tempContext, setTempContext] = useState(false);
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!insertMention?.text) return;
+    setText((prev) => {
+      const sep = prev.length > 0 && !/\s$/.test(prev) ? ' ' : '';
+      return `${prev}${sep}${insertMention.text} `;
+    });
+    textareaRef.current?.focus();
+  }, [insertMention?.seq]);
 
   const activeProvider =
     providers.find((p) => p.id === selectedProviderId) || providers[0];
@@ -400,6 +412,7 @@ export function Composer({
           </button>
 
           <textarea
+            ref={textareaRef}
             rows={1}
             value={text}
             onChange={(e) => {

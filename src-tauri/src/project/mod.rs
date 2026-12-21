@@ -1,3 +1,4 @@
+pub mod assets;
 pub mod preview;
 pub mod pty;
 
@@ -269,6 +270,13 @@ pub fn get_git_status_summary(
     git_dir_override: Option<&str>,
 ) -> Result<GitStatusSummary, String> {
     let mut cmd = Command::new("git");
+    cmd.stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     if let Some(git_dir) = git_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg(format!("--git-dir={git_dir}"));
         cmd.arg(format!("--work-tree={root_path}"));
@@ -606,6 +614,13 @@ pub fn collect_agents_md_hierarchy(root_path: &str) -> Result<(usize, String), S
 
 fn build_git_command(root_path: &str, git_dir_override: Option<&str>) -> Command {
     let mut cmd = Command::new("git");
+    cmd.stdin(std::process::Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     if let Some(git_dir) = git_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
         cmd.arg(format!("--git-dir={git_dir}"));
         cmd.arg(format!("--work-tree={root_path}"));

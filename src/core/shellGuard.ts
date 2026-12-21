@@ -96,6 +96,67 @@ export function stripAnsiCodes(input: string): string {
 }
 
 /**
+ * Filters non-interactive PowerShell profile PSReadLine errors (e.g.
+ * `Set-PSReadLineOption ... Неверный дескриптор.`) while preserving real stdout/stderr.
+ */
+export function filterPsReadLineNoise(input: string): string {
+  if (!input) return '';
+  const cleaned = stripAnsiCodes(input);
+  const lines = cleaned.split('\n');
+  const out: string[] = [];
+  let inPsReadLineBlock = false;
+  let sawBlockBody = false;
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^(Set-PSReadLineOption|Set-PSReadLineKeyHandler)\s*:/i.test(trimmed)) {
+      inPsReadLineBlock = true;
+      sawBlockBody = false;
+      continue;
+    }
+    if (inPsReadLineBlock) {
+      if (
+        /^Line\s*\|/i.test(trimmed) ||
+        /^Строка\s*\|/i.test(trimmed) ||
+        /^\d+\s*\|/.test(trimmed) ||
+        /^\|/.test(trimmed) ||
+        /^~\s*~*/.test(trimmed)
+      ) {
+        sawBlockBody = true;
+        continue;
+      }
+      if (!trimmed) {
+        if (sawBlockBody) {
+          inPsReadLineBlock = false;
+          sawBlockBody = false;
+        }
+        continue;
+      }
+      if (
+        /PSReadLine/i.test(trimmed) ||
+        /неверный дескриптор/i.test(trimmed) ||
+        /invalid handle/i.test(trimmed) ||
+        /predictionviewstyle/i.test(trimmed) ||
+        /console is redirected/i.test(trimmed)
+      ) {
+        continue;
+      }
+      inPsReadLineBlock = false;
+      sawBlockBody = false;
+    }
+    if (
+      /^(Set-PSReadLineOption|Set-PSReadLineKeyHandler)\b/i.test(trimmed) &&
+      (/psreadline/i.test(trimmed) || /predictionviewstyle/i.test(trimmed))
+    ) {
+      continue;
+    }
+    out.push(line);
+  }
+
+  return out.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
  * Returns true when shell command output is large enough to be rendered inside
  * a collapsed-by-default accordion block inside the system message.
  */

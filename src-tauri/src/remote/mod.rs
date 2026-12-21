@@ -1153,7 +1153,12 @@ fn collect_candidate_ipv4s() -> Vec<Ipv4Addr> {
 
     #[cfg(target_os = "windows")]
     {
-        if let Ok(out) = std::process::Command::new("ipconfig").output() {
+        use std::os::windows::process::CommandExt;
+        if let Ok(out) = std::process::Command::new("ipconfig")
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .output()
+        {
             let stdout = String::from_utf8_lossy(&out.stdout);
             candidates.extend(parse_windows_ipconfig_ipv4s(&stdout));
         }

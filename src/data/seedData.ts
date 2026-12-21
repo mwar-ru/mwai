@@ -16,7 +16,7 @@ export const SEED_PROVIDERS: ProviderConfig[] = [
     isOnline: true,
     allowParallel: true,
     maxConcurrent: 3,
-    models: ['openai-fast', 'openai', 'mistral', 'deepseek'],
+    models: ['openai-fast', 'openai'],
     favoriteModels: ['openai-fast'],
     contextLength: 32768,
     reasoningEfforts: ['none', 'low', 'medium'],
@@ -296,6 +296,37 @@ export const SEED_PROJECTS: ProjectSession[] = [
         ],
       },
       {
+        path: 'assets',
+        name: 'assets',
+        kind: 'dir',
+        children: [
+          {
+            path: 'assets/mwai-logo.svg',
+            name: 'mwai-logo.svg',
+            kind: 'file',
+            language: 'xml',
+            sizeBytes: 428,
+            content: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">\n  <defs>\n    <linearGradient id="mwai-g" x1="0" y1="0" x2="1" y2="1">\n      <stop offset="0%" stop-color="#0ea5e9" />\n      <stop offset="100%" stop-color="#6366f1" />\n    </linearGradient>\n  </defs>\n  <rect x="8" y="8" width="112" height="112" rx="28" fill="url(#mwai-g)" />\n  <path d="M34 90V38h13l17 24 17-24h13v52H81V58L64 81 47 58v32H34z" fill="#f8fafc" />\n</svg>`,
+          },
+          {
+            path: 'assets/mwai-icon.png',
+            name: 'mwai-icon.png',
+            kind: 'file',
+            sizeBytes: 678,
+            content:
+              'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADAAAAAwCAYAAABXAvmHAAACbUlEQVR42uWZ2U4UURCGeQlFBFcWRURUEBAVQUVEcUMBfQhZBUEFZHEDFwRBUJHnm+4GvTSGpOxJ54Si5nTTVUNgSiv5b6ZTyfd1zlKdycr6n2rPkgM53x3Y+82BXD95Xx3Ytxhk/4IDB744cNDPoXkHDs85kD/nQsFnFwpngxTNuHDkkwtH/RRPu3DMT8lHF45/CFL63oMT7zzYUujdPxKQvZSA7YIv83NyyoNTkx6cnkxDZtdyAnYavvytBxVvgqiGP/Pag8pXMSUyFb7KT/XLFVANf3ZiBWomIiQ0wJ8bDxHQAn9+LEiKgCb4C6MWAU3wtS+IgDb4i37qRpCERvj6YSSgEf4SFtAIf3lodV1AAv/7z9qGcOFpPxf+ynMkIHnzFADD02cm+M3TZ1z4FAHusrEJmDcfJWCWDX3GhW94hgQka54CbAZvYtY8/Z0LfxULSDYsBTBrfjMBs2FtAhz4xqdIQHLaUIA48HjD0t+48NcGkYDkqIwDGrZhbeHCN2EByTkfBypsw9rChb8+gAQkl1Rc+LA1T8OFv/EECUhuWA68uaSierjwGwQk40Gco5KOB1E9XPjmfiLAnW248OacD+vjwt/s+7kuIBnM4i6bsBuW9nPhb2EByVTJffP0nLcJcOBvP0YCkpE47IaNO1XSfi78nV4kIJnnKQB3nqf9XPi7WEDyMZLuPE/7ufAtPUhA8iWV7jxP+7nw97qRwHZ+BkpOGxt8ioA2+PtdSEAjfGsnEtAI34YFkqUaPlma4Ns7LAKa4B88+mX/j0A1vBHIdPiHUQLJUg1vSjW8KdXwuDJ2w0pqxy6pf7n+ApOQmCzEbRf4AAAAAElFTkSuQmCC',
+          },
+          {
+            path: 'assets/notify-chime.wav',
+            name: 'notify-chime.wav',
+            kind: 'file',
+            sizeBytes: 2924,
+            content:
+              'data:audio/wav;base64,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',
+          },
+        ],
+      },
+      {
         path: '.github/workflows/release.yml',
         name: '.github/workflows/release.yml',
         kind: 'file',
@@ -391,7 +422,7 @@ export const SEED_PROJECTS: ProjectSession[] = [
             summary: 'Прочитан src-tauri/tauri.conf.json (identifier: mwar.ru.mwai)',
             argsPreview: '{"path": "src-tauri/tauri.conf.json"}',
             argsText: '{\n  "path": "src-tauri/tauri.conf.json"\n}',
-            outputText: '{\n  "productName": "mwai",\n  "version": "0.2.3",\n  "identifier": "mwar.ru.mwai"\n}',
+            outputText: '{\n  "productName": "mwai",\n  "version": "0.2.4",\n  "identifier": "mwar.ru.mwai"\n}',
             durationMs: 11,
           },
           {
@@ -602,7 +633,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.2.3 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.2.4 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

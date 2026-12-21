@@ -59,7 +59,11 @@ const MUTATING_FILE_TOOLS = new Set([
 ]);
 
 export function hasMutatingFileTool(calls: Array<{ toolName: string; status: string }>): boolean {
-  return calls.some((c) => c.status === 'ok' && MUTATING_FILE_TOOLS.has(c.toolName));
+  return calls.some(
+    (c) =>
+      c.status === 'ok' &&
+      (MUTATING_FILE_TOOLS.has(c.toolName) || isAssetGeneratorTool(c.toolName)),
+  );
 }
 
 export function buildAgentToolsSpec(params: {
@@ -120,6 +124,9 @@ export function buildAgentToolsSpec(params: {
     `- project_edit_file: {"path": "относительный/путь", "old_text": "точный фрагмент", "new_text": "новый фрагмент"} — точечная замена (1 совпадение)`,
     `- project_multi_edit: {"path": "относительный/путь", "edits": [{"old_text": "...", "new_text": "..."}]} — атомарная серия замен в файле`,
     `- project_delete_file: {"path": "относительный/путь"} — удалить файл`,
+    `- project_generate_svg: {"path": "assets/logo.svg", "svg": "<svg ...>...</svg>"} — создать векторный SVG-ассет`,
+    `- project_generate_icon / project_generate_image: {"path": "assets/icon.png | icon.ico", "width": 256, "shape": "squircle|circle|rect|diamond|ring", "background": "#0ea5e9", "gradient_to": "#2563eb", "foreground": "#ffffff", "symbol": "MW", "shapes": [...]} — сгенерировать PNG или мульти-размерный ICO (также принимает base64)`,
+    `- project_generate_audio: {"path": "assets/notify.wav", "preset": "chime|success|error|click|notification|levelup|beep", "notes": [{"freq": 523.25, "duration_ms": 140, "wave": "sine|triangle|square|sawtooth", "gain": 0.45}]} — сгенерировать WAV-звук`,
     ``,
     `Git и выпуск релизов:`,
     `- git_status: {} — ветка и изменённые файлы`,
@@ -130,7 +137,8 @@ export function buildAgentToolsSpec(params: {
     `- git_push: {"remote": "origin", "branch": "main", "tags": true} — отправить коммиты/теги (${gitPushHint})`,
     `- git_restore: {"path": "относительный/путь"} — откатить незафиксированные правки файла`,
     `- git_repair_state: {"action": "abort_merge|abort_rebase|status"} — безопасно починить состояние git`,
-    `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5} — проверить статус последних запусков GitHub Actions`,
+    `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5, "run_id": 0, "branch": "main"} — проверить текущий статус CI (GitHub / GitLab / Gitea / Bitbucket)`,
+    `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — повесить фоновую задачу ожидания CI: если сборка ещё идёт (queued/in_progress), агент ставит задачу на паузу, освобождает слот и автоматически продолжит работу сразу после успеха или падения CI`,
     ``,
     `Команды, веб и память:`,
     shellLine,
@@ -139,6 +147,18 @@ export function buildAgentToolsSpec(params: {
     ...(mcpPromptSection?.trim() ? ['', mcpPromptSection.trim()] : []),
     ...(customCommandsPromptSection?.trim() ? ['', customCommandsPromptSection.trim()] : []),
   ].join('\n');
+}
+
+export function isAssetGeneratorTool(name: string): boolean {
+  return (
+    name === 'project_generate_svg' ||
+    name === 'project_generate_image' ||
+    name === 'project_generate_icon' ||
+    name === 'project_generate_png' ||
+    name === 'project_generate_ico' ||
+    name === 'project_generate_audio' ||
+    name === 'project_generate_wav'
+  );
 }
 
 export function buildAgentSystemPrompt(params: {
@@ -158,6 +178,9 @@ export function buildAgentSystemPrompt(params: {
   mcpPromptSection?: string;
   customCommandsPromptSection?: string;
   currentDate?: string;
+  currentDateTime?: string;
+  deviceInfo?: string;
+  envCapabilities?: string;
 }): string {
   const {
     projectId,
@@ -176,6 +199,9 @@ export function buildAgentSystemPrompt(params: {
     mcpPromptSection,
     customCommandsPromptSection,
     currentDate,
+    currentDateTime,
+    deviceInfo,
+    envCapabilities,
   } = params;
 
   const fileList =
@@ -194,9 +220,13 @@ export function buildAgentSystemPrompt(params: {
   });
 
   const template = baseTemplate?.trim() || DEFAULT_AGENT_BASE_TEMPLATE;
+  const fallbackDate = currentDate ?? new Date().toISOString().slice(0, 10);
 
   return renderPromptTemplate(template, {
-    current_date: currentDate ?? new Date().toISOString().slice(0, 10),
+    current_date: fallbackDate,
+    current_datetime: currentDateTime ?? fallbackDate,
+    device_info: deviceInfo ?? 'mwai workstation',
+    env_capabilities: envCapabilities ?? 'базовые инструменты агента',
     project_name: projectName,
     root_path: rootPath,
     policy_rules: formatPolicyRulesForPrompt(policy, trustedAutoRelease),
