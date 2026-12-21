@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { MessageItem } from '../types/mwai';
 import {
+  buildCompactionSummaryPrompt,
   estimateContextTokens,
+  extractCompactionCandidates,
   runThreeStageCompaction,
   shouldTriggerAutoCompact,
 } from './contextCompaction';
@@ -85,3 +87,28 @@ test('workspace export markdown and full JSON backup round-trip cleanly', () => 
   assert.equal(parsed.selfLearningRules.length, SEED_SELF_LEARNING_RULES.length);
   assert.equal(parsed.projects[0].plan?.steps.length, 4);
 });
+
+test('Stage 2 LLM compaction prompt extracts older turns and preserves Stage 3 plan anchor', () => {
+  const msgs = Array.from({ length: 10 }, (_, i) => makeMsg(i + 1));
+  const { older, kept } = extractCompactionCandidates(msgs, 4);
+  assert.equal(older.length, 6);
+  assert.equal(kept.length, 4);
+
+  const plan = createProjectPlan({ title: 'Полировка v0.2.1', steps: ['Сборка', 'Проверка CI'] });
+  const prompt = buildCompactionSummaryPrompt(older, plan);
+  assert.match(prompt, /Полировка v0\.2\.1/);
+  assert.match(prompt, /project_read_file/);
+
+  const compacted = runThreeStageCompaction({
+    messages: msgs,
+    keepRecent: 4,
+    plan,
+    llmSummaryText: '- Прочитаны модули mod2/mod4/mod6.\n- Осталось проверить CI.',
+    nowTime: '12:15',
+  });
+  assert.ok(compacted.summaryMessage);
+  assert.match(compacted.summaryMessage!.content, /ИИ-сводка 3-этапной компактификации/);
+  assert.match(compacted.summaryMessage!.content, /Осталось проверить CI/);
+  assert.match(compacted.summaryMessage!.content, /якорь плана/i);
+});
+

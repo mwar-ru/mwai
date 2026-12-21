@@ -94,6 +94,17 @@ struct RemotePolicyBody {
     policy: AgentPolicy,
 }
 
+#[derive(Debug, Deserialize)]
+struct RemotePlanCommentBody {
+    step_id: Option<String>,
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteApprovalResolveBody {
+    approved: bool,
+}
+
 pub struct RemoteHostManager {
     inner: Mutex<Option<RunningHostHandle>>,
     connected_clients: Arc<AtomicUsize>,
@@ -192,6 +203,9 @@ impl RemoteHostManager {
             .route("/api/snapshot", get(snapshot_handler))
             .route("/api/chats/:chat_id/message", post(send_chat_message_handler))
             .route("/api/projects/:project_id/policy", post(set_project_policy_handler))
+            .route("/api/projects/:project_id/plan/comment", post(add_plan_comment_handler))
+            .route("/api/projects/:project_id/approvals/:approval_id/resolve", post(resolve_approval_handler))
+            .route("/api/projects/:project_id/pty", get(get_pty_tail_handler))
             .route("/ws", get(ws_upgrade_handler))
             .layer(cors)
             .with_state(router_state);
@@ -397,6 +411,106 @@ async fn set_project_policy_handler(
     }
 }
 
+async fn add_plan_comment_handler(
+    State(state): State<RemoteRouterState>,
+    AxumPath(project_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<RemotePlanCommentBody>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers, &query) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Требуется корректный X-Mwai-Token" })),
+        )
+            .into_response();
+    }
+    let res = {
+        let mut guard = state.app_state.write().await;
+        guard
+            .append_plan_comment(&project_id, body.step_id, &body.text)
+            .map(|plan| (plan, guard.snapshot()))
+    };
+    match res {
+        Ok((plan, snap)) => {
+            let ev = serde_json::json!({
+                "type": "snapshot",
+                "reason": "plan_comment_added",
+                "project_id": project_id,
+                "data": snap,
+            });
+            let _ = state.events_tx.send(ev.to_string());
+            Json(serde_json::json!({ "ok": true, "plan": plan })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn resolve_approval_handler(
+    State(state): State<RemoteRouterState>,
+    AxumPath((project_id, approval_id)): AxumPath<(String, String)>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<RemoteApprovalResolveBody>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers, &query) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Требуется корректный X-Mwai-Token" })),
+        )
+            .into_response();
+    }
+    let res = {
+        let mut guard = state.app_state.write().await;
+        guard
+            .resolve_project_approval(&project_id, &approval_id, body.approved)
+            .map(|_| guard.snapshot())
+    };
+    match res {
+        Ok(snap) => {
+            let ev = serde_json::json!({
+                "type": "snapshot",
+                "reason": "approval_resolved",
+                "project_id": project_id,
+                "approval_id": approval_id,
+                "approved": body.approved,
+                "data": snap,
+            });
+            let _ = state.events_tx.send(ev.to_string());
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_pty_tail_handler(
+    State(state): State<RemoteRouterState>,
+    AxumPath(project_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers, &query) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Требуется корректный X-Mwai-Token" })),
+        )
+            .into_response();
+    }
+    let lines = {
+        let guard = state.app_state.read().await;
+        guard.pty_tails.get(&project_id).cloned().unwrap_or_default()
+    };
+    Json(serde_json::json!({ "project_id": project_id, "lines": lines })).into_response()
+}
+
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(state): State<RemoteRouterState>,
@@ -418,7 +532,15 @@ async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
         "type": "welcome",
         "app": "mwai",
         "version": env!("CARGO_PKG_VERSION"),
-        "capabilities": ["snapshot", "send_chat_message", "set_project_policy", "create_chat"],
+        "capabilities": [
+            "snapshot",
+            "send_chat_message",
+            "set_project_policy",
+            "create_chat",
+            "add_plan_comment",
+            "resolve_approval",
+            "get_pty_tail"
+        ],
     });
     let _ = socket.send(Message::Text(hello.to_string())).await;
 
@@ -506,6 +628,74 @@ async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
                                     }
                                 }
                             }
+                            "add_plan_comment" => {
+                                let project_id = parsed.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let step_id = parsed.get("step_id").and_then(|v| v.as_str()).map(ToString::to_string);
+                                let text = parsed.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                                let res = {
+                                    let mut guard = state.app_state.write().await;
+                                    guard
+                                        .append_plan_comment(project_id, step_id, text)
+                                        .map(|plan| (plan, guard.snapshot()))
+                                };
+                                match res {
+                                    Ok((plan, snap)) => {
+                                        let ev = serde_json::json!({
+                                            "type": "snapshot",
+                                            "reason": "plan_comment_added",
+                                            "project_id": project_id,
+                                            "plan": plan,
+                                            "data": snap,
+                                        });
+                                        let _ = state.events_tx.send(ev.to_string());
+                                    }
+                                    Err(e) => {
+                                        let err = serde_json::json!({ "type": "error", "action": "add_plan_comment", "error": e });
+                                        let _ = socket.send(Message::Text(err.to_string())).await;
+                                    }
+                                }
+                            }
+                            "resolve_approval" => {
+                                let project_id = parsed.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let approval_id = parsed.get("approval_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let approved = parsed.get("approved").and_then(|v| v.as_bool()).unwrap_or(false);
+                                let res = {
+                                    let mut guard = state.app_state.write().await;
+                                    guard
+                                        .resolve_project_approval(project_id, approval_id, approved)
+                                        .map(|_| guard.snapshot())
+                                };
+                                match res {
+                                    Ok(snap) => {
+                                        let ev = serde_json::json!({
+                                            "type": "snapshot",
+                                            "reason": "approval_resolved",
+                                            "project_id": project_id,
+                                            "approval_id": approval_id,
+                                            "approved": approved,
+                                            "data": snap,
+                                        });
+                                        let _ = state.events_tx.send(ev.to_string());
+                                    }
+                                    Err(e) => {
+                                        let err = serde_json::json!({ "type": "error", "action": "resolve_approval", "error": e });
+                                        let _ = socket.send(Message::Text(err.to_string())).await;
+                                    }
+                                }
+                            }
+                            "get_pty_tail" => {
+                                let project_id = parsed.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let lines = {
+                                    let guard = state.app_state.read().await;
+                                    guard.pty_tails.get(project_id).cloned().unwrap_or_default()
+                                };
+                                let resp = serde_json::json!({
+                                    "type": "pty_tail",
+                                    "project_id": project_id,
+                                    "lines": lines,
+                                });
+                                let _ = socket.send(Message::Text(resp.to_string())).await;
+                            }
                             _ => {}
                         }
                     }
@@ -589,14 +779,21 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
       </div>
     </div>
     <div id="projectsView" class="panel" style="display:none;">
-      <strong style="display:block;margin-bottom:10px;">Проекты и политика Агента</strong>
+      <strong style="display:block;margin-bottom:10px;">Проекты, План, Одобрения и PTY</strong>
       <div class="list" id="projectList"></div>
+      <div id="approvalsBox" style="margin-top:12px;"></div>
+      <div id="planBox" style="margin-top:12px;"></div>
+      <div id="ptyBox" style="margin-top:12px;"></div>
     </div>
   </main>
   <script>
-    let snap = null, ws = null, activeChatId = null, activeTab = 'chats';
+    let snap = null, ws = null, activeChatId = null, activeProjectId = null, activeTab = 'chats';
     const savedTok = localStorage.getItem('mwai_remote_tok') || '';
     document.getElementById('tok').value = savedTok;
+
+    function esc(s) {{
+      return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    }}
 
     function switchTab(tab) {{
       activeTab = tab;
@@ -613,7 +810,7 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
       const qs = tok ? '?token=' + encodeURIComponent(tok) : '';
       ws = new WebSocket(proto + '//' + location.host + '/ws' + qs);
       ws.onopen = () => {{
-        document.getElementById('status').textContent = 'Подключено по WebSocket (двусторонняя синхронизация)';
+        document.getElementById('status').textContent = 'Подключено по WebSocket (чаты · план · одобрения · PTY)';
         ws.send(JSON.stringify({{ type: 'get_snapshot' }}));
       }};
       ws.onmessage = (ev) => {{
@@ -622,6 +819,11 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
           if (msg.type === 'snapshot' && msg.data) {{
             snap = msg.data;
             if (!activeChatId && snap.chats?.length) activeChatId = snap.chats[0].id;
+            if (!activeProjectId && snap.projects?.length) activeProjectId = snap.projects[0].id;
+            render();
+          }} else if (msg.type === 'pty_tail' && snap) {{
+            snap.pty_tails = snap.pty_tails || {{}};
+            snap.pty_tails[msg.project_id] = msg.lines || [];
             render();
           }} else if (msg.type === 'error') {{
             document.getElementById('status').textContent = 'Ошибка: ' + msg.error;
@@ -642,7 +844,7 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
       (snap.chats || []).forEach(c => {{
         const div = document.createElement('div');
         div.className = 'item' + (c.id === activeChatId ? ' selected' : '');
-        div.innerHTML = '<span>' + c.title.replace(/</g,'&lt;') + '</span><span class="meta">' + (c.messages?.length || 0) + ' сообщ.</span>';
+        div.innerHTML = '<span>' + esc(c.title) + '</span><span class="meta">' + (c.messages?.length || 0) + ' сообщ.</span>';
         div.onclick = () => {{ activeChatId = c.id; render(); }};
         cl.appendChild(div);
       }});
@@ -661,22 +863,106 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
       pl.innerHTML = '';
       (snap.projects || []).forEach(p => {{
         const row = document.createElement('div');
-        row.className = 'item';
+        row.className = 'item' + (p.id === activeProjectId ? ' selected' : '');
+        row.onclick = () => {{ activeProjectId = p.id; render(); }};
         const left = document.createElement('div');
-        left.innerHTML = '<div><strong>' + p.name.replace(/</g,'&lt;') + '</strong></div><div class="meta">' + p.root_path.replace(/</g,'&lt;') + '</div>';
+        left.innerHTML = '<div><strong>' + esc(p.name) + '</strong></div><div class="meta">' + esc(p.root_path) + '</div>';
         const right = document.createElement('div');
         right.className = 'row';
         ['auto','plan','build'].forEach(pol => {{
           const b = document.createElement('button');
           b.className = 'policy-btn ' + (p.policy === pol ? 'active' : 'ghost');
           b.textContent = pol;
-          b.onclick = () => setPolicy(p.id, pol);
+          b.onclick = (e) => {{ e.stopPropagation(); setPolicy(p.id, pol); }};
           right.appendChild(b);
         }});
         row.appendChild(left);
         row.appendChild(right);
         pl.appendChild(row);
       }});
+
+      const approvalsBox = document.getElementById('approvalsBox');
+      approvalsBox.innerHTML = '';
+      const pending = ((snap.pending_approvals || {{}})[activeProjectId] || []).filter(a => a.status === 'pending');
+      if (pending.length) {{
+        const hdr = document.createElement('div');
+        hdr.innerHTML = '<strong style="color:#fbbf24;">Запросы одобрения (RepoBoundaryLock)</strong>';
+        approvalsBox.appendChild(hdr);
+        pending.forEach(a => {{
+          const box = document.createElement('div');
+          box.className = 'item';
+          box.style.marginTop = '6px';
+          box.innerHTML = '<div><div style="font-size:12px;font-weight:600;">' + esc(a.title) + '</div><div class="meta">' + esc(a.command) + '</div></div>';
+          const btns = document.createElement('div');
+          btns.className = 'row';
+          const okBtn = document.createElement('button');
+          okBtn.className = 'policy-btn';
+          okBtn.textContent = 'Одобрить';
+          okBtn.onclick = () => resolveApproval(activeProjectId, a.id, true);
+          const noBtn = document.createElement('button');
+          noBtn.className = 'policy-btn ghost';
+          noBtn.textContent = 'Отклонить';
+          noBtn.onclick = () => resolveApproval(activeProjectId, a.id, false);
+          btns.appendChild(okBtn);
+          btns.appendChild(noBtn);
+          box.appendChild(btns);
+          approvalsBox.appendChild(box);
+        }});
+      }}
+
+      const planBox = document.getElementById('planBox');
+      planBox.innerHTML = '';
+      const plan = (snap.project_plans || {{}})[activeProjectId];
+      const planHeader = document.createElement('div');
+      planHeader.innerHTML = '<strong>План задачи</strong>' + (plan ? ' <span class="meta">· ' + esc(plan.goal) + '</span>' : ' <span class="meta">· пока нет</span>');
+      planBox.appendChild(planHeader);
+      if (plan && Array.isArray(plan.steps)) {{
+        const list = document.createElement('div');
+        list.className = 'list';
+        list.style.marginTop = '6px';
+        plan.steps.forEach((s, i) => {{
+          const el = document.createElement('div');
+          el.className = 'msg assistant';
+          const mark = s.status === 'done' ? '[✓]' : s.status === 'in_progress' ? '[~]' : '[ ]';
+          el.textContent = mark + ' ' + (i + 1) + '. ' + s.title + (s.aiNote ? ' — ' + s.aiNote : '');
+          list.appendChild(el);
+        }});
+        planBox.appendChild(list);
+      }}
+      if (activeProjectId) {{
+        const cRow = document.createElement('div');
+        cRow.className = 'row';
+        cRow.style.marginTop = '8px';
+        const cIn = document.createElement('input');
+        cIn.id = 'planCommentInput';
+        cIn.placeholder = 'Комментарий или правка к плану...';
+        const cBtn = document.createElement('button');
+        cBtn.textContent = 'Отправить в план';
+        cBtn.onclick = () => addPlanComment(activeProjectId);
+        cRow.appendChild(cIn);
+        cRow.appendChild(cBtn);
+        planBox.appendChild(cRow);
+      }}
+
+      const ptyBox = document.getElementById('ptyBox');
+      ptyBox.innerHTML = '';
+      if (activeProjectId) {{
+        const pHdr = document.createElement('div');
+        pHdr.className = 'row';
+        pHdr.style.justifyContent = 'space-between';
+        pHdr.innerHTML = '<strong>Терминал PTY (последние строки)</strong>';
+        const refBtn = document.createElement('button');
+        refBtn.className = 'policy-btn ghost';
+        refBtn.textContent = 'Обновить PTY';
+        refBtn.onclick = () => refreshPty(activeProjectId);
+        pHdr.appendChild(refBtn);
+        ptyBox.appendChild(pHdr);
+        const lines = (snap.pty_tails || {{}})[activeProjectId] || [];
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'margin:6px 0 0;padding:10px;border-radius:10px;background:#050911;color:#cbd5e1;font-size:11px;max-height:200px;overflow:auto;white-space:pre-wrap;';
+        pre.textContent = lines.length ? lines.join('\n') : '(вывод терминала пуст)';
+        ptyBox.appendChild(pre);
+      }}
     }}
 
     function sendMessage() {{
@@ -695,6 +981,24 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
     function setPolicy(projectId, policy) {{
       if (!ws || ws.readyState !== 1) return;
       ws.send(JSON.stringify({{ type: 'set_project_policy', project_id: projectId, policy }}));
+    }}
+
+    function addPlanComment(projectId) {{
+      const el = document.getElementById('planCommentInput');
+      const text = el ? el.value.trim() : '';
+      if (!text || !ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({{ type: 'add_plan_comment', project_id: projectId, text }}));
+      el.value = '';
+    }}
+
+    function resolveApproval(projectId, approvalId, approved) {{
+      if (!ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({{ type: 'resolve_approval', project_id: projectId, approval_id: approvalId, approved }}));
+    }}
+
+    function refreshPty(projectId) {{
+      if (!ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({{ type: 'get_pty_tail', project_id: projectId }}));
     }}
   </script>
 </body>

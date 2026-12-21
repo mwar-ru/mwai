@@ -548,6 +548,37 @@ async fn get_project_preview_status(
 }
 
 #[tauri::command]
+async fn save_project_plan(
+    state: State<'_, SharedState>,
+    project_id: String,
+    plan: Option<serde_json::Value>,
+) -> Result<(), String> {
+    let mut guard = state.write().await;
+    guard.save_project_plan(&project_id, plan)
+}
+
+#[tauri::command]
+async fn save_self_learning_rules(
+    state: State<'_, SharedState>,
+    rules: Vec<serde_json::Value>,
+) -> Result<(), String> {
+    let mut guard = state.write().await;
+    guard.save_self_learning_rules(rules)
+}
+
+#[tauri::command]
+async fn sync_project_runtime(
+    state: State<'_, SharedState>,
+    project_id: String,
+    approvals: Option<Vec<serde_json::Value>>,
+    pty_lines: Option<Vec<String>>,
+) -> Result<(), String> {
+    let mut guard = state.write().await;
+    guard.sync_project_runtime(&project_id, approvals, pty_lines);
+    Ok(())
+}
+
+#[tauri::command]
 async fn pty_start_session(
     state: State<'_, SharedState>,
     pty: State<'_, SharedPty>,
@@ -877,6 +908,9 @@ pub fn run() {
             start_project_preview,
             stop_project_preview,
             get_project_preview_status,
+            save_project_plan,
+            save_self_learning_rules,
+            sync_project_runtime,
             pty_start_session,
             pty_write_input,
             pty_poll_output,

@@ -209,6 +209,7 @@ export interface PreviewServerStatus {
   previewDir: string;
   hasIndexHtml: boolean;
   gitignoreUpdated?: boolean;
+  reloadVersion?: number;
   error?: string | null;
 }
 

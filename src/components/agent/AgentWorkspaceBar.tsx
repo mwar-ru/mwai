@@ -442,10 +442,50 @@ export function AgentSidePanel({
 }: AgentSidePanelProps) {
   const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
   const [previewNonce, setPreviewNonce] = useState(0);
+  const [liveReload, setLiveReload] = useState(true);
+  const [lastReloadAt, setLastReloadAt] = useState<string | null>(null);
+  const previewFingerprintRef = useRef<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<ProjectFileNode | null>(null);
   const [loadedContent, setLoadedContent] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isTauri || !project.previewRunning || !project.previewUrl || !liveReload || tab !== 'preview') {
+      previewFingerprintRef.current = null;
+      return;
+    }
+    let versionUrl = '';
+    try {
+      versionUrl = new URL('/__mwai_version', project.previewUrl).toString();
+    } catch {
+      return;
+    }
+    let cancelled = false;
+    const pollVersion = async () => {
+      try {
+        const res = await fetch(versionUrl, { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const nextVer = (await res.text()).trim();
+        if (!nextVer) return;
+        if (previewFingerprintRef.current !== null && previewFingerprintRef.current !== nextVer) {
+          setPreviewNonce((n) => n + 1);
+          setLastReloadAt(new Date().toTimeString().slice(0, 8));
+        }
+        previewFingerprintRef.current = nextVer;
+      } catch {
+        // Ignore transient network errors while preview server restarts
+      }
+    };
+    void pollVersion();
+    const timer = window.setInterval(() => {
+      void pollVersion();
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isTauri, project.previewRunning, project.previewUrl, liveReload, tab]);
 
   useEffect(() => {
     if (tab !== 'none') {
@@ -960,6 +1000,33 @@ export function AgentSidePanel({
               </span>
             </div>
             <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-testid="preview-live-reload-toggle"
+                aria-pressed={liveReload}
+                onClick={() => setLiveReload((v) => !v)}
+                title={
+                  lastReloadAt
+                    ? `Автообновление при изменении файлов (последнее: ${lastReloadAt})`
+                    : 'Автообновление превью при изменении файлов'
+                }
+                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  liveReload
+                    ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : 'border-slate-300 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
+                }`}
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    liveReload && project.previewRunning
+                      ? 'bg-emerald-500'
+                      : liveReload
+                        ? 'bg-emerald-500/60'
+                        : 'bg-slate-400'
+                  }`}
+                />
+                Авто
+              </button>
               {onTogglePreviewServer && (
                 <button
                   type="button"
@@ -1006,7 +1073,9 @@ export function AgentSidePanel({
               key={`${project.previewUrl}-${previewNonce}`}
               title="Live HTML Preview"
               src={`${project.previewUrl}${project.previewUrl.includes('?') ? '&' : '?'}v=${previewNonce}`}
-              className="flex-1 w-full bg-slate-950"
+              className={`w-full bg-slate-950 ${
+                isOverlay ? 'h-[48vh] min-h-[280px] max-h-[460px]' : 'flex-1'
+              }`}
             />
           ) : (
             <iframe
@@ -1014,7 +1083,9 @@ export function AgentSidePanel({
               title="Live HTML Preview"
               sandbox=""
               srcDoc={project.previewHtml}
-              className="flex-1 w-full bg-slate-950"
+              className={`w-full bg-slate-950 ${
+                isOverlay ? 'h-[48vh] min-h-[280px] max-h-[460px]' : 'flex-1'
+              }`}
             />
           )}
         </div>

@@ -617,7 +617,7 @@ pub fn execute_project_tool_with_trust(
             status: "error".to_string(),
             tool_name: other.to_string(),
             summary: format!("Неизвестный инструмент: {other}"),
-            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, git_status, git_diff, git_log, git_commit, git_tag, git_push, git_restore, git_repair_state, project_run_command, web_search".to_string(),
+            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, git_status, git_diff, git_log, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, project_run_command, web_search".to_string(),
         },
     }
 }
@@ -674,6 +674,138 @@ pub async fn execute_project_tool_async(
                 tool_name: normalized.to_string(),
                 summary: format!("Ошибка веб-поиска «{query}»"),
                 output: err,
+            },
+        };
+    }
+    if normalized == "git_ci_status" {
+        let explicit_repo = arg_str(args, &["repo"]).map(ToString::to_string);
+        let slug = match explicit_repo.filter(|s| s.contains('/')) {
+            Some(r) => r.trim().trim_end_matches(".git").to_string(),
+            None => {
+                let remote_url = project::run_git_args(
+                    root_path,
+                    git_dir_override,
+                    &["remote", "get-url", "origin"],
+                )
+                .unwrap_or_default();
+                let trimmed = remote_url.trim();
+                let extracted = if let Some(pos) = trimmed.find("github.com") {
+                    trimmed[pos + "github.com".len()..]
+                        .trim_start_matches([':', '/'])
+                        .trim_end_matches('/')
+                        .trim_end_matches(".git")
+                        .to_string()
+                } else {
+                    String::new()
+                };
+                if extracted.contains('/') {
+                    extracted
+                } else {
+                    return AgentToolExecutionResult {
+                        status: "error".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: "Не удалось определить GitHub-репозиторий (origin)".to_string(),
+                        output: format!("origin={trimmed}. Укажите аргумент {{\"repo\": \"owner/name\"}}."),
+                    };
+                }
+            }
+        };
+        let limit = args
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(1, 10))
+            .unwrap_or(5);
+        let api_url = format!("https://api.github.com/repos/{slug}/actions/runs?per_page={limit}");
+        let client = match reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .user_agent("mwai-agent/0.2.1")
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Ошибка создания HTTP-клиента".to_string(),
+                    output: e.to_string(),
+                };
+            }
+        };
+        let mut req = client
+            .get(&api_url)
+            .header("Accept", "application/vnd.github+json");
+        if let Ok(tok) = std::env::var("GITHUB_TOKEN") {
+            let clean_tok = tok.trim();
+            if !clean_tok.is_empty() {
+                req = req.bearer_auth(clean_tok);
+            }
+        }
+        return match req.send().await {
+            Ok(resp) if resp.status().is_success() => {
+                let json: Value = resp.json().await.unwrap_or_default();
+                let runs = json
+                    .get("workflow_runs")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if runs.is_empty() {
+                    return AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("CI ({slug}): запусков пока нет"),
+                        output: format!("https://github.com/{slug}/actions"),
+                    };
+                }
+                let mut lines: Vec<String> = Vec::new();
+                for r in runs.iter().take(limit as usize) {
+                    let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
+                    let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+                    let conclusion = r
+                        .get("conclusion")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("pending");
+                    let branch = r
+                        .get("head_branch")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("-");
+                    let title = r
+                        .get("display_title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let url = r.get("html_url").and_then(|v| v.as_str()).unwrap_or("");
+                    lines.push(format!(
+                        "- [{status}/{conclusion}] {name} ({branch}) — {title}\n  {url}"
+                    ));
+                }
+                let latest = &runs[0];
+                let latest_state = latest
+                    .get("conclusion")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| latest.get("status").and_then(|v| v.as_str()))
+                    .unwrap_or("unknown");
+                AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("CI ({slug}): последний запуск — {latest_state}"),
+                    output: truncate_output(lines.join("\n"), 6000),
+                }
+            }
+            Ok(resp) => {
+                let code = resp.status();
+                AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("GitHub Actions API вернул HTTP {code}"),
+                    output: format!(
+                        "Не удалось получить список запусков для {slug}. Проверьте вручную: https://github.com/{slug}/actions"
+                    ),
+                }
+            }
+            Err(err) => AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: normalized.to_string(),
+                summary: format!("Сетевая ошибка при проверке CI ({slug})"),
+                output: format!("{err}\nhttps://github.com/{slug}/actions"),
             },
         };
     }

@@ -16,6 +16,7 @@ pub struct PreviewServerStatus {
     pub preview_dir: String,
     pub has_index_html: bool,
     pub gitignore_updated: bool,
+    pub reload_version: u64,
     pub error: Option<String>,
 }
 
@@ -96,6 +97,47 @@ fn ensure_preview_dir(root: &Path) -> Result<(PathBuf, bool), String> {
     Ok((preview_dir, gitignore_updated))
 }
 
+fn compute_dir_fingerprint(dir: &Path) -> u64 {
+    let mut hash: u64 = 14695981039346656037;
+    let mut stack: Vec<PathBuf> = vec![dir.to_path_buf()];
+    let mut count = 0usize;
+    while let Some(current) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            count += 1;
+            if count > 250 {
+                break;
+            }
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    stack.push(path);
+                } else {
+                    let len = meta.len();
+                    let modified = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let name = entry.file_name().to_string_lossy();
+                    for b in name.bytes() {
+                        hash ^= b as u64;
+                        hash = hash.wrapping_mul(1099511628211);
+                    }
+                    hash ^= len;
+                    hash = hash.wrapping_mul(1099511628211);
+                    hash ^= modified;
+                    hash = hash.wrapping_mul(1099511628211);
+                }
+            }
+        }
+    }
+    hash
+}
+
 impl PreviewServerManager {
     pub fn new() -> Self {
         Self::default()
@@ -124,12 +166,22 @@ impl PreviewServerManager {
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let serve_dir = ServeDir::new(&preview_dir).append_index_html_on_directories(true);
+        let version_dir = preview_dir.clone();
         let cors = CorsLayer::new()
             .allow_origin(Any)
             .allow_methods(Any)
             .allow_headers(Any);
 
-        let router = Router::new().fallback_service(serve_dir).layer(cors);
+        let router = Router::new()
+            .route(
+                "/__mwai_version",
+                axum::routing::get(move || {
+                    let d = version_dir.clone();
+                    async move { compute_dir_fingerprint(&d).to_string() }
+                }),
+            )
+            .fallback_service(serve_dir)
+            .layer(cors);
 
         tokio::spawn(async move {
             let server = axum::serve(listener, router).with_graceful_shutdown(async move {
@@ -155,6 +207,7 @@ impl PreviewServerManager {
             );
         }
 
+        let reload_version = compute_dir_fingerprint(&preview_dir);
         Ok(PreviewServerStatus {
             running: true,
             port,
@@ -163,6 +216,7 @@ impl PreviewServerManager {
             preview_dir: preview_dir_str,
             has_index_html,
             gitignore_updated,
+            reload_version,
             error: None,
         })
     }
@@ -182,6 +236,7 @@ impl PreviewServerManager {
                 preview_dir: handle.preview_dir,
                 has_index_html: false,
                 gitignore_updated: handle.gitignore_updated,
+                reload_version: 0,
                 error: None,
             };
         }
@@ -193,6 +248,7 @@ impl PreviewServerManager {
             preview_dir: String::new(),
             has_index_html: false,
             gitignore_updated: false,
+            reload_version: 0,
             error: None,
         }
     }
@@ -200,7 +256,9 @@ impl PreviewServerManager {
     pub async fn status(&self, project_id: &str) -> PreviewServerStatus {
         let map = self.handles.lock().await;
         if let Some(handle) = map.get(project_id) {
-            let has_index = Path::new(&handle.preview_dir).join("index.html").is_file();
+            let preview_path = Path::new(&handle.preview_dir);
+            let has_index = preview_path.join("index.html").is_file();
+            let reload_version = compute_dir_fingerprint(preview_path);
             PreviewServerStatus {
                 running: true,
                 port: handle.port,
@@ -209,6 +267,7 @@ impl PreviewServerManager {
                 preview_dir: handle.preview_dir.clone(),
                 has_index_html: has_index,
                 gitignore_updated: handle.gitignore_updated,
+                reload_version,
                 error: None,
             }
         } else {
@@ -220,6 +279,7 @@ impl PreviewServerManager {
                 preview_dir: String::new(),
                 has_index_html: false,
                 gitignore_updated: false,
+                reload_version: 0,
                 error: None,
             }
         }

@@ -227,6 +227,87 @@ export function formatSelfLearningRulesForPrompt(
   return lines.join('\n');
 }
 
+export interface ParsedReflectionRule {
+  scope: SelfLearningScope;
+  category: SelfLearningCategory;
+  ruleText: string;
+}
+
+const VALID_REFLECTION_CATEGORIES = new Set<SelfLearningCategory>([
+  'workflow',
+  'build',
+  'git',
+  'tools',
+  'style',
+]);
+
+export function buildSelfLearningReflectionPrompt(params: {
+  projectName: string;
+  taskGoal: string;
+  toolOutcomes: string[];
+  errorsOrGuardrails: string[];
+  finalAnswer?: string;
+}): string {
+  const outcomesBlock = params.toolOutcomes.slice(-14).join('\n') || '(нет записей)';
+  const errorsBlock = params.errorsOrGuardrails.slice(-8).join('\n') || '(ошибок и блокировок не было)';
+  const answerSnippet = (params.finalAnswer ?? '').trim().slice(0, 500);
+
+  return [
+    `Проанализируй завершённую задачу агента в проекте "${params.projectName}".`,
+    'Выдели не более 2 действительно полезных, коротких, переиспользуемых правил, которые помогут избежать повторных ошибок или ускорить будущие задачи.',
+    'Если новых неочевидных уроков нет — верни строго пустой JSON-массив [].',
+    'Формат ответа — ТОЛЬКО JSON-массив без пояснений:',
+    '[{"scope":"project","category":"build|git|workflow|tools|style","ruleText":"короткое правило"}]',
+    'Используй scope="global" только для универсальных инженерных правил, иначе "project".',
+    '',
+    `Цель задачи: ${params.taskGoal.slice(0, 400)}`,
+    `Выполненные инструменты:\n${outcomesBlock}`,
+    `Ошибки и сработавшие защиты:\n${errorsBlock}`,
+    answerSnippet ? `Итог агента:\n${answerSnippet}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function parseReflectionRules(rawText: string): ParsedReflectionRule[] {
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = (fenceMatch?.[1] ?? trimmed).trim();
+  const arrayMatch = candidate.match(/\[[\s\S]*\]/);
+  if (!arrayMatch) return [];
+
+  try {
+    const parsed = JSON.parse(arrayMatch[0]) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const results: ParsedReflectionRule[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const rawTextVal = typeof obj.ruleText === 'string'
+        ? obj.ruleText
+        : typeof obj.rule === 'string'
+          ? obj.rule
+          : '';
+      const cleanRule = normalizeRuleText(rawTextVal).slice(0, 320);
+      if (cleanRule.length < 12) continue;
+
+      const scope: SelfLearningScope = obj.scope === 'global' ? 'global' : 'project';
+      const rawCat = typeof obj.category === 'string' ? obj.category.trim().toLowerCase() : 'workflow';
+      const category: SelfLearningCategory = VALID_REFLECTION_CATEGORIES.has(rawCat as SelfLearningCategory)
+        ? (rawCat as SelfLearningCategory)
+        : 'workflow';
+
+      results.push({ scope, category, ruleText: cleanRule });
+      if (results.length >= 2) break;
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
 export const SEED_SELF_LEARNING_RULES: SelfLearningRule[] = [
   {
     id: 'mem-global-seed-1',

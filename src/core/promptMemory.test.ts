@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildChatSystemPromptFromTemplate,
+  buildSelfLearningReflectionPrompt,
   DEFAULT_AGENT_BASE_TEMPLATE,
   DEFAULT_CHAT_BASE_TEMPLATE,
   formatSelfLearningRulesForPrompt,
   getDefaultPromptTemplates,
   isAgentTemplateModified,
+  parseReflectionRules,
   renderPromptTemplate,
   upsertSelfLearningRule,
 } from './promptMemory';
@@ -72,3 +74,33 @@ test('self-learning rules support global and project scopes with deduplication',
   assert.match(formatSelfLearningRulesForPrompt(withProj.rules, 'project', 'p1'), /cargo check/);
   assert.doesNotMatch(formatSelfLearningRulesForPrompt(withProj.rules, 'project', 'p2'), /cargo check/);
 });
+
+test('self-learning reflection prompt and parser handle fenced JSON, caps at 2, and filter noise', () => {
+  const prompt = buildSelfLearningReflectionPrompt({
+    projectName: 'mwai',
+    taskGoal: 'Собрать Android APK в CI',
+    toolOutcomes: ['git_ci_status(ok): run #42 failed'],
+    errorsOrGuardrails: ['error: prefix active is unknown'],
+    finalAnswer: 'Исправил raw string delimiter на r##"..."##.',
+  });
+  assert.match(prompt, /mwai/);
+  assert.match(prompt, /git_ci_status/);
+
+  const parsed = parseReflectionRules([
+    '```json',
+    '[',
+    '  {"scope":"project","category":"build","ruleText":"Для HTML с # в Rust используй r##\\"...\\"##."},',
+    '  {"scope":"global","category":"INVALID","ruleText":"Всегда проверяй CI статус после push релизного тега."},',
+    '  {"scope":"project","category":"tools","ruleText":"коротко"},',
+    '  {"scope":"global","category":"git","ruleText":"Третье правило должно отсеяться лимитом."}',
+    ']',
+    '```',
+  ].join('\n'));
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].scope, 'project');
+  assert.equal(parsed[0].category, 'build');
+  assert.equal(parsed[1].scope, 'global');
+  assert.equal(parsed[1].category, 'workflow');
+  assert.deepEqual(parseReflectionRules('невалидный ответ без массива'), []);
+});
+

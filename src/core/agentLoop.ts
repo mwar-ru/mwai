@@ -128,6 +128,7 @@ export function buildAgentToolsSpec(params: {
     `- git_push: {"remote": "origin", "branch": "main", "tags": true} — отправить коммиты/теги (${gitPushHint})`,
     `- git_restore: {"path": "относительный/путь"} — откатить незафиксированные правки файла`,
     `- git_repair_state: {"action": "abort_merge|abort_rebase|status"} — безопасно починить состояние git`,
+    `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5} — проверить статус последних запусков GitHub Actions`,
     ``,
     `Команды, веб и память:`,
     shellLine,

@@ -130,6 +130,14 @@ pub struct WorkspaceSnapshot {
     pub minimize_to_tray: bool,
     pub autostart_enabled: bool,
     pub is_desktop: bool,
+    #[serde(default)]
+    pub project_plans: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub self_learning_rules: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub pending_approvals: HashMap<String, Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub pty_tails: HashMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +166,10 @@ pub struct AppState {
     pub keep_awake: KeepAwakeCoordinator,
     pub minimize_to_tray: bool,
     pub autostart_enabled: bool,
+    pub project_plans: HashMap<String, serde_json::Value>,
+    pub self_learning_rules: Vec<serde_json::Value>,
+    pub pending_approvals: HashMap<String, Vec<serde_json::Value>>,
+    pub pty_tails: HashMap<String, Vec<String>>,
 }
 
 impl AppState {
@@ -270,6 +282,18 @@ impl AppState {
             false
         };
 
+        let plans_path = base_dir.join("project_plans.json");
+        let project_plans: HashMap<String, serde_json::Value> = fs::read_to_string(&plans_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
+        let rules_path = base_dir.join("self_learning.json");
+        let self_learning_rules: Vec<serde_json::Value> = fs::read_to_string(&rules_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+
         Self {
             mode: AppMode::Chat,
             data_dir: base_dir,
@@ -284,6 +308,10 @@ impl AppState {
             keep_awake: KeepAwakeCoordinator::new(true),
             minimize_to_tray: prefs.minimize_to_tray,
             autostart_enabled,
+            project_plans,
+            self_learning_rules,
+            pending_approvals: HashMap::new(),
+            pty_tails: HashMap::new(),
         }
     }
 
@@ -601,6 +629,130 @@ impl AppState {
         fs::write(&path, serialized).map_err(|e| e.to_string())
     }
 
+    pub fn save_project_plan(
+        &mut self,
+        project_id: &str,
+        plan: Option<serde_json::Value>,
+    ) -> Result<(), String> {
+        match plan {
+            Some(val) if !val.is_null() => {
+                self.project_plans.insert(project_id.to_string(), val);
+            }
+            _ => {
+                self.project_plans.remove(project_id);
+            }
+        }
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("project_plans.json");
+        let serialized =
+            serde_json::to_string_pretty(&self.project_plans).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())
+    }
+
+    pub fn append_plan_comment(
+        &mut self,
+        project_id: &str,
+        step_id: Option<String>,
+        text: &str,
+    ) -> Result<serde_json::Value, String> {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return Err("Комментарий не может быть пустым".to_string());
+        }
+        let now_iso = Utc::now().to_rfc3339();
+        let comment = serde_json::json!({
+            "id": format!("cmt-remote-{}", Uuid::new_v4().simple()),
+            "author": "user",
+            "stepId": step_id,
+            "text": clean,
+            "createdAt": now_iso,
+            "acknowledged": false,
+        });
+        let entry = self
+            .project_plans
+            .entry(project_id.to_string())
+            .or_insert_with(|| {
+                serde_json::json!({
+                    "id": format!("plan-{}", Uuid::new_v4().simple()),
+                    "title": "План (из Remote Host)",
+                    "goal": clean,
+                    "createdAt": now_iso,
+                    "updatedAt": now_iso,
+                    "steps": [],
+                    "comments": [],
+                })
+            });
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert("updatedAt".to_string(), serde_json::json!(now_iso));
+            let comments_val = obj
+                .entry("comments".to_string())
+                .or_insert_with(|| serde_json::json!([]));
+            if let Some(arr) = comments_val.as_array_mut() {
+                arr.push(comment.clone());
+            }
+        }
+        let updated_plan = entry.clone();
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("project_plans.json");
+        let serialized =
+            serde_json::to_string_pretty(&self.project_plans).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())?;
+        Ok(updated_plan)
+    }
+
+    pub fn save_self_learning_rules(
+        &mut self,
+        rules: Vec<serde_json::Value>,
+    ) -> Result<(), String> {
+        self.self_learning_rules = rules;
+        let _ = fs::create_dir_all(&self.data_dir);
+        let path = self.data_dir.join("self_learning.json");
+        let serialized =
+            serde_json::to_string_pretty(&self.self_learning_rules).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())
+    }
+
+    pub fn sync_project_runtime(
+        &mut self,
+        project_id: &str,
+        approvals: Option<Vec<serde_json::Value>>,
+        pty_lines: Option<Vec<String>>,
+    ) {
+        if let Some(list) = approvals {
+            self.pending_approvals.insert(project_id.to_string(), list);
+        }
+        if let Some(lines) = pty_lines {
+            let start = lines.len().saturating_sub(120);
+            self.pty_tails
+                .insert(project_id.to_string(), lines[start..].to_vec());
+        }
+    }
+
+    pub fn resolve_project_approval(
+        &mut self,
+        project_id: &str,
+        approval_id: &str,
+        approved: bool,
+    ) -> Result<(), String> {
+        let next_status = if approved { "approved" } else { "rejected" };
+        let Some(list) = self.pending_approvals.get_mut(project_id) else {
+            return Err(format!("Нет активных запросов одобрения для проекта {project_id}"));
+        };
+        let mut found = false;
+        for item in list.iter_mut() {
+            if item.get("id").and_then(|v| v.as_str()) == Some(approval_id) {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("status".to_string(), serde_json::json!(next_status));
+                    found = true;
+                }
+            }
+        }
+        if !found {
+            return Err(format!("Запрос одобрения не найден: {approval_id}"));
+        }
+        Ok(())
+    }
+
     fn persist_chat(&self, chat: &ChatSession) -> Result<(), String> {
         let _ = fs::create_dir_all(&self.chats_dir);
         let serialized = serde_json::to_string_pretty(chat).map_err(|e| e.to_string())?;
@@ -622,6 +774,10 @@ impl AppState {
             minimize_to_tray: self.minimize_to_tray,
             autostart_enabled: self.autostart_enabled,
             is_desktop: cfg!(not(target_os = "android")),
+            project_plans: self.project_plans.clone(),
+            self_learning_rules: self.self_learning_rules.clone(),
+            pending_approvals: self.pending_approvals.clone(),
+            pty_tails: self.pty_tails.clone(),
         }
     }
 }

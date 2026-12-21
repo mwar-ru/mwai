@@ -92,6 +92,8 @@ import {
 } from './core/agentPlan';
 import {
   buildChatSystemPromptFromTemplate,
+  buildSelfLearningReflectionPrompt,
+  parseReflectionRules,
   SEED_SELF_LEARNING_RULES,
   upsertSelfLearningRule,
 } from './core/promptMemory';
@@ -105,6 +107,8 @@ import {
   type SupervisorHistoryEntry,
 } from './core/agentSupervisor';
 import {
+  buildCompactionSummaryPrompt,
+  extractCompactionCandidates,
   runThreeStageCompaction,
   shouldTriggerAutoCompact,
 } from './core/contextCompaction';
@@ -401,6 +405,7 @@ export default function App() {
   selfLearningRulesRef.current = selfLearningRules;
   const settingsRef = useRef<SettingsState>(settings);
   settingsRef.current = settings;
+  const hydratedFromDiskRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -408,6 +413,11 @@ export default function App() {
     } catch {
       // ignore storage quota errors
     }
+    if (!isTauriRuntime() || !hydratedFromDiskRef.current) return;
+    const timer = window.setTimeout(() => {
+      void invokeBackend('save_self_learning_rules', { rules: selfLearningRules }).catch(() => {});
+    }, 450);
+    return () => window.clearTimeout(timer);
   }, [selfLearningRules]);
 
   const [activeSlots, setActiveSlots] = useState<ActiveRequestSlot[]>([]);
@@ -1110,6 +1120,8 @@ export default function App() {
             projects?: RustProjectEntry[];
             mcp_servers?: RustMcpServerConfig[];
             slash_commands?: RustSlashCommandDef[];
+            project_plans?: Record<string, ProjectSession['plan']>;
+            self_learning_rules?: SelfLearningRule[];
             minimize_to_tray?: boolean;
             autostart_enabled?: boolean;
             is_desktop?: boolean;
@@ -1160,7 +1172,14 @@ export default function App() {
             }
           }
           if (!cancelled && Array.isArray(snap?.projects) && snap.projects.length > 0) {
-            const mappedProjects = snap.projects.map(mapRustProjectToUi);
+            const diskPlans = snap.project_plans && typeof snap.project_plans === 'object'
+              ? snap.project_plans
+              : {};
+            const mappedProjects = snap.projects.map((rp) => {
+              const uiProj = mapRustProjectToUi(rp);
+              const savedPlan = diskPlans[rp.id];
+              return savedPlan !== undefined ? { ...uiProj, plan: savedPlan } : uiProj;
+            });
             setProjects((prev) => mergeProjectsOnHydration(mappedProjects, prev));
             const targetProjectId = mappedProjects.some((p) => p.id === initial.activeProjectId)
               ? initial.activeProjectId
@@ -1169,6 +1188,13 @@ export default function App() {
               mappedProjects.some((p) => p.id === prev) ? prev : targetProjectId,
             );
             void hydrateProjectDetails(targetProjectId);
+          }
+          if (
+            !cancelled &&
+            Array.isArray(snap?.self_learning_rules) &&
+            snap.self_learning_rules.length > 0
+          ) {
+            setSelfLearningRules(snap.self_learning_rules);
           }
           if (!cancelled && Array.isArray(snap?.mcp_servers) && snap.mcp_servers.length > 0) {
             setMcpServers(
@@ -1193,6 +1219,7 @@ export default function App() {
               })),
             );
           }
+          hydratedFromDiskRef.current = true;
           const remoteStat = await invokeBackend<RemoteHostStatusUi>('get_remote_host_status').catch(
             () => null,
           );
@@ -1386,6 +1413,33 @@ export default function App() {
     settings.platform,
     activeSlots,
   );
+
+  // Sync active project task plan to Rust disk storage (used by Remote Host and restore across restarts)
+  useEffect(() => {
+    if (!isTauriRuntime() || !hydratedFromDiskRef.current || !activeProject?.id) return;
+    const projectId = activeProject.id;
+    const planPayload = activeProject.plan ?? null;
+    const timer = window.setTimeout(() => {
+      void invokeBackend('save_project_plan', { projectId, plan: planPayload }).catch(() => {});
+    }, 450);
+    return () => window.clearTimeout(timer);
+  }, [activeProject?.id, activeProject?.plan]);
+
+  // Sync active project pending approvals and PTY output tail to Rust for bidirectional Remote Host
+  useEffect(() => {
+    if (!isTauriRuntime() || !hydratedFromDiskRef.current || !activeProject?.id) return;
+    const projectId = activeProject.id;
+    const approvalsPayload = activeProject.approvals;
+    const ptyTailPayload = activeProject.ptyLines.slice(-120);
+    const timer = window.setTimeout(() => {
+      void invokeBackend('sync_project_runtime', {
+        projectId,
+        approvals: approvalsPayload,
+        ptyLines: ptyTailPayload,
+      }).catch(() => {});
+    }, 550);
+    return () => window.clearTimeout(timer);
+  }, [activeProject?.id, activeProject?.approvals, activeProject?.ptyLines]);
 
   // Wallpaper is rendered dynamically on the root app shell via --mwai-wp-image CSS vars.
 
@@ -2207,21 +2261,46 @@ export default function App() {
       return { handled: true };
     }
     if (lower === '/compact') {
-      let summaryNote = 'Контекст сжат';
-      updateMessagesForScope(mode, currentScopeId, (msgs) => {
-        const res = runThreeStageCompaction({
-          messages: msgs,
-          keepRecent: 6,
-          plan: mode === 'agent' ? activeProject.plan : undefined,
-          nowTime: formatTime(),
+      const targetMode = mode;
+      const targetScopeId = currentScopeId;
+      const targetPlan = targetMode === 'agent' ? activeProject.plan : undefined;
+      const applyCompact = (llmSummaryText?: string | null) => {
+        let summaryNote = 'Контекст уже компактен';
+        updateMessagesForScope(targetMode, targetScopeId, (msgs) => {
+          const res = runThreeStageCompaction({
+            messages: msgs,
+            keepRecent: 6,
+            plan: targetPlan,
+            llmSummaryText: llmSummaryText || undefined,
+            nowTime: formatTime(),
+          });
+          summaryNote =
+            res.stats.summarizedMessages > 0
+              ? `${llmSummaryText ? 'ИИ-компактификация' : '3-этапное сжатие'}: ~${res.stats.estimatedTokensBefore} → ~${res.stats.estimatedTokensAfter} ток. (свёрнуто ${res.stats.summarizedMessages} сообщ.)`
+              : 'Контекст уже компактен';
+          return res.messages;
         });
-        summaryNote =
-          res.stats.summarizedMessages > 0
-            ? `3-этапное сжатие: ~${res.stats.estimatedTokensBefore} → ~${res.stats.estimatedTokensAfter} ток. (свёрнуто ${res.stats.summarizedMessages} сообщ.)`
-            : 'Контекст уже компактен';
-        return res.messages;
-      });
-      showToast(summaryNote);
+        showToast(summaryNote);
+      };
+
+      if (isTauriRuntime()) {
+        const sourceMsgs =
+          targetMode === 'agent' ? activeProject.messages : activeChat.messages;
+        const { older } = extractCompactionCandidates(sourceMsgs, 6);
+        if (older.length === 0) {
+          showToast('Контекст уже компактен');
+          return { handled: true };
+        }
+        showToast('Сжатие контекста (этап 2: ИИ-сводка)…');
+        void (async () => {
+          const prompt = buildCompactionSummaryPrompt(older, targetPlan);
+          const llmSummary = await runQuickLlmTextCompletion(prompt);
+          applyCompact(llmSummary);
+        })();
+        return { handled: true };
+      }
+
+      applyCompact();
       return { handled: true };
     }
     if (lower === '/auto' || lower === '/plan' || lower === '/build') {
@@ -2360,6 +2439,49 @@ export default function App() {
     };
   };
 
+  const runQuickLlmTextCompletion = async (
+    prompt: string,
+    providerOverride?: ProviderConfig,
+    modelOverride?: string,
+    timeoutMs = 18000,
+  ): Promise<string | null> => {
+    if (!isTauriRuntime()) return null;
+    const provider =
+      providerOverride || providers.find((p) => p.id === selectedProviderId) || providers[0];
+    const model = modelOverride || selectedModel || provider?.models?.[0];
+    if (!provider || !model) return null;
+    try {
+      const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
+        providerId: provider.id,
+        model,
+        messages: [{ role: 'user', content: prompt }],
+        reasoningEffort: 'none',
+        generationParams: { temperature: 0.2, max_tokens: 700 },
+        scopeId: `bg-helper-${Date.now()}`,
+      });
+      if (!started?.request_id) return null;
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        await new Promise((r) => window.setTimeout(r, 250));
+        const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+          requestId: started.request_id,
+        }).catch(() => null);
+        if (!snap) return null;
+        if (snap.status === 'done') {
+          const text = snap.content.trim();
+          return text || null;
+        }
+        if (snap.status === 'error' || snap.status === 'stopped') {
+          return null;
+        }
+      }
+      void invokeBackend('stop_llm_request', { requestId: started.request_id }).catch(() => {});
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
   const buildFreshAgentSystemPrompt = (proj: ProjectSession) => {
     const filesSummary = proj.files.map((f) => f.path);
     const toolsByServer: Record<string, McpToolInfo[]> = {};
@@ -2419,7 +2541,11 @@ export default function App() {
     let stoppedByUser = false;
     let hadFatalError = false;
     let completedCleanly = false;
+    let lastVisibleAnswer = '';
+    let anyMutatedInRun = false;
     const supervisorHistory: SupervisorHistoryEntry[] = [];
+    const runToolOutcomes: string[] = [];
+    const runErrorsAndGuardrails: string[] = [];
 
     for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
       if (stoppedByUser) break;
@@ -2470,10 +2596,21 @@ export default function App() {
           extraSystemChars: refreshedSysPrompt.length,
         })
       ) {
+        const { older } = extractCompactionCandidates(freshProj.messages, 6);
+        const llmSummary =
+          older.length > 0
+            ? await runQuickLlmTextCompletion(
+                buildCompactionSummaryPrompt(older, freshProj.plan),
+                provider,
+                modelId,
+                15000,
+              )
+            : null;
         const compactRes = runThreeStageCompaction({
           messages: freshProj.messages,
           keepRecent: 6,
           plan: freshProj.plan,
+          llmSummaryText: llmSummary || undefined,
           nowTime: formatTime(),
         });
         if (compactRes.stats.summarizedMessages > 0) {
@@ -2488,7 +2625,7 @@ export default function App() {
           appendLog(
             'info',
             'agent::compact',
-            `Авто-компактификация: ~${compactRes.stats.estimatedTokensBefore} → ~${compactRes.stats.estimatedTokensAfter} ток.`,
+            `${llmSummary ? 'Авто-компактификация (ИИ)' : 'Авто-компактификация'}: ~${compactRes.stats.estimatedTokensBefore} → ~${compactRes.stats.estimatedTokensAfter} ток.`,
           );
         }
       }
@@ -2748,6 +2885,7 @@ export default function App() {
 
         if (nudge.shouldContinue && nudge.nudgePrompt) {
           nudgesUsed += 1;
+          runErrorsAndGuardrails.push(`Guardrail(${nudge.guardrail}): ${nudge.issueLabel}`);
           appendLog(
             'warn',
             'agent::supervisor',
@@ -2773,6 +2911,7 @@ export default function App() {
         }
 
         completedCleanly = true;
+        lastVisibleAnswer = cleanVisible;
         playUiSound('response_done', settingsRef.current.soundsEnabled);
         dispatchDesktopNotification(
           `mwai · ${freshProj.name}`,
@@ -3034,6 +3173,7 @@ export default function App() {
         if (execResult.status !== 'ok') {
           stepHadError = true;
           stepErrorSig = `${tc.name}:${execResult.summary.slice(0, 80)}`;
+          runErrorsAndGuardrails.push(`${tc.name}(${execResult.status}): ${execResult.summary.slice(0, 120)}`);
         }
 
         const tcElapsedMs = Math.max(
@@ -3041,6 +3181,7 @@ export default function App() {
           Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - tcStart),
         );
         completedCards.push({ toolName: tc.name, status: execResult.status });
+        runToolOutcomes.push(`${tc.name}(${execResult.status}): ${execResult.summary.slice(0, 110)}`);
         observations.push(formatToolResultMessage(execResult));
         appendLog(
           execResult.status === 'ok' ? 'info' : 'warn',
@@ -3077,6 +3218,7 @@ export default function App() {
 
       const stepMutated = hasMutatingFileTool(completedCards);
       if (stepMutated) {
+        anyMutatedInRun = true;
         void hydrateProjectDetails(targetProject.id);
       }
 
@@ -3099,12 +3241,57 @@ export default function App() {
 
       if (loopCheck.isLoop && loopBreaksUsed < 3) {
         loopBreaksUsed += 1;
+        runErrorsAndGuardrails.push(`LoopBreaker: ${loopCheck.reason}`);
         const loopDirective = `${observations.join('\n\n')}\n\n[СИСТЕМНЫЙ СУПЕРВИЗОР — СТОП-ЦИКЛ #${loopBreaksUsed}]: ${loopCheck.reason}. Немедленно смени подход: НЕ повторяй тот же вызов с теми же аргументами. Обнови план (plan_update_step / plan_add_comment), проверь первопричину другим инструментом или попроси уточнение у пользователя, если упёрся в внешний блокер.`;
         appendLog('warn', 'agent::supervisor', `Разорван цикл инструментов: ${loopCheck.reason}`);
         conversation.push({ role: 'user', content: loopDirective });
       } else {
         conversation.push({ role: 'user', content: observations.join('\n\n') });
       }
+    }
+
+    if (
+      completedCleanly &&
+      (settingsRef.current.autoSelfLearn ?? true) &&
+      runToolOutcomes.length > 0 &&
+      (anyMutatedInRun || runErrorsAndGuardrails.length > 0)
+    ) {
+      void (async () => {
+        const finalProj = projectsRef.current.find((p) => p.id === scopeId) || targetProject;
+        const prompt = buildSelfLearningReflectionPrompt({
+          projectName: finalProj.name,
+          taskGoal: finalProj.plan?.goal || finalProj.messages.slice(-10).find((m) => m.role === 'user' && !m.isSystemTrigger)?.content || 'Выполнение задачи',
+          toolOutcomes: runToolOutcomes,
+          errorsOrGuardrails: runErrorsAndGuardrails,
+          finalAnswer: lastVisibleAnswer,
+        });
+        const rawReflection = await runQuickLlmTextCompletion(prompt, provider, modelId, 16000);
+        if (!rawReflection) return;
+        const learned = parseReflectionRules(rawReflection);
+        if (learned.length === 0) return;
+        let nextRules = selfLearningRulesRef.current;
+        let addedCount = 0;
+        for (const item of learned) {
+          const res = upsertSelfLearningRule(nextRules, {
+            scope: item.scope,
+            projectId: item.scope === 'project' ? scopeId : undefined,
+            category: item.category,
+            ruleText: item.ruleText,
+            source: 'auto',
+          });
+          nextRules = res.rules;
+          if (res.rule) addedCount += 1;
+        }
+        if (addedCount > 0) {
+          selfLearningRulesRef.current = nextRules;
+          setSelfLearningRules(nextRules);
+          appendLog(
+            'info',
+            'agent::memory',
+            `Авто-рефлексия сохранила правил самообучения: ${addedCount}`,
+          );
+        }
+      })();
     }
 
     if (!stoppedByUser && !hadFatalError && !completedCleanly) {

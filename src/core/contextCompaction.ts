@@ -48,6 +48,54 @@ export function shouldTriggerAutoCompact(params: {
   return activeCount >= 10 && used >= Math.round((ctxLimit * pct) / 100);
 }
 
+export function extractCompactionCandidates(
+  messages: MessageItem[],
+  keepRecent = 6,
+): { older: MessageItem[]; kept: MessageItem[] } {
+  const safeKeep = Math.max(4, Math.min(16, keepRecent));
+  const inContext = messages.filter((m) => m.inContext || m.temporaryContext);
+  if (inContext.length <= safeKeep) {
+    return { older: [], kept: inContext };
+  }
+  const cutoff = inContext.length - safeKeep;
+  return {
+    older: inContext.slice(0, cutoff),
+    kept: inContext.slice(cutoff),
+  };
+}
+
+export function buildCompactionSummaryPrompt(
+  olderMessages: MessageItem[],
+  plan?: ProjectTaskPlan | null,
+): string {
+  const transcript = olderMessages
+    .slice(-24)
+    .map((m) => {
+      const roleLabel = m.role === 'user' ? 'Пользователь' : 'Агент';
+      const content = m.content.trim().slice(0, 600);
+      const tools = m.toolCalls?.length
+        ? `\nИнструменты: ${m.toolCalls
+            .slice(0, 8)
+            .map((tc) => `${tc.toolName}(${tc.status}): ${tc.summary.slice(0, 100)}`)
+            .join('; ')}`
+        : '';
+      return `[${roleLabel}]: ${content}${tools}`;
+    })
+    .join('\n\n');
+
+  const planBlock = plan ? `\n\nАктуальный план задачи:\n${formatPlanForPrompt(plan)}` : '';
+
+  return [
+    'Сожми приведённый фрагмент рабочей сессии в краткий структурированный чекпоинт на русском языке.',
+    'Сохрани только ключевые факты: (1) цели пользователя, (2) изменённые/проверенные файлы, (3) важные решения, ошибки и результаты проверок, (4) что осталось сделать.',
+    'Не добавляй лишних вступлений, воды и сырых логов. Уложись в 12–18 строк markdown.',
+    planBlock,
+    '\nФрагмент истории:\n' + transcript,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
 /**
  * 3-stage deterministic + optional LLM summary context compaction:
  * Stage 1: Prune verbose old tool outputs and intermediate system triggers.
@@ -112,23 +160,32 @@ export function runThreeStageCompaction(params: {
   }
 
   // Stage 1 + Stage 2: mark older turns out of context and build compact engineering checkpoint
-  const distilledBody =
-    llmSummaryText?.trim() ||
-    [
-      '### Сводка 3-этапной компактификации контекста',
-      keyUserGoals.length > 0
-        ? `**Задачи пользователя:**\n${keyUserGoals.slice(-4).map((g) => `- ${g}`).join('\n')}`
-        : null,
-      touchedFiles.size > 0
-        ? `**Затронутые файлы (${touchedFiles.size}):** ${Array.from(touchedFiles).slice(0, 20).map((f) => `\`${f}\``).join(', ')}`
-        : null,
-      toolOutcomes.length > 0
-        ? `**Выполненные действия (${olderEntries.length} сообщ. сжато, обрезано длинных выводов: ${prunedToolOutputs}):**\n${toolOutcomes.slice(-8).map((t) => `- ${t}`).join('\n')}`
-        : `**Сжато ранних сообщений:** ${olderEntries.length}`,
-      plan ? `\n**Закреплённый якорь плана (этап 3):**\n${formatPlanForPrompt(plan)}` : null,
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+  const trimmedLlm = llmSummaryText?.trim();
+  const planAnchor = plan ? `\n\n**Закреплённый якорь плана (этап 3):**\n${formatPlanForPrompt(plan)}` : '';
+  const distilledBody = trimmedLlm
+    ? [
+        trimmedLlm.startsWith('###')
+          ? trimmedLlm
+          : `### ИИ-сводка 3-этапной компактификации\n\n${trimmedLlm}`,
+        plan && !/якорь плана/i.test(trimmedLlm) ? planAnchor.trim() : null,
+      ]
+        .filter(Boolean)
+        .join('\n\n')
+    : [
+        '### Сводка 3-этапной компактификации контекста',
+        keyUserGoals.length > 0
+          ? `**Задачи пользователя:**\n${keyUserGoals.slice(-4).map((g) => `- ${g}`).join('\n')}`
+          : null,
+        touchedFiles.size > 0
+          ? `**Затронутые файлы (${touchedFiles.size}):** ${Array.from(touchedFiles).slice(0, 20).map((f) => `\`${f}\``).join(', ')}`
+          : null,
+        toolOutcomes.length > 0
+          ? `**Выполненные действия (${olderEntries.length} сообщ. сжато, обрезано длинных выводов: ${prunedToolOutputs}):**\n${toolOutcomes.slice(-8).map((t) => `- ${t}`).join('\n')}`
+          : `**Сжато ранних сообщений:** ${olderEntries.length}`,
+        plan ? `**Закреплённый якорь плана (этап 3):**\n${formatPlanForPrompt(plan)}` : null,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
 
   const summaryMessage: MessageItem = {
     id: `compact-${Date.now()}`,
