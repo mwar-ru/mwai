@@ -1234,7 +1234,7 @@ export function SettingsDrawer({
                         className={`rounded border px-1.5 py-0.5 font-mono text-[0.625rem] font-medium ${
                           newProvCtx === preset.value
                             ? 'mwai-accent-soft'
-                            : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                            : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
                         }`}
                       >
                         {preset.label}
@@ -3729,7 +3729,8 @@ export function SettingsDrawer({
                           setTokenCopied(true);
                           setTimeout(() => setTokenCopied(false), 1600);
                         }}
-                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-sans text-[0.625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                        data-testid="remote-host-copy-token-btn"
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-sans text-[0.625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                       >
                         <Copy className="h-3 w-3" />
                         {tokenCopied ? 'Скопировано' : 'Копировать'}
@@ -3897,7 +3898,7 @@ export function SettingsDrawer({
                                   setRemoteConnecting(false);
                                 }
                               }}
-                              className="rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                              className="rounded border border-slate-300 bg-white px-2 py-0.5 font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                             >
                               Подключить
                             </button>
@@ -3950,7 +3951,7 @@ export function SettingsDrawer({
                             onClick={() => {
                               void onSyncRemoteHost();
                             }}
-                            className="inline-flex items-center gap-1 rounded bg-white/80 px-2 py-0.5 font-semibold text-emerald-800 hover:bg-white disabled:opacity-50 dark:bg-slate-950/70 dark:text-emerald-200"
+                            className="inline-flex items-center gap-1 rounded bg-white/80 px-2 py-0.5 font-semibold text-emerald-800 hover:bg-white disabled:opacity-50 dark:bg-slate-950/70 dark:text-emerald-200 dark:hover:bg-slate-900"
                           >
                             <RefreshCw className={`h-3 w-3 ${remoteSyncState.syncing ? 'animate-spin' : ''}`} />
                             {remoteSyncState.syncing ? 'Обновление…' : 'Синхронизировать'}

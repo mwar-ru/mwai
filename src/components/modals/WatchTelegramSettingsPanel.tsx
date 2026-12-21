@@ -487,8 +487,7 @@ export function WatchTelegramSettingsPanel({
                   Интерактивные ответы (без сервера)
                 </span>
                 <span className="block text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                  Ответьте боту в свободной форме (или /status, /watch, /plan, /stop) — агент
-                  продолжит работу и пришлёт ответ обратно.
+                  Напишите боту <code className="font-mono">/help</code> или <code className="font-mono">/manual</code> — он пришлёт все доступные команды с примерами. Обычный текст попадёт напрямую в активный чат/проект.
                 </span>
               </span>
             </label>
@@ -621,7 +620,7 @@ export function WatchTelegramSettingsPanel({
                 setCopiedUserpicCmd(true);
                 setTimeout(() => setCopiedUserpicCmd(false), 1500);
               }}
-              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <Copy className="h-3 w-3" />
               {copiedUserpicCmd ? 'Скопировано' : 'Копировать /setuserpic'}

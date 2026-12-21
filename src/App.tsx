@@ -256,10 +256,11 @@ import {
   saveKnowledgeDocLocalMirror,
 } from './core/watchKnowledge';
 import {
+  buildCiFailureDigestMarkdown,
   buildTelegramInteractiveMenu,
+  buildTelegramManual,
   buildTriggerDigestAttachment,
   buildTriggerQuickActionsMarkup,
-  formatTelegramHelpText,
   formatTelegramTriggerMessage,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
@@ -710,6 +711,7 @@ export default function App() {
     markdown: string;
   } | null>(null);
   const watchCheckInFlightRef = useRef<Set<string>>(new Set());
+  const watchLastAlertKeyRef = useRef<Map<string, string>>(new Map());
   const telegramPollOffsetRef = useRef<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -4369,6 +4371,7 @@ export default function App() {
     let completedCleanly = false;
     let lastVisibleAnswer = '';
     let anyMutatedInRun = false;
+    let emittedTriggerInRun = false;
     const supervisorHistory: SupervisorHistoryEntry[] = [];
     const runToolOutcomes: string[] = [];
     const runErrorsAndGuardrails: string[] = [];
@@ -4914,22 +4917,24 @@ export default function App() {
           (a) => a.status === 'pending',
         );
         const endsWithQuestion = /[?？]\s*$/.test(cleanVisible);
-        void dispatchTriggerEvent({
-          kind: 'agent_finished',
-          projectId: freshProj.id,
-          projectName: freshProj.name,
-          title: 'Агент завершил задачу',
-          summary: summarizeForTelegramMessage(
-            cleanVisible || 'Работа агента завершена без ошибок.',
-            260,
-          ),
-          actionRequired: hasPendingApprovals
-            ? 'есть ожидающие подтверждения в mwai.'
-            : endsWithQuestion
-              ? 'агент задал вопрос — ответьте при необходимости.'
-              : '',
-          detailsMarkdown: cleanVisible || undefined,
-        });
+        if (!emittedTriggerInRun) {
+          void dispatchTriggerEvent({
+            kind: 'agent_finished',
+            projectId: freshProj.id,
+            projectName: freshProj.name,
+            title: 'Агент завершил задачу',
+            summary: summarizeForTelegramMessage(
+              cleanVisible || 'Работа агента завершена без ошибок.',
+              380,
+            ),
+            actionRequired: hasPendingApprovals
+              ? 'есть ожидающие подтверждения в mwai.'
+              : endsWithQuestion
+                ? 'агент задал вопрос — ответьте при необходимости.'
+                : '',
+            detailsMarkdown: cleanVisible || undefined,
+          });
+        }
         break;
       }
 
@@ -5211,6 +5216,7 @@ export default function App() {
           const detailsMd =
             typeof tc.args?.details_md === 'string' ? tc.args.details_md : undefined;
           const kind = tc.args?.kind === 'ci_failed' ? 'ci_failed' : 'watch_alert';
+          emittedTriggerInRun = true;
           await dispatchTriggerEvent({
             kind,
             projectId: curProj.id,
@@ -5735,7 +5741,16 @@ export default function App() {
           ? `Сборка CI${watch.runId ? ` #${watch.runId}` : ''} прошла успешно`
           : `Сборка CI${watch.runId ? ` #${watch.runId}` : ''} упала`,
         summary: res.summary,
-        detailsMarkdown: `# ${isSuccess ? 'CI Passed' : 'CI Failed'} · ${targetProject.name}\n\n- **Ветка:** ${parsed.branch ?? watch.branch ?? targetProject.gitBranch}\n- **Run ID:** ${parsed.runId ?? watch.runId ?? '—'}\n${parsed.webUrl || watch.webUrl ? `- **Ссылка:** ${parsed.webUrl || watch.webUrl}\n` : ''}\n## Вывод CI\n\n\`\`\`\n${res.output.slice(0, 12000)}\n\`\`\`\n`,
+        detailsMarkdown: isSuccess
+          ? `# CI Passed · ${targetProject.name}\n\n- **Ветка:** ${parsed.branch ?? watch.branch ?? targetProject.gitBranch}\n- **Run ID:** ${parsed.runId ?? watch.runId ?? '—'}\n${parsed.webUrl || watch.webUrl ? `- **Ссылка:** ${parsed.webUrl || watch.webUrl}\n` : ''}\n\`\`\`\n${res.output.slice(0, 12000)}\n\`\`\`\n`
+          : buildCiFailureDigestMarkdown({
+              projectName: targetProject.name,
+              summary: res.summary,
+              rawOutput: res.output,
+              runId: parsed.runId ?? watch.runId,
+              branch: parsed.branch ?? watch.branch ?? targetProject.gitBranch,
+              webUrl: parsed.webUrl ?? watch.webUrl,
+            }),
         url: parsed.webUrl ?? watch.webUrl,
       });
       appendLog(
@@ -5999,6 +6014,10 @@ export default function App() {
       let alertsText = 'Критических сбоев не обнаружено.';
       let hasAlert = false;
 
+      let ciAlertKey = '';
+      let ciAlertUrl: string | undefined;
+      let ciErrorDigestMd = '';
+
       if (isTauriRuntime()) {
         if (proj.rootPath.trim()) {
           try {
@@ -6044,7 +6063,19 @@ export default function App() {
               ciSummary = `${parsed.statusLabel} — ${ciRes.summary}`;
               if (parsed.phase === 'failure') {
                 hasAlert = true;
-                alertsText = `Обнаружен сбой CI: ${ciRes.summary}\n\n${ciRes.output.slice(0, 1500)}`;
+                ciAlertKey = String(parsed.runId || ciRes.summary);
+                ciAlertUrl = parsed.webUrl;
+                alertsText = `Обнаружен сбой CI: ${ciRes.summary}\n\n${ciRes.output.slice(0, 12000)}`;
+                ciErrorDigestMd = buildCiFailureDigestMarkdown({
+                  projectName: proj.name,
+                  summary: ciRes.summary,
+                  rawOutput: ciRes.output,
+                  runId: parsed.runId,
+                  branch: parsed.branch ?? proj.gitBranch,
+                  webUrl: parsed.webUrl,
+                });
+              } else if (parsed.phase === 'success') {
+                watchLastAlertKeyRef.current.delete(proj.id);
               }
             }
           } catch {
@@ -6122,15 +6153,20 @@ export default function App() {
       appendLog('info', 'agent::watch', `Watch [${proj.name}]: ${summaryLine}`);
 
       if (hasAlert) {
-        void dispatchTriggerEvent({
-          kind: 'ci_failed',
-          projectId: proj.id,
-          projectName: proj.name,
-          title: 'Watch обнаружил падение CI',
-          summary: ciSummary,
-          actionRequired: 'проверьте лог во вложении или отправьте команду на исправление.',
-          detailsMarkdown: digestMd,
-        });
+        const prevAlertKey = watchLastAlertKeyRef.current.get(proj.id);
+        if (manual || !ciAlertKey || prevAlertKey !== ciAlertKey) {
+          if (ciAlertKey) watchLastAlertKeyRef.current.set(proj.id, ciAlertKey);
+          void dispatchTriggerEvent({
+            kind: 'ci_failed',
+            projectId: proj.id,
+            projectName: proj.name,
+            title: 'Watch обнаружил падение CI',
+            summary: ciSummary,
+            actionRequired: 'перешлите вложенный .md с ошибками агенту или отправьте команду на исправление.',
+            detailsMarkdown: ciErrorDigestMd || digestMd,
+            url: ciAlertUrl,
+          });
+        }
       } else if (manual) {
         showToast(`Watch: сводка «${proj.name}» обновлена`);
       }
@@ -6323,7 +6359,7 @@ export default function App() {
         is_callback?: boolean;
         callback_query_id?: string | null;
       },
-      view: 'main' | 'projects' | 'actions',
+      view: 'main' | 'projects' | 'actions' | 'models' | 'providers' | 'chats',
       notice?: string,
       callbackToast?: string,
       overrideProjectId?: string,
@@ -6332,6 +6368,12 @@ export default function App() {
       const targetProj =
         allProjects.find((p) => p.id === (overrideProjectId ?? activeProjectIdRef.current)) ||
         allProjects[0];
+      const allChats = chatsRef.current;
+      const curChat =
+        allChats.find((c) => c.id === activeChatIdRef.current) || allChats[0];
+      const allProviders = providersRef.current;
+      const curProv =
+        allProviders.find((p) => p.id === selectedProviderIdRef.current) || allProviders[0];
       const customActions = slashCommandsRef.current
         .filter((c) => c.category === 'custom')
         .map((c) => ({ command: c.command, description: c.description }));
@@ -6345,6 +6387,20 @@ export default function App() {
         activeRequestsCount: activeSlotsRef.current.length,
         projects: allProjects.map((p) => ({ id: p.id, name: p.name, policy: p.policy })),
         actions: customActions,
+        appMode: modeRef.current,
+        activeChatId: curChat?.id,
+        activeChatTitle: curChat?.title,
+        chats: allChats.map((c) => ({ id: c.id, title: c.title })),
+        providers: allProviders.map((p) => ({
+          id: p.id,
+          name: p.name,
+          modelsCount: p.models.length,
+        })),
+        selectedProviderId: curProv?.id,
+        selectedProviderName: curProv?.name,
+        models: curProv?.models || [],
+        selectedModel: selectedModelRef.current,
+        reasoningEffort: reasoningEffortRef.current,
         notice,
       });
 
@@ -6416,6 +6472,12 @@ export default function App() {
               const allProjects = projectsRef.current;
               const curProj =
                 allProjects.find((p) => p.id === activeProjectIdRef.current) || allProjects[0];
+              const allChats = chatsRef.current;
+              const curChat =
+                allChats.find((c) => c.id === activeChatIdRef.current) || allChats[0];
+              const allProviders = providersRef.current;
+              const curProv =
+                allProviders.find((p) => p.id === selectedProviderIdRef.current) || allProviders[0];
 
               if (parsed.type === 'menu') {
                 await replyOrEditMenu(upd, parsed.view ?? 'main');
@@ -6424,24 +6486,59 @@ export default function App() {
                   void invokeBackend('telegram_answer_callback_query', {
                     botToken: token,
                     callbackQueryId: upd.callback_query_id,
-                    text: null,
+                    text: 'Отправляю справочник…',
                   }).catch(() => {});
                 }
-                void invokeBackend('telegram_send_message', {
+                const manual = buildTelegramManual({
+                  appMode: modeRef.current,
+                  activeProjectName: curProj?.name,
+                  activePolicy: curProj?.policy,
+                  activeChatTitle: curChat?.title,
+                  selectedProviderName: curProv?.name,
+                  selectedModel: selectedModelRef.current,
+                  reasoningEffort: reasoningEffortRef.current,
+                  projects: allProjects.map((p) => ({ name: p.name, policy: p.policy })),
+                  chats: allChats.map((c) => ({ title: c.title })),
+                  providers: allProviders.map((p) => ({ name: p.name })),
+                  models: curProv?.models || [],
+                  customActions: slashCommandsRef.current
+                    .filter((c) => c.category === 'custom')
+                    .map((c) => ({
+                      command: c.command,
+                      kind:
+                        resolveCustomSlashCommand(c.command, slashCommandsRef.current)?.kind ??
+                        'prompt',
+                      description: c.description,
+                    })),
+                });
+                await invokeBackend('telegram_send_message', {
                   botToken: token,
                   chatId: upd.chat_id,
-                  text: formatTelegramHelpText(),
+                  text: manual.shortText,
                   replyMarkup: {
                     inline_keyboard: [[{ text: '🎛 Открыть меню', callback_data: 'mw:menu' }]],
                   },
                 }).catch(() => {});
+                void invokeBackend('telegram_send_document', {
+                  botToken: token,
+                  chatId: upd.chat_id,
+                  filename: 'mwai-telegram-manual.md',
+                  content: manual.markdown,
+                  caption: 'Полное руководство по командам mwai в Telegram',
+                }).catch(() => {});
               } else if (parsed.type === 'status') {
                 const statusText = [
                   `📊 Статус mwai v${currentVersion}`,
-                  `Проект: ${curProj?.name || '—'} (${(curProj?.policy || 'auto').toUpperCase()})`,
+                  `Фокус: ${
+                    modeRef.current === 'chat'
+                      ? `Чат «${curChat?.title || '—'}»`
+                      : `Проект «${curProj?.name || '—'}» (${(curProj?.policy || 'auto').toUpperCase()})`
+                  }`,
+                  `Модель: ${selectedModelRef.current || '—'}${curProv ? ` (${curProv.name})` : ''} · effort: ${reasoningEffortRef.current}`,
                   `Watch: ${curProj?.watchState?.running ? `активен (${curProj.watchState.checkCount} проверок)` : 'остановлен'}`,
                   `CI: ${curProj?.ciWatch?.statusText || 'не отслеживается'}`,
                   `Активных запросов: ${activeSlotsRef.current.length}`,
+                  '💡 Напишите /help (или /manual), и я пришлю доступные команды с примерами.',
                 ].join('\n');
                 if (upd.is_callback && upd.callback_query_id) {
                   void invokeBackend('telegram_answer_callback_query', {
@@ -6456,6 +6553,36 @@ export default function App() {
                   text: statusText,
                   replyMarkup: buildTriggerQuickActionsMarkup(),
                 }).catch(() => {});
+              } else if (parsed.type === 'set_app_mode') {
+                modeRef.current = parsed.mode;
+                setMode(parsed.mode);
+                await replyOrEditMenu(
+                  upd,
+                  'main',
+                  `✓ Интерфейс переключён: ${parsed.mode === 'chat' ? 'Чат' : 'Проект/Агент'}.`,
+                  parsed.mode === 'chat' ? 'Режим: Чат' : 'Режим: Проект',
+                );
+              } else if (parsed.type === 'set_effort') {
+                const norm = parsed.effort.trim().toLowerCase();
+                const validEfforts: ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+                if (validEfforts.includes(norm as ReasoningEffort)) {
+                  const nextEff = norm as ReasoningEffort;
+                  reasoningEffortRef.current = nextEff;
+                  setReasoningEffort(nextEff);
+                  appendLog('info', 'telegram::command', `Telegram установил effort=${nextEff}`);
+                  void invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: `🧠 Глубина размышлений установлена: ${nextEff}.`,
+                    replyMarkup: buildTriggerQuickActionsMarkup(),
+                  }).catch(() => {});
+                } else {
+                  void invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: `Укажите уровень размышлений: /effort none | low | medium | high | xhigh (сейчас: ${reasoningEffortRef.current}).`,
+                  }).catch(() => {});
+                }
               } else if (parsed.type === 'set_policy') {
                 if (curProj) {
                   const nextPolicy = parsed.policy;
@@ -6465,6 +6592,7 @@ export default function App() {
                   projectsRef.current = nextProjects;
                   setProjects(nextProjects);
                   persistProjectPolicyToDisk(curProj.id, nextPolicy);
+                  modeRef.current = 'agent';
                   setMode('agent');
                   appendLog(
                     'info',
@@ -6478,17 +6606,29 @@ export default function App() {
                     `Режим: ${nextPolicy.toUpperCase()}`,
                   );
                 }
-              } else if (parsed.type === 'watch_toggle') {
+              } else if (parsed.type === 'watch_toggle' || parsed.type === 'watch_set') {
                 if (curProj) {
-                  const willRun = !Boolean(curProj.watchState?.running);
-                  handleToggleWatchRunning(curProj.id);
+                  const isCurRunning = Boolean(curProj.watchState?.running);
+                  const wantRunning =
+                    parsed.type === 'watch_set' ? parsed.running : !isCurRunning;
+                  if (wantRunning !== isCurRunning) {
+                    handleToggleWatchRunning(curProj.id);
+                  }
+                  if (wantRunning && curProj.policy !== 'watch') {
+                    const nextProjects = projectsRef.current.map((p) =>
+                      p.id === curProj.id ? { ...p, policy: 'watch' as AgentPolicy } : p,
+                    );
+                    projectsRef.current = nextProjects;
+                    setProjects(nextProjects);
+                    persistProjectPolicyToDisk(curProj.id, 'watch');
+                  }
                   await replyOrEditMenu(
                     upd,
                     'main',
-                    willRun
+                    wantRunning
                       ? `▶ Авто-Watch для «${curProj.name}» запущен.`
                       : `⏹ Авто-Watch для «${curProj.name}» остановлен.`,
-                    willRun ? 'Watch запущен' : 'Watch остановлен',
+                    wantRunning ? 'Watch запущен' : 'Watch остановлен',
                   );
                 }
               } else if (parsed.type === 'list_projects') {
@@ -6496,7 +6636,7 @@ export default function App() {
               } else if (parsed.type === 'select_project') {
                 const q = parsed.query.trim();
                 const idx = Number(q);
-                let matched =
+                const matched =
                   Number.isInteger(idx) && idx >= 1 && idx <= allProjects.length
                     ? allProjects[idx - 1]
                     : allProjects.find((p) => p.name.toLowerCase() === q.toLowerCase()) ||
@@ -6504,6 +6644,7 @@ export default function App() {
                 if (matched) {
                   activeProjectIdRef.current = matched.id;
                   setActiveProjectId(matched.id);
+                  modeRef.current = 'agent';
                   setMode('agent');
                   appendLog('info', 'telegram::command', `Telegram выбрал проект «${matched.name}»`);
                   await replyOrEditMenu(
@@ -6525,6 +6666,146 @@ export default function App() {
                     botToken: token,
                     chatId: upd.chat_id,
                     text: `Проект «${q}» не найден. Откройте /projects для выбора из списка.`,
+                  }).catch(() => {});
+                }
+              } else if (parsed.type === 'list_chats') {
+                await replyOrEditMenu(upd, 'chats');
+              } else if (parsed.type === 'select_chat') {
+                const q = parsed.query.trim();
+                const idx = Number(q);
+                const matched =
+                  Number.isInteger(idx) && idx >= 1 && idx <= allChats.length
+                    ? allChats[idx - 1]
+                    : allChats.find((c) => c.title.toLowerCase() === q.toLowerCase()) ||
+                      allChats.find((c) => c.title.toLowerCase().includes(q.toLowerCase()));
+                if (matched) {
+                  activeChatIdRef.current = matched.id;
+                  setActiveChatId(matched.id);
+                  modeRef.current = 'chat';
+                  setMode('chat');
+                  appendLog('info', 'telegram::command', `Telegram выбрал чат «${matched.title}»`);
+                  await replyOrEditMenu(
+                    upd,
+                    'main',
+                    `✓ Активный чат: ${matched.title}`,
+                    `Чат: ${matched.title}`,
+                  );
+                } else {
+                  void invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: `Чат «${q}» не найден. Откройте /chats или создайте новый /newchat.`,
+                  }).catch(() => {});
+                }
+              } else if (parsed.type === 'new_chat') {
+                const newId = `chat-${Date.now()}`;
+                const title = parsed.title?.trim() || 'Новый чат';
+                const nextChat: ChatSession = {
+                  id: newId,
+                  title,
+                  autoTitled: !parsed.title?.trim(),
+                  systemPrompt: '',
+                  storageFile: `${settingsRef.current.chatsFolder}/${newId}.json`,
+                  updatedAt: formatTime(),
+                  messages: [],
+                };
+                const nextChats = [nextChat, ...chatsRef.current];
+                chatsRef.current = nextChats;
+                setChats(nextChats);
+                activeChatIdRef.current = newId;
+                setActiveChatId(newId);
+                modeRef.current = 'chat';
+                setMode('chat');
+                persistChatToDisk(nextChat);
+                appendLog('info', 'telegram::command', `Telegram создал чат «${title}»`);
+                await replyOrEditMenu(
+                  upd,
+                  'main',
+                  `✓ Создан и выбран новый чат «${title}».`,
+                  `Чат: ${title}`,
+                );
+              } else if (parsed.type === 'list_providers') {
+                await replyOrEditMenu(upd, 'providers');
+              } else if (parsed.type === 'select_provider') {
+                const q = parsed.query.trim();
+                const idx = Number(q);
+                const matched =
+                  Number.isInteger(idx) && idx >= 1 && idx <= allProviders.length
+                    ? allProviders[idx - 1]
+                    : allProviders.find((p) => p.id.toLowerCase() === q.toLowerCase()) ||
+                      allProviders.find((p) => p.name.toLowerCase() === q.toLowerCase()) ||
+                      allProviders.find((p) => p.name.toLowerCase().includes(q.toLowerCase()));
+                if (matched) {
+                  selectedProviderIdRef.current = matched.id;
+                  setSelectedProviderId(matched.id);
+                  if (matched.models.length > 0 && !matched.models.includes(selectedModelRef.current)) {
+                    selectedModelRef.current = matched.models[0];
+                    setSelectedModel(matched.models[0]);
+                  }
+                  appendLog('info', 'telegram::command', `Telegram выбрал провайдер «${matched.name}»`);
+                  await replyOrEditMenu(
+                    upd,
+                    'models',
+                    `✓ Провайдер: ${matched.name} · модель: ${selectedModelRef.current || '—'}`,
+                    `Провайдер: ${matched.name}`,
+                  );
+                } else {
+                  void invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: `Провайдер «${q}» не найден. Откройте /providers для выбора.`,
+                  }).catch(() => {});
+                }
+              } else if (parsed.type === 'list_models') {
+                await replyOrEditMenu(upd, 'models');
+              } else if (parsed.type === 'select_model') {
+                const q = parsed.query.trim();
+                const idx = Number(q);
+                const curModels = curProv?.models || [];
+                let targetProv = curProv;
+                let matchedModel: string | undefined;
+
+                if (Number.isInteger(idx) && idx >= 1 && idx <= curModels.length) {
+                  matchedModel = curModels[idx - 1];
+                } else {
+                  const ql = q.toLowerCase();
+                  matchedModel =
+                    curModels.find((m) => m.toLowerCase() === ql) ||
+                    curModels.find((m) => m.toLowerCase().includes(ql));
+                  if (!matchedModel) {
+                    for (const p of allProviders) {
+                      const hit =
+                        p.models.find((m) => m.toLowerCase() === ql) ||
+                        p.models.find((m) => m.toLowerCase().includes(ql));
+                      if (hit) {
+                        targetProv = p;
+                        matchedModel = hit;
+                        break;
+                      }
+                    }
+                  }
+                }
+                if (matchedModel && targetProv) {
+                  selectedProviderIdRef.current = targetProv.id;
+                  setSelectedProviderId(targetProv.id);
+                  selectedModelRef.current = matchedModel;
+                  setSelectedModel(matchedModel);
+                  appendLog(
+                    'info',
+                    'telegram::command',
+                    `Telegram выбрал модель «${matchedModel}» (${targetProv.name})`,
+                  );
+                  await replyOrEditMenu(
+                    upd,
+                    'main',
+                    `✓ Выбрана модель: ${matchedModel} (${targetProv.name}).`,
+                    `Модель: ${matchedModel}`.slice(0, 32),
+                  );
+                } else {
+                  void invokeBackend('telegram_send_message', {
+                    botToken: token,
+                    chatId: upd.chat_id,
+                    text: `Модель «${q}» не найдена. Откройте /models или выберите провайдера /providers.`,
                   }).catch(() => {});
                 }
               } else if (parsed.type === 'list_actions') {
@@ -6582,12 +6863,20 @@ export default function App() {
                     replyMarkup: buildTriggerQuickActionsMarkup(),
                   }).catch(() => {});
                   if (tg.attachMarkdownDigest && ciFull.trim()) {
+                    const mdContent = ciFailed
+                      ? buildCiFailureDigestMarkdown({
+                          projectName: curProj.name,
+                          summary: ciShort,
+                          rawOutput: ciFull,
+                          branch: curProj.gitBranch,
+                        })
+                      : `# CI · ${curProj.name}\n\n${ciShort}\n\n\`\`\`\n${ciFull.slice(0, 12000)}\n\`\`\`\n`;
                     await invokeBackend('telegram_send_document', {
                       botToken: token,
                       chatId: upd.chat_id,
                       filename: `${sanitizeProjectSlug(curProj.name)}-ci-status.md`,
-                      content: `# CI · ${curProj.name}\n\n${ciShort}\n\n\`\`\`\n${ciFull.slice(0, 12000)}\n\`\`\`\n`,
-                      caption: `Подробности CI: ${curProj.name}`,
+                      content: mdContent,
+                      caption: ciFailed ? `Ошибки CI (готово для ИИ): ${curProj.name}` : `Подробности CI: ${curProj.name}`,
                     }).catch(() => {});
                   }
                 }
@@ -6599,16 +6888,22 @@ export default function App() {
                     text: 'Сжимаю контекст…',
                   }).catch(() => {});
                 }
-                setMode('agent');
+                const compactScopeType = modeRef.current;
+                const compactScopeId =
+                  compactScopeType === 'chat' ? curChat?.id : curProj?.id;
+                const compactScopeLabel =
+                  compactScopeType === 'chat'
+                    ? curChat?.title || 'чата'
+                    : curProj?.name || 'проекта';
                 runManualScopeCompaction({
-                  scopeType: 'agent',
-                  scopeId: curProj?.id,
+                  scopeType: compactScopeType,
+                  scopeId: compactScopeId,
                   fromRemoteHost: true,
                 });
                 void invokeBackend('telegram_send_message', {
                   botToken: token,
                   chatId: upd.chat_id,
-                  text: `🗜 Запущено сжатие контекста для «${curProj?.name || 'чата'}».`,
+                  text: `🗜 Запущено сжатие контекста для «${compactScopeLabel}».`,
                   replyMarkup: buildTriggerQuickActionsMarkup(),
                 }).catch(() => {});
               } else if (parsed.type === 'run_action') {
@@ -6783,11 +7078,15 @@ export default function App() {
                   }).catch(() => {});
                 }
               } else if (parsed.type === 'prompt' && parsed.text) {
+                const targetTitle =
+                  modeRef.current === 'chat'
+                    ? curChat?.title || 'чат'
+                    : curProj?.name || 'проект';
                 appendLog('info', 'telegram::reply', `Получен ответ из Telegram: ${parsed.text.slice(0, 120)}`);
                 void invokeBackend('telegram_send_message', {
                   botToken: token,
                   chatId: upd.chat_id,
-                  text: `📨 Принято в «${curProj?.name || 'чат'}» (${parsed.text.slice(0, 80)}${parsed.text.length > 80 ? '…' : ''}).`,
+                  text: `📨 Принято в «${targetTitle}» (${parsed.text.slice(0, 80)}${parsed.text.length > 80 ? '…' : ''}).\n💡 Напишите /help (или /manual), и я пришлю доступные команды с примерами.`,
                 }).catch(() => {});
                 handleSendMessage({
                   text: parsed.text,

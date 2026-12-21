@@ -1034,13 +1034,15 @@ fn launch_installer(
                 .join("mwai-apply-update.ps1");
 
             let install_cmd = if lower.ends_with(".msi") {
-                format!(
-                    "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', '\"$InstallerPath\"', '/passive', '/norestart') -Wait"
-                )
+                "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', \"`\"$InstallerPath`\"\", '/passive', '/norestart') -Wait -PassThru".to_string()
             } else {
-                format!(
-                    "Start-Process -FilePath $InstallerPath -ArgumentList '/S' -Wait"
-                )
+                "Start-Process -FilePath $InstallerPath -ArgumentList '/S' -Wait -PassThru".to_string()
+            };
+
+            let fallback_cmd = if lower.ends_with(".msi") {
+                "Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', \"`\"$InstallerPath`\"\")".to_string()
+            } else {
+                "Start-Process -FilePath $InstallerPath".to_string()
             };
 
             let ps_script = format!(
@@ -1049,12 +1051,24 @@ fn launch_installer(
                  $InstallerPath = '{installer}'\n\
                  $CurrentExe = '{current_exe}'\n\
                  $SelfPath = '{self_path}'\n\
-                 for ($i = 0; $i -lt 60; $i++) {{\n\
+                 for ($i = 0; $i -lt 120; $i++) {{\n\
                    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) {{ break }}\n\
                    Start-Sleep -Milliseconds 250\n\
                  }}\n\
-                 {install_cmd}\n\
-                 Start-Sleep -Milliseconds 400\n\
+                 Start-Sleep -Milliseconds 700\n\
+                 $proc = {install_cmd}\n\
+                 if (-not $proc -or $proc.ExitCode -ne 0) {{\n\
+                   Start-Sleep -Milliseconds 1500\n\
+                   Get-Process -Name 'mwai' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue\n\
+                   Start-Sleep -Milliseconds 800\n\
+                   $proc = {install_cmd}\n\
+                 }}\n\
+                 if (-not $proc -or $proc.ExitCode -ne 0) {{\n\
+                   {fallback_cmd}\n\
+                   Remove-Item -Path $SelfPath -Force -ErrorAction SilentlyContinue\n\
+                   exit 1\n\
+                 }}\n\
+                 Start-Sleep -Milliseconds 500\n\
                  $Candidates = @(\n\
                    $CurrentExe,\n\
                    (Join-Path $env:LOCALAPPDATA 'mwai\\mwai.exe'),\n\
@@ -1070,6 +1084,7 @@ fn launch_installer(
                 current_exe = escape_ps_single_quoted(&current_exe),
                 self_path = escape_ps_single_quoted(&script_path.to_string_lossy()),
                 install_cmd = install_cmd,
+                fallback_cmd = fallback_cmd,
             );
 
             if std::fs::write(&script_path, ps_script).is_ok() {

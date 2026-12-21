@@ -740,13 +740,16 @@ pub fn extract_ci_log_excerpt(raw: &str, max_chars: usize) -> String {
         let low = line.to_ascii_lowercase();
         if low.contains("##[error]")
             || low.contains("error:")
+            || low.contains("error[")
             || low.contains("error •")
             || low.contains("warning •")
             || low.contains("info •")
             || low.contains("fatal:")
             || low.contains("failed:")
+            || low.contains("failed to ")
             || low.contains("panicked at")
             || low.contains("process completed with exit code")
+            || low.contains("exited with code")
             || low.contains("issues found")
             || low.contains("analyze failed")
             || low.contains("test failed")
@@ -1161,7 +1164,7 @@ pub async fn execute_project_tool_async(
                                             if let Ok(tresp) = treq.send().await {
                                                 if tresp.status().is_success() {
                                                     if let Ok(trace_text) = tresp.text().await {
-                                                        let excerpt = extract_ci_log_excerpt(&trace_text, 42);
+                                                        let excerpt = extract_ci_log_excerpt(&trace_text, 4200);
                                                         if !excerpt.trim().is_empty() {
                                                             fail_lines.push("    Лог ошибки CI (хвост / совпадения):".to_string());
                                                             for l in excerpt.lines() {
@@ -1550,7 +1553,7 @@ pub async fn execute_project_tool_async(
                                                 format!(" (шаги: {})", failed_steps.join(", "))
                                             };
                                             fail_lines.push(format!("  ✗ Джоба «{jn}» (#{jid}) [{jc}]{step_note}\n    {ju}"));
-                                            if jid > 0 && fetched_logs_for < 2 {
+                                            if jid > 0 && fetched_logs_for < 3 {
                                                 fetched_logs_for += 1;
                                                 let job_details = fetch_github_failed_job_details(
                                                     &client,
@@ -1593,7 +1596,7 @@ pub async fn execute_project_tool_async(
                             "CI ({slug}): #{latest_id} — {effective_state}{}",
                             if still_running { " (ожидание)" } else { "" }
                         ),
-                        output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 11500),
+                        output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 16000),
                     };
                 }
                 Ok(resp) => {
