@@ -173,6 +173,120 @@ pub fn parse_models_json(body: &serde_json::Value) -> Vec<String> {
     out
 }
 
+pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMeta> {
+    let arr = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| body.get("models").and_then(|v| v.as_array()));
+    let Some(items) = arr else {
+        return Vec::new();
+    };
+
+    let pick_ctx = |item: &serde_json::Value| -> Option<usize> {
+        let candidates = [
+            item.get("context_length").and_then(|v| v.as_u64()),
+            item.get("max_context_length").and_then(|v| v.as_u64()),
+            item.pointer("/meta/context_length").and_then(|v| v.as_u64()),
+            item.pointer("/meta/max_context_length").and_then(|v| v.as_u64()),
+            item.pointer("/meta/llamaswap/context_length").and_then(|v| v.as_u64()),
+        ];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|v| *v >= 1024)
+            .map(|v| v as usize)
+    };
+
+    let mut out = Vec::new();
+    for item in items {
+        let raw_id = item
+            .get("id")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str());
+        let Some(raw_id) = raw_id else {
+            continue;
+        };
+        let id = strip_model_prefix(raw_id);
+        if id.is_empty() {
+            continue;
+        }
+
+        let context_length = pick_ctx(item);
+
+        let mut supports_thinking: Option<bool> = None;
+        let mut supported_levels: Vec<String> = Vec::new();
+
+        if let Some(rm) = item
+            .pointer("/meta/llamaswap/reasoning_mode")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            match rm.as_str() {
+                "always" => {
+                    supports_thinking = Some(true);
+                    supported_levels = vec![
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                    ];
+                }
+                "hybrid" | "toggle" | "auto" => {
+                    supports_thinking = Some(true);
+                    supported_levels = vec![
+                        "none".to_string(),
+                        "low".to_string(),
+                        "medium".to_string(),
+                        "high".to_string(),
+                    ];
+                }
+                "none" | "off" | "disabled" => {
+                    supports_thinking = Some(false);
+                    supported_levels = vec!["none".to_string()];
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(arr_eff) = item
+            .pointer("/meta/llamaswap/reasoning_efforts")
+            .or_else(|| item.get("reasoning_efforts"))
+            .and_then(|v| v.as_array())
+        {
+            let lvls: Vec<String> = arr_eff
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !lvls.is_empty() {
+                supports_thinking = Some(lvls.iter().any(|l| l != "none"));
+                supported_levels = lvls;
+            }
+        } else if let Some(params) = item.get("supported_parameters").and_then(|v| v.as_array()) {
+            let has_think = params.iter().filter_map(|v| v.as_str()).any(|p| {
+                let lp = p.to_ascii_lowercase();
+                lp.contains("reasoning") || lp.contains("thinking")
+            });
+            if has_think && supports_thinking.is_none() {
+                supports_thinking = Some(true);
+                supported_levels = vec![
+                    "none".to_string(),
+                    "low".to_string(),
+                    "medium".to_string(),
+                    "high".to_string(),
+                ];
+            }
+        }
+
+        out.push(DiscoveredModelMeta {
+            id,
+            supports_thinking,
+            supported_levels,
+            context_length,
+        });
+    }
+    out
+}
+
 pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
     let trimmed = data_payload.trim();
     if trimmed.is_empty() || trimmed == "[DONE]" {
@@ -740,12 +854,12 @@ impl LlmHttpClient {
         })
     }
 
-    async fn try_fetch_models_once(
+    async fn try_fetch_models_detailed_once(
         &self,
         url: &str,
         protocol: ProviderProtocol,
         api_key: Option<&str>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<(Vec<String>, Vec<DiscoveredModelMeta>), String> {
         let mut req = self
             .http
             .get(url)
@@ -790,14 +904,15 @@ impl LlmHttpClient {
         if models.is_empty() {
             return Err("Сервер ответил успешно, но список моделей пуст".to_string());
         }
-        Ok(models)
+        let model_meta = parse_models_meta_json(&body);
+        Ok((models, model_meta))
     }
 
-    pub async fn fetch_models(
+    pub async fn fetch_models_detailed(
         &self,
         base_url: &str,
         api_key: Option<&str>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<(Vec<String>, Vec<DiscoveredModelMeta>), String> {
         let normalized = normalize_base_url(base_url);
         if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
             return Err("Некорректный Base URL (ожидается http:// или https://)".to_string());
@@ -836,12 +951,21 @@ impl LlmHttpClient {
 
         let mut last_err = String::from("Не удалось получить список моделей");
         for (url, proto) in candidates {
-            match self.try_fetch_models_once(&url, proto, api_key).await {
-                Ok(models) => return Ok(models),
+            match self.try_fetch_models_detailed_once(&url, proto, api_key).await {
+                Ok(res) => return Ok(res),
                 Err(e) => last_err = e,
             }
         }
         Err(last_err)
+    }
+
+    pub async fn fetch_models(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let (models, _) = self.fetch_models_detailed(base_url, api_key).await?;
+        Ok(models)
     }
 
     pub async fn discover_provider(
@@ -849,7 +973,7 @@ impl LlmHttpClient {
         base_url: &str,
         api_key: Option<&str>,
     ) -> Result<ProviderDiscovery, String> {
-        let models = self.fetch_models(base_url, api_key).await?;
+        let (models, model_meta) = self.fetch_models_detailed(base_url, api_key).await?;
         let is_local = base_url.contains("127.0.0.1")
             || base_url.contains("localhost")
             || base_url.contains("192.168.")
@@ -859,11 +983,13 @@ impl LlmHttpClient {
         } else {
             None
         };
+        let max_model_ctx = model_meta.iter().filter_map(|m| m.context_length).max();
+        let props_ctx = props.as_ref().and_then(|p| p.context_length);
         Ok(ProviderDiscovery {
             models,
-            context_length: props.as_ref().and_then(|p| p.context_length),
+            context_length: max_model_ctx.or(props_ctx),
             reasoning_efforts: props.map(|p| p.reasoning_efforts).unwrap_or_default(),
-            model_meta: Vec::new(),
+            model_meta,
         })
     }
 
@@ -1019,6 +1145,9 @@ impl LlmHttpClient {
                 .await
                 .map_err(|e| format!("Ошибка чтения ответа LLM: {e}"))?;
             if let Some(delta) = parse_sse_chunk(&text) {
+                if let Some(err) = delta.error.as_deref() {
+                    return Err(format!("Ошибка LLM: {err}"));
+                }
                 let usage = delta.usage.clone();
                 on_delta(&delta);
                 return Ok((false, usage));
@@ -1181,6 +1310,25 @@ mod tests {
             "models": [{ "name": "models/gemini-2.5-pro" }]
         });
         assert_eq!(parse_models_json(&gemini_native), vec!["gemini-2.5-pro"]);
+
+        let llamaswap = serde_json::json!({
+            "data": [
+                {
+                    "id": "qwen4",
+                    "meta": { "llamaswap": { "context_length": 524288, "reasoning_mode": "hybrid" } }
+                },
+                {
+                    "id": "glimmer15",
+                    "meta": { "llamaswap": { "context_length": 131072, "reasoning_mode": "hybrid" } }
+                }
+            ]
+        });
+        let metas = parse_models_meta_json(&llamaswap);
+        assert_eq!(metas.len(), 2);
+        assert_eq!(metas[0].id, "qwen4");
+        assert_eq!(metas[0].context_length, Some(524288));
+        assert_eq!(metas[0].supports_thinking, Some(true));
+        assert_eq!(metas[1].context_length, Some(131072));
     }
 
     #[test]

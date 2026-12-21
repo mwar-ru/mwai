@@ -2580,6 +2580,33 @@ export default function App() {
       if (!updatedRust) throw new Error('Backend не вернул список моделей');
       const mapped = mapRustProviderToUi(updatedRust);
       setProviders((prev) => prev.map((p) => (p.id === providerId ? mapped : p)));
+      const details = await invokeBackend<{
+        model_meta?: Array<{
+          id: string;
+          supports_thinking?: boolean | null;
+          supported_levels?: string[];
+          context_length?: number | null;
+        }>;
+      }>('discover_provider_details', {
+        providerId,
+        baseUrlOverride: urlToUse,
+        apiKeyOverride: trimmedKey || null,
+      }).catch(() => null);
+      if (details?.model_meta && details.model_meta.length > 0) {
+        setCapabilityCache((prev) =>
+          mergeDiscoveredCapabilities(
+            prev,
+            providerId,
+            details.model_meta!.map((m) => ({
+              id: m.id,
+              supports_thinking: m.supports_thinking ?? null,
+              supported_levels: m.supported_levels ?? [],
+              context_length: m.context_length ?? undefined,
+            })),
+            mapped,
+          ),
+        );
+      }
       if (selectedProviderId === providerId && !mapped.models.includes(selectedModel)) {
         setSelectedModel(mapped.models[0]);
       }

@@ -171,6 +171,33 @@ async fn refresh_provider_models(
 }
 
 #[tauri::command]
+async fn discover_provider_details(
+    state: State<'_, SharedState>,
+    provider_id: String,
+    base_url_override: Option<String>,
+    api_key_override: Option<String>,
+) -> Result<llm::client::ProviderDiscovery, String> {
+    let (base_url, api_key) = {
+        let guard = state.read().await;
+        let prov = guard
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
+        let url = base_url_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| prov.base_url.clone());
+        let key = api_key_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| guard.get_provider_api_key(&provider_id));
+        (url, key)
+    };
+    let client = LlmHttpClient::new(60).map_err(|e| e.to_string())?;
+    client.discover_provider(&base_url, api_key.as_deref()).await
+}
+
+#[tauri::command]
 async fn start_llm_stream(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -202,7 +229,7 @@ async fn start_llm_stream(
         let active = guard.concurrency.total_active();
         guard.keep_awake.sync(active);
         let key = guard.get_provider_api_key(&provider_id);
-        let timeout_secs = (provider.timeout_sec as u64).max(600);
+        let timeout_secs: u64 = 900;
         (
             provider.base_url,
             key,
@@ -1900,6 +1927,7 @@ pub fn run() {
             set_provider_api_key,
             delete_provider,
             refresh_provider_models,
+            discover_provider_details,
             start_llm_stream,
             poll_llm_stream,
             stop_llm_request,
