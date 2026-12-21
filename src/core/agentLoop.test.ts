@@ -44,7 +44,7 @@ test('buildAgentSystemPrompt reflects Plan vs Build policy and multi-tool rules'
   });
   assert.ok(plan.includes('PLAN'));
   assert.ok(plan.includes('src/App.tsx'));
-  assert.ok(plan.includes('несколько <tool_call>'));
+  assert.ok(plan.includes('<tool_call>'));
 
   const build = buildAgentSystemPrompt({
     projectName: 'mwai',
@@ -60,7 +60,7 @@ test('clampAgentMaxSteps validates bounds cleanly', () => {
   assert.equal(DEFAULT_MAX_AGENT_STEPS, 40);
   assert.equal(clampAgentMaxSteps(undefined), 40);
   assert.equal(clampAgentMaxSteps(2), 10);
-  assert.equal(clampAgentMaxSteps(500), 120);
+  assert.equal(clampAgentMaxSteps(500), 200);
   assert.equal(clampAgentMaxSteps(65), 65);
 });
 

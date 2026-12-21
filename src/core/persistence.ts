@@ -243,6 +243,10 @@ export function mergeProjectsOnHydration(
       files: remote.files.length > 0 ? remote.files : localMatch.files,
       approvals: localMatch.approvals.length > 0 ? localMatch.approvals : remote.approvals,
       ptyLines: localMatch.ptyLines.length > 2 ? localMatch.ptyLines : remote.ptyLines,
+      plan: remote.plan ?? localMatch.plan ?? null,
+      trustedAutoRelease: remote.trustedAutoRelease ?? localMatch.trustedAutoRelease ?? false,
+      agentsMdContent: remote.agentsMdContent ?? localMatch.agentsMdContent,
+      previewUrl: remote.previewUrl ?? localMatch.previewUrl ?? null,
       gitBranch:
         remote.gitBranch !== 'main'
           ? remote.gitBranch

@@ -377,7 +377,7 @@ export const SEED_PROJECTS: ProjectSession[] = [
             summary: 'Прочитан src-tauri/tauri.conf.json (identifier: mwar.ru.mwai)',
             argsPreview: '{"path": "src-tauri/tauri.conf.json"}',
             argsText: '{\n  "path": "src-tauri/tauri.conf.json"\n}',
-            outputText: '{\n  "productName": "mwai",\n  "version": "0.1.17",\n  "identifier": "mwar.ru.mwai"\n}',
+            outputText: '{\n  "productName": "mwai",\n  "version": "0.2.0",\n  "identifier": "mwar.ru.mwai"\n}',
             durationMs: 11,
           },
           {
@@ -412,6 +412,51 @@ export const SEED_PROJECTS: ProjectSession[] = [
       '$ cargo check --manifest-path src-tauri/Cargo.toml',
       '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.42s',
     ],
+    trustedAutoRelease: false,
+    plan: {
+      id: 'plan-seed-mwai',
+      title: 'Проверка конфигурации Tauri и .gitignore',
+      goal: 'Убедиться в корректности identifier mwar.ru.mwai, исключении .mwai_preview/ и прохождении тестов.',
+      createdAt: '2026-12-20T09:50:00Z',
+      updatedAt: '2026-12-20T09:51:05Z',
+      steps: [
+        {
+          id: 'step-1',
+          title: 'Проверить identifier в tauri.conf.json',
+          status: 'done',
+          aiNote: 'Подтверждён identifier mwar.ru.mwai.',
+          linkedStepNumbers: [2],
+        },
+        {
+          id: 'step-2',
+          title: 'Проверить исключение .mwai_preview/ в .gitignore',
+          status: 'done',
+          aiNote: 'Правило присутствует на строке 18.',
+          linkedStepNumbers: [2],
+        },
+        {
+          id: 'step-3',
+          title: 'Прогнать локальную проверку сборки и unit-тесты',
+          status: 'in_progress',
+          aiNote: 'Ожидает финального прогона после правок.',
+        },
+        {
+          id: 'step-4',
+          title: 'Подготовить git_commit и тег релиза при необходимости',
+          status: 'pending',
+        },
+      ],
+      comments: [
+        {
+          id: 'pc-seed-1',
+          author: 'ai',
+          stepId: 'step-1',
+          text: 'На шаге 1 сработала защита #1 (оборванный JSON), вызов был автоматически повторён и успешно выполнен.',
+          createdAt: '09:51',
+          acknowledged: true,
+        },
+      ],
+    },
   },
   {
     id: 'proj-docs-tool',
@@ -419,6 +464,7 @@ export const SEED_PROJECTS: ProjectSession[] = [
     rootPath: 'C:\\Projects\\llama-swap-configs',
     gitBranch: 'main',
     policy: 'plan',
+    trustedAutoRelease: false,
     hasAgentsMd: false,
     agentsFilesCount: 0,
     previewRunning: false,
@@ -436,6 +482,7 @@ export const SEED_PROJECTS: ProjectSession[] = [
     messages: [],
     approvals: [],
     ptyLines: ['$ ls -la', 'config.yaml'],
+    plan: null,
   },
 ];
 
@@ -505,6 +552,14 @@ export const SEED_SETTINGS: SettingsState = {
   autostartEnabled: false,
   allowLocalShellTool: false,
   maxAgentSteps: 40,
+  unlimitedAgentSteps: false,
+  autoSelfLearn: true,
+  autoCompactThresholdPct: 78,
+  generationParams: {
+    temperature: null,
+    topP: null,
+    maxTokens: null,
+  },
   webSearchEnabled: true,
   soundsEnabled: true,
   notificationsEnabled: true,
@@ -522,7 +577,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.1.17 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.2.0 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

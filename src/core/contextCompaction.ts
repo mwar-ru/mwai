@@ -1,0 +1,182 @@
+import type { MessageItem, ProjectTaskPlan } from '../types/mwai';
+import { formatPlanForPrompt } from './agentPlan';
+
+export interface CompactionStats {
+  beforeMessages: number;
+  afterInContext: number;
+  prunedToolOutputs: number;
+  summarizedMessages: number;
+  estimatedTokensBefore: number;
+  estimatedTokensAfter: number;
+}
+
+export interface CompactionResult {
+  messages: MessageItem[];
+  summaryMessage?: MessageItem;
+  stats: CompactionStats;
+}
+
+export function estimateTextTokens(text: string): number {
+  if (!text) return 0;
+  return Math.max(1, Math.ceil(text.length / 3.4));
+}
+
+export function estimateContextTokens(messages: MessageItem[], extraSystemChars = 0): number {
+  let total = Math.ceil(extraSystemChars / 3.4);
+  for (const m of messages) {
+    if (!m.inContext && !m.temporaryContext) continue;
+    total += estimateTextTokens(m.content);
+    if (m.toolCalls?.length) {
+      for (const tc of m.toolCalls) {
+        total += estimateTextTokens(tc.summary);
+      }
+    }
+  }
+  return total;
+}
+
+export function shouldTriggerAutoCompact(params: {
+  messages: MessageItem[];
+  contextLength: number;
+  thresholdPct?: number;
+  extraSystemChars?: number;
+}): boolean {
+  const ctxLimit = Math.max(4096, params.contextLength || 32768);
+  const pct = Math.max(50, Math.min(95, params.thresholdPct ?? 78));
+  const used = estimateContextTokens(params.messages, params.extraSystemChars ?? 2500);
+  const activeCount = params.messages.filter((m) => m.inContext || m.temporaryContext).length;
+  return activeCount >= 10 && used >= Math.round((ctxLimit * pct) / 100);
+}
+
+/**
+ * 3-stage deterministic + optional LLM summary context compaction:
+ * Stage 1: Prune verbose old tool outputs and intermediate system triggers.
+ * Stage 2: Distill older resolved messages into a compact structured checkpoint summary.
+ * Stage 3: Pin active Task Plan anchor + last `keepRecent` messages in context.
+ */
+export function runThreeStageCompaction(params: {
+  messages: MessageItem[];
+  keepRecent?: number;
+  plan?: ProjectTaskPlan | null;
+  llmSummaryText?: string;
+  nowTime?: string;
+}): CompactionResult {
+  const { messages, plan, llmSummaryText } = params;
+  const keepRecent = Math.max(4, Math.min(16, params.keepRecent ?? 6));
+  const nowTime = params.nowTime ?? new Date().toTimeString().slice(0, 5);
+  const estimatedTokensBefore = estimateContextTokens(messages);
+
+  const inContextIndices = messages
+    .map((m, i) => ({ m, i }))
+    .filter(({ m }) => m.inContext || m.temporaryContext);
+
+  if (inContextIndices.length <= keepRecent) {
+    return {
+      messages,
+      stats: {
+        beforeMessages: inContextIndices.length,
+        afterInContext: inContextIndices.length,
+        prunedToolOutputs: 0,
+        summarizedMessages: 0,
+        estimatedTokensBefore,
+        estimatedTokensAfter: estimatedTokensBefore,
+      },
+    };
+  }
+
+  const cutoffPos = inContextIndices.length - keepRecent;
+  const olderEntries = inContextIndices.slice(0, cutoffPos);
+  const olderIndexSet = new Set(olderEntries.map((e) => e.i));
+
+  let prunedToolOutputs = 0;
+  const touchedFiles = new Set<string>();
+  const keyUserGoals: string[] = [];
+  const toolOutcomes: string[] = [];
+
+  for (const { m } of olderEntries) {
+    if (m.role === 'user' && !m.isSystemTrigger && m.content.trim()) {
+      keyUserGoals.push(m.content.trim().slice(0, 180));
+    }
+    if (m.toolCalls?.length) {
+      for (const tc of m.toolCalls) {
+        if (tc.outputText && tc.outputText.length > 400) {
+          prunedToolOutputs += 1;
+        }
+        const pathMatch = tc.argsPreview.match(/"path"\s*:\s*"([^"]+)"/);
+        if (pathMatch?.[1]) touchedFiles.add(pathMatch[1]);
+        if (toolOutcomes.length < 14) {
+          toolOutcomes.push(`${tc.toolName} (${tc.status}): ${tc.summary.slice(0, 110)}`);
+        }
+      }
+    }
+  }
+
+  // Stage 1 + Stage 2: mark older turns out of context and build compact engineering checkpoint
+  const distilledBody =
+    llmSummaryText?.trim() ||
+    [
+      '### Сводка 3-этапной компактификации контекста',
+      keyUserGoals.length > 0
+        ? `**Задачи пользователя:**\n${keyUserGoals.slice(-4).map((g) => `- ${g}`).join('\n')}`
+        : null,
+      touchedFiles.size > 0
+        ? `**Затронутые файлы (${touchedFiles.size}):** ${Array.from(touchedFiles).slice(0, 20).map((f) => `\`${f}\``).join(', ')}`
+        : null,
+      toolOutcomes.length > 0
+        ? `**Выполненные действия (${olderEntries.length} сообщ. сжато, обрезано длинных выводов: ${prunedToolOutputs}):**\n${toolOutcomes.slice(-8).map((t) => `- ${t}`).join('\n')}`
+        : `**Сжато ранних сообщений:** ${olderEntries.length}`,
+      plan ? `\n**Закреплённый якорь плана (этап 3):**\n${formatPlanForPrompt(plan)}` : null,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+  const summaryMessage: MessageItem = {
+    id: `compact-${Date.now()}`,
+    role: 'assistant',
+    content: distilledBody,
+    createdAt: nowTime,
+    inContext: true,
+    temporaryContext: false,
+    stepIssueLabel: `компактификация: сжато ${olderEntries.length} сообщ.`,
+  };
+
+  const nextMessages: MessageItem[] = [];
+  let insertedSummary = false;
+  const firstKeptIdx = inContextIndices[cutoffPos]?.i ?? messages.length;
+
+  for (let i = 0; i < messages.length; i++) {
+    if (i === firstKeptIdx && !insertedSummary) {
+      nextMessages.push(summaryMessage);
+      insertedSummary = true;
+    }
+    const msg = messages[i];
+    if (olderIndexSet.has(i)) {
+      nextMessages.push({
+        ...msg,
+        inContext: false,
+        temporaryContext: false,
+      });
+    } else {
+      nextMessages.push(msg);
+    }
+  }
+  if (!insertedSummary) {
+    nextMessages.push(summaryMessage);
+  }
+
+  const estimatedTokensAfter = estimateContextTokens(nextMessages);
+  const afterInContext = nextMessages.filter((m) => m.inContext || m.temporaryContext).length;
+
+  return {
+    messages: nextMessages,
+    summaryMessage,
+    stats: {
+      beforeMessages: inContextIndices.length,
+      afterInContext,
+      prunedToolOutputs,
+      summarizedMessages: olderEntries.length,
+      estimatedTokensBefore,
+      estimatedTokensAfter,
+    },
+  };
+}

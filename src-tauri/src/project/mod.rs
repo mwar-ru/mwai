@@ -1,5 +1,7 @@
+pub mod preview;
 pub mod pty;
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -306,6 +308,341 @@ pub fn get_git_status_summary(
         lines: changes,
         raw,
     })
+}
+
+pub fn read_project_file_range_sandboxed(
+    root_path: &str,
+    relative_path: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<(String, usize, usize, usize), String> {
+    let full = read_project_file_sandboxed(root_path, relative_path)?;
+    let lines: Vec<&str> = full.lines().collect();
+    let total = lines.len();
+    if offset.is_none() && limit.is_none() {
+        return Ok((full, 1, total, total));
+    }
+    let start_line = offset.unwrap_or(1).max(1);
+    let max_lines = limit.unwrap_or(200).clamp(1, 1000);
+    if start_line > total && total > 0 {
+        return Ok((
+            format!("(Диапазон за пределами файла: всего строк {total})"),
+            start_line,
+            total,
+            total,
+        ));
+    }
+    let start_idx = start_line.saturating_sub(1).min(total);
+    let end_idx = (start_idx + max_lines).min(total);
+    let numbered = lines[start_idx..end_idx]
+        .iter()
+        .enumerate()
+        .map(|(i, line)| format!("{:>5}: {}", start_idx + i + 1, line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok((numbered, start_idx + 1, end_idx, total))
+}
+
+pub fn multi_edit_project_file_sandboxed(
+    root_path: &str,
+    relative_path: &str,
+    edits: &[(String, String)],
+) -> Result<String, String> {
+    if edits.is_empty() {
+        return Err("Список правок edits не должен быть пустым".to_string());
+    }
+    let original = read_project_file_sandboxed(root_path, relative_path)?;
+    let had_crlf = original.contains("\r\n");
+    let mut working = original.replace("\r\n", "\n");
+
+    for (idx, (old_text, new_text)) in edits.iter().enumerate() {
+        if old_text.is_empty() {
+            return Err(format!("Правка #{}: old_text пуст", idx + 1));
+        }
+        let norm_old = old_text.replace("\r\n", "\n");
+        let norm_new = new_text.replace("\r\n", "\n");
+        let matches = working.matches(&norm_old).count();
+        if matches == 0 {
+            return Err(format!(
+                "Правка #{}: фрагмент не найден в {relative_path} (ни одна правка не записана)",
+                idx + 1
+            ));
+        }
+        if matches > 1 {
+            return Err(format!(
+                "Правка #{}: найдено {matches} совпадений в {relative_path}; уточните контекст",
+                idx + 1
+            ));
+        }
+        working = working.replacen(&norm_old, &norm_new, 1);
+    }
+
+    let final_text = if had_crlf {
+        working.replace('\n', "\r\n")
+    } else {
+        working
+    };
+    write_project_file_sandboxed(root_path, relative_path, &final_text)?;
+    Ok(format!(
+        "Атомарно применено правок: {} в файле {relative_path}",
+        edits.len()
+    ))
+}
+
+fn glob_to_regex(pattern: &str) -> Result<Regex, String> {
+    let mut re = String::from("^");
+    let chars: Vec<char> = pattern.trim().replace('\\', "/").chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    re.push_str(".*");
+                    i += 2;
+                    if i < chars.len() && chars[i] == '/' {
+                        re.push_str("(?:.*/)?");
+                        i += 1;
+                    }
+                    continue;
+                }
+                re.push_str("[^/]*");
+            }
+            '?' => re.push_str("[^/]"),
+            '.' | '+' | '(' | ')' | '|' | '^' | '$' | '{' | '}' | '[' | ']' => {
+                re.push('\\');
+                re.push(chars[i]);
+            }
+            c => re.push(c),
+        }
+        i += 1;
+    }
+    re.push('$');
+    Regex::new(&re).map_err(|e| format!("Некорректный glob-шаблон «{pattern}»: {e}"))
+}
+
+pub fn glob_project_files_sandboxed(
+    root_path: &str,
+    pattern: &str,
+    max_results: usize,
+) -> Result<Vec<String>, String> {
+    let normalized = pattern.trim();
+    if normalized.is_empty() {
+        return Err("Параметр pattern не должен быть пустым".to_string());
+    }
+    let effective = if normalized.contains('/') || normalized.starts_with("**") {
+        normalized.to_string()
+    } else {
+        format!("**/{normalized}")
+    };
+    let re = glob_to_regex(&effective)?;
+    let entries = list_project_files_sandboxed(root_path, 3000)?;
+    let limit = max_results.clamp(1, 300);
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.kind != "file" {
+            continue;
+        }
+        if re.is_match(&entry.path) {
+            out.push(entry.path);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn grep_project_regex_sandboxed(
+    root_path: &str,
+    pattern: &str,
+    glob_filter: Option<&str>,
+    context_lines: usize,
+    max_results: usize,
+) -> Result<Vec<String>, String> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err("Регулярное выражение pattern не должно быть пустым".to_string());
+    }
+    let re = Regex::new(trimmed).map_err(|e| format!("Ошибка regex «{trimmed}»: {e}"))?;
+    let glob_re = match glob_filter.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(g) => {
+            let eff = if g.contains('/') || g.starts_with("**") {
+                g.to_string()
+            } else {
+                format!("**/{g}")
+            };
+            Some(glob_to_regex(&eff)?)
+        }
+        None => None,
+    };
+
+    let root = Path::new(root_path);
+    if !root.is_dir() {
+        return Err(format!("Папка проекта не найдена: {root_path}"));
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Не удалось открыть папку проекта: {e}"))?;
+
+    let ctx = context_lines.min(5);
+    let limit = max_results.clamp(1, 150);
+    let mut blocks = Vec::new();
+
+    let walker = WalkDir::new(&canonical_root)
+        .min_depth(1)
+        .max_depth(8)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !(entry.file_type().is_dir() && SKIPPED_DIRS.iter().any(|s| *s == name))
+        });
+
+    for entry in walker.flatten() {
+        if blocks.len() >= limit {
+            break;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let rel = match entry.path().strip_prefix(&canonical_root) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        if let Some(ref gr) = glob_re {
+            if !gr.is_match(&rel) {
+                continue;
+            }
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.len() > MAX_READ_BYTES {
+            continue;
+        }
+        let Ok(content) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let lines: Vec<&str> = content.lines().collect();
+        for (idx, line) in lines.iter().enumerate() {
+            if re.is_match(line) {
+                if ctx == 0 {
+                    let snippet: String = line.trim().chars().take(240).collect();
+                    blocks.push(format!("{rel}:{}: {snippet}", idx + 1));
+                } else {
+                    let from = idx.saturating_sub(ctx);
+                    let to = (idx + ctx + 1).min(lines.len());
+                    let mut chunk = vec![format!("--- {rel}:{} ---", idx + 1)];
+                    for (j, l) in lines[from..to].iter().enumerate() {
+                        let marker = if from + j == idx { ">" } else { " " };
+                        let snippet: String = l.chars().take(220).collect();
+                        chunk.push(format!("{marker}{:>5}: {snippet}", from + j + 1));
+                    }
+                    blocks.push(chunk.join("\n"));
+                }
+                if blocks.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(blocks)
+}
+
+pub fn collect_agents_md_hierarchy(root_path: &str) -> Result<(usize, String), String> {
+    let root = Path::new(root_path);
+    if !root.is_dir() {
+        return Ok((0, String::new()));
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Не удалось открыть папку проекта: {e}"))?;
+
+    let mut found: Vec<(String, String)> = Vec::new();
+    let walker = WalkDir::new(&canonical_root)
+        .min_depth(1)
+        .max_depth(4)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            !(entry.file_type().is_dir() && SKIPPED_DIRS.iter().any(|s| *s == name))
+        });
+
+    for entry in walker.flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let fname = entry.file_name().to_string_lossy();
+        if fname.eq_ignore_ascii_case("AGENTS.md") {
+            let rel = entry
+                .path()
+                .strip_prefix(&canonical_root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| "AGENTS.md".to_string());
+            if let Ok(content) = fs::read_to_string(entry.path()) {
+                found.push((rel, content));
+            }
+        }
+    }
+
+    found.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+    let count = found.len();
+    let mut combined = String::new();
+    for (rel, body) in found {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let section = format!("### {rel}\n{}\n\n", trimmed.chars().take(5000).collect::<String>());
+        if combined.len() + section.len() > 12000 && !combined.is_empty() {
+            break;
+        }
+        combined.push_str(&section);
+    }
+
+    Ok((count, combined.trim().to_string()))
+}
+
+fn build_git_command(root_path: &str, git_dir_override: Option<&str>) -> Command {
+    let mut cmd = Command::new("git");
+    if let Some(git_dir) = git_dir_override.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg(format!("--git-dir={git_dir}"));
+        cmd.arg(format!("--work-tree={root_path}"));
+    } else {
+        cmd.current_dir(root_path);
+    }
+    cmd
+}
+
+pub fn run_git_args(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    args: &[&str],
+) -> Result<String, String> {
+    let mut cmd = build_git_command(root_path, git_dir_override);
+    cmd.args(args);
+    let output = cmd
+        .output()
+        .map_err(|e| format!("Не удалось запустить git: {e}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !output.status.success() {
+        return Err(if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("git {} завершился с ошибкой", args.join(" "))
+        });
+    }
+    if stdout.is_empty() && !stderr.is_empty() {
+        Ok(stderr)
+    } else if stdout.is_empty() {
+        Ok(format!("git {} выполнен успешно", args.join(" ")))
+    } else {
+        Ok(stdout)
+    }
 }
 
 #[cfg(test)]

@@ -4,13 +4,16 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ExternalLink,
   FileCode2,
   Folder,
   FolderOpen,
   Globe,
+  ListChecks,
   Pin,
   Play,
   Plus,
+  RefreshCw,
   RotateCcw,
   ShieldAlert,
   Square,
@@ -20,11 +23,14 @@ import {
 } from 'lucide-react';
 import type {
   AgentPolicy,
+  PlanStepStatus,
   ProjectFileNode,
   ProjectSession,
   SettingsState,
   SlashCommandConfig,
 } from '../../types/mwai';
+import { summarizePlanProgress } from '../../core/agentPlan';
+import { AgentPlanPanel } from './AgentPlanPanel';
 import {
   normalizeSlashCommandName,
   resolveCustomSlashCommand,
@@ -65,6 +71,8 @@ export function AgentWorkspaceBar({
   onSwitchProjectPrompt,
 }: AgentWorkspaceBarProps) {
   const pendingApprovals = project.approvals.filter((a) => a.status === 'pending');
+  const planSummary = useMemo(() => summarizePlanProgress(project.plan), [project.plan]);
+  const planActive = isWideMultiColumn ? Boolean(desktopPanels?.plan) : sideTab === 'plan';
   const filesActive = isWideMultiColumn ? Boolean(desktopPanels?.files) : sideTab === 'files';
   const terminalActive = isWideMultiColumn
     ? Boolean(desktopPanels?.terminal)
@@ -89,6 +97,19 @@ export function AgentWorkspaceBar({
               </span>
               <span className="font-mono text-emerald-700 dark:text-emerald-400">
                 AGENTS.md{project.agentsFilesCount > 1 ? ` (+${project.agentsFilesCount - 1})` : ''}
+              </span>
+            </>
+          )}
+          {project.trustedAutoRelease && (
+            <>
+              <span aria-hidden="true" className="text-slate-400">
+                ·
+              </span>
+              <span
+                className="font-mono text-sky-700 dark:text-sky-400"
+                title="Включён доверенный авто-релиз Git для этого проекта"
+              >
+                Авто-релиз
               </span>
             </>
           )}
@@ -132,6 +153,32 @@ export function AgentWorkspaceBar({
               </button>
             ))}
           </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (isWideMultiColumn && onToggleDesktopPanel) {
+                onToggleDesktopPanel('plan');
+              } else {
+                onChangeSideTab(sideTab === 'plan' ? 'none' : 'plan');
+              }
+            }}
+            aria-pressed={planActive}
+            data-testid="agent-toggle-plan"
+            className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap tabular-nums ${
+              planActive
+                ? 'mwai-accent-soft'
+                : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
+            }`}
+          >
+            <ListChecks className="h-3.5 w-3.5" />
+            <span>План</span>
+            {planSummary.total > 0 && (
+              <span className="font-mono text-[10.5px] opacity-80">
+                {planSummary.done}/{planSummary.total}
+              </span>
+            )}
+          </button>
 
           <button
             type="button"
@@ -289,6 +336,7 @@ interface AgentSidePanelProps {
   widthPx?: number;
   platform: SettingsState['platform'];
   isTauri: boolean;
+  isAgentRunning?: boolean;
   ptyRunning: boolean;
   ptyShellName: string;
   slashCommands?: SlashCommandConfig[];
@@ -301,6 +349,12 @@ interface AgentSidePanelProps {
   onSendCtrlC: () => void;
   onClearPty: () => void;
   onReadProjectFile?: (relativePath: string) => Promise<string | null>;
+  onAddPlanComment?: (text: string, stepId?: string) => void;
+  onUpdatePlanStepStatus?: (stepId: string, status: PlanStepStatus) => void;
+  onCreateManualPlan?: (goal: string, steps: string[]) => void;
+  onClearPlan?: () => void;
+  onTogglePreviewServer?: (start: boolean) => void;
+  onOpenExternalUrl?: (url: string) => void;
 }
 
 function FileTreeItem({
@@ -366,6 +420,7 @@ export function AgentSidePanel({
   widthPx,
   platform,
   isTauri,
+  isAgentRunning = false,
   ptyRunning,
   ptyShellName,
   slashCommands = [],
@@ -378,8 +433,15 @@ export function AgentSidePanel({
   onSendCtrlC,
   onClearPty,
   onReadProjectFile,
+  onAddPlanComment,
+  onUpdatePlanStepStatus,
+  onCreateManualPlan,
+  onClearPlan,
+  onTogglePreviewServer,
+  onOpenExternalUrl,
 }: AgentSidePanelProps) {
   const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
+  const [previewNonce, setPreviewNonce] = useState(0);
   const [selectedFile, setSelectedFile] = useState<ProjectFileNode | null>(null);
   const [loadedContent, setLoadedContent] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
@@ -498,7 +560,7 @@ export function AgentSidePanel({
       style={!isOverlay && widthPx ? { width: `${widthPx}px` } : undefined}
       className={
         isOverlay
-          ? `relative z-10 flex max-h-[76dvh] w-full flex-col rounded-b-2xl border-b border-slate-400/35 mwai-sidebar backdrop-blur-md shadow-2xl overflow-hidden dark:border-slate-700/75 ${
+          ? `relative z-10 flex max-h-[calc(100%-56px)] w-full flex-col rounded-b-2xl border-b border-slate-300/90 bg-white/97 backdrop-blur-xl shadow-2xl overflow-hidden dark:border-slate-700/90 dark:bg-slate-950/97 ${
               isClosingOverlay ? 'mwai-anim-sheet-down-out pointer-events-none' : 'mwai-anim-sheet-down-in'
             }`
           : `mwai-sidebar flex h-full shrink-0 flex-col border-l ${widthPx ? '' : 'w-[390px]'}`
@@ -506,11 +568,13 @@ export function AgentSidePanel({
     >
       <div className="flex shrink-0 items-center justify-between border-b border-slate-300/70 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
         <span>
-          {activeTab === 'files'
-            ? 'Дерево файлов проекта'
-            : activeTab === 'terminal'
-              ? 'Интерактивный терминал (PTY)'
-              : 'HTML-демо (.mwai_preview/)'}
+          {activeTab === 'plan'
+            ? 'План задачи и комментарии'
+            : activeTab === 'files'
+              ? 'Дерево файлов проекта'
+              : activeTab === 'terminal'
+                ? 'Интерактивный терминал (PTY)'
+                : 'HTML-демо (.mwai_preview/)'}
         </span>
         <button
           type="button"
@@ -521,6 +585,17 @@ export function AgentSidePanel({
           <X className="h-3.5 w-3.5" />
         </button>
       </div>
+
+      {activeTab === 'plan' && (
+        <AgentPlanPanel
+          plan={project.plan ?? undefined}
+          isAgentRunning={isAgentRunning}
+          onAddUserComment={(text, stepId) => onAddPlanComment?.(text, stepId)}
+          onUpdateStepStatus={(stepId, status) => onUpdatePlanStepStatus?.(stepId, status)}
+          onCreateManualPlan={(goal, steps) => onCreateManualPlan?.(goal, steps)}
+          onClearPlan={() => onClearPlan?.()}
+        />
+      )}
 
       {activeTab === 'files' && (
         <div className="flex flex-1 flex-col min-h-0">
@@ -870,15 +945,78 @@ export function AgentSidePanel({
 
       {activeTab === 'preview' && (
         <div className="flex flex-1 flex-col min-h-0">
-          <div className="border-b border-slate-300/70 px-3 py-1.5 font-mono text-[11px] text-slate-500 dark:border-slate-800 dark:text-slate-400">
-            http://127.0.0.1:4173/.mwai_preview/index.html
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 px-3 py-2 text-[11px] dark:border-slate-800">
+            <div className="flex min-w-0 items-center gap-1.5 font-mono text-slate-600 dark:text-slate-400">
+              <span
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  project.previewRunning ? 'bg-emerald-500' : 'bg-slate-400'
+                }`}
+              />
+              <span className="truncate">
+                {project.previewUrl ||
+                  (isTauri
+                    ? '.mwai_preview/index.html (сервер остановлен)'
+                    : 'http://127.0.0.1/.mwai_preview/index.html')}
+              </span>
+            </div>
+            <div className="flex shrink-0 items-center gap-1">
+              {onTogglePreviewServer && (
+                <button
+                  type="button"
+                  onClick={() => onTogglePreviewServer(!project.previewRunning)}
+                  className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  {project.previewRunning ? (
+                    <>
+                      <Square className="h-2.5 w-2.5 text-rose-500" />
+                      Стоп
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-2.5 w-2.5 text-emerald-500" />
+                      Старт
+                    </>
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setPreviewNonce((n) => n + 1)}
+                title="Обновить превью"
+                aria-label="Обновить превью"
+                className="rounded border border-slate-300 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <RefreshCw className="h-3 w-3" />
+              </button>
+              {project.previewUrl && onOpenExternalUrl && (
+                <button
+                  type="button"
+                  onClick={() => onOpenExternalUrl(project.previewUrl!)}
+                  title="Открыть в браузере"
+                  aria-label="Открыть в браузере"
+                  className="rounded border border-slate-300 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <ExternalLink className="h-3 w-3" />
+                </button>
+              )}
+            </div>
           </div>
-          <iframe
-            title="Live HTML Preview"
-            sandbox=""
-            srcDoc={project.previewHtml}
-            className="flex-1 w-full bg-slate-950"
-          />
+          {project.previewRunning && project.previewUrl && isTauri ? (
+            <iframe
+              key={`${project.previewUrl}-${previewNonce}`}
+              title="Live HTML Preview"
+              src={`${project.previewUrl}${project.previewUrl.includes('?') ? '&' : '?'}v=${previewNonce}`}
+              className="flex-1 w-full bg-slate-950"
+            />
+          ) : (
+            <iframe
+              key={`srcdoc-${previewNonce}`}
+              title="Live HTML Preview"
+              sandbox=""
+              srcDoc={project.previewHtml}
+              className="flex-1 w-full bg-slate-950"
+            />
+          )}
         </div>
       )}
     </section>

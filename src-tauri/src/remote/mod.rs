@@ -1,21 +1,22 @@
-use crate::app_state::AppState;
+use crate::app_state::{AgentPolicy, AppState, ChatMessage};
 use axum::{
     extract::{
         ws::{Message, WebSocket},
-        Query, State, WebSocketUpgrade,
+        Path as AxumPath, Query, State, WebSocketUpgrade,
     },
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{oneshot, Mutex, RwLock};
+use tokio::sync::{broadcast, oneshot, Mutex, RwLock};
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
@@ -80,6 +81,17 @@ struct RemoteRouterState {
     require_password: bool,
     access_token: String,
     connected_clients: Arc<AtomicUsize>,
+    events_tx: broadcast::Sender<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteSendMessageBody {
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemotePolicyBody {
+    policy: AgentPolicy,
 }
 
 pub struct RemoteHostManager {
@@ -160,11 +172,13 @@ impl RemoteHostManager {
         let clients = Arc::clone(&self.connected_clients);
         clients.store(0, Ordering::Relaxed);
 
+        let (events_tx, _) = broadcast::channel::<String>(64);
         let router_state = RemoteRouterState {
             app_state,
             require_password,
             access_token: token.clone(),
             connected_clients: Arc::clone(&clients),
+            events_tx,
         };
 
         let cors = CorsLayer::new()
@@ -176,6 +190,8 @@ impl RemoteHostManager {
             .route("/", get(pwa_index_handler))
             .route("/api/health", get(health_handler))
             .route("/api/snapshot", get(snapshot_handler))
+            .route("/api/chats/{chat_id}/message", post(send_chat_message_handler))
+            .route("/api/projects/{project_id}/policy", post(set_project_policy_handler))
             .route("/ws", get(ws_upgrade_handler))
             .layer(cors)
             .with_state(router_state);
@@ -268,6 +284,119 @@ async fn snapshot_handler(
     Json(snap).into_response()
 }
 
+async fn append_remote_chat_message(
+    state: &RemoteRouterState,
+    chat_id: &str,
+    content: &str,
+) -> Result<serde_json::Value, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("Сообщение не может быть пустым".to_string());
+    }
+    let mut guard = state.app_state.write().await;
+    let mut target = guard
+        .chats
+        .iter()
+        .find(|c| c.id == chat_id)
+        .cloned()
+        .ok_or_else(|| format!("Чат не найден: {chat_id}"))?;
+    let now = Utc::now();
+    let msg = ChatMessage {
+        id: format!("remote-{}", Uuid::new_v4().simple()),
+        role: "user".to_string(),
+        content: trimmed.to_string(),
+        thinking: None,
+        in_context: true,
+        temporary_context: false,
+        is_system_trigger: false,
+        step_number: None,
+        step_issue_label: None,
+        created_at: now,
+        model: None,
+        provider_id: None,
+        tokens_used: None,
+        tok_per_sec: None,
+        system_trigger_summary: None,
+        tool_calls: None,
+    };
+    target.messages.push(msg.clone());
+    target.updated_at = now;
+    let saved = guard.save_chat_session(target)?;
+    let snap = guard.snapshot();
+    drop(guard);
+
+    let event = serde_json::json!({
+        "type": "snapshot",
+        "reason": "remote_chat_message",
+        "chat_id": chat_id,
+        "message": msg,
+        "data": snap,
+    });
+    let _ = state.events_tx.send(event.to_string());
+    Ok(serde_json::json!({ "ok": true, "chat": saved, "message": msg }))
+}
+
+async fn send_chat_message_handler(
+    State(state): State<RemoteRouterState>,
+    AxumPath(chat_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<RemoteSendMessageBody>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers, &query) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Требуется корректный X-Mwai-Token" })),
+        )
+            .into_response();
+    }
+    match append_remote_chat_message(&state, &chat_id, &body.content).await {
+        Ok(res) => Json(res).into_response(),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn set_project_policy_handler(
+    State(state): State<RemoteRouterState>,
+    AxumPath(project_id): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+    Json(body): Json<RemotePolicyBody>,
+) -> impl IntoResponse {
+    if !is_authorized(&state, &headers, &query) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "Требуется корректный X-Mwai-Token" })),
+        )
+            .into_response();
+    }
+    let res = {
+        let mut guard = state.app_state.write().await;
+        guard.set_project_policy(&project_id, body.policy).map(|_| guard.snapshot())
+    };
+    match res {
+        Ok(snap) => {
+            let ev = serde_json::json!({
+                "type": "snapshot",
+                "reason": "project_policy_changed",
+                "project_id": project_id,
+                "data": snap,
+            });
+            let _ = state.events_tx.send(ev.to_string());
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(state): State<RemoteRouterState>,
@@ -283,41 +412,110 @@ async fn ws_upgrade_handler(
 
 async fn handle_ws_client(mut socket: WebSocket, state: RemoteRouterState) {
     state.connected_clients.fetch_add(1, Ordering::Relaxed);
+    let mut events_rx = state.events_tx.subscribe();
 
     let hello = serde_json::json!({
         "type": "welcome",
         "app": "mwai",
         "version": env!("CARGO_PKG_VERSION"),
+        "capabilities": ["snapshot", "send_chat_message", "set_project_policy", "create_chat"],
     });
     let _ = socket.send(Message::Text(hello.to_string())).await;
 
-    while let Some(Ok(msg)) = socket.recv().await {
-        match msg {
-            Message::Text(text) => {
-                let parsed: serde_json::Value =
-                    serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
-                let kind = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                if kind == "ping" {
-                    let _ = socket
-                        .send(Message::Text(r#"{"type":"pong"}"#.to_string()))
-                        .await;
-                } else if kind == "get_snapshot" {
-                    let snap = {
-                        let guard = state.app_state.read().await;
-                        guard.snapshot()
-                    };
-                    let payload = serde_json::json!({
-                        "type": "snapshot",
-                        "data": snap,
-                    });
-                    let _ = socket.send(Message::Text(payload.to_string())).await;
+    loop {
+        tokio::select! {
+            broadcast_msg = events_rx.recv() => {
+                if let Ok(text) = broadcast_msg {
+                    if socket.send(Message::Text(text)).await.is_err() {
+                        break;
+                    }
                 }
             }
-            Message::Ping(data) => {
-                let _ = socket.send(Message::Pong(data)).await;
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                match msg {
+                    Message::Text(text) => {
+                        let parsed: serde_json::Value =
+                            serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
+                        let kind = parsed.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        match kind {
+                            "ping" => {
+                                let _ = socket
+                                    .send(Message::Text(r#"{"type":"pong"}"#.to_string()))
+                                    .await;
+                            }
+                            "get_snapshot" => {
+                                let snap = {
+                                    let guard = state.app_state.read().await;
+                                    guard.snapshot()
+                                };
+                                let payload = serde_json::json!({
+                                    "type": "snapshot",
+                                    "data": snap,
+                                });
+                                let _ = socket.send(Message::Text(payload.to_string())).await;
+                            }
+                            "send_chat_message" => {
+                                let chat_id = parsed.get("chat_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let content = parsed.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                                let resp = match append_remote_chat_message(&state, chat_id, content).await {
+                                    Ok(v) => serde_json::json!({ "type": "ack", "action": "send_chat_message", "ok": true, "result": v }),
+                                    Err(e) => serde_json::json!({ "type": "error", "action": "send_chat_message", "error": e }),
+                                };
+                                let _ = socket.send(Message::Text(resp.to_string())).await;
+                            }
+                            "create_chat" => {
+                                let title = parsed.get("title").and_then(|v| v.as_str()).map(ToString::to_string);
+                                let res = {
+                                    let mut guard = state.app_state.write().await;
+                                    guard.create_chat(title, None).map(|chat| (chat, guard.snapshot()))
+                                };
+                                match res {
+                                    Ok((chat, snap)) => {
+                                        let ev = serde_json::json!({ "type": "snapshot", "reason": "chat_created", "chat": chat, "data": snap });
+                                        let _ = state.events_tx.send(ev.to_string());
+                                    }
+                                    Err(e) => {
+                                        let err = serde_json::json!({ "type": "error", "action": "create_chat", "error": e });
+                                        let _ = socket.send(Message::Text(err.to_string())).await;
+                                    }
+                                }
+                            }
+                            "set_project_policy" => {
+                                let project_id = parsed.get("project_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let policy_raw = parsed.get("policy").and_then(|v| v.as_str()).unwrap_or("auto");
+                                let policy = match policy_raw {
+                                    "plan" => AgentPolicy::Plan,
+                                    "build" => AgentPolicy::Build,
+                                    _ => AgentPolicy::Auto,
+                                };
+                                let res = {
+                                    let mut guard = state.app_state.write().await;
+                                    guard.set_project_policy(project_id, policy).map(|_| guard.snapshot())
+                                };
+                                match res {
+                                    Ok(snap) => {
+                                        let ev = serde_json::json!({ "type": "snapshot", "reason": "project_policy_changed", "project_id": project_id, "data": snap });
+                                        let _ = state.events_tx.send(ev.to_string());
+                                    }
+                                    Err(e) => {
+                                        let err = serde_json::json!({ "type": "error", "action": "set_project_policy", "error": e });
+                                        let _ = socket.send(Message::Text(err.to_string())).await;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Message::Ping(data) => {
+                        let _ = socket.send(Message::Pong(data)).await;
+                    }
+                    Message::Close(_) => break,
+                    _ => {}
+                }
             }
-            Message::Close(_) => break,
-            _ => {}
         }
     }
 
@@ -332,42 +530,171 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
 <html lang="ru">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>mwai Remote Host (v{ver})</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <meta name="theme-color" content="#080d1a" />
+  <title>mwai Remote · v{ver}</title>
   <style>
-    body{{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#080d1a;color:#e2e8f0;padding:24px;}}
-    .card{{max-width:680px;margin:0 auto;background:#11192a;border:1px solid #24324c;border-radius:14px;padding:20px;}}
-    h1{{margin:0 0 8px;font-size:20px;}}
-    p{{color:#94a3b8;font-size:13px;line-height:1.5;}}
-    input,button{{font:inherit;border-radius:8px;padding:9px 12px;border:1px solid #334155;}}
-    input{{background:#0b1220;color:#f8fafc;width:260px;}}
-    button{{background:#0ea5e9;color:#fff;border:none;font-weight:600;cursor:pointer;margin-left:8px;}}
-    pre{{background:#0b1220;border:1px solid #1e293b;border-radius:10px;padding:12px;overflow:auto;font-size:12px;}}
+    *{{box-sizing:border-box;}}
+    body{{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#080d1a;color:#e2e8f0;min-height:100vh;display:flex;flex-direction:column;}}
+    header{{padding:12px 16px;background:#0e1628;border-bottom:1px solid #1e293b;display:flex;align-items:center;justify-content:space-between;gap:10px;}}
+    .brand{{font-weight:700;font-size:15px;letter-spacing:-0.01em;}}
+    .meta{{font-size:11px;color:#94a3b8;}}
+    main{{flex:1;max-width:780px;width:100%;margin:0 auto;padding:14px;display:flex;flex-direction:column;gap:12px;}}
+    .panel{{background:#11192a;border:1px solid #24324c;border-radius:12px;padding:14px;}}
+    .row{{display:flex;gap:8px;flex-wrap:wrap;align-items:center;}}
+    input,textarea,button{{font:inherit;border-radius:9px;padding:9px 12px;border:1px solid #334155;}}
+    input,textarea{{background:#0b1220;color:#f8fafc;flex:1;min-width:160px;}}
+    button{{background:#0ea5e9;color:#fff;border:none;font-weight:600;cursor:pointer;font-size:13px;}}
+    button.ghost{{background:#1e293b;color:#cbd5e1;}}
+    button.active{{background:#0284c7;color:#fff;}}
+    .list{{display:flex;flex-direction:column;gap:8px;max-height:240px;overflow:auto;}}
+    .item{{padding:10px 12px;border-radius:10px;background:#0b1220;border:1px solid #1e293b;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;}}
+    .item.selected{{border-color:#0ea5e9;background:#0f1d34;}}
+    .msgs{{display:flex;flex-direction:column;gap:8px;max-height:360px;overflow:auto;padding-right:4px;}}
+    .msg{{padding:10px 12px;border-radius:10px;font-size:13px;line-height:1.5;white-space:pre-wrap;word-break:break-word;}}
+    .msg.user{{background:#132a46;border:1px solid #1e426c;align-self:flex-end;max-width:88%;}}
+    .msg.assistant{{background:#0b1220;border:1px solid #1e293b;align-self:flex-start;max-width:92%;}}
+    .policy-btn{{padding:5px 10px;font-size:11px;border-radius:7px;}}
+    #status{{font-size:12px;color:#94a3b8;}}
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>mwai Remote Host · v{ver}</h1>
-    <p>Подключение к рабочей станции по LAN / Tailscale (API-ключи остаются только на хосте).</p>
+  <header>
     <div>
-      <input id="tok" type="password" placeholder="Токен доступа (X-Mwai-Token)" />
-      <button onclick="connectHost()">Подключиться</button>
+      <div class="brand">mwai Remote · v{ver}</div>
+      <div class="meta" id="status">Отключено (токен: {needs_token})</div>
     </div>
-    <pre id="out">Готово к подключению (авторизация: {needs_token}).</pre>
-  </div>
+    <div class="row">
+      <button class="ghost active" id="tabChats" onclick="switchTab('chats')">Чаты</button>
+      <button class="ghost" id="tabProjects" onclick="switchTab('projects')">Проекты</button>
+    </div>
+  </header>
+  <main>
+    <div class="panel">
+      <div class="row">
+        <input id="tok" type="password" placeholder="X-Mwai-Token (если включена защита)" />
+        <button onclick="connectHost()">Подключиться</button>
+      </div>
+    </div>
+    <div id="chatsView" class="panel" style="display:none;">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <strong>Чаты хоста</strong>
+        <button class="ghost" onclick="createChat()">+ Новый чат</button>
+      </div>
+      <div class="list" id="chatList"></div>
+      <div class="msgs" id="msgList" style="margin-top:12px;"></div>
+      <div class="row" style="margin-top:10px;">
+        <textarea id="composer" rows="2" placeholder="Написать сообщение на хост..."></textarea>
+        <button onclick="sendMessage()">Отправить</button>
+      </div>
+    </div>
+    <div id="projectsView" class="panel" style="display:none;">
+      <strong style="display:block;margin-bottom:10px;">Проекты и политика Агента</strong>
+      <div class="list" id="projectList"></div>
+    </div>
+  </main>
   <script>
-    async function connectHost() {{
+    let snap = null, ws = null, activeChatId = null, activeTab = 'chats';
+    const savedTok = localStorage.getItem('mwai_remote_tok') || '';
+    document.getElementById('tok').value = savedTok;
+
+    function switchTab(tab) {{
+      activeTab = tab;
+      document.getElementById('tabChats').classList.toggle('active', tab === 'chats');
+      document.getElementById('tabProjects').classList.toggle('active', tab === 'projects');
+      render();
+    }}
+
+    function connectHost() {{
       const tok = document.getElementById('tok').value.trim();
-      const out = document.getElementById('out');
-      try {{
-        const res = await fetch('/api/snapshot', {{ headers: tok ? {{ 'X-Mwai-Token': tok }} : {{}} }});
-        const data = await res.json();
-        out.textContent = res.ok
-          ? 'Подключено! Чатов: ' + (data.chats?.length || 0) + ', проектов: ' + (data.projects?.length || 0) + ', провайдеров: ' + (data.providers?.length || 0)
-          : 'Ошибка ' + res.status + ': ' + JSON.stringify(data);
-      }} catch (e) {{
-        out.textContent = 'Сбой подключения: ' + e;
-      }}
+      localStorage.setItem('mwai_remote_tok', tok);
+      if (ws) {{ try {{ ws.close(); }} catch {{}} }}
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const qs = tok ? '?token=' + encodeURIComponent(tok) : '';
+      ws = new WebSocket(proto + '//' + location.host + '/ws' + qs);
+      ws.onopen = () => {{
+        document.getElementById('status').textContent = 'Подключено по WebSocket (двусторонняя синхронизация)';
+        ws.send(JSON.stringify({{ type: 'get_snapshot' }}));
+      }};
+      ws.onmessage = (ev) => {{
+        try {{
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'snapshot' && msg.data) {{
+            snap = msg.data;
+            if (!activeChatId && snap.chats?.length) activeChatId = snap.chats[0].id;
+            render();
+          }} else if (msg.type === 'error') {{
+            document.getElementById('status').textContent = 'Ошибка: ' + msg.error;
+          }}
+        }} catch {{}}
+      }};
+      ws.onclose = () => {{
+        document.getElementById('status').textContent = 'Соединение закрыто';
+      }};
+    }}
+
+    function render() {{
+      if (!snap) return;
+      document.getElementById('chatsView').style.display = activeTab === 'chats' ? 'block' : 'none';
+      document.getElementById('projectsView').style.display = activeTab === 'projects' ? 'block' : 'none';
+      const cl = document.getElementById('chatList');
+      cl.innerHTML = '';
+      (snap.chats || []).forEach(c => {{
+        const div = document.createElement('div');
+        div.className = 'item' + (c.id === activeChatId ? ' selected' : '');
+        div.innerHTML = '<span>' + c.title.replace(/</g,'&lt;') + '</span><span class="meta">' + (c.messages?.length || 0) + ' сообщ.</span>';
+        div.onclick = () => {{ activeChatId = c.id; render(); }};
+        cl.appendChild(div);
+      }});
+      const ml = document.getElementById('msgList');
+      ml.innerHTML = '';
+      const activeChat = (snap.chats || []).find(c => c.id === activeChatId);
+      (activeChat?.messages || []).forEach(m => {{
+        const d = document.createElement('div');
+        d.className = 'msg ' + (m.role === 'user' ? 'user' : 'assistant');
+        d.textContent = m.content || '';
+        ml.appendChild(d);
+      }});
+      ml.scrollTop = ml.scrollHeight;
+
+      const pl = document.getElementById('projectList');
+      pl.innerHTML = '';
+      (snap.projects || []).forEach(p => {{
+        const row = document.createElement('div');
+        row.className = 'item';
+        const left = document.createElement('div');
+        left.innerHTML = '<div><strong>' + p.name.replace(/</g,'&lt;') + '</strong></div><div class="meta">' + p.root_path.replace(/</g,'&lt;') + '</div>';
+        const right = document.createElement('div');
+        right.className = 'row';
+        ['auto','plan','build'].forEach(pol => {{
+          const b = document.createElement('button');
+          b.className = 'policy-btn ' + (p.policy === pol ? 'active' : 'ghost');
+          b.textContent = pol;
+          b.onclick = () => setPolicy(p.id, pol);
+          right.appendChild(b);
+        }});
+        row.appendChild(left);
+        row.appendChild(right);
+        pl.appendChild(row);
+      }});
+    }}
+
+    function sendMessage() {{
+      const box = document.getElementById('composer');
+      const text = box.value.trim();
+      if (!text || !activeChatId || !ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({{ type: 'send_chat_message', chat_id: activeChatId, content: text }}));
+      box.value = '';
+    }}
+
+    function createChat() {{
+      if (!ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({{ type: 'create_chat', title: 'Мобильный чат' }}));
+    }}
+
+    function setPolicy(projectId, policy) {{
+      if (!ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({{ type: 'set_project_policy', project_id: projectId, policy }}));
     }}
   </script>
 </body>

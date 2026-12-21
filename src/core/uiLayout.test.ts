@@ -30,6 +30,7 @@ test('resolveInitialAgentSideTab keeps vertical startup on feed while restoring 
   assert.equal(resolveInitialAgentSideTab(undefined, true), 'none');
 
   assert.equal(resolveInitialAgentSideTab('files', false), 'files');
+  assert.equal(resolveInitialAgentSideTab('plan', false), 'plan');
   assert.equal(resolveInitialAgentSideTab('terminal', false), 'terminal');
   assert.equal(resolveInitialAgentSideTab('preview', false), 'preview');
   assert.equal(resolveInitialAgentSideTab('none', false), 'none');
@@ -38,7 +39,7 @@ test('resolveInitialAgentSideTab keeps vertical startup on feed while restoring 
 });
 
 test('multi-column desktop panel resolution and width clamping work cleanly', () => {
-  const panels = resolveInitialDesktopPanels({ files: true, terminal: true, preview: false });
+  const panels = resolveInitialDesktopPanels({ plan: false, files: true, terminal: true, preview: false });
   assert.deepEqual(getActiveDesktopPanelTabs(panels, true), ['files', 'terminal']);
   assert.deepEqual(getActiveDesktopPanelTabs(panels, false), ['files']);
 
@@ -60,7 +61,7 @@ test('parsePersistedUiNavState restores valid mode, ids, panels, and desktop tab
         activeChatId: 'chat-2',
         activeProjectId: 'proj-9',
         agentSideTabDesktop: 'terminal',
-        agentDesktopPanels: { files: true, terminal: true, preview: false },
+        agentDesktopPanels: { plan: false, files: true, terminal: true, preview: false },
       }),
     ),
     {
@@ -68,7 +69,7 @@ test('parsePersistedUiNavState restores valid mode, ids, panels, and desktop tab
       activeChatId: 'chat-2',
       activeProjectId: 'proj-9',
       agentSideTabDesktop: 'terminal',
-      agentDesktopPanels: { files: true, terminal: true, preview: false },
+      agentDesktopPanels: { plan: false, files: true, terminal: true, preview: false },
     },
   );
   assert.deepEqual(parsePersistedUiNavState('{invalid'), {});

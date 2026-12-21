@@ -43,10 +43,15 @@ import type {
   McpServerConfig,
   MessageItem,
   ModelCapabilityRecord,
+  PlanStepStatus,
+  PreviewServerStatus,
   ProjectSession,
   ProviderConfig,
   ReasoningEffort,
   RecentModelEntry,
+  SelfLearningCategory,
+  SelfLearningRule,
+  SelfLearningScope,
   SettingsState,
   SlashCommandConfig,
   SystemLogEntry,
@@ -73,8 +78,43 @@ import {
   formatToolResultMessage,
   hasMutatingFileTool,
   MAX_TRUNCATED_RETRIES,
+  resolveAgentStepBudget,
   type AgentToolExecutionResult,
 } from './core/agentLoop';
+import {
+  acknowledgeUserPlanComments,
+  addPlanComment,
+  applyPlanAgentToolCall,
+  createProjectPlan,
+  formatUserCommentDirective,
+  getUnreadUserPlanComments,
+  updatePlanStep,
+} from './core/agentPlan';
+import {
+  buildChatSystemPromptFromTemplate,
+  SEED_SELF_LEARNING_RULES,
+  upsertSelfLearningRule,
+} from './core/promptMemory';
+import {
+  buildToolCallSignature,
+  computeRetryDelayMs,
+  detectRepeatedToolLoop,
+  evaluateNoToolResponse,
+  isRetryableStreamError,
+  isVerificationToolCall,
+  type SupervisorHistoryEntry,
+} from './core/agentSupervisor';
+import {
+  runThreeStageCompaction,
+  shouldTriggerAutoCompact,
+} from './core/contextCompaction';
+import {
+  buildWorkspaceBackupJson,
+  exportChatToMarkdown,
+  exportProjectToMarkdown,
+  parseWorkspaceBackupJson,
+  triggerTextFileDownload,
+} from './core/workspaceExport';
 import {
   buildOpenAiMessages,
   fetchProviderModelsWeb,
@@ -342,6 +382,33 @@ export default function App() {
   const [slashCommands, setSlashCommands] = useState<SlashCommandConfig[]>(initial.slashCommands);
   const [settings, setSettings] = useState<SettingsState>(initial.settings);
   const [logs, setLogs] = useState<SystemLogEntry[]>(SEED_LOGS);
+  const [selfLearningRules, setSelfLearningRules] = useState<SelfLearningRule[]>(() => {
+    try {
+      const raw = localStorage.getItem('mwai_self_learning_v1');
+      if (raw) {
+        const parsed = JSON.parse(raw) as SelfLearningRule[];
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {
+      // ignore storage failure
+    }
+    return SEED_SELF_LEARNING_RULES;
+  });
+
+  const projectsRef = useRef<ProjectSession[]>(projects);
+  projectsRef.current = projects;
+  const selfLearningRulesRef = useRef<SelfLearningRule[]>(selfLearningRules);
+  selfLearningRulesRef.current = selfLearningRules;
+  const settingsRef = useRef<SettingsState>(settings);
+  settingsRef.current = settings;
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('mwai_self_learning_v1', JSON.stringify(selfLearningRules));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [selfLearningRules]);
 
   const [activeSlots, setActiveSlots] = useState<ActiveRequestSlot[]>([]);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
@@ -693,22 +760,271 @@ export default function App() {
   const hydrateProjectDetails = async (projectId: string) => {
     if (!isTauriRuntime()) return;
     try {
-      const [entries, gitSummary] = await Promise.all([
+      const [entries, gitSummary, agentsMd, previewStatus] = await Promise.all([
         invokeBackend<RustProjectFileEntry[]>('list_project_files', { projectId }).catch(() => null),
         invokeBackend<RustGitStatusSummary>('get_project_git_status', { projectId }).catch(() => null),
+        invokeBackend<string>('get_project_agents_md', { projectId }).catch(() => null),
+        invokeBackend<PreviewServerStatus>('get_project_preview_status', { projectId }).catch(
+          () => null,
+        ),
       ]);
       setProjects((prev) =>
         prev.map((p) => {
           if (p.id !== projectId) return p;
+          const nextAgentsContent =
+            typeof agentsMd === 'string' && agentsMd.trim() ? agentsMd : p.agentsMdContent;
           return {
             ...p,
             files: entries ? buildProjectFileTree(entries) : p.files,
             gitBranch: gitSummary?.branch || p.gitBranch,
+            agentsMdContent: nextAgentsContent,
+            hasAgentsMd: Boolean(nextAgentsContent) || p.hasAgentsMd,
+            previewRunning: previewStatus ? previewStatus.running : p.previewRunning,
+            previewUrl: previewStatus?.running ? previewStatus.url : p.previewUrl,
           };
         }),
       );
     } catch (err) {
       appendLog('warn', 'project::fs', formatError(err, 'Не удалось прочитать проект'));
+    }
+  };
+
+  const handleTogglePreviewServer = async (start: boolean) => {
+    const projectId = activeProject.id;
+    if (!isTauriRuntime()) {
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                previewRunning: start,
+                previewUrl: start ? 'http://127.0.0.1:4173/.mwai_preview/index.html' : undefined,
+              }
+            : p,
+        ),
+      );
+      showToast(start ? 'Локальный сервер .mwai_preview/ запущен (превью)' : 'Сервер превью остановлен');
+      return;
+    }
+    try {
+      const status = await invokeBackend<PreviewServerStatus>(
+        start ? 'start_project_preview' : 'stop_project_preview',
+        { projectId },
+      );
+      if (status) {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId
+              ? {
+                  ...p,
+                  previewRunning: status.running,
+                  previewUrl: status.running ? status.url : undefined,
+                }
+              : p,
+          ),
+        );
+        appendLog(
+          'info',
+          'project::preview',
+          status.running
+            ? `Запущен локальный HTTP-сервер превью: ${status.url}${status.gitignoreUpdated ? ' (.mwai_preview/ добавлен в .gitignore)' : ''}`
+            : 'Локальный HTTP-сервер превью остановлен',
+        );
+        showToast(status.running ? `Превью запущено: ${status.url}` : 'Сервер превью остановлен');
+      }
+    } catch (err) {
+      const msg = formatError(err, 'Ошибка управления сервером превью');
+      appendLog('error', 'project::preview', msg);
+      showToast(msg);
+    }
+  };
+
+  const handleUpdateProjectPatch = (projectId: string, patch: Partial<ProjectSession>) => {
+    setProjects((prev) => prev.map((p) => (p.id === projectId ? { ...p, ...patch } : p)));
+  };
+
+  const handleAddSelfLearningRule = (rule: {
+    scope: SelfLearningScope;
+    projectId?: string;
+    category: SelfLearningCategory;
+    ruleText: string;
+  }) => {
+    setSelfLearningRules((prev) =>
+      upsertSelfLearningRule(prev, {
+        ...rule,
+        source: 'manual',
+      }).rules,
+    );
+    showToast('Правило самообучения сохранено');
+  };
+
+  const handleUpdateSelfLearningRule = (ruleId: string, patch: Partial<SelfLearningRule>) => {
+    setSelfLearningRules((prev) =>
+      prev.map((r) => (r.id === ruleId ? { ...r, ...patch } : r)),
+    );
+  };
+
+  const handleDeleteSelfLearningRule = (ruleId: string) => {
+    setSelfLearningRules((prev) => prev.filter((r) => r.id !== ruleId));
+    showToast('Правило удалено');
+  };
+
+  const handleExportActiveMarkdown = () => {
+    const md =
+      mode === 'chat'
+        ? exportChatToMarkdown(activeChat)
+        : exportProjectToMarkdown(activeProject);
+    const rawName = (mode === 'chat' ? activeChat.title : activeProject.name)
+      .toLowerCase()
+      .replace(/[^a-z0-9а-яё_-]+/gi, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 48);
+    const filename = `mwai-${mode}-${rawName || 'export'}.md`;
+    triggerTextFileDownload(filename, md, 'text/markdown;charset=utf-8');
+    showToast(`Экспортирован файл ${filename}`);
+  };
+
+  const handleExportWorkspaceBackup = () => {
+    const json = buildWorkspaceBackupJson({
+      appVersion: currentVersion,
+      chats,
+      projects,
+      providers,
+      mcpServers,
+      slashCommands,
+      selfLearningRules,
+      settings,
+    });
+    const stamp = new Date().toISOString().slice(0, 10);
+    const filename = `mwai-backup-${stamp}.json`;
+    triggerTextFileDownload(filename, json, 'application/json;charset=utf-8');
+    showToast(`Резервная копия сохранена: ${filename}`);
+  };
+
+  const handleImportWorkspaceBackup = (rawJson: string): { ok: boolean; summary: string } => {
+    try {
+      const parsed = parseWorkspaceBackupJson(rawJson);
+      if (parsed.chats?.length) setChats(parsed.chats);
+      if (parsed.projects?.length) {
+        setProjects((prev) => {
+          const prevById = new Map(prev.map((p) => [p.id, p]));
+          return parsed.projects.map((item) => {
+            const existing = prevById.get(item.id);
+            return {
+              id: item.id,
+              name: item.name,
+              rootPath: item.rootPath,
+              gitBranch: existing?.gitBranch ?? 'main',
+              gitDirOverride: item.gitDirOverride,
+              policy: item.policy,
+              trustedAutoRelease: item.trustedAutoRelease,
+              hasAgentsMd: existing?.hasAgentsMd ?? false,
+              agentsFilesCount: existing?.agentsFilesCount ?? 0,
+              agentsMdContent: existing?.agentsMdContent,
+              previewRunning: false,
+              previewUrl: null,
+              previewHtml: existing?.previewHtml ?? '',
+              files: existing?.files ?? [],
+              messages: item.messages ?? [],
+              approvals: existing?.approvals ?? [],
+              ptyLines: existing?.ptyLines ?? [],
+              plan: item.plan ?? null,
+            };
+          });
+        });
+      }
+      if (parsed.slashCommands?.length) setSlashCommands(parsed.slashCommands);
+      if (parsed.selfLearningRules?.length) setSelfLearningRules(parsed.selfLearningRules);
+      if (parsed.settings) {
+        setSettings((prev) => ({ ...prev, ...parsed.settings }));
+      }
+      const summary = `Восстановлено: чатов ${parsed.chats?.length ?? 0}, проектов ${parsed.projects?.length ?? 0}, правил памяти ${parsed.selfLearningRules?.length ?? 0}.`;
+      appendLog('info', 'backup::restore', summary);
+      showToast(summary);
+      return { ok: true, summary };
+    } catch (err) {
+      const msg = formatError(err, 'Некорректный файл резервной копии JSON');
+      appendLog('error', 'backup::restore', msg);
+      return { ok: false, summary: msg };
+    }
+  };
+
+  const handleCreateManualPlan = (goal: string, steps: string[]) => {
+    const plan = createProjectPlan({
+      title: goal.slice(0, 64),
+      goal,
+      steps: steps.map((title) => ({ title })),
+    });
+    setProjects((prev) =>
+      prev.map((p) => (p.id === activeProject.id ? { ...p, plan } : p)),
+    );
+    showToast(`Создан план (${plan.steps.length} шагов)`);
+  };
+
+  const handleUpdatePlanStepStatus = (stepId: string, status: PlanStepStatus) => {
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== activeProject.id || !p.plan) return p;
+        return { ...p, plan: updatePlanStep(p.plan, stepId, { status }) };
+      }),
+    );
+  };
+
+  const handleClearPlan = () => {
+    setProjects((prev) =>
+      prev.map((p) => (p.id === activeProject.id ? { ...p, plan: undefined } : p)),
+    );
+    showToast('План задачи очищен');
+  };
+
+  const handleAddPlanComment = (text: string, stepId?: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    const projectId = activeProject.id;
+    const existingPlan = activeProject.plan;
+    const basePlan =
+      existingPlan ??
+      createProjectPlan({
+        title: `План для ${activeProject.name}`,
+        goal: trimmed,
+        steps: [{ title: trimmed }],
+      });
+    const nextPlan = addPlanComment(basePlan, {
+      author: 'user',
+      text: trimmed,
+      stepId,
+    });
+    setProjects((prev) =>
+      prev.map((p) => (p.id === projectId ? { ...p, plan: nextPlan } : p)),
+    );
+
+    const runningForProject = activeSlots.some(
+      (s) => s.scopeType === 'agent' && s.scopeId === projectId,
+    );
+    if (runningForProject) {
+      appendLog('info', 'agent::plan', `Пользователь добавил правку к плану (вклинится в следующий шаг): ${trimmed}`);
+      showToast('Комментарий добавлен — агент учтёт его на следующем шаге');
+      return;
+    }
+
+    // Idle agent: immediately trigger corrective pass using the new plan comment!
+    const unread = getUnreadUserPlanComments(nextPlan);
+    const directive = formatUserCommentDirective(nextPlan, unread);
+    if (directive) {
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId && p.plan
+            ? { ...p, plan: acknowledgeUserPlanComments(p.plan) }
+            : p,
+        ),
+      );
+      appendLog('info', 'agent::plan', `Запущена правка по комментарию к плану: ${trimmed}`);
+      handleSendMessage({
+        text: directive,
+        noContext: false,
+        tempContext: false,
+        attachments: [],
+      });
     }
   };
 
@@ -1412,12 +1728,13 @@ export default function App() {
       setAgentSideTabDesktop(nextTab);
       if (isWideMultiColumn) {
         if (nextTab === 'none') {
-          setAgentDesktopPanels({ files: false, terminal: false, preview: false });
+          setAgentDesktopPanels({ plan: false, files: false, terminal: false, preview: false });
         } else {
           setAgentDesktopPanels((prev) => ({ ...prev, [nextTab]: true }));
         }
       } else {
         setAgentDesktopPanels({
+          plan: nextTab === 'plan',
           files: nextTab === 'files',
           terminal: nextTab === 'terminal',
           preview: nextTab === 'preview',
@@ -1890,10 +2207,21 @@ export default function App() {
       return { handled: true };
     }
     if (lower === '/compact') {
-      updateMessagesForScope(mode, currentScopeId, (msgs) =>
-        msgs.map((m, i) => ({ ...m, inContext: i >= msgs.length - 4 })),
-      );
-      showToast('Контекст сжат до последних 4 сообщений');
+      let summaryNote = 'Контекст сжат';
+      updateMessagesForScope(mode, currentScopeId, (msgs) => {
+        const res = runThreeStageCompaction({
+          messages: msgs,
+          keepRecent: 6,
+          plan: mode === 'agent' ? activeProject.plan : undefined,
+          nowTime: formatTime(),
+        });
+        summaryNote =
+          res.stats.summarizedMessages > 0
+            ? `3-этапное сжатие: ~${res.stats.estimatedTokensBefore} → ~${res.stats.estimatedTokensAfter} ток. (свёрнуто ${res.stats.summarizedMessages} сообщ.)`
+            : 'Контекст уже компактен';
+        return res.messages;
+      });
+      showToast(summaryNote);
       return { handled: true };
     }
     if (lower === '/auto' || lower === '/plan' || lower === '/build') {
@@ -2019,6 +2347,44 @@ export default function App() {
     return { handled: false };
   };
 
+  const toRustGenerationParams = () => {
+    const gp = settingsRef.current.generationParams;
+    if (!gp) return undefined;
+    if (gp.temperature === undefined && gp.topP === undefined && gp.maxTokens === undefined) {
+      return undefined;
+    }
+    return {
+      temperature: gp.temperature,
+      top_p: gp.topP,
+      max_tokens: gp.maxTokens,
+    };
+  };
+
+  const buildFreshAgentSystemPrompt = (proj: ProjectSession) => {
+    const filesSummary = proj.files.map((f) => f.path);
+    const toolsByServer: Record<string, McpToolInfo[]> = {};
+    for (const [sid, probe] of Object.entries(mcpProbes)) {
+      if (probe.ok) toolsByServer[sid] = probe.tools;
+    }
+    const curSettings = settingsRef.current;
+    return buildAgentSystemPrompt({
+      projectName: proj.name,
+      rootPath: proj.rootPath,
+      policy: proj.policy,
+      filesSummary,
+      allowLocalShellTool: curSettings.allowLocalShellTool,
+      webSearchEnabled: curSettings.webSearchEnabled,
+      mcpPromptSection: buildMcpPromptSection(mcpServers, toolsByServer),
+      baseTemplate: curSettings.promptTemplates?.agentBaseTemplate,
+      agentsMdContent: proj.agentsMdContent,
+      plan: proj.plan,
+      selfLearningRules: selfLearningRulesRef.current,
+      projectId: proj.id,
+      trustedAutoRelease: Boolean(proj.trustedAutoRelease),
+      autoSelfLearn: curSettings.autoSelfLearn ?? true,
+    });
+  };
+
   const runNativeAgentLoop = async (opts: {
     targetProject: ProjectSession;
     baseStep: number;
@@ -2042,19 +2408,90 @@ export default function App() {
     const scopeType: AppMode = 'agent';
     const scopeId = targetProject.id;
     const scopeTitle = targetProject.name;
-    const maxSteps = clampAgentMaxSteps(settings.maxAgentSteps);
+    const isUnlimited = Boolean(settingsRef.current.unlimitedAgentSteps);
+    const maxSteps = resolveAgentStepBudget(settingsRef.current.maxAgentSteps, isUnlimited);
 
     setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: false }));
 
     let truncatedRetries = 0;
+    let nudgesUsed = 0;
+    let loopBreaksUsed = 0;
     let stoppedByUser = false;
     let hadFatalError = false;
     let completedCleanly = false;
+    const supervisorHistory: SupervisorHistoryEntry[] = [];
 
     for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
       if (stoppedByUser) break;
       const stepMsgId = `a-${Date.now()}-${stepIdx}`;
       const stepNumber = baseStep + stepIdx + 1;
+
+      // Sync latest project state (plan, unread user comments, AGENTS.md, trustedAutoRelease)
+      const latestProj =
+        projectsRef.current.find((p) => p.id === scopeId) || targetProject;
+
+      // Inject any unread user comments from the План panel directly before calling the LLM
+      const unreadPlanComments = getUnreadUserPlanComments(latestProj.plan);
+      if (latestProj.plan && unreadPlanComments.length > 0) {
+        const directive = formatUserCommentDirective(latestProj.plan, unreadPlanComments);
+        const ackedPlan = acknowledgeUserPlanComments(latestProj.plan);
+        setProjects((prev) =>
+          prev.map((p) => (p.id === scopeId ? { ...p, plan: ackedPlan } : p)),
+        );
+        updateMessagesForScope(scopeType, scopeId, (prev) => [
+          ...prev,
+          {
+            id: `sys-plan-inj-${Date.now()}-${stepIdx}`,
+            role: 'user',
+            isSystemTrigger: true,
+            systemTriggerSummary: `💬 Вклинена правка пользователя из панели «План» (${unreadPlanComments.length})`,
+            content: directive,
+            createdAt: formatTime(),
+            inContext: true,
+            temporaryContext: false,
+          },
+        ]);
+        conversation.push({ role: 'user', content: directive });
+      }
+
+      // Refresh system prompt message at index 0 with latest plan & learned rules
+      const freshProj = projectsRef.current.find((p) => p.id === scopeId) || latestProj;
+      const refreshedSysPrompt = buildFreshAgentSystemPrompt(freshProj);
+      if (conversation.length > 0 && conversation[0].role === 'system') {
+        conversation[0] = { role: 'system', content: refreshedSysPrompt };
+      }
+
+      // Auto-compaction safety check before overflowing context window
+      if (
+        shouldTriggerAutoCompact({
+          messages: freshProj.messages,
+          contextLength: provider.contextLength,
+          thresholdPct: settingsRef.current.autoCompactThresholdPct ?? 82,
+          extraSystemChars: refreshedSysPrompt.length,
+        })
+      ) {
+        const compactRes = runThreeStageCompaction({
+          messages: freshProj.messages,
+          keepRecent: 6,
+          plan: freshProj.plan,
+          nowTime: formatTime(),
+        });
+        if (compactRes.stats.summarizedMessages > 0) {
+          updateMessagesForScope(scopeType, scopeId, () => compactRes.messages);
+          const rebuilt = buildOpenAiMessages(
+            compactRes.messages,
+            'Продолжай выполнение активного плана после автоматической компактификации контекста.',
+            refreshedSysPrompt,
+            { noContext: false, tempContext: false, attachments: [] },
+          );
+          conversation.splice(0, conversation.length, ...rebuilt);
+          appendLog(
+            'info',
+            'agent::compact',
+            `Авто-компактификация: ~${compactRes.stats.estimatedTokensBefore} → ~${compactRes.stats.estimatedTokensAfter} ток.`,
+          );
+        }
+      }
 
       const stepMsg: MessageItem = {
         id: stepMsgId,
@@ -2070,135 +2507,166 @@ export default function App() {
       updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, stepMsg]);
 
       let snap: StreamSnapshot | null = null;
-      let nativeReqId = '';
-      try {
-        const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
-          providerId: provider.id,
-          model: modelId,
-          messages: conversation,
-          reasoningEffort: effort,
-          scopeId,
-        });
-        if (!started) throw new Error('Не удалось запустить поток LLM для агента');
+      let streamAttempt = 0;
+      const maxStreamRetries = 3;
 
-        nativeReqId = started.request_id;
-        setActiveSlots((prev) => [
-          ...prev,
-          {
-            requestId: nativeReqId,
+      while (streamAttempt <= maxStreamRetries) {
+        let nativeReqId = '';
+        try {
+          const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
             providerId: provider.id,
             model: modelId,
-            scopeType,
+            messages: conversation,
+            reasoningEffort: effort,
+            generationParams: toRustGenerationParams(),
             scopeId,
-            scopeTitle,
-            startedAt: Date.now(),
-          },
-        ]);
-        appendLog(
-          'info',
-          'agent::loop',
-          `Шаг ${stepNumber}/${baseStep + maxSteps}: ${modelId} (${targetProject.name}, policy=${targetProject.policy})`,
-        );
+          });
+          if (!started) throw new Error('Не удалось запустить поток LLM для агента');
 
-        snap = await new Promise<StreamSnapshot | null>((resolve) => {
-          let settled = false;
-          const applyAgentSnap = (cur: StreamSnapshot) => {
-            if (cur.request_id !== nativeReqId) return;
-            const mappedUsage = mapRustUsageToUi(cur.usage, {
-              tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
-              tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
-              providerName: provider.name,
-              modelId,
-            });
-            updateMessagesForScope(scopeType, scopeId, (prev) =>
-              prev.map((m) =>
-                m.id === stepMsgId
-                  ? {
-                      ...m,
-                      content:
-                        cur.status === 'error'
-                          ? `${cur.content}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
-                          : cur.content,
-                      thinking: cur.reasoning || m.thinking,
-                      interrupted: cur.status === 'stopped',
-                      tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
-                      tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
-                      usage: mappedUsage ?? m.usage,
-                    }
-                  : m,
-              ),
-            );
-            if (cur.status !== 'streaming' && !settled) {
-              settled = true;
-              clearInterval(pollTimer);
-              streamTimersRef.current.delete(nativeReqId);
-              const unlisten = streamUnlistenRef.current.get(nativeReqId);
-              if (unlisten) {
-                unlisten();
-                streamUnlistenRef.current.delete(nativeReqId);
-              }
-              setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
-              const finalStatus = cur.status;
-              setCapabilityCache((prev) =>
-                learnCapabilityFromResponse(prev, {
-                  providerId: provider.id,
-                  modelId,
-                  requestedEffort: effort,
-                  observedThinkingText: cur.reasoning,
-                  observedReasoningTokens: cur.usage?.reasoning_tokens ?? undefined,
-                  status: finalStatus,
-                }),
-              );
-              resolve(cur);
-            }
-          };
-
-          void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyAgentSnap).then(
-            (unlisten) => {
-              if (settled) unlisten();
-              else streamUnlistenRef.current.set(nativeReqId, unlisten);
+          nativeReqId = started.request_id;
+          setActiveSlots((prev) => [
+            ...prev,
+            {
+              requestId: nativeReqId,
+              providerId: provider.id,
+              model: modelId,
+              scopeType,
+              scopeId,
+              scopeTitle,
+              startedAt: Date.now(),
             },
+          ]);
+          appendLog(
+            'info',
+            'agent::loop',
+            `Шаг ${stepNumber}${isUnlimited ? ' (∞)' : `/${baseStep + maxSteps}`}: ${modelId} (${freshProj.name}, policy=${freshProj.policy})`,
           );
 
-          const pollTimer = setInterval(async () => {
-            if (settled) return;
-            try {
-              const cur = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
-                requestId: nativeReqId,
+          snap = await new Promise<StreamSnapshot | null>((resolve) => {
+            let settled = false;
+            const applyAgentSnap = (cur: StreamSnapshot) => {
+              if (cur.request_id !== nativeReqId) return;
+              const mappedUsage = mapRustUsageToUi(cur.usage, {
+                tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
+                tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
+                providerName: provider.name,
+                modelId,
               });
-              if (cur) applyAgentSnap(cur);
-            } catch {
-              // Ignore transient poll error
-            }
-          }, 110);
-          streamTimersRef.current.set(nativeReqId, pollTimer);
-        });
-      } catch (err) {
-        const msg = formatError(err, 'Ошибка запуска шага агента');
-        if (nativeReqId) {
-          setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === stepMsgId
+                    ? {
+                        ...m,
+                        content:
+                          cur.status === 'error'
+                            ? `${cur.content}\n\n**Ошибка LLM:** ${cur.error || 'неизвестный сбой'}`.trim()
+                            : cur.content,
+                        thinking: cur.reasoning || m.thinking,
+                        interrupted: cur.status === 'stopped',
+                        tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
+                        tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
+                        usage: mappedUsage ?? m.usage,
+                      }
+                    : m,
+                ),
+              );
+              if (cur.status !== 'streaming' && !settled) {
+                settled = true;
+                clearInterval(pollTimer);
+                streamTimersRef.current.delete(nativeReqId);
+                const unlisten = streamUnlistenRef.current.get(nativeReqId);
+                if (unlisten) {
+                  unlisten();
+                  streamUnlistenRef.current.delete(nativeReqId);
+                }
+                setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+                const finalStatus = cur.status;
+                setCapabilityCache((prev) =>
+                  learnCapabilityFromResponse(prev, {
+                    providerId: provider.id,
+                    modelId,
+                    requestedEffort: effort,
+                    observedThinkingText: cur.reasoning,
+                    observedReasoningTokens: cur.usage?.reasoning_tokens ?? undefined,
+                    status: finalStatus,
+                  }),
+                );
+                resolve(cur);
+              }
+            };
+
+            void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyAgentSnap).then(
+              (unlisten) => {
+                if (settled) unlisten();
+                else streamUnlistenRef.current.set(nativeReqId, unlisten);
+              },
+            );
+
+            const pollTimer = setInterval(async () => {
+              if (settled) return;
+              try {
+                const cur = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+                  requestId: nativeReqId,
+                });
+                if (cur) applyAgentSnap(cur);
+              } catch {
+                // Ignore transient poll error
+              }
+            }, 110);
+            streamTimersRef.current.set(nativeReqId, pollTimer);
+          });
+        } catch (err) {
+          const msg = formatError(err, 'Ошибка запуска шага агента');
+          if (nativeReqId) {
+            setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+          }
+          if (streamAttempt < maxStreamRetries && isRetryableStreamError(msg)) {
+            streamAttempt += 1;
+            const delayMs = computeRetryDelayMs(streamAttempt);
+            appendLog('warn', 'agent::retry', `Временный сбой потока (${msg}) — повтор #${streamAttempt} через ${delayMs} мс`);
+            await new Promise((r) => setTimeout(r, delayMs));
+            continue;
+          }
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            prev.map((m) =>
+              m.id === stepMsgId
+                ? { ...m, content: `**Ошибка запуска агента:** ${msg}` }
+                : m,
+            ),
+          );
+          appendLog('error', 'agent::loop', msg);
+          playUiSound('error', settingsRef.current.soundsEnabled);
+          showToast(msg);
+          hadFatalError = true;
+          break;
         }
-        updateMessagesForScope(scopeType, scopeId, (prev) =>
-          prev.map((m) =>
-            m.id === stepMsgId
-              ? { ...m, content: `**Ошибка запуска агента:** ${msg}` }
-              : m,
-          ),
-        );
-        appendLog('error', 'agent::loop', msg);
-        playUiSound('error', settings.soundsEnabled);
-        showToast(msg);
-        hadFatalError = true;
+
+        if (
+          snap?.status === 'error' &&
+          streamAttempt < maxStreamRetries &&
+          isRetryableStreamError(snap.error)
+        ) {
+          streamAttempt += 1;
+          const delayMs = computeRetryDelayMs(streamAttempt);
+          appendLog(
+            'warn',
+            'agent::retry',
+            `Сетевая ошибка LLM (${snap.error}) — автоповтор #${streamAttempt} через ${delayMs} мс`,
+          );
+          await new Promise((r) => setTimeout(r, delayMs));
+          continue;
+        }
         break;
       }
 
+      if (hadFatalError) break;
       if (!snap || snap.status === 'stopped') {
         stoppedByUser = true;
         break;
       }
       if (snap.status === 'error') {
         appendLog('error', 'agent::loop', snap.error || 'Ошибка LLM');
-        playUiSound('error', settings.soundsEnabled);
+        playUiSound('error', settingsRef.current.soundsEnabled);
         hadFatalError = true;
         break;
       }
@@ -2250,20 +2718,66 @@ export default function App() {
 
       truncatedRetries = 0;
 
+      // Guardrails #2-#6: evaluate no-tool responses (IntentNudge, UnfinishedPlanGuard, SelfCheckGuard, HallucinationGuard, ReasoningLoopDetector)
       if (parsed.toolCalls.length === 0) {
+        const currentProjForGuard =
+          projectsRef.current.find((p) => p.id === scopeId) || freshProj;
+        const nudge = evaluateNoToolResponse({
+          visibleText: cleanVisible,
+          reasoning: parsed.thinking || snap.reasoning,
+          policy: currentProjForGuard.policy,
+          plan: currentProjForGuard.plan,
+          history: supervisorHistory,
+          allowLocalShellTool: settingsRef.current.allowLocalShellTool,
+          nudgesUsed,
+          maxNudges: 6,
+        });
+
         updateMessagesForScope(scopeType, scopeId, (prev) =>
           prev.map((m) =>
             m.id === stepMsgId
-              ? { ...m, thinking: parsed.thinking || m.thinking, content: cleanVisible }
+              ? {
+                  ...m,
+                  thinking: parsed.thinking || m.thinking,
+                  content: cleanVisible,
+                  stepIssueLabel: nudge.shouldContinue ? nudge.issueLabel : m.stepIssueLabel,
+                }
               : m,
           ),
         );
+
+        if (nudge.shouldContinue && nudge.nudgePrompt) {
+          nudgesUsed += 1;
+          appendLog(
+            'warn',
+            'agent::supervisor',
+            `Супервизор (${nudge.guardrail}) подтолкнул агента на шаге ${stepNumber}`,
+          );
+          updateMessagesForScope(scopeType, scopeId, (prev) => [
+            ...prev,
+            {
+              id: `sys-nudge-${Date.now()}-${stepIdx}`,
+              role: 'user',
+              isSystemTrigger: true,
+              systemTriggerSummary:
+                nudge.summary || '⚙️ Супервизор: продолжение задачи до полного завершения',
+              content: nudge.nudgePrompt!,
+              createdAt: formatTime(),
+              inContext: false,
+              temporaryContext: false,
+            },
+          ]);
+          conversation.push({ role: 'assistant', content: snap.content });
+          conversation.push({ role: 'user', content: nudge.nudgePrompt });
+          continue;
+        }
+
         completedCleanly = true;
-        playUiSound('response_done', settings.soundsEnabled);
+        playUiSound('response_done', settingsRef.current.soundsEnabled);
         dispatchDesktopNotification(
-          `mwai · ${targetProject.name}`,
+          `mwai · ${freshProj.name}`,
           'Агент завершил задачу',
-          settings.notificationsEnabled,
+          settingsRef.current.notificationsEnabled,
         );
         break;
       }
@@ -2294,18 +2808,98 @@ export default function App() {
 
       const observations: string[] = [];
       const completedCards: Array<{ toolName: string; status: string }> = [];
+      const stepToolSignatures: string[] = [];
+      let stepHadVerification = false;
+      let stepHadError = false;
+      let stepErrorSig: string | undefined;
 
       for (let tIdx = 0; tIdx < parsed.toolCalls.length; tIdx++) {
         const tc = parsed.toolCalls[tIdx];
         const cardId = toolCards[tIdx].id;
         const tcStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
-        let execResult: AgentToolExecutionResult;
+        stepToolSignatures.push(buildToolCallSignature(tc.name, tc.args));
+        if (isVerificationToolCall(tc.name, tc.args)) {
+          stepHadVerification = true;
+        }
 
-        if (tc.name === 'project_run_command') {
+        let execResult: AgentToolExecutionResult;
+        const curProj = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
+
+        // 1. Local Plan tools (plan_create, plan_update_step, plan_add_comment)
+        if (
+          tc.name === 'plan_create' ||
+          tc.name === 'plan_update_step' ||
+          tc.name === 'plan_add_comment'
+        ) {
+          const planOutcome = applyPlanAgentToolCall(curProj.plan, tc.name, tc.args, stepNumber);
+          if (planOutcome.nextPlan) {
+            setProjects((prev) =>
+              prev.map((p) => (p.id === scopeId ? { ...p, plan: planOutcome.nextPlan! } : p)),
+            );
+          }
+          execResult = {
+            status: planOutcome.status,
+            tool_name: tc.name,
+            summary: planOutcome.summary,
+            output: planOutcome.output,
+          };
+        }
+        // 2. Local Self-Learning Memory tools (memory_learn_global, memory_learn_project)
+        else if (tc.name === 'memory_learn_global' || tc.name === 'memory_learn_project') {
+          if (!(settingsRef.current.autoSelfLearn ?? true)) {
+            execResult = {
+              status: 'blocked',
+              tool_name: tc.name,
+              summary: 'Авто-самообучение отключено пользователем',
+              output: 'Опция «Авто-самообучение» выключена в настройках.',
+            };
+          } else {
+            const ruleContent = String(tc.args.rule ?? tc.args.content ?? tc.args.text ?? '').trim();
+            const rawCat = String(tc.args.category ?? 'workflow').trim() as SelfLearningCategory;
+            const validCats: SelfLearningCategory[] = [
+              'workflow',
+              'build',
+              'git',
+              'tools',
+              'style',
+            ];
+            const category = validCats.includes(rawCat) ? rawCat : 'workflow';
+            const scope: SelfLearningScope =
+              tc.name === 'memory_learn_global' ? 'global' : 'project';
+            if (!ruleContent) {
+              execResult = {
+                status: 'error',
+                tool_name: tc.name,
+                summary: 'Пустое правило самообучения',
+                output: 'Передайте непустое поле rule.',
+              };
+            } else {
+              const res = upsertSelfLearningRule(selfLearningRulesRef.current, {
+                scope,
+                projectId: scope === 'project' ? scopeId : undefined,
+                category,
+                ruleText: ruleContent,
+                source: 'auto',
+              });
+              setSelfLearningRules(res.rules);
+              execResult = {
+                status: 'ok',
+                tool_name: tc.name,
+                summary:
+                  res.deduplicated
+                    ? `Обновлено правило (${scope})`
+                    : `Запомнено правило (${scope})`,
+                output: `Правило сохранено в области ${scope} [${category}]: ${ruleContent}`,
+              };
+            }
+          }
+        }
+        // 3. Shell tool guarded by ShellGuard
+        else if (tc.name === 'project_run_command') {
           const rawCmd = String(tc.args.command ?? tc.args.cmd ?? tc.args.script ?? '');
           const assessment = assessShellCommand(rawCmd, {
-            policy: targetProject.policy,
-            allowLocalShellTool: settings.allowLocalShellTool,
+            policy: curProj.policy,
+            allowLocalShellTool: settingsRef.current.allowLocalShellTool,
             source: 'agent',
           });
           if (assessment.decision === 'block') {
@@ -2319,7 +2913,7 @@ export default function App() {
             const apprId = `appr-${Date.now()}-${tIdx}`;
             setProjects((prev) =>
               prev.map((p) =>
-                p.id === targetProject.id
+                p.id === curProj.id
                   ? {
                       ...p,
                       approvals: [
@@ -2343,21 +2937,22 @@ export default function App() {
               summary: `Ожидается подтверждение пользователя (${assessment.title})`,
               output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения RepoBoundaryLock. Дождитесь одобрения пользователя.`,
             };
-            playUiSound('approval_needed', settings.soundsEnabled);
+            playUiSound('approval_needed', settingsRef.current.soundsEnabled);
             dispatchDesktopNotification(
               `mwai · Требуется подтверждение`,
               assessment.normalizedCommand,
-              settings.notificationsEnabled,
+              settingsRef.current.notificationsEnabled,
             );
           } else {
             try {
               const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                projectId: targetProject.id,
-                policy: targetProject.policy,
+                projectId: curProj.id,
+                policy: curProj.policy,
                 toolName: tc.name,
                 args: tc.args,
-                allowLocalShell: settings.allowLocalShellTool,
+                allowLocalShell: settingsRef.current.allowLocalShellTool,
                 shellApproved: false,
+                trustedAutoRelease: Boolean(curProj.trustedAutoRelease),
               });
               execResult = res || {
                 status: 'error',
@@ -2374,7 +2969,9 @@ export default function App() {
               };
             }
           }
-        } else {
+        }
+        // 4. MCP & Native Rust Project/Git tools
+        else {
           const mcpParsed = parseMcpAgentToolName(tc.name);
           if (mcpParsed) {
             try {
@@ -2409,12 +3006,13 @@ export default function App() {
           } else {
             try {
               const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                projectId: targetProject.id,
-                policy: targetProject.policy,
+                projectId: curProj.id,
+                policy: curProj.policy,
                 toolName: tc.name,
                 args: tc.args,
-                allowLocalShell: settings.allowLocalShellTool,
+                allowLocalShell: settingsRef.current.allowLocalShellTool,
                 shellApproved: false,
+                trustedAutoRelease: Boolean(curProj.trustedAutoRelease),
               });
               execResult = res || {
                 status: 'error',
@@ -2431,6 +3029,11 @@ export default function App() {
               };
             }
           }
+        }
+
+        if (execResult.status !== 'ok') {
+          stepHadError = true;
+          stepErrorSig = `${tc.name}:${execResult.summary.slice(0, 80)}`;
         }
 
         const tcElapsedMs = Math.max(
@@ -2472,12 +3075,36 @@ export default function App() {
         );
       }
 
-      if (hasMutatingFileTool(completedCards)) {
+      const stepMutated = hasMutatingFileTool(completedCards);
+      if (stepMutated) {
         void hydrateProjectDetails(targetProject.id);
       }
 
+      // Check for repeated tool/error loops BEFORE appending to history
+      const loopCheck = detectRepeatedToolLoop(
+        supervisorHistory,
+        stepToolSignatures,
+        stepErrorSig,
+      );
+      supervisorHistory.push({
+        stepNumber,
+        toolSignatures: stepToolSignatures,
+        hadMutatingFileEdit: stepMutated,
+        hadVerificationCommand: stepHadVerification,
+        hadError: stepHadError,
+        errorSignature: stepErrorSig,
+      });
+
       conversation.push({ role: 'assistant', content: snap.content });
-      conversation.push({ role: 'user', content: observations.join('\n\n') });
+
+      if (loopCheck.isLoop && loopBreaksUsed < 3) {
+        loopBreaksUsed += 1;
+        const loopDirective = `${observations.join('\n\n')}\n\n[СИСТЕМНЫЙ СУПЕРВИЗОР — СТОП-ЦИКЛ #${loopBreaksUsed}]: ${loopCheck.reason}. Немедленно смени подход: НЕ повторяй тот же вызов с теми же аргументами. Обнови план (plan_update_step / plan_add_comment), проверь первопричину другим инструментом или попроси уточнение у пользователя, если упёрся в внешний блокер.`;
+        appendLog('warn', 'agent::supervisor', `Разорван цикл инструментов: ${loopCheck.reason}`);
+        conversation.push({ role: 'user', content: loopDirective });
+      } else {
+        conversation.push({ role: 'user', content: observations.join('\n\n') });
+      }
     }
 
     if (!stoppedByUser && !hadFatalError && !completedCleanly) {
@@ -2506,25 +3133,12 @@ export default function App() {
     }
 
     const continuePrompt =
-      'Продолжай выполнение поставленной задачи с места остановки. Учитывай уже прочитанные файлы и выполненные шаги из истории выше и доведи задачу до полного завершения.';
+      'Продолжай выполнение поставленной задачи с места остановки. Учитывай уже прочитанные файлы, активный план и выполненные шаги из истории выше и доведи задачу до полного завершения.';
 
     setAgentLimitReachedByProject((prev) => ({ ...prev, [targetProject.id]: false }));
 
     if (isTauriRuntime()) {
-      const filesSummary = targetProject.files.map((f) => f.path);
-      const toolsByServer: Record<string, McpToolInfo[]> = {};
-      for (const [sid, probe] of Object.entries(mcpProbes)) {
-        if (probe.ok) toolsByServer[sid] = probe.tools;
-      }
-      const agentSystemPrompt = buildAgentSystemPrompt({
-        projectName: targetProject.name,
-        rootPath: targetProject.rootPath,
-        policy: targetProject.policy,
-        filesSummary,
-        allowLocalShellTool: settings.allowLocalShellTool,
-        webSearchEnabled: settings.webSearchEnabled,
-        mcpPromptSection: buildMcpPromptSection(mcpServers, toolsByServer),
-      });
+      const agentSystemPrompt = buildFreshAgentSystemPrompt(targetProject);
       const conversation = buildOpenAiMessages(
         targetProject.messages,
         continuePrompt,
@@ -2656,20 +3270,7 @@ export default function App() {
     if (isNativeAgentLoop) {
       const targetProject = activeProject;
       const baseStep = targetProject.messages.length;
-      const filesSummary = targetProject.files.map((f) => f.path);
-      const toolsByServer: Record<string, McpToolInfo[]> = {};
-      for (const [sid, probe] of Object.entries(mcpProbes)) {
-        if (probe.ok) toolsByServer[sid] = probe.tools;
-      }
-      const agentSystemPrompt = buildAgentSystemPrompt({
-        projectName: targetProject.name,
-        rootPath: targetProject.rootPath,
-        policy: targetProject.policy,
-        filesSummary,
-        allowLocalShellTool: settings.allowLocalShellTool,
-        webSearchEnabled: settings.webSearchEnabled,
-        mcpPromptSection: buildMcpPromptSection(mcpServers, toolsByServer),
-      });
+      const agentSystemPrompt = buildFreshAgentSystemPrompt(targetProject);
       const conversation = buildOpenAiMessages(
         targetProject.messages,
         effectiveText,
@@ -2766,10 +3367,14 @@ export default function App() {
             }
           }
 
+          const chatSystemPrompt = buildChatSystemPromptFromTemplate({
+            baseTemplate: settingsRef.current.promptTemplates?.chatBaseTemplate,
+            chatSystemPrompt: activeChat.systemPrompt,
+          });
           const openAiMessages = buildOpenAiMessages(
             activeChat.messages,
             effectiveText,
-            activeChat.systemPrompt,
+            chatSystemPrompt,
             {
               noContext: payload.noContext,
               tempContext: payload.tempContext,
@@ -2783,6 +3388,7 @@ export default function App() {
             model: selectedModel,
             messages: openAiMessages,
             reasoningEffort,
+            generationParams: toRustGenerationParams(),
             scopeId,
           });
           if (!started) throw new Error('Не удалось запустить поток LLM');
@@ -3669,6 +4275,7 @@ export default function App() {
                 isOverlay
                 platform={settings.platform}
                 isTauri={isTauriRuntime()}
+                isAgentRunning={Boolean(currentScopeSlot)}
                 ptyRunning={Boolean(activePtyState?.running)}
                 ptyShellName={activePtyState?.shellName || ''}
                 slashCommands={slashCommands}
@@ -3681,6 +4288,16 @@ export default function App() {
                 onSendCtrlC={handleSendPtyCtrlC}
                 onClearPty={handleClearPty}
                 onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                onAddPlanComment={handleAddPlanComment}
+                onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                onCreateManualPlan={handleCreateManualPlan}
+                onClearPlan={handleClearPlan}
+                onTogglePreviewServer={(start) => {
+                  void handleTogglePreviewServer(start);
+                }}
+                onOpenExternalUrl={(url) => {
+                  void handleOpenExternalUrl(url);
+                }}
               />
             )}
 
@@ -3726,6 +4343,7 @@ export default function App() {
                       widthPx={panelWidth}
                       platform={settings.platform}
                       isTauri={isTauriRuntime()}
+                      isAgentRunning={Boolean(currentScopeSlot)}
                       ptyRunning={Boolean(activePtyState?.running)}
                       ptyShellName={activePtyState?.shellName || ''}
                       slashCommands={slashCommands}
@@ -3742,6 +4360,16 @@ export default function App() {
                       onSendCtrlC={handleSendPtyCtrlC}
                       onClearPty={handleClearPty}
                       onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                      onAddPlanComment={handleAddPlanComment}
+                      onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                      onCreateManualPlan={handleCreateManualPlan}
+                      onClearPlan={handleClearPlan}
+                      onTogglePreviewServer={(start) => {
+                        void handleTogglePreviewServer(start);
+                      }}
+                      onOpenExternalUrl={(url) => {
+                        void handleOpenExternalUrl(url);
+                      }}
                     />
                   </React.Fragment>
                 );
@@ -3843,6 +4471,15 @@ export default function App() {
           void handleOpenExternalUrl(url);
         }}
         isTauri={isTauriRuntime()}
+        selfLearningRules={selfLearningRules}
+        activeProject={activeProject}
+        onUpdateProject={handleUpdateProjectPatch}
+        onAddSelfLearningRule={handleAddSelfLearningRule}
+        onUpdateSelfLearningRule={handleUpdateSelfLearningRule}
+        onDeleteSelfLearningRule={handleDeleteSelfLearningRule}
+        onExportActiveMarkdown={handleExportActiveMarkdown}
+        onExportWorkspaceBackup={handleExportWorkspaceBackup}
+        onImportWorkspaceBackup={handleImportWorkspaceBackup}
       />
 
       <ReleaseNotesModal

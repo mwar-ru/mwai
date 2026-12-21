@@ -41,9 +41,11 @@ pub fn is_tool_allowed(policy: AgentPolicy, tool_name: &str) -> bool {
         tool_name,
         "project_write_file"
             | "project_edit_file"
+            | "project_multi_edit"
             | "project_delete_file"
             | "project_run_command"
             | "git_commit"
+            | "git_tag"
             | "git_push"
             | "git_restore"
             | "git_repair_state"
@@ -75,6 +77,17 @@ pub fn execute_project_tool(
     tool_name: &str,
     args: &Value,
 ) -> AgentToolExecutionResult {
+    execute_project_tool_with_trust(root_path, git_dir_override, policy, tool_name, args, false)
+}
+
+pub fn execute_project_tool_with_trust(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    policy: AgentPolicy,
+    tool_name: &str,
+    args: &Value,
+    trusted_auto_release: bool,
+) -> AgentToolExecutionResult {
     let normalized = tool_name.trim();
     if !is_tool_allowed(policy, normalized) {
         return AgentToolExecutionResult {
@@ -86,12 +99,12 @@ pub fn execute_project_tool(
     }
 
     match normalized {
-        "project_list_files" => match project::list_project_files_sandboxed(root_path, 300) {
+        "project_list_files" => match project::list_project_files_sandboxed(root_path, 350) {
             Ok(entries) => {
                 let count = entries.len();
                 let preview = entries
                     .iter()
-                    .take(200)
+                    .take(220)
                     .map(|e| format!("{} {}", if e.kind == "dir" { "[dir]" } else { "[file]" }, e.path))
                     .collect::<Vec<_>>()
                     .join("\n");
@@ -109,26 +122,129 @@ pub fn execute_project_tool(
                 output: err,
             },
         },
+        "project_glob" => {
+            let Some(pattern) = arg_str(args, &["pattern", "glob"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр pattern".to_string(),
+                    output: "Ожидается {\"pattern\": \"**/*.ts\"}".to_string(),
+                };
+            };
+            let max_results = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(100);
+            match project::glob_project_files_sandboxed(root_path, pattern, max_results) {
+                Ok(matches) => {
+                    let count = matches.len();
+                    let body = if matches.is_empty() {
+                        format!("Файлов по шаблону «{pattern}» не найдено.")
+                    } else {
+                        matches.join("\n")
+                    };
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("Glob «{pattern}»: найдено {count}"),
+                        output: truncate_output(body, 8000),
+                    }
+                }
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка glob «{pattern}»"),
+                    output: err,
+                },
+            }
+        }
         "project_read_file" => {
             let Some(path) = arg_str(args, &["path", "relative_path", "file"]) else {
                 return AgentToolExecutionResult {
                     status: "error".to_string(),
                     tool_name: normalized.to_string(),
                     summary: "Не указан параметр path".to_string(),
-                    output: "Ожидается {\"path\": \"relative/file.rs\"}".to_string(),
+                    output: "Ожидается {\"path\": \"relative/file.rs\", \"offset\": 1, \"limit\": 200}".to_string(),
                 };
             };
-            match project::read_project_file_sandboxed(root_path, path) {
-                Ok(content) => AgentToolExecutionResult {
-                    status: "ok".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("Прочитан файл {path} ({} байт)", content.len()),
-                    output: truncate_output(content, 12000),
-                },
+            let offset = args
+                .get("offset")
+                .or_else(|| args.get("start_line"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            let limit = args
+                .get("limit")
+                .or_else(|| args.get("line_count"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize);
+            match project::read_project_file_range_sandboxed(root_path, path, offset, limit) {
+                Ok((content, from_line, to_line, total_lines)) => {
+                    let summary = if offset.is_some() || limit.is_some() {
+                        format!("Прочитан {path} (строки {from_line}–{to_line} из {total_lines})")
+                    } else {
+                        format!("Прочитан файл {path} ({} байт, {} строк)", content.len(), total_lines)
+                    };
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary,
+                        output: truncate_output(content, 12000),
+                    }
+                }
                 Err(err) => AgentToolExecutionResult {
                     status: "error".to_string(),
                     tool_name: normalized.to_string(),
                     summary: format!("Ошибка чтения {path}"),
+                    output: err,
+                },
+            }
+        }
+        "project_grep" => {
+            let Some(pattern) = arg_str(args, &["pattern", "regex", "query"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр pattern".to_string(),
+                    output: "Ожидается {\"pattern\": \"fn\\\\s+main\", \"glob\": \"*.rs\"}".to_string(),
+                };
+            };
+            let glob_filter = arg_str(args, &["glob", "include"]);
+            let context_lines = args
+                .get("context_lines")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(1);
+            let max_results = args
+                .get("max_results")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(50);
+            match project::grep_project_regex_sandboxed(
+                root_path,
+                pattern,
+                glob_filter,
+                context_lines,
+                max_results,
+            ) {
+                Ok(hits) => {
+                    let count = hits.len();
+                    let body = if hits.is_empty() {
+                        format!("Совпадений regex «{pattern}» не найдено.")
+                    } else {
+                        hits.join("\n")
+                    };
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("Regex «{pattern}»: найдено {count}"),
+                        output: truncate_output(body, 9000),
+                    }
+                }
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка grep «{pattern}»"),
                     output: err,
                 },
             }
@@ -231,6 +347,39 @@ pub fn execute_project_tool(
                 },
             }
         }
+        "project_multi_edit" => {
+            let Some(path) = arg_str(args, &["path", "relative_path", "file"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр path".to_string(),
+                    output: "Ожидается {\"path\": \"...\", \"edits\": [{\"old_text\": \"...\", \"new_text\": \"...\"}]}".to_string(),
+                };
+            };
+            let raw_edits = args.get("edits").and_then(|v| v.as_array());
+            let mut pairs = Vec::new();
+            if let Some(arr) = raw_edits {
+                for item in arr {
+                    let old_t = arg_str(item, &["old_text", "search", "target"]).unwrap_or("");
+                    let new_t = arg_str(item, &["new_text", "replacement"]).unwrap_or("");
+                    pairs.push((old_t.to_string(), new_t.to_string()));
+                }
+            }
+            match project::multi_edit_project_file_sandboxed(root_path, path, &pairs) {
+                Ok(msg) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: msg.clone(),
+                    output: msg,
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка мульти-правки {path}"),
+                    output: err,
+                },
+            }
+        }
         "project_delete_file" => {
             let Some(path) = arg_str(args, &["path", "relative_path", "file"]) else {
                 return AgentToolExecutionResult {
@@ -273,16 +422,208 @@ pub fn execute_project_tool(
                 output: err,
             },
         },
+        "git_diff" => {
+            let staged = args.get("staged").and_then(|v| v.as_bool()).unwrap_or(false);
+            let target_path = arg_str(args, &["path"]);
+            let mut git_args = vec!["diff"];
+            if staged {
+                git_args.push("--cached");
+            }
+            if let Some(p) = target_path.filter(|s| !s.trim().is_empty()) {
+                git_args.push("--");
+                git_args.push(p);
+            }
+            match project::run_git_args(root_path, git_dir_override, &git_args) {
+                Ok(out) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: if staged { "git diff --cached".to_string() } else { "git diff".to_string() },
+                    output: truncate_output(out, 10000),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Ошибка git diff".to_string(),
+                    output: err,
+                },
+            }
+        }
+        "git_log" => {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(12).clamp(1, 50);
+            let n_arg = format!("-n{limit}");
+            match project::run_git_args(root_path, git_dir_override, &["log", &n_arg, "--oneline", "--decorate"]) {
+                Ok(out) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("git log (последние {limit})"),
+                    output: truncate_output(out, 6000),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Ошибка git log".to_string(),
+                    output: err,
+                },
+            }
+        }
+        "git_commit" => {
+            let Some(message) = arg_str(args, &["message", "msg"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указано сообщение коммита".to_string(),
+                    output: "Ожидается {\"message\": \"feat: ...\", \"add_all\": true}".to_string(),
+                };
+            };
+            let add_all = args.get("add_all").and_then(|v| v.as_bool()).unwrap_or(true);
+            if add_all {
+                if let Err(err) = project::run_git_args(root_path, git_dir_override, &["add", "-A"]) {
+                    return AgentToolExecutionResult {
+                        status: "error".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: "Ошибка git add -A".to_string(),
+                        output: err,
+                    };
+                }
+            }
+            match project::run_git_args(root_path, git_dir_override, &["commit", "-m", message]) {
+                Ok(out) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Создан коммит: {}", message.chars().take(60).collect::<String>()),
+                    output: truncate_output(out, 6000),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Ошибка git commit".to_string(),
+                    output: err,
+                },
+            }
+        }
+        "git_tag" => {
+            let Some(name) = arg_str(args, &["name", "tag"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указано имя тега".to_string(),
+                    output: "Ожидается {\"name\": \"v0.1.18\", \"message\": \"Release v0.1.18\"}".to_string(),
+                };
+            };
+            let msg = arg_str(args, &["message", "msg"]).unwrap_or(name);
+            match project::run_git_args(root_path, git_dir_override, &["tag", "-a", name, "-m", msg]) {
+                Ok(out) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Создан тег {name}"),
+                    output: truncate_output(out, 4000),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка создания тега {name}"),
+                    output: err,
+                },
+            }
+        }
+        "git_push" => {
+            let remote = arg_str(args, &["remote"]).unwrap_or("origin");
+            let branch = arg_str(args, &["branch"]).unwrap_or("HEAD");
+            let push_tags = args.get("tags").and_then(|v| v.as_bool()).unwrap_or(false);
+            if !trusted_auto_release {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("RepoBoundaryLock: требуется одобрение для git push {remote} {branch}"),
+                    output: "Включите «Доверенный авто-релиз» для проекта или подтвердите отправку в баннере.".to_string(),
+                };
+            }
+            let mut push_args = vec!["push", remote, branch];
+            if push_tags {
+                push_args.push("--follow-tags");
+            }
+            match project::run_git_args(root_path, git_dir_override, &push_args) {
+                Ok(out) => {
+                    let mut combined = out;
+                    if push_tags {
+                        if let Ok(tag_out) = project::run_git_args(root_path, git_dir_override, &["push", remote, "--tags"]) {
+                            combined.push('\n');
+                            combined.push_str(&tag_out);
+                        }
+                    }
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("Выполнен git push {remote} {branch}{}", if push_tags { " + tags" } else { "" }),
+                        output: truncate_output(combined, 6000),
+                    }
+                }
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка git push {remote} {branch}"),
+                    output: err,
+                },
+            }
+        }
+        "git_restore" => {
+            let Some(path) = arg_str(args, &["path", "file"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр path для git_restore".to_string(),
+                    output: "Ожидается {\"path\": \"relative/file\"}".to_string(),
+                };
+            };
+            match project::run_git_args(root_path, git_dir_override, &["checkout", "--", path]) {
+                Ok(out) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Восстановлен файл {path} из HEAD"),
+                    output: truncate_output(out, 4000),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка git_restore {path}"),
+                    output: err,
+                },
+            }
+        }
+        "git_repair_state" => {
+            let action = arg_str(args, &["action"]).unwrap_or("status");
+            let git_args: Vec<&str> = match action {
+                "abort_merge" => vec!["merge", "--abort"],
+                "abort_rebase" => vec!["rebase", "--abort"],
+                "abort_cherry_pick" => vec!["cherry-pick", "--abort"],
+                _ => vec!["status", "--short", "--branch"],
+            };
+            match project::run_git_args(root_path, git_dir_override, &git_args) {
+                Ok(out) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("git_repair_state ({action}) выполнен"),
+                    output: truncate_output(out, 5000),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка git_repair_state ({action})"),
+                    output: err,
+                },
+            }
+        }
         other => AgentToolExecutionResult {
             status: "error".to_string(),
             tool_name: other.to_string(),
             summary: format!("Неизвестный инструмент: {other}"),
-            output: "Доступные инструменты: project_list_files, project_read_file, project_search_text, project_write_file, project_edit_file, project_delete_file, git_status, project_run_command".to_string(),
+            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, git_status, git_diff, git_log, git_commit, git_tag, git_push, git_restore, git_repair_state, project_run_command, web_search".to_string(),
         },
     }
 }
 
 /// Async dispatcher supporting both sandboxed file/git tools and opt-in `project_run_command`.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_project_tool_async(
     root_path: &str,
     git_dir_override: Option<&str>,
@@ -291,6 +632,7 @@ pub async fn execute_project_tool_async(
     args: &Value,
     allow_local_shell: bool,
     shell_approved: bool,
+    trusted_auto_release: bool,
 ) -> AgentToolExecutionResult {
     let normalized = tool_name.trim();
     if normalized == "web_search" {
@@ -336,7 +678,14 @@ pub async fn execute_project_tool_async(
         };
     }
     if normalized != "project_run_command" {
-        return execute_project_tool(root_path, git_dir_override, policy, normalized, args);
+        return execute_project_tool_with_trust(
+            root_path,
+            git_dir_override,
+            policy,
+            normalized,
+            args,
+            trusted_auto_release || shell_approved,
+        );
     }
 
     if !is_tool_allowed(policy, normalized) {
@@ -353,7 +702,7 @@ pub async fn execute_project_tool_async(
             status: "blocked".to_string(),
             tool_name: normalized.to_string(),
             summary: "Локальный shell для агента отключён (opt-in)".to_string(),
-            output: "Включите «Локальный shell (opt-in)» в Настройках → Инструменты.".to_string(),
+            output: "Включите «Локальный shell (opt-in)» в Настройках → Агент и Git.".to_string(),
         };
     }
 
@@ -366,7 +715,7 @@ pub async fn execute_project_tool_async(
         };
     };
 
-    if project::requires_boundary_approval(command) && !shell_approved {
+    if project::requires_boundary_approval(command) && !shell_approved && !trusted_auto_release {
         return AgentToolExecutionResult {
             status: "blocked".to_string(),
             tool_name: normalized.to_string(),
@@ -378,7 +727,7 @@ pub async fn execute_project_tool_async(
     let timeout_secs = args
         .get("timeout_secs")
         .and_then(|v| v.as_u64())
-        .unwrap_or(60);
+        .unwrap_or(90);
 
     match project::pty::run_oneshot_shell_command(root_path, command, timeout_secs).await {
         Ok(out) => {

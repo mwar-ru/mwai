@@ -2,11 +2,13 @@ import React, { useEffect, useState } from 'react';
 import {
   ArrowLeft,
   Bell,
+  BookOpen,
   CheckCircle2,
   Copy,
   Cpu,
   Download,
   ExternalLink,
+  FileDown,
   FolderGit2,
   Globe,
   History,
@@ -22,6 +24,7 @@ import {
   Smartphone,
   Sun,
   Trash2,
+  Upload,
   Volume2,
   X,
 } from 'lucide-react';
@@ -62,11 +65,16 @@ import {
 } from '../../core/themeEngine';
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
+import { PromptMemoryPanel } from './PromptMemoryPanel';
 import type {
   BubbleSurfaceMode,
   McpServerConfig,
   PlatformKind,
+  ProjectSession,
   ProviderConfig,
+  SelfLearningCategory,
+  SelfLearningRule,
+  SelfLearningScope,
   SettingsState,
   SlashCommandConfig,
   SystemLogEntry,
@@ -76,6 +84,7 @@ import type {
 export type SettingsSection =
   | 'hub'
   | 'providers'
+  | 'prompts_memory'
   | 'search_mcp'
   | 'agent_git'
   | 'appearance'
@@ -158,6 +167,20 @@ interface SettingsDrawerProps {
   onOpenExternalUrl: (url: string) => void;
   onQuitApp: () => void;
   isTauri: boolean;
+  selfLearningRules: SelfLearningRule[];
+  activeProject?: ProjectSession;
+  onUpdateProject?: (projectId: string, patch: Partial<ProjectSession>) => void;
+  onAddSelfLearningRule: (rule: {
+    scope: SelfLearningScope;
+    projectId?: string;
+    category: SelfLearningCategory;
+    ruleText: string;
+  }) => void;
+  onUpdateSelfLearningRule: (ruleId: string, patch: Partial<SelfLearningRule>) => void;
+  onDeleteSelfLearningRule: (ruleId: string) => void;
+  onExportActiveMarkdown: () => void;
+  onExportWorkspaceBackup: () => void;
+  onImportWorkspaceBackup: (rawJson: string) => { ok: boolean; summary: string };
 }
 
 export function SettingsDrawer({
@@ -210,6 +233,15 @@ export function SettingsDrawer({
   onOpenExternalUrl,
   onQuitApp,
   isTauri,
+  selfLearningRules,
+  activeProject,
+  onUpdateProject,
+  onAddSelfLearningRule,
+  onUpdateSelfLearningRule,
+  onDeleteSelfLearningRule,
+  onExportActiveMarkdown,
+  onExportWorkspaceBackup,
+  onImportWorkspaceBackup,
 }: SettingsDrawerProps) {
   const [internalSection, setInternalSection] = useState<SettingsSection>(initialSection);
   const section = activeSection ?? internalSection;
@@ -266,6 +298,7 @@ export function SettingsDrawer({
   const [remoteHostBusy, setRemoteHostBusy] = useState(false);
   const [remoteConnecting, setRemoteConnecting] = useState(false);
   const [tokenCopied, setTokenCopied] = useState(false);
+  const [backupNotice, setBackupNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   const applyPresetToNewForm = (preset: ProviderPreset) => {
     setNewProvName(preset.name);
@@ -313,6 +346,12 @@ export function SettingsDrawer({
       icon: <Cpu className="h-4 w-4 text-sky-600 dark:text-sky-400" />,
     },
     {
+      id: 'prompts_memory',
+      title: 'Инструкции и самообучение',
+      subtitle: `Базовые промпты Агент/Чат · ${selfLearningRules.filter((r) => r.enabled).length} правил памяти`,
+      icon: <BookOpen className="h-4 w-4 text-violet-600 dark:text-violet-400" />,
+    },
+    {
       id: 'search_mcp',
       title: 'Поиск, MCP (HTTP/stdio) и /-команды',
       subtitle: `${mcpServers.length} MCP-серверов · ${slashCommands.length} команд`,
@@ -320,8 +359,10 @@ export function SettingsDrawer({
     },
     {
       id: 'agent_git',
-      title: 'Агент, папки чатов/проектов и Git',
-      subtitle: 'Политика shell, .mwai_preview/, папка чатов',
+      title: 'Агент, папки, генерация и бэкапы',
+      subtitle: settings.unlimitedAgentSteps
+        ? 'Без лимита шагов · параметры LLM · бэкапы'
+        : `До ${clampAgentMaxSteps(settings.maxAgentSteps)} шагов · Git · параметры LLM`,
       icon: <FolderGit2 className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
     },
     {
@@ -874,6 +915,25 @@ export function SettingsDrawer({
             </div>
           )}
 
+          {section === 'prompts_memory' && (
+            <PromptMemoryPanel
+              promptTemplates={settings.promptTemplates}
+              autoSelfLearn={settings.autoSelfLearn ?? true}
+              selfLearningRules={selfLearningRules}
+              activeProjectId={activeProject?.id}
+              activeProjectName={activeProject?.name}
+              onUpdatePromptTemplates={(promptTemplates) =>
+                onUpdateSettings({ promptTemplates })
+              }
+              onToggleAutoSelfLearn={(autoSelfLearn) =>
+                onUpdateSettings({ autoSelfLearn })
+              }
+              onAddRule={onAddSelfLearningRule}
+              onUpdateRule={onUpdateSelfLearningRule}
+              onDeleteRule={onDeleteSelfLearningRule}
+            />
+          )}
+
           {section === 'search_mcp' && (
             <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 items-start text-xs">
               {/* MCP Servers */}
@@ -1286,25 +1346,37 @@ export function SettingsDrawer({
                   />
                 </div>
 
-                <div className="rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50 space-y-2">
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <div>
                       <div className="font-semibold text-slate-900 dark:text-slate-100">
                         Лимит шагов автономного агента
                       </div>
                       <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                        Сколько вызовов инструментов подряд агент может выполнить без остановки.
+                        В режиме «Без лимита» агент доводит сложные задачи и релизы до финала (защищён от циклов).
                       </div>
                     </div>
                     <AnimatedSelect<string>
-                      value={String(clampAgentMaxSteps(settings.maxAgentSteps))}
-                      onChange={(val) =>
-                        onUpdateSettings({ maxAgentSteps: clampAgentMaxSteps(Number(val)) })
+                      value={
+                        settings.unlimitedAgentSteps
+                          ? 'unlimited'
+                          : String(clampAgentMaxSteps(settings.maxAgentSteps))
                       }
+                      onChange={(val) => {
+                        if (val === 'unlimited') {
+                          onUpdateSettings({ unlimitedAgentSteps: true });
+                        } else {
+                          onUpdateSettings({
+                            unlimitedAgentSteps: false,
+                            maxAgentSteps: clampAgentMaxSteps(Number(val)),
+                          });
+                        }
+                      }}
                       ariaLabel="Лимит шагов агента"
                       size="sm"
-                      className="w-32 shrink-0"
+                      className="w-36 shrink-0"
                       options={[
+                        { value: 'unlimited', label: 'Без лимита' },
                         { value: '15', label: '15 шагов' },
                         { value: '25', label: '25 шагов' },
                         { value: '40', label: '40 шагов' },
@@ -1315,6 +1387,31 @@ export function SettingsDrawer({
                     />
                   </div>
                 </div>
+
+                {activeProject && onUpdateProject && (
+                  <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(activeProject.trustedAutoRelease)}
+                      onChange={(e) =>
+                        onUpdateProject(activeProject.id, {
+                          trustedAutoRelease: e.target.checked,
+                        })
+                      }
+                      data-testid="toggle-trusted-auto-release"
+                      className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
+                    />
+                    <div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        Доверенный авто-релиз Git для «{activeProject.name}»
+                      </div>
+                      <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                        Разрешает агенту автономно делать commit, tag и push релизов в рамках этого
+                        репозитория без подтверждения каждого шага (force-push всё равно ограничен).
+                      </div>
+                    </div>
+                  </label>
+                )}
 
                 <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
                   <input
@@ -1333,6 +1430,174 @@ export function SettingsDrawer({
                     </div>
                   </div>
                 </label>
+
+                {/* LLM Generation parameters + Auto-compaction */}
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Параметры генерации LLM и авто-компактификация
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Пустые поля используют стандартные настройки модели/сервера.
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                        Temperature
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={2}
+                        placeholder="авто"
+                        value={settings.generationParams?.temperature ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          onUpdateSettings({
+                            generationParams: {
+                              ...settings.generationParams,
+                              temperature: raw === '' ? undefined : Math.max(0, Math.min(2, Number(raw))),
+                            },
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                        Top-P
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0.05}
+                        max={1}
+                        placeholder="авто"
+                        value={settings.generationParams?.topP ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          onUpdateSettings({
+                            generationParams: {
+                              ...settings.generationParams,
+                              topP: raw === '' ? undefined : Math.max(0.05, Math.min(1, Number(raw))),
+                            },
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                        Max tokens
+                      </span>
+                      <input
+                        type="number"
+                        step="256"
+                        min={256}
+                        max={131072}
+                        placeholder="авто"
+                        value={settings.generationParams?.maxTokens ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          onUpdateSettings({
+                            generationParams: {
+                              ...settings.generationParams,
+                              maxTokens: raw === '' ? undefined : Math.max(256, Number(raw)),
+                            },
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[11px] text-slate-600 dark:text-slate-400">
+                        Авто-сжатие %
+                      </span>
+                      <input
+                        type="number"
+                        min={55}
+                        max={95}
+                        value={settings.autoCompactThresholdPct ?? 82}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            autoCompactThresholdPct: Math.max(
+                              55,
+                              Math.min(95, Number(e.target.value) || 82),
+                            ),
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                {/* Export & Backup */}
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-2.5">
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Экспорт диалогов и резервные копии
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Выгрузите текущий чат/проект в Markdown или сохраните портативный JSON-бэкап
+                      (без API-ключей).
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={onExportActiveMarkdown}
+                      data-testid="btn-export-markdown"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <FileDown className="h-3.5 w-3.5" />
+                      Экспорт в Markdown
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onExportWorkspaceBackup}
+                      data-testid="btn-export-backup"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Скачать бэкап JSON
+                    </button>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800">
+                      <Upload className="h-3.5 w-3.5" />
+                      Восстановить JSON
+                      <input
+                        type="file"
+                        accept="application/json,.json"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => {
+                            const raw = typeof reader.result === 'string' ? reader.result : '';
+                            const res = onImportWorkspaceBackup(raw);
+                            setBackupNotice({ ok: res.ok, text: res.summary });
+                          };
+                          reader.readAsText(file);
+                          e.target.value = '';
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {backupNotice && (
+                    <div
+                      className={`rounded-lg px-2.5 py-1.5 text-[11px] ${
+                        backupNotice.ok
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      }`}
+                    >
+                      {backupNotice.text}
+                    </div>
+                  )}
+                </div>
               </div>
 
               {/* User custom shell commands section ("как в Godot версии") */}

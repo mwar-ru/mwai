@@ -1,4 +1,15 @@
-import type { AgentPolicy } from '../types/mwai';
+import type {
+  AgentPolicy,
+  ProjectTaskPlan,
+  SelfLearningRule,
+} from '../types/mwai';
+import { formatPlanForPrompt } from './agentPlan';
+import {
+  DEFAULT_AGENT_BASE_TEMPLATE,
+  formatPolicyRulesForPrompt,
+  formatSelfLearningRulesForPrompt,
+  renderPromptTemplate,
+} from './promptMemory';
 import { parseAssistantPayload, recoverJsonObject } from './parser';
 
 export interface AgentToolCallSpec {
@@ -22,90 +33,175 @@ export interface AgentToolExecutionResult {
 
 export const DEFAULT_MAX_AGENT_STEPS = 40;
 export const MAX_AGENT_LOOP_STEPS = DEFAULT_MAX_AGENT_STEPS;
+export const UNLIMITED_AGENT_HARD_CEILING = 500;
 export const MAX_TRUNCATED_RETRIES = 2;
 
 export function clampAgentMaxSteps(raw?: number): number {
   if (typeof raw !== 'number' || !Number.isFinite(raw)) return DEFAULT_MAX_AGENT_STEPS;
-  return Math.max(10, Math.min(120, Math.round(raw)));
+  return Math.max(10, Math.min(200, Math.round(raw)));
+}
+
+export function resolveAgentStepBudget(maxAgentSteps?: number, unlimited?: boolean): number {
+  if (unlimited) return UNLIMITED_AGENT_HARD_CEILING;
+  return clampAgentMaxSteps(maxAgentSteps);
 }
 
 const MUTATING_FILE_TOOLS = new Set([
   'project_write_file',
   'project_edit_file',
+  'project_multi_edit',
   'project_delete_file',
+  'git_commit',
+  'git_tag',
+  'git_push',
+  'git_restore',
+  'git_repair_state',
 ]);
 
 export function hasMutatingFileTool(calls: Array<{ toolName: string; status: string }>): boolean {
   return calls.some((c) => c.status === 'ok' && MUTATING_FILE_TOOLS.has(c.toolName));
 }
 
-export function buildAgentSystemPrompt(params: {
-  projectName: string;
-  rootPath: string;
+export function buildAgentToolsSpec(params: {
   policy: AgentPolicy;
-  filesSummary: string[];
   allowLocalShellTool?: boolean;
   webSearchEnabled?: boolean;
+  trustedAutoRelease?: boolean;
+  autoSelfLearn?: boolean;
   mcpPromptSection?: string;
 }): string {
   const {
-    projectName,
-    rootPath,
     policy,
-    filesSummary,
     allowLocalShellTool,
     webSearchEnabled,
+    trustedAutoRelease,
+    autoSelfLearn = true,
     mcpPromptSection,
   } = params;
-  const policyDesc =
-    policy === 'plan'
-      ? 'PLAN (строго только чтение: НЕ вызывай project_write_file, project_edit_file, project_delete_file, project_run_command — описывай план действий словами).'
-      : policy === 'build'
-        ? 'BUILD (полные права на чтение, поиск, создание, редактирование и удаление файлов внутри песочницы проекта).'
-        : 'AUTO (разрешены чтение, поиск и аккуратные правки файлов внутри песочницы проекта).';
-
-  const fileList =
-    filesSummary.length > 0
-      ? filesSummary.slice(0, 60).join(', ')
-      : '(список файлов пока пуст — вызови project_list_files)';
 
   const shellLine =
     allowLocalShellTool && policy !== 'plan'
-      ? `- project_run_command: {"command": "команда", "timeout_secs": 60} — выполнить shell-команду в корне проекта (опасные команды требуют подтверждения RepoBoundaryLock)`
+      ? `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду в корне проекта (сборка, тесты, скрипты)`
       : `- project_run_command: отключён (либо активен режим Plan, либо не включён opt-in «Локальный shell» в настройках)`;
 
   const searchLine = webSearchEnabled
     ? `- web_search: {"query": "поисковый запрос", "max_results": 5} — выполнить живой поиск в интернете`
     : `- web_search: выключен в переключателе «Веб-поиск»`;
 
+  const gitPushHint = trustedAutoRelease
+    ? 'автономно разрешён (Доверенный авто-релиз)'
+    : 'требует одобрения RepoBoundaryLock';
+
+  const memoryLines = autoSelfLearn
+    ? [
+        `- memory_learn_project: {"rule": "краткое правило", "category": "build|git|workflow|tools|style"} — сохранить важный проектный урок в самообучение`,
+        `- memory_learn_global: {"rule": "краткое правило", "category": "workflow|git|tools|build|style"} — сохранить универсальный урок агента`,
+      ]
+    : [];
+
   return [
-    `Ты — автономный инженер-разработчик в рабочей станции mwai.`,
-    `Активный проект: ${projectName}`,
-    `Корень проекта: ${rootPath}`,
-    `Политика доступа: ${policyDesc}`,
-    `Файлы верхнего уровня: ${fileList}`,
-    ``,
-    `### Доступные инструменты`,
     `Чтобы вызвать один или сразу несколько инструментов за шаг, выведи блоки строго в формате:`,
     `<tool_call>{"name": "tool_name", "args": {...}}</tool_call>`,
+    ``,
+    `Планирование и контроль задачи:`,
+    `- plan_create: {"title": "Название", "goal": "Цель", "steps": [{"title": "Шаг 1"}, ...]} — создать структурированный план (вызывай первым шагом!)`,
+    `- plan_update_step: {"step_id": "step-1", "status": "pending|in_progress|done|blocked|skipped", "note": "краткая заметка"} — обновить статус шага`,
+    `- plan_add_comment: {"step_id": "step-1", "text": "заметка или вопрос"} — оставить комментарий ИИ в панели «План»`,
+    ``,
+    `Файлы и поиск кода:`,
     `- project_list_files: {} — получить список файлов и папок проекта`,
-    `- project_read_file: {"path": "относительный/путь"} — прочитать файл`,
-    `- project_search_text: {"query": "текст", "max_results": 30} — найти текст по проекту`,
-    `- project_write_file: {"path": "относительный/путь", "content": "полный текст"} — создать/перезаписать файл`,
-    `- project_edit_file: {"path": "относительный/путь", "old_text": "точный старый фрагмент", "new_text": "новый фрагмент"} — точечная замена (1 совпадение)`,
+    `- project_glob: {"pattern": "**/*.ts", "max_results": 100} — найти файлы по glob-маске`,
+    `- project_read_file: {"path": "относительный/путь", "offset": 1, "limit": 200} — прочитать файл (или диапазон строк с нумерацией)`,
+    `- project_grep: {"pattern": "regex", "glob": "*.rs", "context_lines": 2, "max_results": 50} — regex-поиск по коду с контекстом`,
+    `- project_search_text: {"query": "текст", "max_results": 40} — быстрый текстовый поиск`,
+    `- project_write_file: {"path": "относительный/путь", "content": "полный текст"} — создать или перезаписать файл`,
+    `- project_edit_file: {"path": "относительный/путь", "old_text": "точный фрагмент", "new_text": "новый фрагмент"} — точечная замена (1 совпадение)`,
+    `- project_multi_edit: {"path": "относительный/путь", "edits": [{"old_text": "...", "new_text": "..."}]} — атомарная серия замен в файле`,
     `- project_delete_file: {"path": "относительный/путь"} — удалить файл`,
-    `- git_status: {} — проверить ветку и изменённые файлы`,
+    ``,
+    `Git и выпуск релизов:`,
+    `- git_status: {} — ветка и изменённые файлы`,
+    `- git_diff: {"staged": false, "path": "опционально"} — просмотреть diff`,
+    `- git_log: {"limit": 10} — последние коммиты`,
+    `- git_commit: {"message": "feat: ...", "add_all": true} — зафиксировать изменения`,
+    `- git_tag: {"name": "v0.1.18", "message": "Release v0.1.18"} — создать аннотированный тег`,
+    `- git_push: {"remote": "origin", "branch": "main", "tags": true} — отправить коммиты/теги (${gitPushHint})`,
+    `- git_restore: {"path": "относительный/путь"} — откатить незафиксированные правки файла`,
+    `- git_repair_state: {"action": "abort_merge|abort_rebase|status"} — безопасно починить состояние git`,
+    ``,
+    `Команды, веб и память:`,
     shellLine,
     searchLine,
-    ...(mcpPromptSection?.trim() ? [mcpPromptSection.trim()] : []),
-    ``,
-    `Правила:`,
-    `1. Всегда опирайся на реальные данные из инструментов, не выдумывай содержимое файлов.`,
-    `2. При необходимости прочитать или проверить несколько файлов сразу выводи несколько <tool_call>...</tool_call> блоков в одном ответе — все они выполнятся и вернутся вместе.`,
-    `3. Доводи задачу до полного завершения (изучение → правки → проверка тестами/сборкой), не останавливаясь на полпути без причины.`,
-    `4. Отвечай лаконично и структурно на русском языке.`,
-    `5. Когда задача полностью выполнена и дополнительные вызовы инструментов не нужны, дай итоговый ответ БЕЗ тега <tool_call>.`,
+    ...memoryLines,
+    ...(mcpPromptSection?.trim() ? ['', mcpPromptSection.trim()] : []),
   ].join('\n');
+}
+
+export function buildAgentSystemPrompt(params: {
+  projectId?: string;
+  projectName: string;
+  rootPath: string;
+  policy: AgentPolicy;
+  filesSummary: string[];
+  allowLocalShellTool?: boolean;
+  webSearchEnabled?: boolean;
+  trustedAutoRelease?: boolean;
+  autoSelfLearn?: boolean;
+  agentsMdContent?: string;
+  plan?: ProjectTaskPlan | null;
+  selfLearningRules?: SelfLearningRule[];
+  baseTemplate?: string;
+  mcpPromptSection?: string;
+  currentDate?: string;
+}): string {
+  const {
+    projectId,
+    projectName,
+    rootPath,
+    policy,
+    filesSummary,
+    allowLocalShellTool,
+    webSearchEnabled,
+    trustedAutoRelease,
+    autoSelfLearn = true,
+    agentsMdContent,
+    plan,
+    selfLearningRules = [],
+    baseTemplate,
+    mcpPromptSection,
+    currentDate,
+  } = params;
+
+  const fileList =
+    filesSummary.length > 0
+      ? filesSummary.slice(0, 60).join(', ')
+      : '(список файлов пока пуст — вызови project_list_files)';
+
+  const toolsSpec = buildAgentToolsSpec({
+    policy,
+    allowLocalShellTool,
+    webSearchEnabled,
+    trustedAutoRelease,
+    autoSelfLearn,
+    mcpPromptSection,
+  });
+
+  const template = baseTemplate?.trim() || DEFAULT_AGENT_BASE_TEMPLATE;
+
+  return renderPromptTemplate(template, {
+    current_date: currentDate ?? new Date().toISOString().slice(0, 10),
+    project_name: projectName,
+    root_path: rootPath,
+    policy_rules: formatPolicyRulesForPrompt(policy, trustedAutoRelease),
+    files_summary: fileList,
+    agents_md: agentsMdContent?.trim()
+      ? agentsMdContent.trim().slice(0, 6000)
+      : '(AGENTS.md не найден в корне или подпапках проекта.)',
+    active_plan: formatPlanForPrompt(plan),
+    learned_global: formatSelfLearningRulesForPrompt(selfLearningRules, 'global'),
+    learned_project: formatSelfLearningRulesForPrompt(selfLearningRules, 'project', projectId),
+    tools_spec: toolsSpec,
+  });
 }
 
 export function detectTruncatedToolCall(rawText: string): boolean {
@@ -134,7 +230,6 @@ export function extractAgentToolCalls(rawText: string): AgentStepParseResult {
     });
   }
 
-  // Fallback: support `"args"` key inside <tool_call> (parser.ts checks `"arguments"`).
   if (toolCalls.length === 0) {
     const tagRe = /<(?:tool_call|mcp_call|api_call)>([\s\S]*?)<\/(?:tool_call|mcp_call|api_call)>/gi;
     let m: RegExpExecArray | null;
@@ -150,7 +245,6 @@ export function extractAgentToolCalls(rawText: string): AgentStepParseResult {
       }
     }
   } else {
-    // Backfill args when parser.ts matched a block that used `"args"` instead of `"arguments"`.
     const tagRe = /<(?:tool_call|mcp_call|api_call)>([\s\S]*?)<\/(?:tool_call|mcp_call|api_call)>/gi;
     const rawBodies: Record<string, unknown>[] = [];
     let m: RegExpExecArray | null;
@@ -181,7 +275,7 @@ export function extractAgentToolCalls(rawText: string): AgentStepParseResult {
 }
 
 export function formatToolResultMessage(result: AgentToolExecutionResult): string {
-  const maxLen = 6000;
+  const maxLen = 6500;
   const output =
     result.output.length > maxLen
       ? `${result.output.slice(0, maxLen)}\n… [обрезано до ${maxLen} символов]`

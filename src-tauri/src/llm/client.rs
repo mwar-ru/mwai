@@ -49,6 +49,16 @@ pub struct LlmMessageInput {
     pub attachments: Vec<LlmAttachmentInput>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GenerationParamsInput {
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamDelta {
     pub content: String,
@@ -122,6 +132,9 @@ pub fn should_retry_without_optional_fields(status: reqwest::StatusCode, body: &
     lower.contains("reasoning_effort")
         || lower.contains("stream_options")
         || lower.contains("include_usage")
+        || lower.contains("temperature")
+        || lower.contains("top_p")
+        || lower.contains("max_tokens")
         || lower.contains("unknown name")
         || lower.contains("unknown field")
         || lower.contains("unrecognized")
@@ -485,6 +498,7 @@ fn build_openai_messages_json(messages: &[LlmMessageInput]) -> Vec<serde_json::V
 fn build_gemini_native_payload(
     messages: &[LlmMessageInput],
     reasoning_effort: Option<&str>,
+    generation_params: Option<&GenerationParamsInput>,
 ) -> serde_json::Value {
     let mut system_parts = Vec::new();
     let mut contents = Vec::new();
@@ -527,6 +541,22 @@ fn build_gemini_native_payload(
     if !system_parts.is_empty() {
         payload["systemInstruction"] = serde_json::json!({ "parts": system_parts });
     }
+    let mut gen_cfg = serde_json::Map::new();
+    if let Some(gp) = generation_params {
+        if let Some(t) = gp.temperature {
+            if let Some(n) = serde_json::Number::from_f64((t as f64).clamp(0.0, 2.0)) {
+                gen_cfg.insert("temperature".to_string(), serde_json::Value::Number(n));
+            }
+        }
+        if let Some(tp) = gp.top_p {
+            if let Some(n) = serde_json::Number::from_f64((tp as f64).clamp(0.05, 1.0)) {
+                gen_cfg.insert("topP".to_string(), serde_json::Value::Number(n));
+            }
+        }
+        if let Some(mt) = gp.max_tokens.filter(|v| *v > 0) {
+            gen_cfg.insert("maxOutputTokens".to_string(), serde_json::json!(mt));
+        }
+    }
     if let Some(eff) = reasoning_effort.map(str::trim) {
         let budget = match eff {
             "minimal" | "low" => Some(1024),
@@ -536,15 +566,23 @@ fn build_gemini_native_payload(
             _ => None,
         };
         if let Some(b) = budget {
-            payload["generationConfig"] = serde_json::json!({
-                "thinkingConfig": { "thinkingBudget": b }
-            });
+            gen_cfg.insert(
+                "thinkingConfig".to_string(),
+                serde_json::json!({ "thinkingBudget": b }),
+            );
         }
+    }
+    if !gen_cfg.is_empty() {
+        payload["generationConfig"] = serde_json::Value::Object(gen_cfg);
     }
     payload
 }
 
-fn build_anthropic_payload(model: &str, messages: &[LlmMessageInput]) -> serde_json::Value {
+fn build_anthropic_payload(
+    model: &str,
+    messages: &[LlmMessageInput],
+    generation_params: Option<&GenerationParamsInput>,
+) -> serde_json::Value {
     let mut system_texts = Vec::new();
     let mut chat_msgs = Vec::new();
     for m in messages {
@@ -581,12 +619,28 @@ fn build_anthropic_payload(model: &str, messages: &[LlmMessageInput]) -> serde_j
             }
         }
     }
+    let max_tok = generation_params
+        .and_then(|g| g.max_tokens)
+        .filter(|v| *v > 0)
+        .unwrap_or(8192);
     let mut payload = serde_json::json!({
         "model": model,
-        "max_tokens": 8192,
+        "max_tokens": max_tok,
         "stream": true,
         "messages": chat_msgs
     });
+    if let Some(gp) = generation_params {
+        if let Some(t) = gp.temperature {
+            if let Some(n) = serde_json::Number::from_f64((t as f64).clamp(0.0, 1.0)) {
+                payload["temperature"] = serde_json::Value::Number(n);
+            }
+        }
+        if let Some(tp) = gp.top_p {
+            if let Some(n) = serde_json::Number::from_f64((tp as f64).clamp(0.05, 1.0)) {
+                payload["top_p"] = serde_json::Value::Number(n);
+            }
+        }
+    }
     if !system_texts.is_empty() {
         payload["system"] = serde_json::Value::String(system_texts.join("\n\n"));
     }
@@ -787,6 +841,7 @@ impl LlmHttpClient {
         model: &str,
         messages: &[LlmMessageInput],
         reasoning_effort: Option<&str>,
+        generation_params: Option<&GenerationParamsInput>,
         mut cancel_rx: watch::Receiver<bool>,
         mut on_delta: F,
     ) -> Result<(bool, Option<StreamUsageDetails>), String>
@@ -800,11 +855,11 @@ impl LlmHttpClient {
         let (url, initial_payload) = match protocol {
             ProviderProtocol::GeminiNative => (
                 format!("{normalized}/models/{clean_model}:streamGenerateContent?alt=sse"),
-                build_gemini_native_payload(messages, reasoning_effort),
+                build_gemini_native_payload(messages, reasoning_effort, generation_params),
             ),
             ProviderProtocol::Anthropic => (
                 format!("{normalized}/messages"),
-                build_anthropic_payload(&clean_model, messages),
+                build_anthropic_payload(&clean_model, messages, generation_params),
             ),
             _ => {
                 let mut payload = serde_json::json!({
@@ -813,13 +868,28 @@ impl LlmHttpClient {
                     "stream": true,
                     "stream_options": { "include_usage": true },
                 });
-                if let Some(effort) = reasoning_effort.map(str::trim) {
-                    if !effort.is_empty() && effort != "none" {
-                        if let Some(obj) = payload.as_object_mut() {
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Some(effort) = reasoning_effort.map(str::trim) {
+                        if !effort.is_empty() && effort != "none" {
                             obj.insert(
                                 "reasoning_effort".to_string(),
                                 serde_json::Value::String(effort.to_string()),
                             );
+                        }
+                    }
+                    if let Some(gp) = generation_params {
+                        if let Some(t) = gp.temperature {
+                            if let Some(n) = serde_json::Number::from_f64((t as f64).clamp(0.0, 2.0)) {
+                                obj.insert("temperature".to_string(), serde_json::Value::Number(n));
+                            }
+                        }
+                        if let Some(tp) = gp.top_p {
+                            if let Some(n) = serde_json::Number::from_f64((tp as f64).clamp(0.05, 1.0)) {
+                                obj.insert("top_p".to_string(), serde_json::Value::Number(n));
+                            }
+                        }
+                        if let Some(mt) = gp.max_tokens.filter(|v| *v > 0) {
+                            obj.insert("max_tokens".to_string(), serde_json::json!(mt));
                         }
                     }
                 }
@@ -867,15 +937,21 @@ impl LlmHttpClient {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
 
-            // Retry once without optional fields (reasoning_effort / stream_options) if rejected
+            // Retry once without optional fields (reasoning_effort / stream_options / generation params) if rejected
             if (initial_payload.get("reasoning_effort").is_some()
-                || initial_payload.get("stream_options").is_some())
+                || initial_payload.get("stream_options").is_some()
+                || initial_payload.get("temperature").is_some()
+                || initial_payload.get("top_p").is_some()
+                || initial_payload.get("max_tokens").is_some())
                 && should_retry_without_optional_fields(status, &text)
             {
                 let mut fallback_payload = initial_payload.clone();
                 if let Some(obj) = fallback_payload.as_object_mut() {
                     obj.remove("reasoning_effort");
                     obj.remove("stream_options");
+                    obj.remove("temperature");
+                    obj.remove("top_p");
+                    obj.remove("max_tokens");
                 }
                 resp = tokio::select! {
                     _ = cancel_rx.changed() => {

@@ -1,6 +1,7 @@
-export type AgentSidePanelTab = 'none' | 'files' | 'terminal' | 'preview';
+export type AgentSidePanelTab = 'none' | 'plan' | 'files' | 'terminal' | 'preview';
 
 export interface AgentDesktopPanels {
+  plan: boolean;
   files: boolean;
   terminal: boolean;
   preview: boolean;
@@ -33,7 +34,7 @@ export interface PersistedUiNavState {
 
 /**
  * Determines whether the viewport is in vertical / narrow layout mode where
- * the Agent side panel (file tree / PTY / preview) must float as an overlay
+ * the Agent side panel (plan / file tree / PTY / preview) must float as an overlay
  * rather than occupying a docked side column.
  */
 export function isVerticalLayoutViewport(width: number, height: number): boolean {
@@ -45,7 +46,7 @@ export function isVerticalLayoutViewport(width: number, height: number): boolean
 
 /**
  * Determines whether the horizontal desktop window has enough width
- * to comfortably show 4+ side-by-side columns (Sidebar + Feed + Files + PTY/Preview).
+ * to comfortably show 4+ side-by-side columns (Sidebar + Feed + Plan/Files + PTY/Preview).
  */
 export function isWideMultiColumnViewport(width: number, height: number): boolean {
   if (isVerticalLayoutViewport(width, height)) return false;
@@ -68,6 +69,7 @@ export function resolveInitialAgentSideTab(
   }
   if (
     savedDesktopTab === 'none' ||
+    savedDesktopTab === 'plan' ||
     savedDesktopTab === 'files' ||
     savedDesktopTab === 'terminal' ||
     savedDesktopTab === 'preview'
@@ -83,21 +85,25 @@ export function resolveInitialDesktopPanels(
 ): AgentDesktopPanels {
   if (savedPanels && typeof savedPanels === 'object') {
     return {
+      plan: Boolean(savedPanels.plan),
       files: Boolean(savedPanels.files),
       terminal: Boolean(savedPanels.terminal),
       preview: Boolean(savedPanels.preview),
     };
   }
   if (legacyTab === 'none') {
-    return { files: false, terminal: false, preview: false };
+    return { plan: false, files: false, terminal: false, preview: false };
+  }
+  if (legacyTab === 'plan') {
+    return { plan: true, files: false, terminal: false, preview: false };
   }
   if (legacyTab === 'terminal') {
-    return { files: false, terminal: true, preview: false };
+    return { plan: false, files: false, terminal: true, preview: false };
   }
   if (legacyTab === 'preview') {
-    return { files: false, terminal: false, preview: true };
+    return { plan: false, files: false, terminal: false, preview: true };
   }
-  return { files: true, terminal: false, preview: false };
+  return { plan: false, files: true, terminal: false, preview: false };
 }
 
 export function getActiveDesktopPanelTabs(
@@ -105,6 +111,7 @@ export function getActiveDesktopPanelTabs(
   allowMultiColumn: boolean,
 ): Array<Exclude<AgentSidePanelTab, 'none'>> {
   const ordered: Array<Exclude<AgentSidePanelTab, 'none'>> = [];
+  if (panels.plan) ordered.push('plan');
   if (panels.files) ordered.push('files');
   if (panels.terminal) ordered.push('terminal');
   if (panels.preview) ordered.push('preview');
@@ -160,6 +167,7 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
     }
     if (
       parsed.agentSideTabDesktop === 'none' ||
+      parsed.agentSideTabDesktop === 'plan' ||
       parsed.agentSideTabDesktop === 'files' ||
       parsed.agentSideTabDesktop === 'terminal' ||
       parsed.agentSideTabDesktop === 'preview'

@@ -144,6 +144,74 @@ export interface ApprovalRequest {
   status: 'pending' | 'approved' | 'rejected';
 }
 
+export type PlanStepStatus = 'pending' | 'in_progress' | 'done' | 'blocked' | 'skipped';
+
+export interface PlanComment {
+  id: string;
+  author: 'ai' | 'user';
+  stepId?: string;
+  text: string;
+  createdAt: string;
+  acknowledged?: boolean;
+}
+
+export interface PlanStep {
+  id: string;
+  title: string;
+  status: PlanStepStatus;
+  aiNote?: string;
+  verificationHint?: string;
+  linkedStepNumbers?: number[];
+}
+
+export interface ProjectTaskPlan {
+  id: string;
+  title: string;
+  goal: string;
+  createdAt: string;
+  updatedAt: string;
+  steps: PlanStep[];
+  comments: PlanComment[];
+}
+
+export type SelfLearningScope = 'global' | 'project';
+export type SelfLearningCategory = 'workflow' | 'build' | 'git' | 'tools' | 'style';
+
+export interface SelfLearningRule {
+  id: string;
+  scope: SelfLearningScope;
+  projectId?: string;
+  category: SelfLearningCategory;
+  ruleText: string;
+  source: 'auto' | 'manual';
+  enabled: boolean;
+  pinned?: boolean;
+  hitCount?: number;
+  updatedAt: string;
+}
+
+export interface PromptTemplatesConfig {
+  agentBaseTemplate: string;
+  chatBaseTemplate: string;
+}
+
+export interface GenerationParams {
+  temperature?: number | null;
+  topP?: number | null;
+  maxTokens?: number | null;
+}
+
+export interface PreviewServerStatus {
+  running: boolean;
+  port: number;
+  url: string;
+  rootPath: string;
+  previewDir: string;
+  hasIndexHtml: boolean;
+  gitignoreUpdated?: boolean;
+  error?: string | null;
+}
+
 export interface ProjectSession {
   id: string;
   name: string;
@@ -151,14 +219,18 @@ export interface ProjectSession {
   gitBranch: string;
   gitDirOverride?: string;
   policy: AgentPolicy;
+  trustedAutoRelease?: boolean;
   hasAgentsMd: boolean;
   agentsFilesCount: number;
+  agentsMdContent?: string;
   previewRunning: boolean;
+  previewUrl?: string | null;
   previewHtml: string;
   files: ProjectFileNode[];
   messages: MessageItem[];
   approvals: ApprovalRequest[];
   ptyLines: string[];
+  plan?: ProjectTaskPlan | null;
 }
 
 export interface ActiveRequestSlot {
@@ -214,6 +286,11 @@ export interface SettingsState {
   autostartEnabled: boolean;
   allowLocalShellTool: boolean;
   maxAgentSteps: number;
+  unlimitedAgentSteps?: boolean;
+  autoSelfLearn?: boolean;
+  autoCompactThresholdPct?: number;
+  generationParams?: GenerationParams;
+  promptTemplates?: PromptTemplatesConfig;
   webSearchEnabled: boolean;
   soundsEnabled: boolean;
   notificationsEnabled: boolean;

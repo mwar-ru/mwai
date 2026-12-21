@@ -14,11 +14,12 @@ use agent::AgentToolExecutionResult;
 use app_state::{
     AgentPolicy, AppMode, AppState, ChatSession, ProjectEntry, ProviderConfig, WorkspaceSnapshot,
 };
-use llm::client::{LlmHttpClient, LlmMessageInput};
+use llm::client::{GenerationParamsInput, LlmHttpClient, LlmMessageInput};
 use llm::search::WebSearchResponse;
 use llm::stream_registry::{StreamRegistry, StreamSnapshot};
 use mcp::{McpCallResult, McpProbeResult, McpServerConfig};
 use migration::{GodotImportReport, GodotMigrationCandidate};
+use project::preview::{PreviewServerManager, PreviewServerStatus};
 use project::pty::{PtyRegistry, PtySessionSnapshot, ShellCommandOutput};
 use project::{GitStatusSummary, ProjectFileEntry, ProjectSearchHit};
 use remote::{RemoteHostManager, RemoteHostStatus, RemoteProbeResult};
@@ -39,6 +40,7 @@ pub type SharedUpdater = Arc<UpdateProgressTracker>;
 pub type SharedStreams = Arc<StreamRegistry>;
 pub type SharedPty = Arc<PtyRegistry>;
 pub type SharedRemoteHost = Arc<RemoteHostManager>;
+pub type SharedPreview = Arc<PreviewServerManager>;
 pub type SharedMinimizeToTray = Arc<AtomicBool>;
 
 #[derive(Debug, Clone, Serialize)]
@@ -175,6 +177,7 @@ async fn start_llm_stream(
     model: String,
     messages: Vec<LlmMessageInput>,
     reasoning_effort: Option<String>,
+    generation_params: Option<GenerationParamsInput>,
     scope_id: String,
 ) -> Result<StartStreamResponse, String> {
     let request_id = format!("req-{}", Uuid::new_v4());
@@ -219,6 +222,7 @@ async fn start_llm_stream(
                         &model,
                         &messages,
                         reasoning_effort.as_deref(),
+                        generation_params.as_ref(),
                         cancel_rx,
                         |delta| {
                             if let Some(snap) = streams_arc.append_delta(
@@ -467,6 +471,7 @@ async fn execute_agent_tool(
     args: serde_json::Value,
     allow_local_shell: Option<bool>,
     shell_approved: Option<bool>,
+    trusted_auto_release: Option<bool>,
 ) -> Result<AgentToolExecutionResult, String> {
     let (root_path, git_dir_override) = {
         let guard = state.read().await;
@@ -485,8 +490,60 @@ async fn execute_agent_tool(
         &args,
         allow_local_shell.unwrap_or(false),
         shell_approved.unwrap_or(false),
+        trusted_auto_release.unwrap_or(false),
     )
     .await)
+}
+
+#[tauri::command]
+async fn get_project_agents_md(
+    state: State<'_, SharedState>,
+    project_id: String,
+) -> Result<String, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    Ok(project::collect_agents_md_hierarchy(&root_path))
+}
+
+#[tauri::command]
+async fn start_project_preview(
+    state: State<'_, SharedState>,
+    preview: State<'_, SharedPreview>,
+    project_id: String,
+) -> Result<PreviewServerStatus, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    preview.start_preview(&project_id, &root_path).await
+}
+
+#[tauri::command]
+async fn stop_project_preview(
+    preview: State<'_, SharedPreview>,
+    project_id: String,
+) -> Result<PreviewServerStatus, String> {
+    Ok(preview.stop_preview(&project_id).await)
+}
+
+#[tauri::command]
+async fn get_project_preview_status(
+    preview: State<'_, SharedPreview>,
+    project_id: String,
+) -> Result<PreviewServerStatus, String> {
+    Ok(preview.status(&project_id).await)
 }
 
 #[tauri::command]
@@ -724,6 +781,7 @@ pub fn run() {
     let stream_state: SharedStreams = Arc::new(StreamRegistry::new());
     let pty_state: SharedPty = Arc::new(PtyRegistry::new());
     let remote_state: SharedRemoteHost = Arc::new(RemoteHostManager::new());
+    let preview_state: SharedPreview = Arc::new(PreviewServerManager::new());
     let tray_state: SharedMinimizeToTray = Arc::new(AtomicBool::new(initial_tray));
 
     let builder = tauri::Builder::default()
@@ -735,6 +793,7 @@ pub fn run() {
         .manage(stream_state)
         .manage(pty_state)
         .manage(remote_state)
+        .manage(preview_state)
         .manage(tray_state)
         .setup(|app| {
             #[cfg(not(target_os = "android"))]
@@ -813,6 +872,10 @@ pub fn run() {
             write_project_file,
             search_project_text,
             execute_agent_tool,
+            get_project_agents_md,
+            start_project_preview,
+            stop_project_preview,
+            get_project_preview_status,
             pty_start_session,
             pty_write_input,
             pty_poll_output,
