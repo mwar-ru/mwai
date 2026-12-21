@@ -190,8 +190,8 @@ impl RemoteHostManager {
             .route("/", get(pwa_index_handler))
             .route("/api/health", get(health_handler))
             .route("/api/snapshot", get(snapshot_handler))
-            .route("/api/chats/{chat_id}/message", post(send_chat_message_handler))
-            .route("/api/projects/{project_id}/policy", post(set_project_policy_handler))
+            .route("/api/chats/:chat_id/message", post(send_chat_message_handler))
+            .route("/api/projects/:project_id/policy", post(set_project_policy_handler))
             .route("/ws", get(ws_upgrade_handler))
             .layer(cors)
             .with_state(router_state);
@@ -526,7 +526,7 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
     let ver = env!("CARGO_PKG_VERSION");
     let needs_token = if state.require_password { "true" } else { "false" };
     let html = format!(
-        r#"<!doctype html>
+        r##"<!doctype html>
 <html lang="ru">
 <head>
   <meta charset="utf-8" />
@@ -698,7 +698,7 @@ async fn pwa_index_handler(State(state): State<RemoteRouterState>) -> Html<Strin
     }}
   </script>
 </body>
-</html>"#
+</html>"##
     );
     Html(html)
 }

@@ -509,7 +509,8 @@ async fn get_project_agents_md(
             .map(|p| p.root_path.clone())
             .ok_or_else(|| format!("Project not found: {project_id}"))?
     };
-    Ok(project::collect_agents_md_hierarchy(&root_path))
+    let (_count, combined) = project::collect_agents_md_hierarchy(&root_path)?;
+    Ok(combined)
 }
 
 #[tauri::command]
