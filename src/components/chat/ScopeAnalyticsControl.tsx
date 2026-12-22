@@ -99,7 +99,7 @@ export function ScopeAnalyticsControl({
         aria-label="Статистика контекста и текущей задачи"
         title={`Контекст: ${contextUsage.usedTokens.toLocaleString('ru-RU')} / ${contextUsage.contextLimit.toLocaleString('ru-RU')} (${contextUsage.usedPct}%) · До сжатия: ${contextUsage.tokensUntilCompact.toLocaleString('ru-RU')} ток.`}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2 text-[0.71875rem] transition-colors whitespace-nowrap min-w-0 ${
+        className={`inline-flex h-8 sm:h-7 shrink-0 items-center gap-1 rounded-lg border px-1.5 sm:px-2 text-[0.71875rem] transition-colors whitespace-nowrap ${
           open
             ? 'mwai-accent-soft'
             : 'border-slate-400/35 bg-white/30 text-slate-700 hover:bg-white/55 dark:border-slate-700/75 dark:bg-slate-900/55 dark:text-slate-200 dark:hover:bg-slate-800/75'
@@ -111,22 +111,22 @@ export function ScopeAnalyticsControl({
             isStreaming ? 'mwai-accent-dot animate-pulse' : statusBarClass
           }`}
         />
-        <span className="font-mono font-semibold tabular-nums">
-          <span className="sm:hidden">{contextUsage.usedPct}%</span>
-          <span className="hidden sm:inline">
-            {formatTokenCountCompact(contextUsage.usedTokens)}/{formatTokenCountCompact(contextUsage.contextLimit)}
-          </span>
+        <span className="hidden lg:inline font-mono font-semibold tabular-nums">
+          {formatTokenCountCompact(contextUsage.usedTokens)}/{formatTokenCountCompact(contextUsage.contextLimit)}
         </span>
-        <span className={`hidden md:inline font-mono tabular-nums ${statusTextClass}`}>
+        <span
+          data-testid="scope-context-pct"
+          className={`font-mono font-semibold tabular-nums ${statusTextClass}`}
+        >
           {contextUsage.usedPct}%
         </span>
-        <span className="hidden xl:inline text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+        <span className="hidden 2xl:inline text-slate-500 dark:text-slate-400 font-mono tabular-nums">
           · до сжатия {formatTokenCountCompact(contextUsage.tokensUntilCompact)}
         </span>
         {showElapsed && (
           <span
             data-testid="scope-task-timer"
-            className={`inline-flex items-center gap-0.5 font-mono tabular-nums ${
+            className={`hidden md:inline-flex items-center gap-0.5 font-mono tabular-nums ${
               isStreaming
                 ? 'mwai-accent-text font-semibold'
                 : 'text-slate-500 dark:text-slate-400'
@@ -140,7 +140,7 @@ export function ScopeAnalyticsControl({
           </span>
         )}
         <ChevronDown
-          className={`h-3 w-3 shrink-0 opacity-65 transition-transform duration-150 ${
+          className={`hidden sm:block h-3 w-3 shrink-0 opacity-65 transition-transform duration-150 ${
             open ? 'rotate-180' : ''
           }`}
         />

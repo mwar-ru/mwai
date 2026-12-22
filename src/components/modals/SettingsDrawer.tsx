@@ -95,6 +95,7 @@ import { PathPickerInput } from '../ui/PathPickerInput';
 import { McpToolsInspector } from './McpToolsInspector';
 import { PromptMemoryPanel } from './PromptMemoryPanel';
 import { WatchTelegramSettingsPanel } from './WatchTelegramSettingsPanel';
+import type { TelegramHookLogEntry } from '../../core/triggersTelegram';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type {
   BubbleSurfaceMode,
@@ -175,6 +176,8 @@ interface SettingsDrawerProps {
   manualUpdateMode: boolean;
   onTestTelegramTrigger?: () => Promise<string>;
   onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
+  telegramHookLogs?: TelegramHookLogEntry[];
+  onClearTelegramHookLogs?: () => void;
   pendingAndroidApkPath: string | null;
   remoteHostStatus: RemoteHostStatusUi | null;
   remoteProbeStatus: RemoteProbeResultUi | null;
@@ -351,6 +354,8 @@ export function SettingsDrawer({
   manualUpdateMode,
   onTestTelegramTrigger,
   onSyncTelegramCommands,
+  telegramHookLogs = [],
+  onClearTelegramHookLogs,
   pendingAndroidApkPath,
   remoteHostStatus,
   remoteProbeStatus,
@@ -5040,6 +5045,9 @@ export function SettingsDrawer({
               onUpdateSettings={onUpdateSettings}
               onTestTelegramTrigger={onTestTelegramTrigger}
               onSyncTelegramCommands={onSyncTelegramCommands}
+              deviceLabel={detectedDeviceLabel}
+              hookLogs={telegramHookLogs}
+              onClearHookLogs={onClearTelegramHookLogs}
             />
           )}
           </div>

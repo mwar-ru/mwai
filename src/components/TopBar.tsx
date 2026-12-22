@@ -166,20 +166,21 @@ export function TopBar({
       }
     : { plan: false, files: false, terminal: false, preview: false };
 
-  // Responsive single-row collapse thresholds
-  const showTitleInline = headerWidth >= 500;
-  const showPolicyInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 780;
-  const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1040;
-  const showPanelLabelsInline = headerWidth >= 1340;
+  // Responsive single-row collapse thresholds — context % ALWAYS stays visible
+  const showWordmarkInline = headerWidth >= 430;
+  const showTitleInline = headerWidth >= 520;
+  const showPolicyInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 820;
+  const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
+  const showPanelLabelsInline = headerWidth >= 1380;
   const showRowsInline =
     mode === 'agent' &&
     Boolean(agentControls?.showGrid2x2Control && agentControls?.onChangeGridRowCount) &&
-    headerWidth >= 1180;
-  const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1220;
-  const showAnalyticsInline = Boolean(analyticsSlot) && headerWidth >= 580;
+    headerWidth >= 1220;
+  const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1260;
+  const showAnalyticsInline = Boolean(analyticsSlot);
 
   const hasDrawerContent =
-    (mode === 'chat' && Boolean(chatInfo) && (!showTitleInline || !showAnalyticsInline)) ||
+    (mode === 'chat' && Boolean(chatInfo) && !showTitleInline) ||
     (mode === 'agent' &&
       Boolean(agentControls) &&
       (!showPolicyInline ||
@@ -187,7 +188,6 @@ export function TopBar({
         (Boolean(agentControls?.showGrid2x2Control) && !showRowsInline) ||
         (filesActive && !showPinInline) ||
         !showTitleInline ||
-        !showAnalyticsInline ||
         Boolean(
           agentControls?.project.gitBranch ||
             agentControls?.project.hasAgentsMd ||
@@ -563,12 +563,12 @@ export function TopBar({
         onPointerDown={handleHeaderPointerDown}
         onPointerUp={handleHeaderPointerUp}
         onClick={handleHeaderClick}
-        className={`relative z-40 flex h-10 min-h-10 flex-nowrap items-center justify-between gap-2 border-b mwai-chrome px-2 sm:px-3 ${
+        className={`relative z-40 flex h-10 min-h-10 flex-nowrap items-center justify-between gap-1.5 sm:gap-2 border-b mwai-chrome px-1.5 sm:px-3 ${
           hasDrawerContent ? 'cursor-pointer select-none sm:cursor-default' : ''
         }`}
       >
         {/* Left: menu, wordmark, mode switcher, active scope title */}
-        <div className="flex flex-1 items-center gap-1.5 sm:gap-2.5 min-w-0 overflow-hidden">
+        <div className="flex flex-1 items-center gap-1 sm:gap-2.5 min-w-0 overflow-hidden">
           <button
             type="button"
             data-testid="sidebar-toggle-button"
@@ -582,9 +582,11 @@ export function TopBar({
             <Menu className="h-4 w-4" />
           </button>
 
-          <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0">
-            mwai
-          </span>
+          {showWordmarkInline && (
+            <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0">
+              mwai
+            </span>
+          )}
 
           <nav
             aria-label="Режим работы"

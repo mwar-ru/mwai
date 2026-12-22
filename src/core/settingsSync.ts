@@ -469,14 +469,11 @@ export function computePortableSettingsDiff(
 
   const prevProv = Array.isArray(prev.providers) ? prev.providers : [];
   const nextProv = next.providers;
-  if (stableJson(stripSecretsFromProviders(prevProv)) !== stableJson(stripSecretsFromProviders(nextProv))) {
+  if (stableJson(stripProviderSyncMetadata(prevProv)) !== stableJson(stripProviderSyncMetadata(nextProv))) {
     if (prevProv.length !== nextProv.length) {
       changes.push(`Провайдеры: ${prevProv.length} → ${nextProv.length}`);
     } else {
-      const favChanged = prevProv.some(
-        (p, idx) => stableJson(p.favoriteModels) !== stableJson(nextProv[idx]?.favoriteModels),
-      );
-      changes.push(favChanged ? 'Провайдеры и избранные модели' : 'Провайдеры и список моделей');
+      changes.push('Настройки провайдеров');
     }
   }
 
@@ -592,11 +589,98 @@ export function stripSecretsFromSettings(settings: SettingsState): Partial<Setti
   return copy;
 }
 
+function normalizeProviderBaseUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+/**
+ * Strips secrets, runtime status, per-device model lists, and favorites
+ * so sync diffs and conflict detection ignore device-local model differences.
+ */
+export function stripProviderSyncMetadata(providers: ProviderConfig[]): Array<Partial<ProviderConfig>> {
+  return providers.map((p) => ({
+    ...p,
+    apiKeyMasked: undefined,
+    models: undefined,
+    favoriteModels: undefined,
+    status: undefined,
+  }));
+}
+
 export function stripSecretsFromProviders(providers: ProviderConfig[]): ProviderConfig[] {
   return providers.map((p) => ({
     ...p,
     apiKeyMasked: undefined,
+    favoriteModels: [],
+    models: p.isOnline ? p.models : [],
   }));
+}
+
+/**
+ * Merges synced providers into the current device's provider list while keeping
+ * each device's `models`, `favoriteModels`, `apiKeyMasked`, and runtime `status` local.
+ * - Existing providers (matched by `id` or normalized `baseUrl`): update shared config only.
+ * - New providers from sync: add with `favoriteModels: []` (online keeps incoming `models`
+ *   as an initial seed; local starts with `models: []`).
+ * - Local-only providers missing from incoming: preserve unchanged.
+ */
+export function mergeSyncedProviders(
+  incomingProviders: ProviderConfig[],
+  currentProviders: ProviderConfig[],
+): ProviderConfig[] {
+  if (!Array.isArray(incomingProviders) || incomingProviders.length === 0) {
+    return currentProviders;
+  }
+
+  const localById = new Map<string, ProviderConfig>();
+  const localByUrl = new Map<string, ProviderConfig>();
+  for (const p of currentProviders) {
+    localById.set(p.id, p);
+    const normUrl = normalizeProviderBaseUrl(p.baseUrl || '');
+    if (normUrl) localByUrl.set(normUrl, p);
+  }
+
+  const matchedLocalIds = new Set<string>();
+  const merged: ProviderConfig[] = [];
+
+  for (const incoming of incomingProviders) {
+    const normUrl = normalizeProviderBaseUrl(incoming.baseUrl || '');
+    const byId = localById.get(incoming.id);
+    const byUrl = normUrl ? localByUrl.get(normUrl) : undefined;
+    const existing =
+      byId && !matchedLocalIds.has(byId.id)
+        ? byId
+        : byUrl && !matchedLocalIds.has(byUrl.id)
+          ? byUrl
+          : undefined;
+
+    if (existing) {
+      matchedLocalIds.add(existing.id);
+      merged.push({
+        ...incoming,
+        id: existing.id,
+        apiKeyMasked: existing.apiKeyMasked,
+        models: existing.models,
+        favoriteModels: existing.favoriteModels,
+        status: existing.status,
+      });
+    } else {
+      merged.push({
+        ...incoming,
+        apiKeyMasked: undefined,
+        models: incoming.isOnline ? incoming.models : [],
+        favoriteModels: [],
+      });
+    }
+  }
+
+  for (const local of currentProviders) {
+    if (!matchedLocalIds.has(local.id)) {
+      merged.push(local);
+    }
+  }
+
+  return merged;
 }
 
 export function stripSecretsFromMcp(servers: McpServerConfig[]): McpServerConfig[] {
@@ -872,16 +956,9 @@ export function parseAndMergePortableSettings(
     platform: targetPlatform,
   };
 
-  // Merge providers while keeping local masked keys intact
-  const localMaskById = new Map<string, string | undefined>();
-  for (const p of current.providers) {
-    if (p.apiKeyMasked) localMaskById.set(p.id, p.apiKeyMasked);
-  }
+  // Merge providers while keeping local keys, models, favorites, status, and local-only providers intact
   const mergedProviders = Array.isArray(obj.providers) && obj.providers.length > 0
-    ? obj.providers.map((p) => ({
-        ...p,
-        apiKeyMasked: localMaskById.get(p.id) ?? undefined,
-      }))
+    ? mergeSyncedProviders(obj.providers, current.providers)
     : current.providers;
 
   // Merge MCP servers while keeping device-local Bearer tokens matched by id or target
@@ -1196,7 +1273,7 @@ function extractSectionValue(
         ? { ...s.telegramConfig, botToken: undefined }
         : null;
     case 'providers':
-      return stripSecretsFromProviders(payload?.providers ?? []);
+      return stripProviderSyncMetadata(payload?.providers ?? []);
     case 'overrides':
       return {
         modelContextOverrides: s.modelContextOverrides ?? {},
@@ -1250,8 +1327,7 @@ function summarizeConflictSection(
         : 'Выкл';
     case 'providers': {
       const provs = payload?.providers ?? [];
-      const favCount = provs.reduce((sum, p) => sum + (p.favoriteModels?.length ?? 0), 0);
-      return `Провайдеров: ${provs.length}, избранных моделей: ${favCount}`;
+      return `Провайдеров: ${provs.length}`;
     }
     case 'overrides': {
       const ctxN = Object.keys(s.modelContextOverrides ?? {}).length;
@@ -1275,7 +1351,7 @@ const CONFLICT_SECTION_TITLES: Record<SyncConflictSectionId, string> = {
   git: 'Профиль Git и хостинг',
   prompts: 'Системные инструкции (Агент / Чат)',
   telegram: 'Настройки и триггеры Telegram',
-  providers: 'Провайдеры, модели и избранное',
+  providers: 'Список и настройки провайдеров',
   overrides: 'Лимиты контекста и уровни размышления',
   mcp: 'MCP-серверы',
   commands: 'Пользовательские /-команды',
@@ -1508,7 +1584,10 @@ export function resolveSyncConflictSelections(input: {
     platformPaths: mergedPlatformPaths,
     changeHistory: mergedHistory,
     settings: mergedSettings,
-    providers: pick('providers') === 'local' ? input.localPayload.providers : input.incomingPayload.providers,
+    providers:
+      pick('providers') === 'local'
+        ? input.localPayload.providers
+        : mergeSyncedProviders(input.incomingPayload.providers, input.localPayload.providers),
     mcpServers: pick('mcp') === 'local' ? input.localPayload.mcpServers : input.incomingPayload.mcpServers,
     slashCommands:
       pick('commands') === 'local' ? input.localPayload.slashCommands : input.incomingPayload.slashCommands,

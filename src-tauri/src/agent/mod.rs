@@ -1473,6 +1473,10 @@ pub async fn execute_project_tool_async(
                     }
                     let latest = &runs[0];
                     let latest_id = latest.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let latest_branch = latest
+                        .get("head_branch")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let latest_status = latest.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
                     let latest_conclusion = latest
                         .get("conclusion")
@@ -1593,7 +1597,12 @@ pub async fn execute_project_tool_async(
                         status: if is_failed_ci_state(effective_state) { "error" } else { "ok" }.to_string(),
                         tool_name: normalized.to_string(),
                         summary: format!(
-                            "CI ({slug}): #{latest_id} — {effective_state}{}",
+                            "CI ({slug}): #{latest_id}{} — {effective_state}{}",
+                            if latest_branch.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {latest_branch}")
+                            },
                             if still_running { " (ожидание)" } else { "" }
                         ),
                         output: truncate_output(format!("{state_tag}\n{}", lines.join("\n")), 16000),

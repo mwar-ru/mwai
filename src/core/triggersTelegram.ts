@@ -15,6 +15,162 @@ export interface TriggerEventPayload {
   attachmentFilename?: string;
   url?: string;
   timestampIso?: string;
+  deviceName?: string;
+}
+
+export function normalizeTelegramDeviceName(raw?: string | null): string {
+  return (raw ?? '').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Deterministic short callback-safe routing tag (5 lowercase base36 chars)
+ * derived from the device display label so inline button callbacks stay <= 64 bytes.
+ */
+export function buildTelegramDeviceTag(deviceName?: string | null): string {
+  const clean = normalizeTelegramDeviceName(deviceName).toLowerCase();
+  if (!clean) return '';
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i += 1) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36).slice(0, 5).padStart(5, '0');
+}
+
+function utf8ByteLength(input: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(input).length;
+  }
+  return input.length;
+}
+
+/**
+ * Encodes inline keyboard callback_data with an optional device tag:
+ * `mw:mode:build` -> `mw@<tag>:mode:build`, strictly capped at 64 UTF-8 bytes.
+ */
+export function encodeTelegramCallbackData(rawData: string, deviceTag?: string | null): string {
+  const tag = (deviceTag ?? '').trim().toLowerCase();
+  const base = rawData.trim();
+  const encoded =
+    tag && base.startsWith('mw:')
+      ? `mw@${tag}:${base.slice(3)}`
+      : base;
+  if (utf8ByteLength(encoded) <= 64) return encoded;
+  const prefixLen = tag && base.startsWith('mw:') ? `mw@${tag}:`.length : 0;
+  let clipped = encoded;
+  while (clipped.length > prefixLen && utf8ByteLength(clipped) > 64) {
+    clipped = clipped.slice(0, -1);
+  }
+  return clipped;
+}
+
+export function decodeTelegramCallbackData(rawData: string): {
+  targetDeviceTag: string | null;
+  data: string;
+} {
+  const trimmed = rawData.trim();
+  const match = /^mw@([a-z0-9]{3,12}):(.*)$/i.exec(trimmed);
+  if (match) {
+    return {
+      targetDeviceTag: match[1].toLowerCase(),
+      data: `mw:${match[2]}`,
+    };
+  }
+  return {
+    targetDeviceTag: null,
+    data: trimmed,
+  };
+}
+
+export function formatTelegramDeviceLine(deviceName?: string | null): string {
+  const clean = normalizeTelegramDeviceName(deviceName);
+  return clean ? `💻 Устройство: ${clean}` : '';
+}
+
+/**
+ * Appends/inserts the device signature line into a plain bot message if missing.
+ */
+export function withTelegramDeviceSignature(text: string, deviceName?: string | null): string {
+  const line = formatTelegramDeviceLine(deviceName);
+  if (!line) return text;
+  if (/Устройство:/i.test(text)) return text;
+  const parts = text.split('\n');
+  if (parts.length <= 1) {
+    return `${text}\n${line}`;
+  }
+  return [parts[0], line, ...parts.slice(1)].join('\n');
+}
+
+export function extractTargetDeviceFromText(text?: string | null): string | null {
+  if (!text) return null;
+  const match = /(?:💻\s*)?Устройство:\s*([^\n\r]+)/i.exec(text);
+  if (!match) return null;
+  const cleaned = normalizeTelegramDeviceName(match[1]);
+  return cleaned || null;
+}
+
+export type TelegramRoutingReason =
+  | 'callback_tag_match'
+  | 'callback_tag_other'
+  | 'reply_match'
+  | 'reply_other'
+  | 'untargeted';
+
+export interface TelegramRoutingDecision {
+  targetedToThisDevice: boolean;
+  targetLabel: string | null;
+  targetTag: string | null;
+  reason: TelegramRoutingReason;
+}
+
+/**
+ * Determines whether an incoming Telegram update should be handled by this device.
+ * Priority: callback device tag -> callback message signature -> replied-to message signature -> untargeted.
+ */
+export function evaluateTelegramUpdateTarget(input: {
+  ownDeviceName?: string | null;
+  callbackData?: string | null;
+  isCallback?: boolean;
+  replyToText?: string | null;
+  callbackMessageText?: string | null;
+}): TelegramRoutingDecision {
+  const ownName = normalizeTelegramDeviceName(input.ownDeviceName);
+  const ownTag = buildTelegramDeviceTag(ownName);
+
+  if (input.isCallback && input.callbackData) {
+    const decoded = decodeTelegramCallbackData(input.callbackData);
+    if (decoded.targetDeviceTag) {
+      const matches = Boolean(ownTag && decoded.targetDeviceTag === ownTag);
+      return {
+        targetedToThisDevice: matches,
+        targetLabel: matches ? ownName || `#${decoded.targetDeviceTag}` : `#${decoded.targetDeviceTag}`,
+        targetTag: decoded.targetDeviceTag,
+        reason: matches ? 'callback_tag_match' : 'callback_tag_other',
+      };
+    }
+  }
+
+  const refText = input.isCallback ? input.callbackMessageText : input.replyToText;
+  const refDevice = extractTargetDeviceFromText(refText);
+  if (refDevice) {
+    const refTag = buildTelegramDeviceTag(refDevice);
+    const matches =
+      (ownName.length > 0 && refDevice.toLowerCase() === ownName.toLowerCase()) ||
+      (ownTag.length > 0 && refTag === ownTag);
+    return {
+      targetedToThisDevice: matches,
+      targetLabel: refDevice,
+      targetTag: refTag || null,
+      reason: matches ? 'reply_match' : 'reply_other',
+    };
+  }
+
+  return {
+    targetedToThisDevice: true,
+    targetLabel: null,
+    targetTag: null,
+    reason: 'untargeted',
+  };
 }
 
 export interface TriggerEventDescriptor {
@@ -186,7 +342,8 @@ function parsePolicyToken(raw: string): AgentPolicy | null {
  * and inline-keyboard `callback_data` payloads into typed control actions.
  */
 export function parseIncomingTelegramReply(rawText: string): ParsedTelegramReply {
-  const trimmed = rawText.trim();
+  const decoded = decodeTelegramCallbackData(rawText);
+  const trimmed = decoded.data.trim();
   const lower = trimmed.toLowerCase();
 
   // Inline keyboard callback_data
@@ -315,13 +472,15 @@ export function parseIncomingTelegramReply(rawText: string): ParsedTelegramReply
   return { type: 'prompt', text: trimmed };
 }
 
-export function buildTriggerQuickActionsMarkup(): TelegramInlineKeyboardMarkup {
+export function buildTriggerQuickActionsMarkup(deviceName?: string): TelegramInlineKeyboardMarkup {
+  const tag = buildTelegramDeviceTag(deviceName);
+  const cb = (data: string) => encodeTelegramCallbackData(data, tag);
   return {
     inline_keyboard: [
       [
-        { text: '🎛 Меню', callback_data: 'mw:menu' },
-        { text: '👁 Watch', callback_data: 'mw:check' },
-        { text: '📋 План', callback_data: 'mw:plan' },
+        { text: '🎛 Меню', callback_data: cb('mw:menu') },
+        { text: '👁 Watch', callback_data: cb('mw:check') },
+        { text: '📋 План', callback_data: cb('mw:plan') },
       ],
     ],
   };
@@ -329,6 +488,7 @@ export function buildTriggerQuickActionsMarkup(): TelegramInlineKeyboardMarkup {
 
 export function buildTelegramInteractiveMenu(params: {
   view?: 'main' | 'projects' | 'actions' | 'models' | 'providers' | 'chats';
+  deviceName?: string;
   projectName: string;
   projectId: string;
   policy: AgentPolicy;
@@ -349,6 +509,9 @@ export function buildTelegramInteractiveMenu(params: {
   notice?: string;
 }): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
   const view = params.view ?? 'main';
+  const deviceTag = buildTelegramDeviceTag(params.deviceName);
+  const deviceLine = formatTelegramDeviceLine(params.deviceName);
+  const cb = (data: string) => encodeTelegramCallbackData(data, deviceTag);
   const modeMark = (p: AgentPolicy, label: string) =>
     params.policy === p ? `✓ ${label}` : label;
 
@@ -360,25 +523,26 @@ export function buildTelegramInteractiveMenu(params: {
         const active = proj.id === params.projectId && params.appMode !== 'chat' ? '✓ ' : '';
         return {
           text: `${active}${idx}. ${proj.name}`.slice(0, 32),
-          callback_data: `mw:proj:${idx}`,
+          callback_data: cb(`mw:proj:${idx}`),
         };
       });
       rows.push(pair);
     }
     rows.push([
-      { text: '💬 Чаты', callback_data: 'mw:chats' },
-      { text: '⬅️ Назад в меню', callback_data: 'mw:menu' },
+      { text: '💬 Чаты', callback_data: cb('mw:chats') },
+      { text: '⬅️ Назад в меню', callback_data: cb('mw:menu') },
     ]);
 
     const lines = [
       '📁 Выбор активного проекта mwai',
+      deviceLine,
       `Сейчас выбран: ${params.projectName} (${params.policy.toUpperCase()})`,
       '',
       ...params.projects.slice(0, 12).map(
         (p, idx) =>
           `${p.id === params.projectId ? '▶' : '•'} ${idx + 1}. ${p.name} [${p.policy.toUpperCase()}]`,
       ),
-    ];
+    ].filter((l, i) => l !== '' || i > 1);
     if (params.notice) lines.push('', params.notice);
     return {
       text: lines.join('\n').slice(0, 3800),
@@ -395,18 +559,19 @@ export function buildTelegramInteractiveMenu(params: {
         const active = ch.id === params.activeChatId && params.appMode === 'chat' ? '✓ ' : '';
         return {
           text: `${active}${idx}. ${ch.title}`.slice(0, 32),
-          callback_data: `mw:chat:${idx}`,
+          callback_data: cb(`mw:chat:${idx}`),
         };
       });
       rows.push(pair);
     }
     rows.push([
-      { text: '📁 Проекты', callback_data: 'mw:projects' },
-      { text: '⬅️ Назад в меню', callback_data: 'mw:menu' },
+      { text: '📁 Проекты', callback_data: cb('mw:projects') },
+      { text: '⬅️ Назад в меню', callback_data: cb('mw:menu') },
     ]);
 
     const lines = [
       '💬 Обычные чаты mwai',
+      deviceLine,
       chats.length > 0
         ? `Переключите чат кнопкой или командой /chat <номер|имя>, либо создайте /newchat.`
         : 'Чатов пока нет — создайте командой /newchat.',
@@ -414,7 +579,7 @@ export function buildTelegramInteractiveMenu(params: {
       ...chats.slice(0, 12).map(
         (c, idx) => `${c.id === params.activeChatId ? '▶' : '•'} ${idx + 1}. ${c.title}`,
       ),
-    ];
+    ].filter((l, i) => l !== '' || i > 1);
     if (params.notice) lines.push('', params.notice);
     return {
       text: lines.join('\n').slice(0, 3800),
@@ -431,25 +596,26 @@ export function buildTelegramInteractiveMenu(params: {
         const active = m === params.selectedModel ? '✓ ' : '';
         return {
           text: `${active}${idx}. ${m}`.slice(0, 32),
-          callback_data: `mw:model:${idx}`,
+          callback_data: cb(`mw:model:${idx}`),
         };
       });
       rows.push(pair);
     }
     rows.push([
-      { text: '🔌 Провайдеры', callback_data: 'mw:providers' },
-      { text: '⬅️ Назад в меню', callback_data: 'mw:menu' },
+      { text: '🔌 Провайдеры', callback_data: cb('mw:providers') },
+      { text: '⬅️ Назад в меню', callback_data: cb('mw:menu') },
     ]);
 
     const lines = [
       `🤖 Модели (${params.selectedProviderName || 'провайдер'})`,
+      deviceLine,
       `Текущая модель: ${params.selectedModel || '—'}${params.reasoningEffort ? ` · размышления: ${params.reasoningEffort}` : ''}`,
       '',
       ...models.slice(0, 20).map(
         (m, idx) => `${m === params.selectedModel ? '▶' : '•'} ${idx + 1}. ${m}`,
       ),
       models.length > 20 ? `…и ещё ${models.length - 20} (доступны через /model <имя>)` : '',
-    ].filter(Boolean);
+    ].filter((l, i) => l !== '' || (i > 1 && i < 4));
     if (params.notice) lines.push('', params.notice);
     return {
       text: lines.join('\n').slice(0, 3800),
@@ -466,25 +632,26 @@ export function buildTelegramInteractiveMenu(params: {
         const active = p.id === params.selectedProviderId ? '✓ ' : '';
         return {
           text: `${active}${idx}. ${p.name}`.slice(0, 32),
-          callback_data: `mw:prov:${idx}`,
+          callback_data: cb(`mw:prov:${idx}`),
         };
       });
       rows.push(pair);
     }
     rows.push([
-      { text: '🤖 Модели', callback_data: 'mw:models' },
-      { text: '⬅️ Назад в меню', callback_data: 'mw:menu' },
+      { text: '🤖 Модели', callback_data: cb('mw:models') },
+      { text: '⬅️ Назад в меню', callback_data: cb('mw:menu') },
     ]);
 
     const lines = [
       '🔌 Провайдеры LLM',
+      deviceLine,
       `Активный: ${params.selectedProviderName || '—'}`,
       '',
       ...providers.slice(0, 12).map(
         (p, idx) =>
           `${p.id === params.selectedProviderId ? '▶' : '•'} ${idx + 1}. ${p.name}${typeof p.modelsCount === 'number' ? ` (${p.modelsCount} мод.)` : ''}`,
       ),
-    ];
+    ].filter((l, i) => l !== '' || i > 1);
     if (params.notice) lines.push('', params.notice);
     return {
       text: lines.join('\n').slice(0, 3800),
@@ -497,28 +664,29 @@ export function buildTelegramInteractiveMenu(params: {
     for (let i = 0; i < Math.min(params.actions.length, 8); i += 2) {
       const pair = params.actions.slice(i, i + 2).map((act) => ({
         text: `⚡ ${act.command}`.slice(0, 28),
-        callback_data: `mw:act:${act.command.slice(0, 48)}`,
+        callback_data: cb(`mw:act:${act.command.slice(0, 40)}`),
       }));
       rows.push(pair);
     }
     rows.push([
-      { text: '🗜 Сжать контекст', callback_data: 'mw:compact' },
-      { text: '🚀 Проверить CI', callback_data: 'mw:ci' },
+      { text: '🗜 Сжать контекст', callback_data: cb('mw:compact') },
+      { text: '🚀 Проверить CI', callback_data: cb('mw:ci') },
     ]);
     rows.push([
-      { text: '🔄 Обновить /команды', callback_data: 'mw:sync_cmds' },
-      { text: '⬅️ Назад', callback_data: 'mw:menu' },
+      { text: '🔄 Обновить /команды', callback_data: cb('mw:sync_cmds') },
+      { text: '⬅️ Назад', callback_data: cb('mw:menu') },
     ]);
 
     const lines = [
       `⚡ Действия для «${params.projectName}»`,
+      deviceLine,
       params.actions.length > 0
         ? 'Нажмите кнопку или отправьте `/run /команда`:'
         : 'Пользовательских слэш-команд пока нет — используйте быстрые системные действия ниже.',
       ...params.actions
         .slice(0, 8)
         .map((a) => `• ${a.command} — ${a.description}`),
-    ];
+    ].filter(Boolean);
     if (params.notice) lines.push('', params.notice);
     return {
       text: lines.join('\n').slice(0, 3800),
@@ -532,6 +700,7 @@ export function buildTelegramInteractiveMenu(params: {
       : `📁 Проект: ${params.projectName} (${params.policy.toUpperCase()})`;
   const lines = [
     `🎛 mwai · ${scopeHeader}`,
+    deviceLine,
     params.selectedModel
       ? `Модель: ${params.selectedModel}${params.selectedProviderName ? ` (${params.selectedProviderName})` : ''}`
       : '',
@@ -547,33 +716,33 @@ export function buildTelegramInteractiveMenu(params: {
     replyMarkup: {
       inline_keyboard: [
         [
-          { text: modeMark('auto', 'Auto'), callback_data: 'mw:mode:auto' },
-          { text: modeMark('build', 'Build'), callback_data: 'mw:mode:build' },
-          { text: modeMark('plan', 'Plan'), callback_data: 'mw:mode:plan' },
-          { text: modeMark('watch', 'Watch'), callback_data: 'mw:mode:watch' },
+          { text: modeMark('auto', 'Auto'), callback_data: cb('mw:mode:auto') },
+          { text: modeMark('build', 'Build'), callback_data: cb('mw:mode:build') },
+          { text: modeMark('plan', 'Plan'), callback_data: cb('mw:mode:plan') },
+          { text: modeMark('watch', 'Watch'), callback_data: cb('mw:mode:watch') },
         ],
         [
-          { text: '👁 Проверить Watch', callback_data: 'mw:check' },
+          { text: '👁 Проверить Watch', callback_data: cb('mw:check') },
           {
             text: params.watchRunning ? '⏹ Остановить Watch' : '▶ Авто-Watch',
-            callback_data: 'mw:watch_toggle',
+            callback_data: cb('mw:watch_toggle'),
           },
         ],
         [
-          { text: '🚀 Статус CI', callback_data: 'mw:ci' },
-          { text: '📋 План', callback_data: 'mw:plan' },
-          { text: '🗜 Сжать', callback_data: 'mw:compact' },
+          { text: '🚀 Статус CI', callback_data: cb('mw:ci') },
+          { text: '📋 План', callback_data: cb('mw:plan') },
+          { text: '🗜 Сжать', callback_data: cb('mw:compact') },
         ],
         [
-          { text: `📁 Проекты (${params.projects.length})`, callback_data: 'mw:projects' },
-          { text: '💬 Чаты', callback_data: 'mw:chats' },
-          { text: '🤖 Модели', callback_data: 'mw:models' },
+          { text: `📁 Проекты (${params.projects.length})`, callback_data: cb('mw:projects') },
+          { text: '💬 Чаты', callback_data: cb('mw:chats') },
+          { text: '🤖 Модели', callback_data: cb('mw:models') },
         ],
         [
-          { text: `⚡ Действия (${params.actions.length})`, callback_data: 'mw:actions' },
-          { text: '📊 Статус', callback_data: 'mw:status' },
-          { text: '📖 Справка', callback_data: 'mw:help' },
-          { text: '⏹ Стоп', callback_data: 'mw:stop' },
+          { text: `⚡ Действия (${params.actions.length})`, callback_data: cb('mw:actions') },
+          { text: '📊 Статус', callback_data: cb('mw:status') },
+          { text: '📖 Справка', callback_data: cb('mw:help') },
+          { text: '⏹ Стоп', callback_data: cb('mw:stop') },
         ],
       ],
     },
@@ -581,6 +750,7 @@ export function buildTelegramInteractiveMenu(params: {
 }
 
 export interface TelegramManualContext {
+  deviceName?: string;
   appMode?: 'chat' | 'agent';
   activeProjectName?: string;
   activePolicy?: AgentPolicy;
@@ -606,9 +776,11 @@ export function buildTelegramManual(ctx: TelegramManualContext = {}): {
   const modelLabel = ctx.selectedModel
     ? `${ctx.selectedModel}${ctx.selectedProviderName ? ` (${ctx.selectedProviderName})` : ''}`
     : '—';
+  const deviceLine = formatTelegramDeviceLine(ctx.deviceName);
 
   const shortText = [
     `📖 Команды Telegram для mwai (работают вне контекста чата)`,
+    deviceLine,
     `Сейчас: ${scopeLabel} · ${modelLabel}`,
     '',
     'Управление контекстом и проектами:',
@@ -624,7 +796,9 @@ export function buildTelegramManual(ctx: TelegramManualContext = {}): {
     '• /compact · /stop · /status · /menu — сжатие, стоп, статус, кнопки',
     '',
     '📎 Полный справочник со всеми примерами, списками и кастомными командами — в прикреплённом .md файле.',
-  ].join('\n');
+  ]
+    .filter((l, i) => l !== '' || i > 1)
+    .join('\n');
 
   const mdLines: string[] = [
     '# Справочник управления mwai из Telegram (/manual)',
@@ -632,6 +806,7 @@ export function buildTelegramManual(ctx: TelegramManualContext = {}): {
     'Все команды ниже выполняются напрямую в приложении **без засорения контекста** текущего чата или проекта.',
     '',
     '## Текущее состояние',
+    ...(ctx.deviceName ? [`- **Устройство:** ${normalizeTelegramDeviceName(ctx.deviceName)}`] : []),
     `- **Активный фокус:** ${scopeLabel}`,
     `- **Провайдер / модель:** ${modelLabel}`,
     `- **Размышления (effort):** ${ctx.reasoningEffort || 'medium'}`,
@@ -857,8 +1032,10 @@ export function formatTelegramTriggerMessage(payload: TriggerEventPayload): stri
       ? payload.actionRequired.trim()
       : DEFAULT_EXPECTED_ACTION[payload.kind] || '';
 
+  const deviceLine = formatTelegramDeviceLine(payload.deviceName);
   const lines = [
     `${emoji} mwai · ${payload.projectName}`,
+    ...(deviceLine ? [deviceLine] : []),
     payload.title.trim(),
   ];
   if (shortSummary) {
@@ -924,9 +1101,138 @@ export function buildTriggerDigestAttachment(payload: TriggerEventPayload): {
     .replace(/^-+|-+$/g, '') || 'project';
   const filename = payload.attachmentFilename || `${safeProj}-${payload.kind}.md`;
   const ts = payload.timestampIso || new Date().toISOString();
+  const deviceMeta = payload.deviceName
+    ? `- **Устройство:** ${normalizeTelegramDeviceName(payload.deviceName)}\n`
+    : '';
   const body =
     payload.detailsMarkdown?.trim() ||
-    `# ${payload.title}\n\n- **Проект:** ${payload.projectName}\n- **Событие:** \`${payload.kind}\`\n- **Время:** ${ts}\n\n## Сводка\n${payload.summary}\n`;
+    `# ${payload.title}\n\n- **Проект:** ${payload.projectName}\n${deviceMeta}- **Событие:** \`${payload.kind}\`\n- **Время:** ${ts}\n\n## Сводка\n${payload.summary}\n`;
   return { filename, content: body };
+}
+
+export type TelegramHookEventCategory =
+  | 'bot_start'
+  | 'button_click'
+  | 'command'
+  | 'message'
+  | 'outgoing'
+  | 'other_device'
+  | 'unauthorized'
+  | 'error';
+
+export type TelegramHookEventStatus = 'handled' | 'sent' | 'skipped' | 'blocked' | 'error';
+
+export interface TelegramHookLogEntry {
+  id: string;
+  timestamp: string;
+  updateId?: number;
+  category: TelegramHookEventCategory;
+  status: TelegramHookEventStatus;
+  direction: 'in' | 'out' | 'sys';
+  deviceName: string;
+  targetDevice?: string | null;
+  chatId?: string;
+  fromName?: string | null;
+  fromId?: string | null;
+  action?: string;
+  summary: string;
+  rawPreview?: string;
+}
+
+export const TELEGRAM_HOOK_LOG_STORAGE_KEY = 'mwai_tg_hook_log_v1';
+export const MAX_TELEGRAM_HOOK_LOGS = 200;
+
+export const TELEGRAM_HOOK_CATEGORY_LABELS: Record<'all' | TelegramHookEventCategory, string> = {
+  all: 'Все',
+  bot_start: 'Старт бота',
+  message: 'Сообщения',
+  button_click: 'Кнопки',
+  command: 'Команды',
+  outgoing: 'Исходящие',
+  other_device: 'Другое устройство',
+  unauthorized: 'Чужой чат',
+  error: 'Ошибки',
+};
+
+export function classifyTelegramHookCategory(input: {
+  text?: string;
+  isCallback?: boolean;
+  authorized?: boolean;
+  targetedToThisDevice?: boolean;
+  isError?: boolean;
+}): TelegramHookEventCategory {
+  if (input.isError) return 'error';
+  if (input.authorized === false) return 'unauthorized';
+  if (input.targetedToThisDevice === false) return 'other_device';
+  if (input.isCallback) return 'button_click';
+  const raw = (input.text ?? '').trim();
+  const firstToken = raw.split(/\s+/)[0]?.toLowerCase().split('@')[0] ?? '';
+  if (firstToken === '/start') return 'bot_start';
+  const parsed = parseIncomingTelegramReply(raw);
+  if (parsed.type !== 'prompt') return 'command';
+  return 'message';
+}
+
+export function loadTelegramHookLogs(): TelegramHookLogEntry[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(TELEGRAM_HOOK_LOG_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_TELEGRAM_HOOK_LOGS) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveTelegramHookLogs(entries: TelegramHookLogEntry[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      TELEGRAM_HOOK_LOG_STORAGE_KEY,
+      JSON.stringify(entries.slice(0, MAX_TELEGRAM_HOOK_LOGS)),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function appendTelegramHookLog(
+  existing: TelegramHookLogEntry[],
+  entry: Omit<TelegramHookLogEntry, 'id' | 'timestamp'> & { id?: string; timestamp?: string },
+  maxEntries = MAX_TELEGRAM_HOOK_LOGS,
+): TelegramHookLogEntry[] {
+  const nextEntry: TelegramHookLogEntry = {
+    ...entry,
+    id: entry.id || `tgh-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: entry.timestamp || new Date().toISOString(),
+  };
+  return [nextEntry, ...existing].slice(0, maxEntries);
+}
+
+export function filterTelegramHookLogs(
+  entries: TelegramHookLogEntry[],
+  filter: { category: 'all' | TelegramHookEventCategory; query?: string },
+): TelegramHookLogEntry[] {
+  const q = (filter.query ?? '').trim().toLowerCase();
+  return entries.filter((item) => {
+    if (filter.category !== 'all' && item.category !== filter.category) {
+      return false;
+    }
+    if (!q) return true;
+    const haystack = [
+      item.summary,
+      item.action ?? '',
+      item.fromName ?? '',
+      item.fromId ?? '',
+      item.chatId ?? '',
+      item.deviceName,
+      item.targetDevice ?? '',
+      item.rawPreview ?? '',
+    ]
+      .join(' ')
+      .toLowerCase();
+    return haystack.includes(q);
+  });
 }
 

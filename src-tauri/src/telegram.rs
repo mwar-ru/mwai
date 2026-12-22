@@ -25,6 +25,11 @@ pub struct TelegramIncomingMessage {
     pub date_unix: i64,
     pub callback_query_id: Option<String>,
     pub is_callback: bool,
+    pub update_kind: String,
+    pub reply_to_message_id: Option<i64>,
+    pub reply_to_text: Option<String>,
+    pub callback_message_text: Option<String>,
+    pub raw_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -462,6 +467,15 @@ pub async fn poll_updates(
                     .and_then(|m| m.get("date"))
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0);
+                let callback_message_text = msg.and_then(|m| {
+                    m.get("text")
+                        .or_else(|| m.get("caption"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.chars().take(1200).collect::<String>())
+                });
+                let raw_json = serde_json::to_string_pretty(item)
+                    .ok()
+                    .map(|s| s.chars().take(4000).collect::<String>());
                 messages.push(TelegramIncomingMessage {
                     update_id,
                     message_id,
@@ -472,6 +486,11 @@ pub async fn poll_updates(
                     date_unix,
                     callback_query_id: cq_id,
                     is_callback: true,
+                    update_kind: "callback_query".to_string(),
+                    reply_to_message_id: None,
+                    reply_to_text: None,
+                    callback_message_text,
+                    raw_json,
                 });
                 continue;
             }
@@ -503,6 +522,19 @@ pub async fn poll_updates(
             });
             let message_id = msg.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
             let date_unix = msg.get("date").and_then(|v| v.as_i64()).unwrap_or(0);
+            let reply_msg = msg.get("reply_to_message");
+            let reply_to_message_id = reply_msg
+                .and_then(|m| m.get("message_id"))
+                .and_then(|v| v.as_i64());
+            let reply_to_text = reply_msg.and_then(|m| {
+                m.get("text")
+                    .or_else(|| m.get("caption"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(1200).collect::<String>())
+            });
+            let raw_json = serde_json::to_string_pretty(item)
+                .ok()
+                .map(|s| s.chars().take(4000).collect::<String>());
             messages.push(TelegramIncomingMessage {
                 update_id,
                 message_id,
@@ -513,6 +545,11 @@ pub async fn poll_updates(
                 date_unix,
                 callback_query_id: None,
                 is_callback: false,
+                update_kind: "message".to_string(),
+                reply_to_message_id,
+                reply_to_text,
+                callback_message_text: None,
+                raw_json,
             });
         }
     }

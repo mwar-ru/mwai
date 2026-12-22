@@ -1,17 +1,23 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Bot,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Eye,
   EyeOff,
   FileText,
   FolderOpen,
+  Monitor,
   Radio,
   RotateCcw,
+  ScrollText,
+  Search,
   Send,
   ShieldCheck,
   Terminal,
+  Trash2,
 } from 'lucide-react';
 import type { SettingsState, TelegramTriggerConfig, TriggerEventKind } from '../../types/mwai';
 import {
@@ -19,9 +25,14 @@ import {
   DEFAULT_WATCH_KNOWLEDGE_FOLDER,
 } from '../../core/watchKnowledge';
 import {
+  buildTelegramDeviceTag,
   createDefaultTelegramTriggerConfig,
+  filterTelegramHookLogs,
   TELEGRAM_BOT_COMMANDS,
+  TELEGRAM_HOOK_CATEGORY_LABELS,
   TRIGGER_EVENT_DESCRIPTORS,
+  type TelegramHookEventCategory,
+  type TelegramHookLogEntry,
 } from '../../core/triggersTelegram';
 import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
 import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
@@ -32,6 +43,46 @@ interface WatchTelegramSettingsPanelProps {
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onTestTelegramTrigger?: () => Promise<string>;
   onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
+  deviceLabel?: string;
+  hookLogs?: TelegramHookLogEntry[];
+  onClearHookLogs?: () => void;
+}
+
+const HOOK_FILTER_ORDER: Array<'all' | TelegramHookEventCategory> = [
+  'all',
+  'bot_start',
+  'message',
+  'button_click',
+  'command',
+  'outgoing',
+  'other_device',
+  'unauthorized',
+  'error',
+];
+
+const HOOK_CATEGORY_BADGE_CLASS: Record<TelegramHookEventCategory, string> = {
+  bot_start: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  message: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300',
+  button_click: 'border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300',
+  command: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
+  outgoing: 'border-teal-500/35 bg-teal-500/12 text-teal-700 dark:text-teal-300',
+  other_device: 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300',
+  unauthorized: 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300',
+  error: 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300',
+};
+
+const HOOK_STATUS_LABEL: Record<TelegramHookLogEntry['status'], string> = {
+  handled: 'Обработано',
+  sent: 'Отправлено',
+  skipped: 'Пропущено',
+  blocked: 'Отклонено',
+  error: 'Ошибка',
+};
+
+function formatHookTime(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso.slice(11, 19) || '—';
+  return d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 }
 
 export function WatchTelegramSettingsPanel({
@@ -39,6 +90,9 @@ export function WatchTelegramSettingsPanel({
   onUpdateSettings,
   onTestTelegramTrigger,
   onSyncTelegramCommands,
+  deviceLabel,
+  hookLogs = [],
+  onClearHookLogs,
 }: WatchTelegramSettingsPanelProps) {
   const tg: TelegramTriggerConfig = {
     ...createDefaultTelegramTriggerConfig(),
@@ -60,6 +114,24 @@ export function WatchTelegramSettingsPanel({
     text: string;
   } | null>(null);
   const [copiedUserpicCmd, setCopiedUserpicCmd] = useState(false);
+  const [hookFilter, setHookFilter] = useState<'all' | TelegramHookEventCategory>('all');
+  const [hookQuery, setHookQuery] = useState('');
+  const [expandedHookIds, setExpandedHookIds] = useState<Record<string, boolean>>({});
+
+  const effectiveDeviceName =
+    deviceLabel?.trim() ||
+    settings.remoteClientDeviceName?.trim() ||
+    `${settings.platform.toUpperCase()} устройство`;
+  const effectiveDeviceTag = buildTelegramDeviceTag(effectiveDeviceName);
+
+  const filteredHookLogs = useMemo(
+    () => filterTelegramHookLogs(hookLogs, { category: hookFilter, query: hookQuery }),
+    [hookLogs, hookFilter, hookQuery],
+  );
+
+  const toggleHookExpand = (id: string) => {
+    setExpandedHookIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
 
   const patchTelegram = (patch: Partial<TelegramTriggerConfig>) => {
     onUpdateSettings({
@@ -334,6 +406,29 @@ export function WatchTelegramSettingsPanel({
             />
             Включить бота
           </label>
+        </div>
+
+        <div
+          data-testid="tg-device-signature-box"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/25 bg-sky-50/60 px-3 py-2 text-[0.71875rem] dark:border-sky-500/25 dark:bg-sky-950/25"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <Monitor className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+            <span className="text-slate-700 dark:text-slate-200 truncate">
+              Подпись этого устройства в боте:{' '}
+              <strong className="font-semibold text-slate-900 dark:text-slate-50">
+                {effectiveDeviceName}
+              </strong>
+            </span>
+            {effectiveDeviceTag && (
+              <code className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[0.65625rem] text-sky-700 dark:text-sky-300">
+                #{effectiveDeviceTag}
+              </code>
+            )}
+          </div>
+          <span className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+            Кнопки и ответы на сообщения подписываются этим устройством — чужие устройства их пропускают.
+          </span>
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -644,6 +739,167 @@ export function WatchTelegramSettingsPanel({
               {copiedUserpicCmd ? 'Скопировано' : 'Копировать /setuserpic'}
             </button>
           </div>
+        </div>
+
+        {/* Structured Telegram Hook Log Viewer */}
+        <div
+          data-testid="tg-hook-log-section"
+          className="space-y-3 border-t border-slate-200/80 pt-3 dark:border-slate-800"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ScrollText className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+              <div>
+                <div className="font-semibold text-slate-800 dark:text-slate-100">
+                  Лог хуков и событий Telegram ({hookLogs.length})
+                </div>
+                <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                  Локальная история входящих и исходящих событий бота с фильтрацией и сырым JSON.
+                </div>
+              </div>
+            </div>
+            {onClearHookLogs && hookLogs.length > 0 && (
+              <button
+                type="button"
+                data-testid="tg-hook-log-clear-btn"
+                onClick={onClearHookLogs}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-rose-950/40 dark:hover:text-rose-300"
+              >
+                <Trash2 className="h-3 w-3" />
+                Очистить
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5" data-testid="tg-hook-log-filters">
+            {HOOK_FILTER_ORDER.map((cat) => {
+              const count =
+                cat === 'all'
+                  ? hookLogs.length
+                  : hookLogs.filter((l) => l.category === cat).length;
+              const active = hookFilter === cat;
+              return (
+                <button
+                  key={cat}
+                  type="button"
+                  data-testid={`tg-hook-filter-${cat}`}
+                  onClick={() => setHookFilter(cat)}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[0.6875rem] font-medium transition ${
+                    active
+                      ? 'border-sky-500 bg-sky-600 text-white'
+                      : 'border-slate-300/80 bg-white/80 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950/70 dark:text-slate-300 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <span>{TELEGRAM_HOOK_CATEGORY_LABELS[cat]}</span>
+                  {count > 0 && (
+                    <span className={active ? 'opacity-90' : 'text-slate-400 dark:text-slate-500'}>
+                      {count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+            <input
+              type="text"
+              data-testid="tg-hook-log-search"
+              value={hookQuery}
+              onChange={(e) => setHookQuery(e.target.value)}
+              placeholder="Поиск по тексту, команде, отправителю, chat_id или устройству…"
+              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+
+          {filteredHookLogs.length === 0 ? (
+            <div
+              data-testid="tg-hook-log-empty"
+              className="rounded-lg border border-dashed border-slate-300/80 bg-slate-50/60 px-3 py-5 text-center text-[0.71875rem] text-slate-500 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-400"
+            >
+              {hookLogs.length === 0
+                ? 'Событий пока нет — отправьте тест или напишите боту /start в Telegram.'
+                : 'По выбранному фильтру событий не найдено.'}
+            </div>
+          ) : (
+            <div
+              data-testid="tg-hook-log-list"
+              className="max-h-72 overflow-y-auto divide-y divide-slate-200/70 rounded-lg border border-slate-200/80 bg-slate-50/60 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/50"
+            >
+              {filteredHookLogs.map((item) => {
+                const isExpanded = Boolean(expandedHookIds[item.id]);
+                return (
+                  <div
+                    key={item.id}
+                    data-testid="tg-hook-log-item"
+                    className="px-3 py-2 space-y-1 text-[0.71875rem]"
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                        {formatHookTime(item.timestamp)}
+                      </span>
+                      <span
+                        className={`rounded border px-1.5 py-0.5 text-[0.625rem] font-semibold ${HOOK_CATEGORY_BADGE_CLASS[item.category]}`}
+                      >
+                        {TELEGRAM_HOOK_CATEGORY_LABELS[item.category]}
+                      </span>
+                      <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                        {item.direction === 'out' ? '↑' : item.direction === 'in' ? '↓' : '•'}{' '}
+                        {HOOK_STATUS_LABEL[item.status]}
+                      </span>
+                      {item.action && (
+                        <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[0.625rem] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          {item.action}
+                        </code>
+                      )}
+                      {item.targetDevice && (
+                        <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                          → {item.targetDevice}
+                        </span>
+                      )}
+                      {(item.fromName || item.chatId) && (
+                        <span className="ml-auto font-mono text-[0.625rem] text-slate-500 dark:text-slate-400 truncate max-w-[180px]">
+                          {item.fromName || ''}
+                          {item.fromName && item.chatId ? ' · ' : ''}
+                          {item.chatId || ''}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-slate-800 dark:text-slate-200 break-words leading-snug">
+                        {item.summary}
+                      </p>
+                      {item.rawPreview && (
+                        <button
+                          type="button"
+                          onClick={() => toggleHookExpand(item.id)}
+                          className="shrink-0 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[0.625rem] font-medium text-sky-700 hover:bg-sky-500/10 dark:text-sky-400"
+                        >
+                          {isExpanded ? (
+                            <>
+                              <ChevronDown className="h-3 w-3" />
+                              Скрыть
+                            </>
+                          ) : (
+                            <>
+                              <ChevronRight className="h-3 w-3" />
+                              Детали
+                            </>
+                          )}
+                        </button>
+                      )}
+                    </div>
+                    {isExpanded && item.rawPreview && (
+                      <pre className="mt-1 max-h-40 overflow-auto rounded border border-slate-200/80 bg-white/90 p-2 font-mono text-[0.625rem] leading-relaxed text-slate-700 whitespace-pre-wrap break-all dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
+                        {item.rawPreview}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </section>
     </div>

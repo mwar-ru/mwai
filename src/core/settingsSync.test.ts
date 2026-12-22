@@ -521,5 +521,178 @@ test('analyzeSyncConflict detects 11:43 base / 11:45 local / 11:55 remote diverg
   assert.equal(resolved.settings.gitAuthorName, 'Bob');
 });
 
+test('provider sync shares provider list and config while keeping models and favorites device-local', () => {
+  const localProviders: ProviderConfig[] = [
+    {
+      id: 'local-llama',
+      name: 'Local llama-swap',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      apiKeyMasked: 'local-key',
+      isOnline: false,
+      allowParallel: false,
+      maxConcurrent: 1,
+      models: ['qwen3-laptop-4b', 'gemma-local'],
+      favoriteModels: ['qwen3-laptop-4b'],
+      contextLength: 16384,
+      reasoningEfforts: ['none', 'low'],
+      status: 'ok',
+      timeoutSec: 120,
+    },
+    {
+      id: 'only-local',
+      name: 'Device-Only Provider',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      isOnline: false,
+      allowParallel: true,
+      maxConcurrent: 1,
+      models: ['ollama-dev-model'],
+      favoriteModels: ['ollama-dev-model'],
+      contextLength: 8192,
+      reasoningEfforts: ['none'],
+      status: 'ok',
+      timeoutSec: 90,
+    },
+  ];
+
+  const desktopProviders: ProviderConfig[] = [
+    {
+      id: 'local-llama-desktop',
+      name: 'Local llama-swap (Shared)',
+      baseUrl: 'http://127.0.0.1:8080/v1/',
+      apiKeyMasked: 'desktop-secret',
+      isOnline: false,
+      allowParallel: true,
+      maxConcurrent: 4,
+      models: ['qwen3-72b-rtx', 'deepseek-v3-local'],
+      favoriteModels: ['qwen3-72b-rtx'],
+      contextLength: 65536,
+      reasoningEfforts: ['none', 'low', 'high'],
+      status: 'unavailable',
+      timeoutSec: 300,
+    },
+    {
+      id: 'new-local-pc',
+      name: 'Second Local Server',
+      baseUrl: 'http://127.0.0.1:9090/v1',
+      isOnline: false,
+      allowParallel: true,
+      maxConcurrent: 2,
+      models: ['desktop-only-gguf'],
+      favoriteModels: ['desktop-only-gguf'],
+      contextLength: 32768,
+      reasoningEfforts: ['none'],
+      status: 'ok',
+      timeoutSec: 180,
+    },
+    {
+      id: 'new-online-api',
+      name: 'OpenRouter',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      isOnline: true,
+      allowParallel: true,
+      maxConcurrent: 4,
+      models: ['openai/gpt-4.1', 'anthropic/claude-sonnet-4'],
+      favoriteModels: ['openai/gpt-4.1'],
+      contextLength: 128000,
+      reasoningEfforts: ['low', 'medium', 'high'],
+      status: 'ok',
+      timeoutSec: 120,
+    },
+  ];
+
+  const exportedJson = buildPortableSettingsJson({
+    appVersion: '0.3.10',
+    deviceName: 'Desktop',
+    settings: { ...SEED_SETTINGS, platform: 'windows' },
+    providers: desktopProviders,
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+  const exportedObj = JSON.parse(exportedJson);
+  const exportedLocal = exportedObj.providers.find((p: ProviderConfig) => p.id === 'local-llama-desktop');
+  const exportedOnline = exportedObj.providers.find((p: ProviderConfig) => p.id === 'new-online-api');
+  assert.deepEqual(exportedLocal.models, []);
+  assert.deepEqual(exportedLocal.favoriteModels, []);
+  assert.deepEqual(exportedOnline.favoriteModels, []);
+  assert.deepEqual(exportedOnline.models, ['openai/gpt-4.1', 'anthropic/claude-sonnet-4']);
+
+  // Simulate legacy incoming payload that still contains foreign local models and favorites
+  const legacyIncomingJson = JSON.stringify({
+    ...exportedObj,
+    providers: desktopProviders,
+  });
+
+  const merged = parseAndMergePortableSettings(legacyIncomingJson, {
+    settings: { ...SEED_SETTINGS, platform: 'linux' },
+    providers: localProviders,
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+
+  // Existing local provider matched by normalized baseUrl updates shared config, keeps local models/favorites/key/status
+  const matched = merged.providers.find((p) => p.id === 'local-llama');
+  assert.ok(matched);
+  assert.equal(matched.name, 'Local llama-swap (Shared)');
+  assert.equal(matched.allowParallel, true);
+  assert.equal(matched.maxConcurrent, 4);
+  assert.equal(matched.timeoutSec, 300);
+  assert.equal(matched.apiKeyMasked, 'local-key');
+  assert.equal(matched.status, 'ok');
+  assert.deepEqual(matched.models, ['qwen3-laptop-4b', 'gemma-local']);
+  assert.deepEqual(matched.favoriteModels, ['qwen3-laptop-4b']);
+
+  // Newly synced local provider starts empty without leaking foreign models/favorites
+  const addedLocal = merged.providers.find((p) => p.id === 'new-local-pc');
+  assert.ok(addedLocal);
+  assert.deepEqual(addedLocal.models, []);
+  assert.deepEqual(addedLocal.favoriteModels, []);
+
+  // Newly synced online provider keeps initial model seed, but clears favorites
+  const addedOnline = merged.providers.find((p) => p.id === 'new-online-api');
+  assert.ok(addedOnline);
+  assert.deepEqual(addedOnline.models, ['openai/gpt-4.1', 'anthropic/claude-sonnet-4']);
+  assert.deepEqual(addedOnline.favoriteModels, []);
+
+  // Local-only provider missing from incoming is preserved unchanged
+  const keptLocalOnly = merged.providers.find((p) => p.id === 'only-local');
+  assert.ok(keptLocalOnly);
+  assert.deepEqual(keptLocalOnly.models, ['ollama-dev-model']);
+  assert.deepEqual(keptLocalOnly.favoriteModels, ['ollama-dev-model']);
+
+  // Differing only in models / favoriteModels / status must NOT trigger a sync conflict
+  const basePayload = {
+    ...exportedObj,
+    exportedAt: '2026-12-22T12:00:00.000Z',
+    providers: [
+      { ...localProviders[0], models: ['base-model'], favoriteModels: [], status: 'limit' as const },
+    ],
+  };
+  const localPayload = {
+    ...basePayload,
+    exportedAt: '2026-12-22T12:05:00.000Z',
+    providers: [
+      { ...localProviders[0], models: ['laptop-model-a'], favoriteModels: ['laptop-model-a'], status: 'ok' as const },
+    ],
+  };
+  const incomingPayload = {
+    ...basePayload,
+    exportedAt: '2026-12-22T12:10:00.000Z',
+    providers: [
+      { ...localProviders[0], models: ['pc-model-z'], favoriteModels: ['pc-model-z'], status: 'unavailable' as const },
+    ],
+  };
+  const analysis = analyzeSyncConflict({
+    basePayload,
+    localPayload,
+    incomingPayload,
+    localUpdatedAt: '2026-12-22T12:05:00.000Z',
+  });
+  assert.equal(analysis.hasConflict, false);
+  assert.equal(analysis.items.length, 0);
+});
+
+
 
 

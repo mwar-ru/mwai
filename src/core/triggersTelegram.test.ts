@@ -1,18 +1,28 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  appendTelegramHookLog,
   buildCiFailureDigestMarkdown,
+  buildTelegramDeviceTag,
   buildTelegramInteractiveMenu,
   buildTelegramManual,
   buildTelegramOffsetStorageKey,
   buildTriggerDigestAttachment,
+  buildTriggerQuickActionsMarkup,
+  classifyTelegramHookCategory,
   createDefaultTelegramTriggerConfig,
+  decodeTelegramCallbackData,
+  encodeTelegramCallbackData,
+  evaluateTelegramUpdateTarget,
+  extractTargetDeviceFromText,
+  filterTelegramHookLogs,
   formatTelegramTriggerMessage,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
   parseIncomingTelegramReply,
   summarizeForTelegramMessage,
   TELEGRAM_BOT_COMMANDS,
+  withTelegramDeviceSignature,
 } from './triggersTelegram';
 
 test('isTriggerEnabled checks enabled flag, token, chat id, and per-event toggle', () => {
@@ -195,4 +205,154 @@ test('formatTelegramTriggerMessage and summarizeForTelegramMessage produce conci
   assert.match(ciDigest, /error\[E0609\]: no field timeout_sec/);
   assert.equal(ciDigest.includes('#500 old run'), false);
 });
+
+test('device signatures, 64-byte callback tags, and reply routing isolate multi-device bots', () => {
+  const pcName = 'Windows 11 · HOME-PC';
+  const laptopName = 'Linux Laptop';
+  const pcTag = buildTelegramDeviceTag(pcName);
+  const laptopTag = buildTelegramDeviceTag(laptopName);
+  assert.ok(pcTag.length >= 4);
+  assert.notEqual(pcTag, laptopTag);
+
+  const signedTrigger = formatTelegramTriggerMessage({
+    kind: 'ci_passed',
+    projectName: 'mwai',
+    deviceName: pcName,
+    title: 'CI зелёный',
+    summary: 'Сборка прошла.',
+  });
+  assert.match(signedTrigger, /Устройство: Windows 11 · HOME-PC/);
+  assert.equal(extractTargetDeviceFromText(signedTrigger), pcName);
+
+  const signedPlain = withTelegramDeviceSignature('📊 Статус\nГотово', laptopName);
+  assert.equal(signedPlain, '📊 Статус\n💻 Устройство: Linux Laptop\nГотово');
+  // Idempotent when signature already exists
+  assert.equal(withTelegramDeviceSignature(signedPlain, pcName), signedPlain);
+
+  const encoded = encodeTelegramCallbackData('mw:mode:build', pcTag);
+  assert.equal(encoded, `mw@${pcTag}:mode:build`);
+  assert.deepEqual(decodeTelegramCallbackData(encoded), {
+    targetDeviceTag: pcTag,
+    data: 'mw:mode:build',
+  });
+  assert.deepEqual(parseIncomingTelegramReply(encoded), {
+    type: 'set_policy',
+    policy: 'build',
+  });
+
+  // Callback payload must stay strictly within 64 UTF-8 bytes even for long commands
+  const longEncoded = encodeTelegramCallbackData(
+    'mw:act:/очень-длинная-пользовательская-команда-для-деплоя-проекта',
+    pcTag,
+  );
+  assert.ok(new TextEncoder().encode(longEncoded).length <= 64);
+
+  const quick = buildTriggerQuickActionsMarkup(pcName);
+  assert.equal(quick.inline_keyboard[0][0].callback_data, `mw@${pcTag}:menu`);
+
+  const menu = buildTelegramInteractiveMenu({
+    deviceName: pcName,
+    projectName: 'mwai',
+    projectId: 'p1',
+    policy: 'auto',
+    watchRunning: false,
+    activeRequestsCount: 0,
+    projects: [{ id: 'p1', name: 'mwai', policy: 'auto' }],
+    actions: [],
+  });
+  assert.match(menu.text, /Устройство: Windows 11 · HOME-PC/);
+  assert.equal(menu.replyMarkup.inline_keyboard[0][0].callback_data, `mw@${pcTag}:mode:auto`);
+
+  // Routing by callback tag
+  const cbMatch = evaluateTelegramUpdateTarget({
+    ownDeviceName: pcName,
+    isCallback: true,
+    callbackData: `mw@${pcTag}:mode:build`,
+  });
+  assert.equal(cbMatch.targetedToThisDevice, true);
+  assert.equal(cbMatch.reason, 'callback_tag_match');
+
+  const cbOther = evaluateTelegramUpdateTarget({
+    ownDeviceName: laptopName,
+    isCallback: true,
+    callbackData: `mw@${pcTag}:mode:build`,
+  });
+  assert.equal(cbOther.targetedToThisDevice, false);
+  assert.equal(cbOther.reason, 'callback_tag_other');
+
+  // Routing by reply_to_message device signature
+  const replyMatch = evaluateTelegramUpdateTarget({
+    ownDeviceName: pcName,
+    isCallback: false,
+    replyToText: signedTrigger,
+  });
+  assert.equal(replyMatch.targetedToThisDevice, true);
+  assert.equal(replyMatch.reason, 'reply_match');
+
+  const replyOther = evaluateTelegramUpdateTarget({
+    ownDeviceName: laptopName,
+    isCallback: false,
+    replyToText: signedTrigger,
+  });
+  assert.equal(replyOther.targetedToThisDevice, false);
+  assert.equal(replyOther.reason, 'reply_other');
+  assert.equal(replyOther.targetLabel, pcName);
+
+  // Untagged fresh command stays available to this device
+  const untargeted = evaluateTelegramUpdateTarget({
+    ownDeviceName: laptopName,
+    isCallback: false,
+    replyToText: null,
+  });
+  assert.equal(untargeted.targetedToThisDevice, true);
+  assert.equal(untargeted.reason, 'untargeted');
+});
+
+test('Telegram hook log classifier and filter support start, buttons, messages, and other devices', () => {
+  assert.equal(classifyTelegramHookCategory({ text: '/start' }), 'bot_start');
+  assert.equal(classifyTelegramHookCategory({ text: '/start@my_bot' }), 'bot_start');
+  assert.equal(classifyTelegramHookCategory({ text: 'mw@abc12:menu', isCallback: true }), 'button_click');
+  assert.equal(classifyTelegramHookCategory({ text: '/status' }), 'command');
+  assert.equal(classifyTelegramHookCategory({ text: 'Исправь ошибку' }), 'message');
+  assert.equal(classifyTelegramHookCategory({ text: '/status', authorized: false }), 'unauthorized');
+  assert.equal(classifyTelegramHookCategory({ text: 'mw@abc12:menu', isCallback: true, targetedToThisDevice: false }), 'other_device');
+  assert.equal(classifyTelegramHookCategory({ isError: true }), 'error');
+
+  let logs = appendTelegramHookLog([], {
+    category: 'bot_start',
+    status: 'handled',
+    direction: 'in',
+    deviceName: 'HOME-PC',
+    fromName: '@alice',
+    chatId: '100',
+    action: '/start',
+    summary: 'Запуск бота (/start)',
+  });
+  logs = appendTelegramHookLog(logs, {
+    category: 'button_click',
+    status: 'handled',
+    direction: 'in',
+    deviceName: 'HOME-PC',
+    fromName: '@alice',
+    chatId: '100',
+    action: 'mw@abc12:ci',
+    summary: 'Нажата кнопка проверки CI',
+  });
+  logs = appendTelegramHookLog(logs, {
+    category: 'other_device',
+    status: 'skipped',
+    direction: 'in',
+    deviceName: 'HOME-PC',
+    targetDevice: 'Linux Laptop',
+    chatId: '100',
+    action: 'mw@xyz99:plan',
+    summary: 'Пропущено: другое устройство',
+  });
+
+  assert.equal(filterTelegramHookLogs(logs, { category: 'all' }).length, 3);
+  assert.equal(filterTelegramHookLogs(logs, { category: 'bot_start' }).length, 1);
+  assert.equal(filterTelegramHookLogs(logs, { category: 'button_click' }).length, 1);
+  assert.equal(filterTelegramHookLogs(logs, { category: 'all', query: 'linux laptop' }).length, 1);
+});
+
 

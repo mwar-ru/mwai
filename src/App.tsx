@@ -299,19 +299,28 @@ import {
   saveKnowledgeDocLocalMirror,
 } from './core/watchKnowledge';
 import {
+  appendTelegramHookLog,
   buildCiFailureDigestMarkdown,
+  buildTelegramDeviceTag,
   buildTelegramInteractiveMenu,
   buildTelegramManual,
   buildTriggerDigestAttachment,
   buildTriggerQuickActionsMarkup,
+  classifyTelegramHookCategory,
+  encodeTelegramCallbackData,
+  evaluateTelegramUpdateTarget,
   formatTelegramTriggerMessage,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
   loadSavedTelegramOffset,
+  loadTelegramHookLogs,
   parseIncomingTelegramReply,
   saveSavedTelegramOffset,
+  saveTelegramHookLogs,
   summarizeForTelegramMessage,
   TELEGRAM_BOT_COMMANDS,
+  withTelegramDeviceSignature,
+  type TelegramHookLogEntry,
   type TriggerEventPayload,
 } from './core/triggersTelegram';
 import {
@@ -987,6 +996,30 @@ export default function App() {
     return loaded.includes(pollinationsKey) ? loaded : [pollinationsKey, ...loaded];
   });
   const [recentModels, setRecentModels] = useState<RecentModelEntry[]>(() => loadRecentModels());
+  const [telegramHookLogs, setTelegramHookLogs] = useState<TelegramHookLogEntry[]>(() =>
+    loadTelegramHookLogs(),
+  );
+
+  const recordTelegramHookLog = (
+    entry: Omit<TelegramHookLogEntry, 'id' | 'timestamp' | 'deviceName'> & {
+      deviceName?: string;
+    },
+  ) => {
+    const devName = entry.deviceName || getClientDeviceLabel();
+    setTelegramHookLogs((prev) => {
+      const next = appendTelegramHookLog(prev, {
+        ...entry,
+        deviceName: devName,
+      });
+      saveTelegramHookLogs(next);
+      return next;
+    });
+  };
+
+  const handleClearTelegramHookLogs = () => {
+    setTelegramHookLogs([]);
+    saveTelegramHookLogs([]);
+  };
 
   useEffect(() => {
     saveCapabilityCache(capabilityCache);
@@ -1818,16 +1851,6 @@ export default function App() {
     if (merged.projects) {
       applyMergedProjects(merged.projects);
     }
-
-    const importedFavs = new Set<string>(favoriteModelKeys);
-    for (const prov of merged.providers) {
-      for (const m of prov.favoriteModels ?? []) {
-        importedFavs.add(`${prov.id}::${m}`);
-      }
-    }
-    const nextFavs = Array.from(importedFavs);
-    setFavoriteModelKeys(nextFavs);
-    saveFavoriteModelKeys(nextFavs);
 
     const syncedAt = merged.rawPayload.exportedAt || new Date().toISOString();
     if (opts?.markAsBaseSync !== false) {
@@ -7221,11 +7244,13 @@ export default function App() {
   // --- Trigger Events + Serverless Telegram Bot + Watch Mode Monitoring ---
   const dispatchTriggerEvent = async (payload: TriggerEventPayload): Promise<boolean> => {
     const cfg = settingsRef.current.telegramConfig;
+    const deviceName = payload.deviceName || getClientDeviceLabel();
+    const signedPayload: TriggerEventPayload = { ...payload, deviceName };
     appendLog('info', 'trigger::event', `[${payload.kind}] ${payload.projectName}: ${payload.title}`);
     if (!isTriggerEnabled(cfg, payload.kind) || !cfg) {
       return false;
     }
-    const text = formatTelegramTriggerMessage(payload);
+    const text = formatTelegramTriggerMessage(signedPayload);
     const firstChatId = cfg.targetChatId
       .split(/[\s,;]+/)
       .map((s) => s.trim())
@@ -7238,6 +7263,15 @@ export default function App() {
         'telegram::preview',
         `Триггер [${payload.kind}] подготовлен для Telegram chat ${firstChatId}`,
       );
+      recordTelegramHookLog({
+        category: 'outgoing',
+        status: 'sent',
+        direction: 'out',
+        chatId: firstChatId,
+        action: payload.kind,
+        summary: `[Превью] ${payload.projectName}: ${payload.title}`,
+        rawPreview: text,
+      });
       return true;
     }
 
@@ -7249,7 +7283,16 @@ export default function App() {
         botToken: token,
         chatId: firstChatId,
         text,
-        replyMarkup: buildTriggerQuickActionsMarkup(),
+        replyMarkup: buildTriggerQuickActionsMarkup(deviceName),
+      });
+      recordTelegramHookLog({
+        category: 'outgoing',
+        status: 'sent',
+        direction: 'out',
+        chatId: firstChatId,
+        action: payload.kind,
+        summary: `${payload.projectName}: ${payload.title}`,
+        rawPreview: text,
       });
       const shouldAttachMd =
         Boolean(cfg.attachMarkdownDigest) &&
@@ -7258,18 +7301,27 @@ export default function App() {
           payload.kind === 'watch_alert' ||
           payload.kind === 'agent_finished');
       if (shouldAttachMd) {
-        const doc = buildTriggerDigestAttachment(payload);
+        const doc = buildTriggerDigestAttachment(signedPayload);
         await invokeBackend('telegram_send_document', {
           botToken: token,
           chatId: firstChatId,
           filename: doc.filename,
           content: doc.content,
-          caption: `Полная сводка: ${payload.projectName} (${payload.kind})`,
+          caption: `Полная сводка: ${payload.projectName} (${payload.kind}) · ${deviceName}`,
         });
       }
       return true;
     } catch (err) {
-      appendLog('warn', 'telegram::send', formatError(err, 'Ошибка отправки события в Telegram'));
+      const errMsg = formatError(err, 'Ошибка отправки события в Telegram');
+      appendLog('warn', 'telegram::send', errMsg);
+      recordTelegramHookLog({
+        category: 'error',
+        status: 'error',
+        direction: 'out',
+        chatId: firstChatId,
+        action: payload.kind,
+        summary: errMsg,
+      });
       return false;
     }
   };
@@ -7301,10 +7353,12 @@ export default function App() {
     if (!token) throw new Error('Укажите токен Telegram-бота (от @BotFather).');
     if (!chatId) throw new Error('Укажите ID пользователя или чата Telegram.');
 
+    const deviceName = getClientDeviceLabel();
     const samplePayload: TriggerEventPayload = {
       kind: 'watch_alert',
       projectId: activeProject.id,
       projectName: activeProject.name,
+      deviceName,
       title: `Тестовое уведомление mwai v${currentVersion}`,
       summary:
         'Связь с Telegram-ботом работает. Используйте кнопки ниже, команду /menu или ответьте текстом для управления проектами, режимами и агентом.',
@@ -7312,21 +7366,40 @@ export default function App() {
         template: settingsRef.current.watchDigestTemplate,
         project: activeProject,
         ciStatus: activeProject.ciWatch?.statusText || 'ожидает проверки',
-        overview: 'Тестовая выжимка, прикреплённая к уведомлению Telegram в формате Markdown (.md).',
+        overview: `Тестовая выжимка с устройства «${deviceName}», прикреплённая к уведомлению Telegram в формате Markdown (.md).`,
       }),
     };
 
+    const sampleText = formatTelegramTriggerMessage(samplePayload);
     if (!isTauriRuntime()) {
       appendLog('info', 'telegram::test', `Тестовое сообщение и .md-файл сформированы для чата ${chatId} (веб-превью).`);
-      return `В веб-превью проверены формат сообщения, интерактивное меню и .md-вложение для чата ${chatId}. В приложении на ПК/Android отправка идёт напрямую в Telegram Bot API.`;
+      recordTelegramHookLog({
+        category: 'outgoing',
+        status: 'sent',
+        direction: 'out',
+        chatId,
+        action: 'test_trigger',
+        summary: `[Превью] Тестовое уведомление · ${activeProject.name}`,
+        rawPreview: sampleText,
+      });
+      return `В веб-превью проверены формат сообщения (с подписью устройства «${deviceName}»), интерактивное меню и .md-вложение для чата ${chatId}. В приложении на ПК/Android отправка идёт напрямую в Telegram Bot API.`;
     }
 
     await handleSyncTelegramCommands(token).catch(() => {});
     await invokeBackend('telegram_send_message', {
       botToken: token,
       chatId,
-      text: formatTelegramTriggerMessage(samplePayload),
-      replyMarkup: buildTriggerQuickActionsMarkup(),
+      text: sampleText,
+      replyMarkup: buildTriggerQuickActionsMarkup(deviceName),
+    });
+    recordTelegramHookLog({
+      category: 'outgoing',
+      status: 'sent',
+      direction: 'out',
+      chatId,
+      action: 'test_trigger',
+      summary: `Тестовое уведомление · ${activeProject.name}`,
+      rawPreview: sampleText,
     });
     if (cfg?.attachMarkdownDigest) {
       const doc = buildTriggerDigestAttachment(samplePayload);
@@ -7335,12 +7408,12 @@ export default function App() {
         chatId,
         filename: doc.filename,
         content: doc.content,
-        caption: `Тестовая сводка · ${activeProject.name}`,
+        caption: `Тестовая сводка · ${activeProject.name} · ${deviceName}`,
       });
     }
     return cfg?.attachMarkdownDigest
-      ? `Тестовое сообщение, меню команд и .md-файл отправлены в чат ${chatId}.`
-      : `Тестовое сообщение и меню команд отправлены в чат ${chatId}.`;
+      ? `Тестовое сообщение (подпись: ${deviceName}), меню команд и .md-файл отправлены в чат ${chatId}.`
+      : `Тестовое сообщение (подпись: ${deviceName}) и меню команд отправлены в чат ${chatId}.`;
   };
 
   const runWatchCheckForProject = async (
@@ -7424,7 +7497,7 @@ export default function App() {
                 toolName: 'git_ci_status',
                 args: {
                   ...(proj.remoteRepo ? { repo: proj.remoteRepo } : {}),
-                  ...(proj.gitBranch?.trim() ? { branch: proj.gitBranch.trim() } : {}),
+                  limit: 5,
                   wait: false,
                 },
                 allowLocalShell: false,
@@ -7436,7 +7509,11 @@ export default function App() {
               });
               if (ciRes && ciRes.status !== 'blocked') {
                 const parsed = parseCiToolOutcome(ciRes.summary, ciRes.output, ciRes.status);
-                ciSummary = `${parsed.statusLabel} — ${ciRes.summary}`;
+                const refHint =
+                  parsed.branch && !ciRes.summary.includes(parsed.branch)
+                    ? ` (${parsed.branch})`
+                    : '';
+                ciSummary = `${parsed.statusLabel} — ${ciRes.summary}${refHint}`;
                 if (parsed.phase === 'failure') {
                   hasAlert = true;
                   ciAlertKey = String(parsed.runId || ciRes.summary);
@@ -7597,7 +7674,7 @@ export default function App() {
           ]);
         }
         if (manual) {
-          showToast(`Watch: сводка «${proj.name}» обновлена`);
+          showToast(`Watch [${proj.name}]: ${ciSummary}`);
         }
       } else if (manual) {
         showToast(summaryLine);
@@ -7810,8 +7887,10 @@ export default function App() {
         .filter((c) => c.category === 'custom')
         .map((c) => ({ command: c.command, description: c.description }));
 
+      const ownDeviceName = getClientDeviceLabel();
       const built = buildTelegramInteractiveMenu({
         view,
+        deviceName: ownDeviceName,
         projectName: targetProj?.name || 'mwai',
         projectId: targetProj?.id || '',
         policy: targetProj?.policy || 'auto',
@@ -7882,6 +7961,11 @@ export default function App() {
               date_unix: number;
               callback_query_id?: string | null;
               is_callback?: boolean;
+              update_kind?: string;
+              reply_to_message_id?: number | null;
+              reply_to_text?: string | null;
+              callback_message_text?: string | null;
+              raw_json?: string | null;
             }>;
           }>('telegram_poll_updates', {
             botToken: token,
@@ -7897,10 +7981,85 @@ export default function App() {
           const updates = pollRes?.messages ?? [];
           if (Array.isArray(updates) && updates.length > 0) {
             for (const upd of updates) {
-              if (!isAuthorizedTelegramChat(allowedTargets, upd.chat_id, upd.from_id)) {
+              const ownDeviceName = getClientDeviceLabel();
+              const ownDeviceTag = buildTelegramDeviceTag(ownDeviceName);
+              const sendSigned = (chatId: string, text: string, withQuickActions = false) =>
+                invokeBackend('telegram_send_message', {
+                  botToken: token,
+                  chatId,
+                  text: withTelegramDeviceSignature(text, ownDeviceName),
+                  ...(withQuickActions ? { replyMarkup: buildTriggerQuickActionsMarkup(ownDeviceName) } : {}),
+                }).catch(() => {});
+
+              const isAuth = isAuthorizedTelegramChat(allowedTargets, upd.chat_id, upd.from_id);
+              if (!isAuth) {
+                recordTelegramHookLog({
+                  updateId: upd.update_id,
+                  category: 'unauthorized',
+                  status: 'blocked',
+                  direction: 'in',
+                  chatId: upd.chat_id,
+                  fromName: upd.from_name,
+                  fromId: upd.from_id,
+                  action: (upd.text || '').slice(0, 64),
+                  summary: `Отклонён запрос из неразрешённого чата ${upd.chat_id}`,
+                  rawPreview: upd.raw_json || upd.text || undefined,
+                });
                 continue;
               }
+
+              const routing = evaluateTelegramUpdateTarget({
+                ownDeviceName,
+                callbackData: upd.text || '',
+                isCallback: Boolean(upd.is_callback),
+                replyToText: upd.reply_to_text,
+                callbackMessageText: upd.callback_message_text,
+              });
+              if (!routing.targetedToThisDevice) {
+                recordTelegramHookLog({
+                  updateId: upd.update_id,
+                  category: 'other_device',
+                  status: 'skipped',
+                  direction: 'in',
+                  targetDevice: routing.targetLabel,
+                  chatId: upd.chat_id,
+                  fromName: upd.from_name,
+                  fromId: upd.from_id,
+                  action: (upd.text || '').slice(0, 64),
+                  summary: `Пропущено: адресовано другому устройству (${routing.targetLabel || 'неизвестно'})`,
+                  rawPreview: upd.raw_json || upd.text || undefined,
+                });
+                continue;
+              }
+
               const parsed = parseIncomingTelegramReply(upd.text || '');
+              const hookCategory = classifyTelegramHookCategory({
+                text: upd.text || '',
+                isCallback: Boolean(upd.is_callback),
+                authorized: true,
+                targetedToThisDevice: true,
+              });
+              recordTelegramHookLog({
+                updateId: upd.update_id,
+                category: hookCategory,
+                status: 'handled',
+                direction: 'in',
+                targetDevice: routing.targetLabel || ownDeviceName,
+                chatId: upd.chat_id,
+                fromName: upd.from_name,
+                fromId: upd.from_id,
+                action: parsed.type === 'prompt' ? 'message' : (upd.text || parsed.type).slice(0, 64),
+                summary:
+                  hookCategory === 'bot_start'
+                    ? 'Запуск бота (/start) — открыто меню'
+                    : hookCategory === 'button_click'
+                      ? `Нажата кнопка: ${upd.text || parsed.type}`
+                      : hookCategory === 'command'
+                        ? `Команда: ${(upd.text || '').slice(0, 100)}`
+                        : `Сообщение: ${(upd.text || '').slice(0, 120)}`,
+                rawPreview: upd.raw_json || upd.text || undefined,
+              });
+
               const allProjects = projectsRef.current;
               const curProj =
                 allProjects.find((p) => p.id === activeProjectIdRef.current) || allProjects[0];
@@ -7922,6 +8081,7 @@ export default function App() {
                   }).catch(() => {});
                 }
                 const manual = buildTelegramManual({
+                  deviceName: ownDeviceName,
                   appMode: modeRef.current,
                   activeProjectName: curProj?.name,
                   activePolicy: curProj?.policy,
@@ -7948,7 +8108,7 @@ export default function App() {
                   chatId: upd.chat_id,
                   text: manual.shortText,
                   replyMarkup: {
-                    inline_keyboard: [[{ text: '🎛 Открыть меню', callback_data: 'mw:menu' }]],
+                    inline_keyboard: [[{ text: '🎛 Открыть меню', callback_data: encodeTelegramCallbackData('mw:menu', ownDeviceTag) }]],
                   },
                 }).catch(() => {});
                 void invokeBackend('telegram_send_document', {
@@ -7956,7 +8116,7 @@ export default function App() {
                   chatId: upd.chat_id,
                   filename: 'mwai-telegram-manual.md',
                   content: manual.markdown,
-                  caption: 'Полное руководство по командам mwai в Telegram',
+                  caption: `Полное руководство по командам mwai в Telegram · ${ownDeviceName}`,
                 }).catch(() => {});
               } else if (parsed.type === 'status') {
                 const statusText = [
@@ -7979,12 +8139,7 @@ export default function App() {
                     text: 'Статус обновлён',
                   }).catch(() => {});
                 }
-                void invokeBackend('telegram_send_message', {
-                  botToken: token,
-                  chatId: upd.chat_id,
-                  text: statusText,
-                  replyMarkup: buildTriggerQuickActionsMarkup(),
-                }).catch(() => {});
+                void sendSigned(upd.chat_id, statusText, true);
               } else if (parsed.type === 'set_app_mode') {
                 modeRef.current = parsed.mode;
                 setMode(parsed.mode);
@@ -8002,18 +8157,16 @@ export default function App() {
                   reasoningEffortRef.current = nextEff;
                   setReasoningEffort(nextEff);
                   appendLog('info', 'telegram::command', `Telegram установил effort=${nextEff}`);
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `🧠 Глубина размышлений установлена: ${nextEff}.`,
-                    replyMarkup: buildTriggerQuickActionsMarkup(),
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `🧠 Глубина размышлений установлена: ${nextEff}.`,
+                    true,
+                  );
                 } else {
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `Укажите уровень размышлений: /effort none | low | medium | high | xhigh (сейчас: ${reasoningEffortRef.current}).`,
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `Укажите уровень размышлений: /effort none | low | medium | high | xhigh (сейчас: ${reasoningEffortRef.current}).`,
+                  );
                 }
               } else if (parsed.type === 'set_policy') {
                 if (curProj) {
@@ -8094,11 +8247,10 @@ export default function App() {
                       text: 'Проект не найден',
                     }).catch(() => {});
                   }
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `Проект «${q}» не найден. Откройте /projects для выбора из списка.`,
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `Проект «${q}» не найден. Откройте /projects для выбора из списка.`,
+                  );
                 }
               } else if (parsed.type === 'list_chats') {
                 await replyOrEditMenu(upd, 'chats');
@@ -8123,11 +8275,10 @@ export default function App() {
                     `Чат: ${matched.title}`,
                   );
                 } else {
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `Чат «${q}» не найден. Откройте /chats или создайте новый /newchat.`,
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `Чат «${q}» не найден. Откройте /chats или создайте новый /newchat.`,
+                  );
                 }
               } else if (parsed.type === 'new_chat') {
                 const newId = `chat-${Date.now()}`;
@@ -8182,11 +8333,10 @@ export default function App() {
                     `Провайдер: ${matched.name}`,
                   );
                 } else {
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `Провайдер «${q}» не найден. Откройте /providers для выбора.`,
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `Провайдер «${q}» не найден. Откройте /providers для выбора.`,
+                  );
                 }
               } else if (parsed.type === 'list_models') {
                 await replyOrEditMenu(upd, 'models');
@@ -8234,11 +8384,10 @@ export default function App() {
                     `Модель: ${matchedModel}`.slice(0, 32),
                   );
                 } else {
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `Модель «${q}» не найдена. Откройте /models или выберите провайдера /providers.`,
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `Модель «${q}» не найдена. Откройте /models или выберите провайдера /providers.`,
+                  );
                 }
               } else if (parsed.type === 'list_actions') {
                 await replyOrEditMenu(upd, 'actions');
@@ -8288,12 +8437,7 @@ export default function App() {
                   if (ciFailed) {
                     ciMsgLines.push('Ожидается от вас: проверьте лог и отправьте команду на исправление.');
                   }
-                  await invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: ciMsgLines.join('\n'),
-                    replyMarkup: buildTriggerQuickActionsMarkup(),
-                  }).catch(() => {});
+                  await sendSigned(upd.chat_id, ciMsgLines.join('\n'), true);
                   if (tg.attachMarkdownDigest && ciFull.trim()) {
                     const mdContent = ciFailed
                       ? buildCiFailureDigestMarkdown({
@@ -8308,7 +8452,7 @@ export default function App() {
                       chatId: upd.chat_id,
                       filename: `${sanitizeProjectSlug(curProj.name)}-ci-status.md`,
                       content: mdContent,
-                      caption: ciFailed ? `Ошибки CI (готово для ИИ): ${curProj.name}` : `Подробности CI: ${curProj.name}`,
+                      caption: `${ciFailed ? `Ошибки CI (готово для ИИ): ${curProj.name}` : `Подробности CI: ${curProj.name}`} · ${ownDeviceName}`,
                     }).catch(() => {});
                   }
                 }
@@ -8332,12 +8476,11 @@ export default function App() {
                   scopeId: compactScopeId,
                   fromRemoteHost: true,
                 });
-                void invokeBackend('telegram_send_message', {
-                  botToken: token,
-                  chatId: upd.chat_id,
-                  text: `🗜 Запущено сжатие контекста для «${compactScopeLabel}».`,
-                  replyMarkup: buildTriggerQuickActionsMarkup(),
-                }).catch(() => {});
+                void sendSigned(
+                  upd.chat_id,
+                  `🗜 Запущено сжатие контекста для «${compactScopeLabel}».`,
+                  true,
+                );
               } else if (parsed.type === 'run_action') {
                 const rawCmd = parsed.command.trim();
                 const normalizedCmd = rawCmd.startsWith('/') ? rawCmd : `/${rawCmd}`;
@@ -8353,18 +8496,16 @@ export default function App() {
                   }).catch(() => {});
                 }
                 if (!resolved) {
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `Команда «${normalizedCmd}» не найдена. Откройте /actions.`,
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `Команда «${normalizedCmd}» не найдена. Откройте /actions.`,
+                  );
                 } else if (resolved.kind === 'prompt') {
                   setMode('agent');
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `⚡ Запущено ${resolved.command} для «${curProj?.name || 'проекта'}».`,
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `⚡ Запущено ${resolved.command} для «${curProj?.name || 'проекта'}».`,
+                  );
                   handleSendMessage({
                     text: resolved.prompt,
                     noContext: false,
@@ -8375,12 +8516,11 @@ export default function App() {
                   });
                 } else if (curProj) {
                   if (isReadOnlyAgentPolicy(curProj.policy)) {
-                    void invokeBackend('telegram_send_message', {
-                      botToken: token,
-                      chatId: upd.chat_id,
-                      text: `🔒 ${resolved.command} заблокирована (режим ${curProj.policy.toUpperCase()}).\nОжидается от вас: переключите в /build или /auto.`,
-                      replyMarkup: buildTriggerQuickActionsMarkup(),
-                    }).catch(() => {});
+                    void sendSigned(
+                      upd.chat_id,
+                      `🔒 ${resolved.command} заблокирована (режим ${curProj.policy.toUpperCase()}).\nОжидается от вас: переключите в /build или /auto.`,
+                      true,
+                    );
                   } else {
                     const guard = assessShellCommand(resolved.script, {
                       policy: curProj.policy,
@@ -8388,17 +8528,15 @@ export default function App() {
                       source: 'agent',
                     });
                     if (guard.decision !== 'allow') {
-                      void invokeBackend('telegram_send_message', {
-                        botToken: token,
-                        chatId: upd.chat_id,
-                        text: `⚠️ ${resolved.command} заблокирована: ${guard.reason}\nОжидается от вас: выполните команду в приложении mwai.`,
-                      }).catch(() => {});
+                      void sendSigned(
+                        upd.chat_id,
+                        `⚠️ ${resolved.command} заблокирована: ${guard.reason}\nОжидается от вас: выполните команду в приложении mwai.`,
+                      );
                     } else {
-                      void invokeBackend('telegram_send_message', {
-                        botToken: token,
-                        chatId: upd.chat_id,
-                        text: `⚡ Выполняю ${resolved.command} (${curProj.name})…`,
-                      }).catch(() => {});
+                      void sendSigned(
+                        upd.chat_id,
+                        `⚡ Выполняю ${resolved.command} (${curProj.name})…`,
+                      );
                       executeShellCommandForProject(curProj.id, resolved.script, {
                         onComplete: (res) => {
                           const out = (res.output || '').trim() || '(без вывода)';
@@ -8411,19 +8549,14 @@ export default function App() {
                           if (isErr) {
                             lines.push('Ожидается от вас: проверьте ошибку.');
                           }
-                          void invokeBackend('telegram_send_message', {
-                            botToken: token,
-                            chatId: upd.chat_id,
-                            text: lines.join('\n'),
-                            replyMarkup: buildTriggerQuickActionsMarkup(),
-                          }).catch(() => {});
+                          void sendSigned(upd.chat_id, lines.join('\n'), true);
                           if (tg.attachMarkdownDigest && out.length > 260) {
                             void invokeBackend('telegram_send_document', {
                               botToken: token,
                               chatId: upd.chat_id,
                               filename: `${sanitizeProjectSlug(curProj.name)}-${resolved.command.replace(/[^a-z0-9_-]/gi, '')}.md`,
                               content: `# ${resolved.command}\n\n\`\`\`\n${out.slice(0, 12000)}\n\`\`\`\n`,
-                              caption: `Вывод ${resolved.command}`,
+                              caption: `Вывод ${resolved.command} · ${ownDeviceName}`,
                             }).catch(() => {});
                           }
                         },
@@ -8443,12 +8576,11 @@ export default function App() {
                     text: 'Остановлено',
                   }).catch(() => {});
                 }
-                void invokeBackend('telegram_send_message', {
-                  botToken: token,
-                  chatId: upd.chat_id,
-                  text: '⏹ Активные задачи и режим Watch остановлены.',
-                  replyMarkup: buildTriggerQuickActionsMarkup(),
-                }).catch(() => {});
+                void sendSigned(
+                  upd.chat_id,
+                  '⏹ Активные задачи и режим Watch остановлены.',
+                  true,
+                );
               } else if (parsed.type === 'watch_check') {
                 if (upd.is_callback && upd.callback_query_id) {
                   void invokeBackend('telegram_answer_callback_query', {
@@ -8464,12 +8596,11 @@ export default function App() {
                     fresh?.watchState?.lastSummary || 'Сводка обновлена.',
                     240,
                   );
-                  void invokeBackend('telegram_send_message', {
-                    botToken: token,
-                    chatId: upd.chat_id,
-                    text: `👁️ Watch · ${curProj.name}\nИтог: ${shortWatch}`,
-                    replyMarkup: buildTriggerQuickActionsMarkup(),
-                  }).catch(() => {});
+                  void sendSigned(
+                    upd.chat_id,
+                    `👁️ Watch · ${curProj.name}\nИтог: ${shortWatch}`,
+                    true,
+                  );
                 }
               } else if (parsed.type === 'plan') {
                 let noticeLine = '';
@@ -8494,19 +8625,18 @@ export default function App() {
                   ? formatPlanMarkdown(curProj.name, curProj.plan)
                   : 'Нет активного проекта.';
                 const planShort = summarizeForTelegramMessage(planMd, 320);
-                void invokeBackend('telegram_send_message', {
-                  botToken: token,
-                  chatId: upd.chat_id,
-                  text: `${noticeLine}📋 План · ${curProj?.name || '—'}\nИтог: ${planShort}`.slice(0, 1200),
-                  replyMarkup: buildTriggerQuickActionsMarkup(),
-                }).catch(() => {});
+                void sendSigned(
+                  upd.chat_id,
+                  `${noticeLine}📋 План · ${curProj?.name || '—'}\nИтог: ${planShort}`.slice(0, 1200),
+                  true,
+                );
                 if (tg.attachMarkdownDigest && curProj?.plan) {
                   void invokeBackend('telegram_send_document', {
                     botToken: token,
                     chatId: upd.chat_id,
                     filename: `${sanitizeProjectSlug(curProj.name)}-plan.md`,
                     content: planMd,
-                    caption: `План проекта ${curProj.name}`,
+                    caption: `План проекта ${curProj.name} · ${ownDeviceName}`,
                   }).catch(() => {});
                 }
               } else if (parsed.type === 'prompt' && parsed.text) {
@@ -8515,11 +8645,10 @@ export default function App() {
                     ? curChat?.title || 'чат'
                     : curProj?.name || 'проект';
                 appendLog('info', 'telegram::reply', `Получен ответ из Telegram: ${parsed.text.slice(0, 120)}`);
-                void invokeBackend('telegram_send_message', {
-                  botToken: token,
-                  chatId: upd.chat_id,
-                  text: `📨 Принято в «${targetTitle}» (${parsed.text.slice(0, 80)}${parsed.text.length > 80 ? '…' : ''}).\n💡 Напишите /help (или /manual), и я пришлю доступные команды с примерами.`,
-                }).catch(() => {});
+                void sendSigned(
+                  upd.chat_id,
+                  `📨 Принято в «${targetTitle}» (${parsed.text.slice(0, 80)}${parsed.text.length > 80 ? '…' : ''}).\n💡 Напишите /help (или /manual), и я пришлю доступные команды с примерами.`,
+                );
                 handleSendMessage({
                   text: parsed.text,
                   noContext: false,
@@ -8531,8 +8660,15 @@ export default function App() {
               }
             }
           }
-        } catch {
+        } catch (err) {
           if (cancelled) break;
+          recordTelegramHookLog({
+            category: 'error',
+            status: 'error',
+            direction: 'sys',
+            action: 'getUpdates',
+            summary: formatError(err, 'Ошибка опроса Telegram getUpdates'),
+          });
           await new Promise((r) => window.setTimeout(r, 4000));
         }
       }
@@ -12029,11 +12165,13 @@ export default function App() {
         onRegenerateRemoteHostToken={handleRegenerateRemoteHostToken}
         onForgetSavedRemoteHost={handleForgetSavedRemoteHost}
         onSyncTelegramCommands={handleSyncTelegramCommands}
+        telegramHookLogs={telegramHookLogs}
+        onClearTelegramHookLogs={handleClearTelegramHookLogs}
         modelContextOverrides={settings.modelContextOverrides}
         modelReasoningOverrides={settings.modelReasoningOverrides}
         favoriteModelKeys={favoriteModelKeys}
         syncBackups={syncBackups}
-        detectedDeviceLabel={getDetectedDeviceDefaultLabel()}
+        detectedDeviceLabel={getClientDeviceLabel()}
         onUpdateModelContextOverride={handleUpdateModelContextOverride}
         onUpdateModelReasoningOverride={handleUpdateModelReasoningOverride}
         onToggleFavoriteModel={handleToggleFavoriteModel}
