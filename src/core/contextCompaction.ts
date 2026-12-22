@@ -199,6 +199,8 @@ export function runThreeStageCompaction(params: {
 
   let prunedToolOutputs = 0;
   const touchedFiles = new Set<string>();
+  const modifiedFiles = new Set<string>();
+  const errorOutcomes: string[] = [];
   const keyUserGoals: string[] = [];
   const toolOutcomes: string[] = [];
 
@@ -211,8 +213,21 @@ export function runThreeStageCompaction(params: {
         if (tc.outputText && tc.outputText.length > 400) {
           prunedToolOutputs += 1;
         }
-        const pathMatch = tc.argsPreview.match(/"path"\s*:\s*"([^"]+)"/);
-        if (pathMatch?.[1]) touchedFiles.add(pathMatch[1]);
+        const pathMatch = (tc.argsText || tc.argsPreview).match(/"path"\s*:\s*"([^"]+)"/);
+        if (pathMatch?.[1]) {
+          touchedFiles.add(pathMatch[1]);
+          if (
+            tc.status === 'ok' &&
+            /^(?:project_write_file|project_edit_file|project_multi_edit|project_delete_file|project_generate_)/.test(
+              tc.toolName,
+            )
+          ) {
+            modifiedFiles.add(pathMatch[1]);
+          }
+        }
+        if (tc.status === 'error' && errorOutcomes.length < 6) {
+          errorOutcomes.push(`${tc.toolName}: ${tc.summary.slice(0, 120)}`);
+        }
         if (toolOutcomes.length < 14) {
           toolOutcomes.push(`${tc.toolName} (${tc.status}): ${tc.summary.slice(0, 110)}`);
         }
@@ -228,6 +243,12 @@ export function runThreeStageCompaction(params: {
         trimmedLlm.startsWith('###')
           ? trimmedLlm
           : `### ИИ-сводка 3-этапной компактификации\n\n${trimmedLlm}`,
+        modifiedFiles.size > 0 && !/изменённые файлы/i.test(trimmedLlm)
+          ? `**Изменённые файлы (${modifiedFiles.size}):** ${Array.from(modifiedFiles).slice(0, 16).map((f) => `\`${f}\``).join(', ')}`
+          : null,
+        errorOutcomes.length > 0 && !/ошибки/i.test(trimmedLlm)
+          ? `**Ошибки / проверки для контроля:**\n${errorOutcomes.map((e) => `- ${e}`).join('\n')}`
+          : null,
         plan && !/якорь плана/i.test(trimmedLlm) ? planAnchor.trim() : null,
       ]
         .filter(Boolean)
@@ -237,8 +258,14 @@ export function runThreeStageCompaction(params: {
         keyUserGoals.length > 0
           ? `**Задачи пользователя:**\n${keyUserGoals.slice(-4).map((g) => `- ${g}`).join('\n')}`
           : null,
+        modifiedFiles.size > 0
+          ? `**Изменённые файлы (${modifiedFiles.size}):** ${Array.from(modifiedFiles).slice(0, 16).map((f) => `\`${f}\``).join(', ')}`
+          : null,
         touchedFiles.size > 0
           ? `**Затронутые файлы (${touchedFiles.size}):** ${Array.from(touchedFiles).slice(0, 20).map((f) => `\`${f}\``).join(', ')}`
+          : null,
+        errorOutcomes.length > 0
+          ? `**Ошибки / проверки для контроля:**\n${errorOutcomes.map((e) => `- ${e}`).join('\n')}`
           : null,
         toolOutcomes.length > 0
           ? `**Выполненные действия (${olderEntries.length} сообщ. сжато, обрезано длинных выводов: ${prunedToolOutputs}):**\n${toolOutcomes.slice(-8).map((t) => `- ${t}`).join('\n')}`

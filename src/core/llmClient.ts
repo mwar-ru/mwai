@@ -287,7 +287,42 @@ export function buildOpenAiMessages(
   }
 
   if (!options?.noContext) {
-    for (const msg of history) {
+    const toolTraceIndices: number[] = [];
+    for (let i = 0; i < history.length; i++) {
+      const m = history[i];
+      if (!m.isSystemTrigger && (m.inContext || m.temporaryContext) && m.role === 'assistant' && m.toolCalls?.length) {
+        toolTraceIndices.push(i);
+      }
+    }
+    const recentToolTraceSet = new Set(toolTraceIndices.slice(-3));
+
+    const compactToolArgs = (raw: string): string => {
+      const trimmedArgs = raw.trim();
+      if (!trimmedArgs) return '{}';
+      if (trimmedArgs.length <= 420) return trimmedArgs;
+      try {
+        const parsed = JSON.parse(trimmedArgs);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const keepKeys = ['path', 'offset', 'limit', 'query', 'pattern', 'glob', 'command', 'step_id', 'status', 'repo', 'branch', 'run_id', 'name', 'message'];
+          const slim: Record<string, unknown> = {};
+          for (const k of keepKeys) {
+            if (k in parsed) {
+              const v = (parsed as Record<string, unknown>)[k];
+              slim[k] = typeof v === 'string' && v.length > 140 ? `${v.slice(0, 140)}…` : v;
+            }
+          }
+          if (Object.keys(slim).length > 0) {
+            return JSON.stringify(slim);
+          }
+        }
+      } catch {
+        // Fallback below
+      }
+      return JSON.stringify({ preview: `${trimmedArgs.slice(0, 160)}…` });
+    };
+
+    for (let idx = 0; idx < history.length; idx++) {
+      const msg = history[idx];
       if (msg.isSystemTrigger) continue;
       if (!msg.inContext && !msg.temporaryContext) continue;
       if (msg.role === 'user' || msg.role === 'assistant') {
@@ -298,10 +333,10 @@ export function buildOpenAiMessages(
         if (hasToolTrace && msg.toolCalls) {
           const alreadyHasMarkup = /<(?:tool_call|mcp_call|function=|invoke\s)/i.test(trimmed);
           const recentCalls = msg.toolCalls.slice(0, 6);
+          const isRecentTrace = recentToolTraceSet.has(idx);
           const callLines = recentCalls.map((tc) => {
-            const rawArgs = (tc.argsText || tc.argsPreview || '{}').trim();
-            const compactArgs = rawArgs.length > 400 ? '{}' : rawArgs;
-            return `<tool_call>{"name": ${JSON.stringify(tc.toolName)}, "args": ${compactArgs}}</tool_call>`;
+            const rawArgs = tc.argsText || tc.argsPreview || '{}';
+            return `<tool_call>{"name": ${JSON.stringify(tc.toolName)}, "args": ${compactToolArgs(rawArgs)}}</tool_call>`;
           });
           const assistantContent = alreadyHasMarkup
             ? trimmed
@@ -312,10 +347,14 @@ export function buildOpenAiMessages(
               content: assistantContent,
               ...(atts.length > 0 ? { attachments: atts } : {}),
             });
-            const obsLines = recentCalls.map(
-              (tc) =>
-                `<tool_result name="${tc.toolName}" status="${tc.status}">\n${tc.summary.slice(0, 220)}\n</tool_result>`,
-            );
+            const obsLines = recentCalls.map((tc) => {
+              const summaryLine = tc.summary.slice(0, 220);
+              const detail =
+                isRecentTrace && tc.outputText?.trim()
+                  ? `\n${tc.outputText.trim().slice(0, 650)}${tc.outputText.trim().length > 650 ? '…' : ''}`
+                  : '';
+              return `<tool_result name="${tc.toolName}" status="${tc.status}">\n${summaryLine}${detail}\n</tool_result>`;
+            });
             result.push({
               role: 'user',
               content: obsLines.join('\n'),

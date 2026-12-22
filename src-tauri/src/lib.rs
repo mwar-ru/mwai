@@ -643,6 +643,7 @@ async fn set_project_policy(
 async fn list_project_files(
     state: State<'_, SharedState>,
     project_id: String,
+    include_gitignored: Option<bool>,
 ) -> Result<Vec<ProjectFileEntry>, String> {
     let root_path = {
         let guard = state.read().await;
@@ -653,7 +654,11 @@ async fn list_project_files(
             .map(|p| p.root_path.clone())
             .ok_or_else(|| format!("Project not found: {project_id}"))?
     };
-    project::list_project_files_sandboxed(&root_path, 600)
+    project::list_project_files_sandboxed_with_options(
+        &root_path,
+        600,
+        include_gitignored.unwrap_or(false),
+    )
 }
 
 #[tauri::command]

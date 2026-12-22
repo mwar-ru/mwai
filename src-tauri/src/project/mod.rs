@@ -95,9 +95,169 @@ pub fn requires_boundary_approval(command: &str) -> bool {
         || lower.contains("clean -fd")
 }
 
+#[derive(Clone, Debug)]
+struct GitignoreRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    parts: Vec<String>,
+    raw_pattern: String,
+}
+
+fn glob_match_str(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_match_segments(pat: &[String], path: &[&str]) -> bool {
+    if pat.is_empty() {
+        return path.is_empty();
+    }
+    if pat[0] == "**" {
+        if glob_match_segments(&pat[1..], path) {
+            return true;
+        }
+        if !path.is_empty() {
+            return glob_match_segments(pat, &path[1..]);
+        }
+        return false;
+    }
+    if path.is_empty() {
+        return false;
+    }
+    if glob_match_str(&pat[0], path[0]) {
+        return glob_match_segments(&pat[1..], &path[1..]);
+    }
+    false
+}
+
+fn load_gitignore_rules(root: &Path) -> Vec<GitignoreRule> {
+    let path = root.join(".gitignore");
+    let Ok(content) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let mut rules = Vec::new();
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim_end();
+        if trimmed.trim().is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut pat = trimmed.to_string();
+        let mut negated = false;
+        if pat.starts_with("\\#") || pat.starts_with("\\!") {
+            pat = pat[1..].to_string();
+        } else if pat.starts_with('!') {
+            negated = true;
+            pat = pat[1..].to_string();
+        }
+        let mut pat = pat.replace('\\', "/").trim().to_string();
+        if pat.is_empty() {
+            continue;
+        }
+        let dir_only = pat.ends_with('/');
+        if dir_only {
+            pat = pat.trim_end_matches('/').to_string();
+        }
+        if pat.is_empty() {
+            continue;
+        }
+        let anchored = pat.starts_with('/') || pat.contains('/');
+        let pat = pat.trim_start_matches('/').to_string();
+        if pat.is_empty() {
+            continue;
+        }
+        let parts: Vec<String> = pat
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        rules.push(GitignoreRule {
+            negated,
+            dir_only,
+            anchored,
+            parts,
+            raw_pattern: pat,
+        });
+    }
+    rules
+}
+
+fn is_rel_path_gitignored(rel: &str, is_dir: bool, rules: &[GitignoreRule]) -> bool {
+    if rel.is_empty() || rel == ".gitignore" || rules.is_empty() {
+        return false;
+    }
+    let clean = rel.trim_start_matches('/').trim_end_matches('/');
+    let segs: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return false;
+    }
+    let mut ignored = false;
+    for rule in rules {
+        let matched = if rule.dir_only {
+            if is_dir {
+                rule_matches_path(rule, &segs)
+            } else if segs.len() > 1 {
+                // Match any ancestor directory
+                (1..segs.len()).any(|end| rule_matches_path(rule, &segs[..end]))
+            } else {
+                false
+            }
+        } else {
+            rule_matches_path(rule, &segs)
+                || (segs.len() > 1 && (1..segs.len()).any(|end| rule_matches_path(rule, &segs[..end])))
+        };
+        if matched {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+fn rule_matches_path(rule: &GitignoreRule, segs: &[&str]) -> bool {
+    if rule.anchored {
+        glob_match_segments(&rule.parts, segs)
+    } else if rule.parts.len() == 1 {
+        segs.last()
+            .map(|last| glob_match_str(&rule.raw_pattern, last))
+            .unwrap_or(false)
+    } else {
+        (0..segs.len()).any(|start| glob_match_segments(&rule.parts, &segs[start..]))
+    }
+}
+
 pub fn list_project_files_sandboxed(
     root_path: &str,
     max_entries: usize,
+) -> Result<Vec<ProjectFileEntry>, String> {
+    list_project_files_sandboxed_with_options(root_path, max_entries, false)
+}
+
+pub fn list_project_files_sandboxed_with_options(
+    root_path: &str,
+    max_entries: usize,
+    include_gitignored: bool,
 ) -> Result<Vec<ProjectFileEntry>, String> {
     let root = Path::new(root_path);
     if !root.is_dir() {
@@ -107,6 +267,12 @@ pub fn list_project_files_sandboxed(
         .canonicalize()
         .map_err(|e| format!("Не удалось открыть папку проекта: {e}"))?;
 
+    let gitignore_rules = if include_gitignored {
+        Vec::new()
+    } else {
+        load_gitignore_rules(&canonical_root)
+    };
+
     let mut out = Vec::new();
     let walker = WalkDir::new(&canonical_root)
         .min_depth(1)
@@ -114,7 +280,18 @@ pub fn list_project_files_sandboxed(
         .into_iter()
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            !(entry.file_type().is_dir() && SKIPPED_DIRS.iter().any(|s| *s == name))
+            if entry.file_type().is_dir() && SKIPPED_DIRS.iter().any(|s| *s == name) {
+                return false;
+            }
+            if !include_gitignored {
+                if let Ok(rel_p) = entry.path().strip_prefix(&canonical_root) {
+                    let rel = rel_p.to_string_lossy().replace('\\', "/");
+                    if is_rel_path_gitignored(&rel, entry.file_type().is_dir(), &gitignore_rules) {
+                        return false;
+                    }
+                }
+            }
+            true
         });
 
     for entry in walker.flatten() {

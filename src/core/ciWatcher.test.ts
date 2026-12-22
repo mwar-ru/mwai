@@ -27,6 +27,22 @@ test('parseCiToolOutcome classifies pending, failure, and success CI states reli
   );
   assert.equal(ok.phase, 'success');
   assert.equal(ok.runId, 18423);
+
+  const rateLimited = parseCiToolOutcome(
+    'GitHub API rate limit (HTTP 403/429 — укажите GITHUB_TOKEN или увеличьте интервал Watch)',
+    'Не удалось получить список запусков для mwar-ru/mwai.',
+    'error',
+  );
+  assert.equal(rateLimited.phase, 'error');
+  assert.equal(rateLimited.isRateLimited, true);
+
+  const noOrigin = parseCiToolOutcome(
+    'Не удалось определить репозиторий (origin)',
+    'origin=. Укажите аргумент {"repo": "owner/name"}.',
+    'error',
+  );
+  assert.equal(noOrigin.phase, 'error');
+  assert.equal(Boolean(noOrigin.isRateLimited), false);
 });
 
 test('buildCiResumePrompt generates clear continuation prompts for both failure and success', () => {

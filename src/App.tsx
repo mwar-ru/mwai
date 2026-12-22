@@ -116,10 +116,18 @@ import {
   extractAgentToolCalls,
   formatToolResultMessage,
   hasMutatingFileTool,
+  isReadOnlyAgentTool,
   MAX_TRUNCATED_RETRIES,
   resolveAgentStepBudget,
   type AgentToolExecutionResult,
 } from './core/agentLoop';
+import {
+  extractGitignoreContentFromNodes,
+  filterProjectTreeByGitignore,
+  flattenProjectFilePaths,
+  parseGitignoreRules,
+  prioritizeProjectFilesSummary,
+} from './core/gitignore';
 import {
   acknowledgeUserPlanComments,
   addPlanComment,
@@ -890,6 +898,7 @@ export default function App() {
   } | null>(null);
   const watchCheckInFlightRef = useRef<Set<string>>(new Set());
   const watchLastAlertKeyRef = useRef<Map<string, string>>(new Map());
+  const watchRateLimitUntilRef = useRef<Map<string, number>>(new Map());
   const telegramPollOffsetRef = useRef<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
@@ -1405,6 +1414,7 @@ export default function App() {
       try {
         const entries = await invokeBackend<RustProjectFileEntry[]>('list_project_files', {
           projectId,
+          includeGitignored: Boolean(settingsRef.current.showGitignoredFiles),
         });
         return { entries, errorMsg: null };
       } catch (err) {
@@ -1424,6 +1434,7 @@ export default function App() {
               });
               const retried = await invokeBackend<RustProjectFileEntry[]>('list_project_files', {
                 projectId,
+                includeGitignored: Boolean(settingsRef.current.showGitignoredFiles),
               });
               return { entries: retried, errorMsg: null };
             } catch (retryErr) {
@@ -2884,6 +2895,19 @@ export default function App() {
 
   const activeChat = chats.find((c) => c.id === activeChatId) || chats[0];
   const activeProject = projects.find((p) => p.id === activeProjectId) || projects[0];
+  const activeProjectForPanels = useMemo(() => {
+    if (!activeProject || settings.showGitignoredFiles) return activeProject;
+    const rules = parseGitignoreRules(extractGitignoreContentFromNodes(activeProject.files));
+    const filteredFiles = filterProjectTreeByGitignore(activeProject.files, rules, false);
+    if (filteredFiles === activeProject.files) return activeProject;
+    return { ...activeProject, files: filteredFiles };
+  }, [activeProject, settings.showGitignoredFiles]);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !activeProject?.id) return;
+    void hydrateProjectDetails(activeProject.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.showGitignoredFiles]);
   const currentScopeId = mode === 'chat' ? activeChat.id : activeProject.id;
   const currentScopeSlot = activeSlots.find(
     (s) => s.scopeType === mode && s.scopeId === currentScopeId,
@@ -5362,7 +5386,12 @@ export default function App() {
   };
 
   const buildFreshAgentSystemPrompt = (proj: ProjectSession) => {
-    const filesSummary = proj.files.map((f) => f.path);
+    const gitignoreRules = parseGitignoreRules(extractGitignoreContentFromNodes(proj.files));
+    const filesSummary = prioritizeProjectFilesSummary(
+      flattenProjectFilePaths(proj.files),
+      settingsRef.current.showGitignoredFiles ? [] : gitignoreRules,
+      60,
+    );
     const toolsByServer: Record<string, McpToolInfo[]> = {};
     for (const [sid, probe] of Object.entries(mcpProbesRef.current)) {
       if (probe.ok) toolsByServer[sid] = probe.tools;
@@ -5456,6 +5485,7 @@ export default function App() {
     const supervisorHistory: SupervisorHistoryEntry[] = [];
     const runToolOutcomes: string[] = [];
     const runErrorsAndGuardrails: string[] = [];
+    const readOnlyCache = new Map<string, AgentToolExecutionResult>();
     const effectiveCtxLength = resolveEffectiveContextLength({
       modelOverride: settingsRef.current.modelContextOverrides?.[`${provider.id}::${modelId}`],
       capabilityContextLength: resolveModelCapability(capabilityCacheRef.current, provider, modelId).contextLength,
@@ -5657,9 +5687,12 @@ export default function App() {
             };
             streamResolversRef.current.set(nativeReqId, settleResolve);
 
-            const applyAgentSnap = (cur: StreamSnapshot) => {
+            let lastEventAt = Date.now();
+            let pendingSnap: StreamSnapshot | null = null;
+            let rafId: number | null = null;
+
+            const flushAgentSnap = (cur: StreamSnapshot) => {
               if (cur.request_id !== nativeReqId || settled) return;
-              streamLatestSnapRef.current.set(nativeReqId, cur);
               const mappedUsage = mapRustUsageToUi(cur.usage, {
                 tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
                 tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
@@ -5701,6 +5734,37 @@ export default function App() {
               }
             };
 
+            const applyAgentSnap = (cur: StreamSnapshot) => {
+              if (cur.request_id !== nativeReqId || settled) return;
+              lastEventAt = Date.now();
+              streamLatestSnapRef.current.set(nativeReqId, cur);
+              if (cur.status !== 'streaming') {
+                if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+                  cancelAnimationFrame(rafId);
+                  rafId = null;
+                }
+                pendingSnap = null;
+                flushAgentSnap(cur);
+                return;
+              }
+              pendingSnap = cur;
+              if (rafId === null) {
+                if (typeof requestAnimationFrame === 'function') {
+                  rafId = requestAnimationFrame(() => {
+                    rafId = null;
+                    if (pendingSnap && !settled) {
+                      const next = pendingSnap;
+                      pendingSnap = null;
+                      flushAgentSnap(next);
+                    }
+                  });
+                } else {
+                  pendingSnap = null;
+                  flushAgentSnap(cur);
+                }
+              }
+            };
+
             if (isScopeRunCancelled(scopeType, scopeId)) {
               void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
               settleResolve({
@@ -5723,8 +5787,10 @@ export default function App() {
               },
             );
 
+            // Fallback poll only when push events have been quiet (>750ms)
             const pollTimer = setInterval(async () => {
               if (settled) return;
+              if (Date.now() - lastEventAt < 750) return;
               try {
                 const cur = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
                   requestId: nativeReqId,
@@ -5733,7 +5799,7 @@ export default function App() {
               } catch {
                 // Ignore transient poll error
               }
-            }, 110);
+            }, 400);
             streamTimersRef.current.set(nativeReqId, pollTimer);
           });
         } catch (err) {
@@ -6060,6 +6126,66 @@ export default function App() {
       let stepHadError = false;
       let stepErrorSig: string | undefined;
 
+      // Parallel prefetch for multiple read-only native tool calls in the same step
+      const prefetchedReadOnly = new Map<number, AgentToolExecutionResult>();
+      if (isTauriRuntime()) {
+        const readOnlyIndexes: number[] = [];
+        const prefetchProj = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
+        for (let i = 0; i < parsed.toolCalls.length; i++) {
+          const tcItem = parsed.toolCalls[i];
+          if (isReadOnlyAgentTool(tcItem.name) && tcItem.name !== 'web_search') {
+            readOnlyIndexes.push(i);
+          }
+        }
+        if (readOnlyIndexes.length >= 2) {
+          await Promise.all(
+            readOnlyIndexes.map(async (idx) => {
+              const tcItem = parsed.toolCalls[idx];
+              const cacheKey = buildToolCallSignature(tcItem.name, tcItem.args);
+              if (tcItem.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
+                const cached = readOnlyCache.get(cacheKey)!;
+                prefetchedReadOnly.set(idx, {
+                  ...cached,
+                  summary: `${cached.summary} (кэш текущего прогона)`,
+                });
+                return;
+              }
+              try {
+                const effectiveArgs =
+                  tcItem.name === 'git_ci_status' && prefetchProj.remoteRepo && !tcItem.args?.repo
+                    ? { ...tcItem.args, repo: prefetchProj.remoteRepo }
+                    : tcItem.args;
+                const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                  projectId: prefetchProj.id,
+                  policy: prefetchProj.policy,
+                  toolName: tcItem.name,
+                  args: effectiveArgs,
+                  allowLocalShell: settingsRef.current.allowLocalShellTool,
+                  shellApproved: false,
+                  trustedAutoRelease: Boolean(prefetchProj.trustedAutoRelease),
+                  gitService: settingsRef.current.gitService || 'github',
+                  gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                  gitServiceToken: settingsRef.current.gitServiceToken || null,
+                });
+                if (res) {
+                  prefetchedReadOnly.set(idx, res);
+                  if (tcItem.name === 'project_read_file' && res.status === 'ok') {
+                    readOnlyCache.set(cacheKey, res);
+                  }
+                }
+              } catch (err) {
+                prefetchedReadOnly.set(idx, {
+                  status: 'error',
+                  tool_name: tcItem.name,
+                  summary: `Ошибка выполнения ${tcItem.name}`,
+                  output: formatError(err, 'unknown error'),
+                });
+              }
+            }),
+          );
+        }
+      }
+
       for (let tIdx = 0; tIdx < parsed.toolCalls.length; tIdx++) {
         if (isScopeRunCancelled(scopeType, scopeId)) {
           stoppedByUser = true;
@@ -6350,38 +6476,53 @@ export default function App() {
               };
             }
           } else {
-            try {
-              const effectiveArgs =
-                (tc.name === 'git_ci_status' || tc.name === 'git_ci_wait') &&
-                curProj.remoteRepo &&
-                !tc.args?.repo
-                  ? { ...tc.args, repo: curProj.remoteRepo }
-                  : tc.args;
-              const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                projectId: curProj.id,
-                policy: curProj.policy,
-                toolName: tc.name,
-                args: effectiveArgs,
-                allowLocalShell: settingsRef.current.allowLocalShellTool,
-                shellApproved: false,
-                trustedAutoRelease: Boolean(curProj.trustedAutoRelease),
-                gitService: settingsRef.current.gitService || 'github',
-                gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                gitServiceToken: settingsRef.current.gitServiceToken || null,
-              });
-              execResult = res || {
-                status: 'error',
-                tool_name: tc.name,
-                summary: 'Пустой ответ от диспетчера инструментов',
-                output: '',
-              };
-            } catch (err) {
+            const cacheKey = buildToolCallSignature(tc.name, tc.args);
+            const prefetched = prefetchedReadOnly.get(tIdx);
+            if (prefetched) {
+              execResult = prefetched;
+            } else if (tc.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
+              const cached = readOnlyCache.get(cacheKey)!;
               execResult = {
-                status: 'error',
-                tool_name: tc.name,
-                summary: `Ошибка выполнения ${tc.name}`,
-                output: formatError(err, 'unknown error'),
+                ...cached,
+                summary: `${cached.summary} (кэш текущего прогона)`,
               };
+            } else {
+              try {
+                const effectiveArgs =
+                  (tc.name === 'git_ci_status' || tc.name === 'git_ci_wait') &&
+                  curProj.remoteRepo &&
+                  !tc.args?.repo
+                    ? { ...tc.args, repo: curProj.remoteRepo }
+                    : tc.args;
+                const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                  projectId: curProj.id,
+                  policy: curProj.policy,
+                  toolName: tc.name,
+                  args: effectiveArgs,
+                  allowLocalShell: settingsRef.current.allowLocalShellTool,
+                  shellApproved: false,
+                  trustedAutoRelease: Boolean(curProj.trustedAutoRelease),
+                  gitService: settingsRef.current.gitService || 'github',
+                  gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                  gitServiceToken: settingsRef.current.gitServiceToken || null,
+                });
+                execResult = res || {
+                  status: 'error',
+                  tool_name: tc.name,
+                  summary: 'Пустой ответ от диспетчера инструментов',
+                  output: '',
+                };
+                if (tc.name === 'project_read_file' && execResult.status === 'ok') {
+                  readOnlyCache.set(cacheKey, execResult);
+                }
+              } catch (err) {
+                execResult = {
+                  status: 'error',
+                  tool_name: tc.name,
+                  summary: `Ошибка выполнения ${tc.name}`,
+                  output: formatError(err, 'unknown error'),
+                };
+              }
             }
           }
         }
@@ -6514,6 +6655,7 @@ export default function App() {
       const stepMutated = hasMutatingFileTool(completedCards);
       if (stepMutated) {
         anyMutatedInRun = true;
+        readOnlyCache.clear();
         void hydrateProjectDetails(targetProject.id);
       }
 
@@ -6766,6 +6908,28 @@ export default function App() {
         if (manual) {
           showToast(`CI ещё выполняется (${parsed.statusLabel})`);
         }
+        return;
+      }
+
+      if (parsed.phase === 'error') {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId && p.ciWatch
+              ? {
+                  ...p,
+                  ciWatch: {
+                    ...p.ciWatch,
+                    statusText: parsed.statusLabel,
+                    pollCount: p.ciWatch.pollCount + 1,
+                    lastCheckedAt: Date.now() + (parsed.isRateLimited ? 60_000 : 0),
+                    lastSummary: res.summary,
+                    lastOutput: res.output.slice(0, 4000),
+                  },
+                }
+              : p,
+          ),
+        );
+        if (manual) showToast(res.summary);
         return;
       }
 
@@ -7127,44 +7291,56 @@ export default function App() {
         }
 
         if (proj.remoteRepo || proj.rootPath.trim()) {
-          try {
-            const ciRes = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-              projectId: proj.id,
-              policy: 'watch',
-              toolName: 'git_ci_status',
-              args: {
-                ...(proj.remoteRepo ? { repo: proj.remoteRepo } : {}),
-                wait: false,
-              },
-              allowLocalShell: false,
-              shellApproved: false,
-              trustedAutoRelease: false,
-              gitService: settingsRef.current.gitService || 'github',
-              gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-              gitServiceToken: settingsRef.current.gitServiceToken || null,
-            });
-            if (ciRes && ciRes.status !== 'blocked') {
-              const parsed = parseCiToolOutcome(ciRes.summary, ciRes.output, ciRes.status);
-              ciSummary = `${parsed.statusLabel} — ${ciRes.summary}`;
-              if (parsed.phase === 'failure') {
-                hasAlert = true;
-                ciAlertKey = String(parsed.runId || ciRes.summary);
-                ciAlertUrl = parsed.webUrl;
-                alertsText = `Обнаружен сбой CI: ${ciRes.summary}\n\n${ciRes.output.slice(0, 12000)}`;
-                ciErrorDigestMd = buildCiFailureDigestMarkdown({
-                  projectName: proj.name,
-                  summary: ciRes.summary,
-                  rawOutput: ciRes.output,
-                  runId: parsed.runId,
-                  branch: parsed.branch ?? proj.gitBranch,
-                  webUrl: parsed.webUrl,
-                });
-              } else if (parsed.phase === 'success') {
-                watchLastAlertKeyRef.current.set(proj.id, '__ok__');
+          const backoffUntil = watchRateLimitUntilRef.current.get(proj.id) ?? 0;
+          if (!manual && Date.now() < backoffUntil) {
+            ciSummary = `Пауза опроса GitHub API (лимит запросов до ${new Date(backoffUntil).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })})`;
+          } else {
+            try {
+              const ciRes = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                projectId: proj.id,
+                policy: 'watch',
+                toolName: 'git_ci_status',
+                args: {
+                  ...(proj.remoteRepo ? { repo: proj.remoteRepo } : {}),
+                  ...(proj.gitBranch?.trim() ? { branch: proj.gitBranch.trim() } : {}),
+                  wait: false,
+                },
+                allowLocalShell: false,
+                shellApproved: false,
+                trustedAutoRelease: false,
+                gitService: settingsRef.current.gitService || 'github',
+                gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                gitServiceToken: settingsRef.current.gitServiceToken || null,
+              });
+              if (ciRes && ciRes.status !== 'blocked') {
+                const parsed = parseCiToolOutcome(ciRes.summary, ciRes.output, ciRes.status);
+                ciSummary = `${parsed.statusLabel} — ${ciRes.summary}`;
+                if (parsed.phase === 'failure') {
+                  hasAlert = true;
+                  ciAlertKey = String(parsed.runId || ciRes.summary);
+                  ciAlertUrl = parsed.webUrl;
+                  alertsText = `Обнаружен сбой CI: ${ciRes.summary}\n\n${ciRes.output.slice(0, 12000)}`;
+                  ciErrorDigestMd = buildCiFailureDigestMarkdown({
+                    projectName: proj.name,
+                    summary: ciRes.summary,
+                    rawOutput: ciRes.output,
+                    runId: parsed.runId,
+                    branch: parsed.branch ?? proj.gitBranch,
+                    webUrl: parsed.webUrl,
+                  });
+                } else if (parsed.phase === 'error') {
+                  alertsText = `Не удалось проверить CI (это НЕ падение сборки): ${ciRes.summary}\n\n${ciRes.output.slice(0, 2000)}`;
+                  if (parsed.isRateLimited) {
+                    watchRateLimitUntilRef.current.set(proj.id, Date.now() + 5 * 60_000);
+                  }
+                } else if (parsed.phase === 'success') {
+                  watchRateLimitUntilRef.current.delete(proj.id);
+                }
               }
+            } catch (ciErr) {
+              ciSummary = `Ошибка проверки CI — ${formatError(ciErr, 'недоступен API')}`;
+              alertsText = ciSummary;
             }
-          } catch {
-            // Remote CI may not be configured
           }
         }
       } else {
@@ -7206,9 +7382,12 @@ export default function App() {
         }
       }
 
+      const ciCheckFailed = !hasAlert && alertsText !== 'Критических сбоев не обнаружено.';
       const summaryLine = hasAlert
-        ? `Сбой CI · обновлена сводка (${formatTime()})`
-        : `OK · ${ciSummary.slice(0, 80)} (${formatTime()})`;
+        ? `Сбой CI: ${ciSummary.slice(0, 120)} (${formatTime()})`
+        : ciCheckFailed
+          ? `Ошибка проверки: ${ciSummary.slice(0, 120)} (${formatTime()})`
+          : `OK · ${ciSummary.slice(0, 90)} (${formatTime()})`;
 
       setProjects((prev) =>
         prev.map((p) => {
@@ -7223,7 +7402,7 @@ export default function App() {
               lastDigestAt: nowIso,
               lastDigestPath: savedPath,
               lastSummary: summaryLine,
-              lastError: null,
+              lastError: ciCheckFailed ? ciSummary : null,
             },
           };
         }),
@@ -7235,11 +7414,13 @@ export default function App() {
           : prev,
       );
 
-      appendLog('info', 'agent::watch', `Watch [${proj.name}]: ${summaryLine}`);
+      appendLog(ciCheckFailed ? 'warn' : 'info', 'agent::watch', `Watch [${proj.name}]: ${summaryLine}`);
+
+      const shouldPostToChat = settingsRef.current.watchPostToChat ?? true;
+      const hadBaseline = watchLastAlertKeyRef.current.has(proj.id);
+      const prevAlertKey = watchLastAlertKeyRef.current.get(proj.id);
 
       if (hasAlert) {
-        const hadBaseline = watchLastAlertKeyRef.current.has(proj.id);
-        const prevAlertKey = watchLastAlertKeyRef.current.get(proj.id);
         const nextKey = ciAlertKey || '__alert__';
         const isNewAlert = prevAlertKey !== nextKey;
         watchLastAlertKeyRef.current.set(proj.id, nextKey);
@@ -7249,6 +7430,21 @@ export default function App() {
           notifyModelOutcome('error');
         }
         if (manual || (hadBaseline && isNewAlert)) {
+          if (shouldPostToChat) {
+            updateMessagesForScope('agent', proj.id, (prev) => [
+              ...prev,
+              {
+                id: `watch-alert-${Date.now()}`,
+                role: 'assistant',
+                isSystemTrigger: true,
+                systemTriggerSummary: `Watch: обнаружен сбой CI — ${ciSummary}`,
+                content: `**Watch [${proj.name}]**: ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}`,
+                createdAt: formatTime(),
+                inContext: false,
+                temporaryContext: false,
+              },
+            ]);
+          }
           void dispatchTriggerEvent({
             kind: 'ci_failed',
             projectId: proj.id,
@@ -7260,11 +7456,29 @@ export default function App() {
             url: ciAlertUrl,
           });
         }
-      } else {
+      } else if (!ciCheckFailed) {
+        const recoveredFromFailure = hadBaseline && prevAlertKey && prevAlertKey !== '__ok__';
         watchLastAlertKeyRef.current.set(proj.id, '__ok__');
+        if (recoveredFromFailure && shouldPostToChat) {
+          updateMessagesForScope('agent', proj.id, (prev) => [
+            ...prev,
+            {
+              id: `watch-ok-${Date.now()}`,
+              role: 'assistant',
+              isSystemTrigger: true,
+              systemTriggerSummary: `Watch: CI снова успешен — ${ciSummary}`,
+              content: `**Watch [${proj.name}]**: сборка восстановлена — ${ciSummary}`,
+              createdAt: formatTime(),
+              inContext: false,
+              temporaryContext: false,
+            },
+          ]);
+        }
         if (manual) {
           showToast(`Watch: сводка «${proj.name}» обновлена`);
         }
+      } else if (manual) {
+        showToast(summaryLine);
       }
     } catch (err) {
       const msg = formatError(err, 'Ошибка проверки Watch');
@@ -8848,7 +9062,14 @@ export default function App() {
                 return;
               }
 
-              void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applySnap).then(
+              let lastChatEventAt = Date.now();
+              const applySnapEvent = (snap: StreamSnapshot) => {
+                if (snap.request_id !== nativeReqId || settled) return;
+                lastChatEventAt = Date.now();
+                applySnap(snap);
+              };
+
+              void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applySnapEvent).then(
                 (unlisten) => {
                   if (settled) unlisten();
                   else streamUnlistenRef.current.set(nativeReqId, unlisten);
@@ -8857,15 +9078,16 @@ export default function App() {
 
               const pollTimer = setInterval(async () => {
                 if (settled) return;
+                if (Date.now() - lastChatEventAt < 750) return;
                 try {
                   const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
                     requestId: nativeReqId,
                   });
-                  if (snap) applySnap(snap);
+                  if (snap) applySnapEvent(snap);
                 } catch {
                   // Ignore transient poll error
                 }
-              }, 110);
+              }, 400);
 
               streamTimersRef.current.set(nativeReqId, pollTimer);
             });
@@ -9398,21 +9620,28 @@ export default function App() {
               settleResolve();
               return;
             }
-            void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applySnap).then((unlisten) => {
+            let lastRegenEventAt = Date.now();
+            const applyRegenSnap = (snap: StreamSnapshot) => {
+              if (snap.request_id !== nativeReqId || settled) return;
+              lastRegenEventAt = Date.now();
+              applySnap(snap);
+            };
+            void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applyRegenSnap).then((unlisten) => {
               if (settled) unlisten();
               else streamUnlistenRef.current.set(nativeReqId, unlisten);
             });
             const pollTimer = setInterval(async () => {
               if (settled) return;
+              if (Date.now() - lastRegenEventAt < 750) return;
               try {
                 const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
                   requestId: nativeReqId,
                 });
-                if (snap) applySnap(snap);
+                if (snap) applyRegenSnap(snap);
               } catch {
                 // Ignore transient poll error
               }
-            }, 110);
+            }, 400);
             streamTimersRef.current.set(nativeReqId, pollTimer);
           });
           setChats((prev) => {
@@ -10643,7 +10872,7 @@ export default function App() {
             {mode === 'agent' && isVerticalLayout && (
               <AgentSidePanel
                 key={`${activeProject.id}-overlay`}
-                project={activeProject}
+                project={activeProjectForPanels}
                 tab={agentSideTab}
                 isOverlay
                 platform={settings.platform}
@@ -10912,7 +11141,7 @@ export default function App() {
                             return (
                               <AgentSidePanel
                                 key={`${activeProject.id}-grid-${cell.panel}`}
-                                project={activeProject}
+                                project={activeProjectForPanels}
                                 tab={cell.panel}
                                 isOverlay={false}
                                 fillContainer
@@ -11207,7 +11436,7 @@ export default function App() {
                                       className="flex min-h-0 min-w-0 h-full overflow-hidden"
                                     >
                                       <AgentSidePanel
-                                        project={activeProject}
+                                        project={activeProjectForPanels}
                                         tab={panelTab}
                                         isOverlay={false}
                                         fillContainer
@@ -11344,7 +11573,7 @@ export default function App() {
                         <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
                       </div>
                       <AgentSidePanel
-                        project={activeProject}
+                        project={activeProjectForPanels}
                         tab={panelTab}
                         isOverlay={false}
                         widthPx={panelWidth}
@@ -11513,8 +11742,15 @@ export default function App() {
           showToast(res.message);
           return res;
         }}
-        onSave={async (projectId, patch) => {
+        onSave={async (projectId, rawPatch) => {
           const prevProject = projectsRef.current.find((p) => p.id === projectId);
+          // Auto-clear legacy fake template gitDirOverride if rootPath changed to a real project folder
+          const patch =
+            prevProject &&
+            prevProject.rootPath !== rawPatch.rootPath &&
+            rawPatch.gitDirOverride?.trim().toLowerCase() === 'c:\\gitrepos\\mwai.git'
+              ? { ...rawPatch, gitDirOverride: '' }
+              : rawPatch;
           const pathChanged =
             Boolean(prevProject) &&
             (prevProject!.rootPath !== patch.rootPath ||

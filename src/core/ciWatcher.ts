@@ -1,4 +1,4 @@
-export type CiRunPhase = 'pending' | 'success' | 'failure' | 'unknown';
+export type CiRunPhase = 'pending' | 'success' | 'failure' | 'error' | 'unknown';
 
 export interface ProjectCiWatch {
   id: string;
@@ -26,11 +26,14 @@ export interface ParsedCiCheckOutcome {
   branch?: string;
   webUrl?: string;
   statusLabel: string;
+  isRateLimited?: boolean;
 }
 
 const PENDING_RE = /\b(queued|in_progress|waiting|requested|pending|running|created|preparing|scheduled|building)\b/i;
 const FAILED_RE = /\b(failure|failed|timed_out|cancelled|canceled|action_required|stopped)\b/i;
 const SUCCESS_RE = /\b(success|passed|completed\/success|successful)\b/i;
+const RATE_LIMIT_RE = /\b(rate\s*limit|http\s*429|http\s*403\b.*(?:rate|limit|quota))\b/i;
+const CHECK_ERROR_RE = /(?:http\s*[45]\d\d|сетевая ошибка|не удалось определить репозиторий|ошибка создания http|timeout|timed out)/i;
 
 export function parseCiToolOutcome(summary: string, output: string, toolStatus?: string): ParsedCiCheckOutcome {
   const combined = `${summary}\n${output}`;
@@ -40,6 +43,7 @@ export function parseCiToolOutcome(summary: string, output: string, toolStatus?:
   const webUrl = urlMatch ? urlMatch[0] : undefined;
   const branchMatch = combined.match(/\(([^)\s]+)\)/);
   const branch = branchMatch && !/^\d/.test(branchMatch[1]) && !branchMatch[1].includes('/') ? branchMatch[1] : undefined;
+  const isRateLimited = RATE_LIMIT_RE.test(combined);
 
   // Explicit structured tag emitted by Rust backend takes highest precedence.
   const tagMatch = output.match(/\[CI_STATE:(pending|success|failure)\]/i);
@@ -59,6 +63,18 @@ export function parseCiToolOutcome(summary: string, output: string, toolStatus?:
     };
   }
 
+  // API / network / missing origin errors are NOT CI build failures.
+  if (toolStatus === 'error' && (isRateLimited || CHECK_ERROR_RE.test(combined))) {
+    return {
+      phase: 'error',
+      runId,
+      branch,
+      webUrl,
+      isRateLimited,
+      statusLabel: isRateLimited ? 'Лимит запросов GitHub API' : 'Ошибка проверки CI',
+    };
+  }
+
   // Inspect first line / summary before older runs in history list.
   const firstLine = `${summary}\n${output.split(/\r?\n/)[0] ?? ''}`;
   if (toolStatus === 'error' && FAILED_RE.test(combined)) {
@@ -74,7 +90,14 @@ export function parseCiToolOutcome(summary: string, output: string, toolStatus?:
     return { phase: 'success', runId, branch, webUrl, statusLabel: 'Успешно' };
   }
   if (toolStatus === 'error') {
-    return { phase: 'failure', runId, branch, webUrl, statusLabel: 'Ошибка проверки CI' };
+    return {
+      phase: 'error',
+      runId,
+      branch,
+      webUrl,
+      isRateLimited,
+      statusLabel: isRateLimited ? 'Лимит запросов GitHub API' : 'Ошибка проверки CI',
+    };
   }
   return { phase: 'unknown', runId, branch, webUrl, statusLabel: 'Неизвестно' };
 }

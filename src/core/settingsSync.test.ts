@@ -356,7 +356,7 @@ test('sanitizeSeedProjectsForPlatform strips Windows C:\\ paths on Linux, macOS,
 
   const winProjects = sanitizeSeedProjectsForPlatform(SEED_PROJECTS, 'windows');
   assert.equal(winProjects[0].rootPath, 'C:\\Projects\\mwai');
-  assert.equal(winProjects[0].gitDirOverride, 'C:\\GitRepos\\mwai.git');
+  assert.equal(winProjects[0].gitDirOverride, undefined);
 });
 
 test('portable sync preserves per-OS project platformPaths without leaking incompatible OS paths', () => {

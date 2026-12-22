@@ -133,3 +133,43 @@ test('buildOpenAiMessages preserves compact tool_call/tool_result examples acros
   assert.equal(msgs[3].content, 'Продолжай шаг 6');
 });
 
+test('buildOpenAiMessages keeps key args on large tool calls and retains outputText only for last 3 tool traces', () => {
+  const makeToolTurn = (id: string, path: string, output: string, bigArg = false): MessageItem => ({
+    id,
+    role: 'assistant',
+    content: '',
+    createdAt: '10:00',
+    inContext: true,
+    temporaryContext: false,
+    toolCalls: [
+      {
+        id: `tc-${id}`,
+        toolName: 'project_edit_file',
+        timestamp: '10:00:01',
+        status: 'ok',
+        summary: `Отредактирован ${path}`,
+        argsPreview: `{"path":"${path}"}`,
+        argsText: bigArg
+          ? JSON.stringify({ path, old_text: 'a'.repeat(500), new_text: 'b'.repeat(500) })
+          : JSON.stringify({ path }),
+        outputText: output,
+      },
+    ],
+  });
+
+  const history: MessageItem[] = [
+    makeToolTurn('a1', 'src/old.ts', 'OLD_OUTPUT_MARKER'),
+    makeToolTurn('a2', 'src/r2.ts', 'RECENT_2_MARKER', true),
+    makeToolTurn('a3', 'src/r3.ts', 'RECENT_3_MARKER'),
+    makeToolTurn('a4', 'src/r4.ts', 'RECENT_4_MARKER'),
+  ];
+
+  const msgs = buildOpenAiMessages(history, 'next', 'sys');
+  // a1 is older than last 3 traces -> output omitted
+  assert.doesNotMatch(msgs[2].content, /OLD_OUTPUT_MARKER/);
+  // a2 had >420 char args -> key arg `path` preserved instead of `{}`
+  assert.match(msgs[3].content, /"path":"src\/r2\.ts"/);
+  assert.match(msgs[4].content, /RECENT_2_MARKER/);
+  assert.match(msgs[6].content, /RECENT_3_MARKER/);
+  assert.match(msgs[8].content, /RECENT_4_MARKER/);
+});

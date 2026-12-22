@@ -147,5 +147,41 @@ test('Stage 2 LLM compaction prompt extracts older turns and preserves Stage 3 p
   );
 });
 
-
-
+test('3-stage compaction pins modified files and recent tool errors as explicit anchors', () => {
+  const msgs: MessageItem[] = [
+    ...Array.from({ length: 4 }, (_, i) => makeMsg(i + 1)),
+    {
+      id: 'm-edit',
+      role: 'assistant',
+      content: 'Правка файла',
+      createdAt: '10:05',
+      inContext: true,
+      temporaryContext: false,
+      toolCalls: [
+        {
+          id: 'tc-edit',
+          toolName: 'project_edit_file',
+          timestamp: '10:05:01',
+          status: 'ok',
+          summary: 'Обновлён файл',
+          argsPreview: '{"path":"src/App.tsx"}',
+        },
+        {
+          id: 'tc-fail',
+          toolName: 'project_run_command',
+          timestamp: '10:05:02',
+          status: 'error',
+          summary: 'cargo check failed',
+          argsPreview: '{"command":"cargo check"}',
+        },
+      ],
+    },
+    ...Array.from({ length: 4 }, (_, i) => makeMsg(i + 10)),
+  ];
+  const res = runThreeStageCompaction({ messages: msgs, keepRecent: 4, nowTime: '10:10' });
+  assert.ok(res.summaryMessage);
+  assert.match(res.summaryMessage!.content, /Изменённые файлы/);
+  assert.match(res.summaryMessage!.content, /src\/App\.tsx/);
+  assert.match(res.summaryMessage!.content, /Ошибки \/ проверки для контроля/);
+  assert.match(res.summaryMessage!.content, /cargo check failed/);
+});

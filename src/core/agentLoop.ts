@@ -58,6 +58,23 @@ const MUTATING_FILE_TOOLS = new Set([
   'git_repair_state',
 ]);
 
+const READ_ONLY_AGENT_TOOLS = new Set([
+  'project_list_files',
+  'project_glob',
+  'project_read_file',
+  'project_grep',
+  'project_search_text',
+  'git_status',
+  'git_diff',
+  'git_log',
+  'git_ci_status',
+  'web_search',
+]);
+
+export function isReadOnlyAgentTool(name: string): boolean {
+  return READ_ONLY_AGENT_TOOLS.has(name.trim());
+}
+
 export function hasMutatingFileTool(calls: Array<{ toolName: string; status: string }>): boolean {
   return calls.some(
     (c) =>

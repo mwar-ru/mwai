@@ -249,6 +249,24 @@ export function WatchTelegramSettingsPanel({
           />
         </label>
 
+        <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/50">
+          <div>
+            <div className="font-medium text-slate-800 dark:text-slate-100">
+              Дублировать события Watch (сбой / восстановление CI) в чат проекта
+            </div>
+            <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+              Показывает краткое системное уведомление прямо в ленте проекта, даже если Telegram-бот не подключён.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            data-testid="watch-post-to-chat-toggle"
+            checked={settings.watchPostToChat ?? true}
+            onChange={(e) => onUpdateSettings({ watchPostToChat: e.target.checked })}
+            className="h-4 w-4 accent-teal-600 shrink-0"
+          />
+        </label>
+
         <div>
           <div className="mb-1 flex items-center justify-between gap-2">
             <label

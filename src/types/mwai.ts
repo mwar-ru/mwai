@@ -401,6 +401,8 @@ export interface SettingsState {
   minimizeToTray: boolean;
   autostartEnabled: boolean;
   allowLocalShellTool: boolean;
+  showGitignoredFiles?: boolean;
+  watchPostToChat?: boolean;
   maxAgentSteps: number;
   unlimitedAgentSteps?: boolean;
   autoSelfLearn?: boolean;

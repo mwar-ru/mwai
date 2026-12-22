@@ -1601,10 +1601,22 @@ pub async fn execute_project_tool_async(
                 }
                 Ok(resp) => {
                     let code = resp.status();
+                    let remaining = resp
+                        .headers()
+                        .get("x-ratelimit-remaining")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let is_rate_limited = code.as_u16() == 429 || (code.as_u16() == 403 && remaining == "0");
+                    let summary = if is_rate_limited {
+                        "GitHub API rate limit (HTTP 403/429 — укажите GITHUB_TOKEN или увеличьте интервал Watch)".to_string()
+                    } else {
+                        format!("GitHub Actions API вернул HTTP {code}")
+                    };
                     return AgentToolExecutionResult {
                         status: "error".to_string(),
                         tool_name: normalized.to_string(),
-                        summary: format!("GitHub Actions API вернул HTTP {code}"),
+                        summary,
                         output: format!(
                             "Не удалось получить список запусков для {slug}. Проверьте вручную: https://github.com/{slug}/actions"
                         ),
