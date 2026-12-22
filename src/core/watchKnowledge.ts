@@ -69,14 +69,66 @@ export function sanitizeProjectSlug(nameOrId: string): string {
 export function normalizeRemoteRepoInput(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';
+
+  const cleanSlugPath = (path: string, multiSegmentGroup = false): string => {
+    const noQuery = path.split(/[?#]/)[0].replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').replace(/\/+$/g, '');
+    const parts = noQuery.split('/').filter(Boolean);
+    if (parts.length < 2) return noQuery;
+    if (!multiSegmentGroup && parts.length > 2) {
+      return `${parts[0]}/${parts[1]}`;
+    }
+    if (multiSegmentGroup) {
+      const dashIdx = parts.indexOf('-');
+      if (dashIdx >= 2) {
+        return parts.slice(0, dashIdx).join('/');
+      }
+      const trailingRoutes = new Set([
+        'issues',
+        'merge_requests',
+        'pipelines',
+        'jobs',
+        'branches',
+        'tags',
+        'releases',
+        'commits',
+        'settings',
+        'wiki',
+      ]);
+      if (parts.length > 2 && trailingRoutes.has(parts[parts.length - 1].toLowerCase())) {
+        return parts.slice(0, -1).join('/');
+      }
+    }
+    return parts.join('/');
+  };
+
+  // ssh://git@host/owner/repo.git
+  const sshUrlMatch = trimmed.match(/^ssh:\/\/(?:[^@\s]+@)?([^/\s]+)\/([^\s#?]+)$/i);
+  if (sshUrlMatch) {
+    return cleanSlugPath(sshUrlMatch[2], sshUrlMatch[1].toLowerCase().includes('gitlab'));
+  }
+
   // https://github.com/owner/repo(.git) -> owner/repo
   const httpsMatch = trimmed.match(
-    /^https?:\/\/[^/]+\/([^/\s]+\/[^/\s#?]+?)(?:\.git)?(?:\/.*)?$/i,
+    /^https?:\/\/([^/\s]+)\/([^\s#?]+)(?:[?#].*)?$/i,
   );
-  if (httpsMatch) return httpsMatch[1];
+  if (httpsMatch) {
+    return cleanSlugPath(httpsMatch[2], httpsMatch[1].toLowerCase().includes('gitlab'));
+  }
+
   // git@github.com:owner/repo.git -> owner/repo
-  const sshMatch = trimmed.match(/^[^@\s]+@[^:\s]+:([^/\s]+\/[^/\s#?]+?)(?:\.git)?$/i);
-  if (sshMatch) return sshMatch[1];
+  const sshMatch = trimmed.match(/^[^@\s]+@([^:\s]+):([^\s#?]+)$/i);
+  if (sshMatch) {
+    return cleanSlugPath(sshMatch[2], sshMatch[1].toLowerCase().includes('gitlab'));
+  }
+
+  // Bare known host without scheme: github.com/owner/repo
+  const bareHostMatch = trimmed.match(
+    /^(?:www\.)?(github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/([^\s#?]+)$/i,
+  );
+  if (bareHostMatch) {
+    return cleanSlugPath(bareHostMatch[2], bareHostMatch[1].toLowerCase().includes('gitlab'));
+  }
+
   return trimmed.replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
 }
 

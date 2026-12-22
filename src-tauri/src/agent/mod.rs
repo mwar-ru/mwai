@@ -966,8 +966,12 @@ pub async fn execute_project_tool_async(
             .map(|n| n.clamp(5, 60))
             .unwrap_or(15);
 
+        let service_hint = format!(
+            "{trimmed_remote} {}",
+            explicit_repo.as_deref().unwrap_or("")
+        );
         let detected_service = explicit_service.unwrap_or_else(|| {
-            let low = trimmed_remote.to_ascii_lowercase();
+            let low = service_hint.to_ascii_lowercase();
             if low.contains("gitlab") {
                 "gitlab".to_string()
             } else if low.contains("gitea") || low.contains("forgejo") || low.contains("codeberg.org") {
@@ -979,29 +983,140 @@ pub async fn execute_project_tool_async(
             }
         });
 
-        let extract_host_and_slug = |raw: &str| -> (Option<String>, String) {
-            if let Some(rest) = raw.strip_prefix("https://").or_else(|| raw.strip_prefix("http://")) {
-                let scheme = if raw.starts_with("https://") { "https://" } else { "http://" };
-                if let Some((host, path)) = rest.split_once('/') {
-                    let slug = path.trim_end_matches('/').trim_end_matches(".git").to_string();
-                    return (Some(format!("{scheme}{host}")), slug);
+        let clean_repo_slug_path = |raw_path: &str, multi_segment_group: bool| -> String {
+            let trimmed = raw_path
+                .split(['?', '#'])
+                .next()
+                .unwrap_or("")
+                .trim_matches('/')
+                .trim_end_matches(".git")
+                .trim_matches('/');
+            let mut parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
+            if parts.len() < 2 {
+                return String::new();
+            }
+            if !multi_segment_group && parts.len() > 2 {
+                parts.truncate(2);
+            } else if multi_segment_group {
+                if let Some(dash_idx) = parts.iter().position(|p| *p == "-") {
+                    if dash_idx >= 2 {
+                        parts.truncate(dash_idx);
+                    }
+                } else if parts.len() > 2
+                    && matches!(
+                        parts.last().map(|s| s.to_ascii_lowercase()).as_deref(),
+                        Some(
+                            "issues"
+                                | "merge_requests"
+                                | "pipelines"
+                                | "jobs"
+                                | "branches"
+                                | "tags"
+                                | "releases"
+                                | "commits"
+                                | "settings"
+                                | "wiki"
+                        )
+                    )
+                {
+                    parts.pop();
                 }
             }
-            if let Some(at_pos) = raw.find('@') {
-                let after_at = &raw[at_pos + 1..];
+            parts.join("/")
+        };
+
+        let extract_host_and_slug = |raw: &str| -> (Option<String>, String) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return (None, String::new());
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.starts_with("ssh://") {
+                let rest = &trimmed[6..];
+                let without_user = rest.rsplit('@').next().unwrap_or(rest);
+                if let Some((host_port, path)) = without_user.split_once('/') {
+                    let clean_host = host_port
+                        .split(':')
+                        .next()
+                        .unwrap_or(host_port)
+                        .trim_start_matches("www.");
+                    let is_gitlab = clean_host.to_ascii_lowercase().contains("gitlab");
+                    let slug = clean_repo_slug_path(path, is_gitlab);
+                    if !clean_host.is_empty() && slug.contains('/') {
+                        return (Some(format!("https://{clean_host}")), slug);
+                    }
+                }
+            }
+            if lower.starts_with("https://") || lower.starts_with("http://") {
+                let is_https = lower.starts_with("https://");
+                let scheme = if is_https { "https://" } else { "http://" };
+                let rest = &trimmed[scheme.len()..];
+                if let Some((authority, path)) = rest.split_once('/') {
+                    let clean_host = authority
+                        .rsplit('@')
+                        .next()
+                        .unwrap_or(authority)
+                        .trim_start_matches("www.");
+                    let is_gitlab = clean_host.to_ascii_lowercase().contains("gitlab");
+                    let slug = clean_repo_slug_path(path, is_gitlab);
+                    if !clean_host.is_empty() && slug.contains('/') {
+                        return (Some(format!("{scheme}{clean_host}")), slug);
+                    }
+                }
+            }
+            if let Some(at_pos) = trimmed.find('@') {
+                let after_at = &trimmed[at_pos + 1..];
                 if let Some((host, path)) = after_at.split_once(':') {
-                    let slug = path.trim_start_matches('/').trim_end_matches('/').trim_end_matches(".git").to_string();
-                    return (Some(format!("https://{host}")), slug);
+                    let clean_host = host.trim().trim_start_matches("www.");
+                    let is_gitlab = clean_host.to_ascii_lowercase().contains("gitlab");
+                    let slug = clean_repo_slug_path(path, is_gitlab);
+                    if !clean_host.is_empty() && slug.contains('/') {
+                        return (Some(format!("https://{clean_host}")), slug);
+                    }
+                }
+            }
+            for known in [
+                "github.com/",
+                "www.github.com/",
+                "gitlab.com/",
+                "www.gitlab.com/",
+                "bitbucket.org/",
+                "www.bitbucket.org/",
+                "codeberg.org/",
+            ] {
+                if lower.starts_with(known) {
+                    let rest = &trimmed[known.len()..];
+                    let host = known.trim_end_matches('/').trim_start_matches("www.");
+                    let is_gitlab = host.contains("gitlab");
+                    let slug = clean_repo_slug_path(rest, is_gitlab);
+                    if slug.contains('/') {
+                        return (Some(format!("https://{host}")), slug);
+                    }
                 }
             }
             (None, String::new())
         };
 
+        let (explicit_origin_base, explicit_parsed_slug) = explicit_repo
+            .as_deref()
+            .map(&extract_host_and_slug)
+            .unwrap_or((None, String::new()));
         let (remote_origin_base, remote_slug) = extract_host_and_slug(trimmed_remote);
-        let slug = explicit_repo
-            .filter(|s| s.contains('/'))
-            .map(|s| s.trim().trim_end_matches(".git").to_string())
-            .unwrap_or(remote_slug);
+        let slug = if !explicit_parsed_slug.is_empty() {
+            explicit_parsed_slug
+        } else {
+            explicit_repo
+                .as_deref()
+                .map(|s| {
+                    s.trim()
+                        .trim_matches('/')
+                        .trim_end_matches(".git")
+                        .trim_matches('/')
+                        .to_string()
+                })
+                .filter(|s| s.contains('/'))
+                .unwrap_or(remote_slug)
+        };
 
         if !slug.contains('/') {
             return AgentToolExecutionResult {
@@ -1037,6 +1152,7 @@ pub async fn execute_project_tool_async(
         };
 
         let service_base = explicit_base
+            .or(explicit_origin_base)
             .or(remote_origin_base)
             .unwrap_or_else(|| match detected_service.as_str() {
                 "gitlab" => "https://gitlab.com".to_string(),
@@ -1419,15 +1535,18 @@ pub async fn execute_project_tool_async(
             }
 
             // Default: GitHub Actions
-            let gh_api_base = if service_base == "https://github.com"
-                || service_base == "http://github.com"
-                || service_base.is_empty()
+            let norm_base = service_base.trim().trim_end_matches('/');
+            let gh_api_base = if norm_base.eq_ignore_ascii_case("https://github.com")
+                || norm_base.eq_ignore_ascii_case("http://github.com")
+                || norm_base.eq_ignore_ascii_case("https://www.github.com")
+                || norm_base.eq_ignore_ascii_case("http://www.github.com")
+                || norm_base.is_empty()
             {
                 "https://api.github.com".to_string()
-            } else if service_base.contains("api.github.com") {
-                service_base.clone()
+            } else if norm_base.to_ascii_lowercase().contains("api.github.com") {
+                norm_base.to_string()
             } else {
-                format!("{service_base}/api/v3")
+                format!("{norm_base}/api/v3")
             };
             let api_url = if let Some(rid) = target_run_id {
                 format!("{gh_api_base}/repos/{slug}/actions/runs/{rid}")
@@ -1619,6 +1738,8 @@ pub async fn execute_project_tool_async(
                     let is_rate_limited = code.as_u16() == 429 || (code.as_u16() == 403 && remaining == "0");
                     let summary = if is_rate_limited {
                         "GitHub API rate limit (HTTP 403/429 — укажите GITHUB_TOKEN или увеличьте интервал Watch)".to_string()
+                    } else if code.as_u16() == 404 {
+                        format!("GitHub Actions API вернул HTTP 404 (репозиторий {slug} не найден или приватный без токена)")
                     } else {
                         format!("GitHub Actions API вернул HTTP {code}")
                     };
@@ -1627,7 +1748,7 @@ pub async fn execute_project_tool_async(
                         tool_name: normalized.to_string(),
                         summary,
                         output: format!(
-                            "Не удалось получить список запусков для {slug}. Проверьте вручную: https://github.com/{slug}/actions"
+                            "Не удалось получить список запусков для {slug} ({api_url}). Если репозиторий приватный, проверьте GitHub-токен (Actions: Read / repo). Вручную: https://github.com/{slug}/actions"
                         ),
                     };
                 }

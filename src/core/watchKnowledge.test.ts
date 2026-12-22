@@ -18,8 +18,14 @@ test('isReadOnlyAgentPolicy blocks mutations for both plan and watch', () => {
 
 test('normalizeRemoteRepoInput parses GitHub/GitLab HTTPS, SSH, and owner/repo formats', () => {
   assert.equal(normalizeRemoteRepoInput('https://github.com/mwarr/mwai.git'), 'mwarr/mwai');
+  assert.equal(normalizeRemoteRepoInput('https://github.com/mwar-ru/mwai'), 'mwar-ru/mwai');
+  assert.equal(normalizeRemoteRepoInput('https://github.com/mwar-ru/mwai/actions'), 'mwar-ru/mwai');
+  assert.equal(normalizeRemoteRepoInput('https://token@github.com/mwar-ru/mwai.git'), 'mwar-ru/mwai');
+  assert.equal(normalizeRemoteRepoInput('ssh://git@github.com/mwar-ru/mwai.git'), 'mwar-ru/mwai');
+  assert.equal(normalizeRemoteRepoInput('github.com/mwar-ru/mwai'), 'mwar-ru/mwai');
   assert.equal(normalizeRemoteRepoInput('git@github.com:mwarr/mwai.git'), 'mwarr/mwai');
   assert.equal(normalizeRemoteRepoInput('https://gitlab.com/team/app/issues'), 'team/app');
+  assert.equal(normalizeRemoteRepoInput('https://gitlab.com/org/sub/app/-/pipelines'), 'org/sub/app');
   assert.equal(normalizeRemoteRepoInput('  mwarr/mwttt  '), 'mwarr/mwttt');
 });
 

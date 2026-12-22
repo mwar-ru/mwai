@@ -296,6 +296,7 @@ import {
   createDefaultWatchState,
   formatPlanMarkdown,
   isReadOnlyAgentPolicy,
+  normalizeRemoteRepoInput,
   readKnowledgeDocLocalMirror,
   renderWatchDigestMarkdown,
   sanitizeProjectSlug,
@@ -6519,9 +6520,13 @@ export default function App() {
                 return;
               }
               try {
+                const rawPrefetchRepo =
+                  typeof tcItem.args?.repo === 'string' && tcItem.args.repo.trim()
+                    ? tcItem.args.repo
+                    : prefetchProj.remoteRepo;
                 const effectiveArgs =
-                  tcItem.name === 'git_ci_status' && prefetchProj.remoteRepo && !tcItem.args?.repo
-                    ? { ...tcItem.args, repo: prefetchProj.remoteRepo }
+                  tcItem.name === 'git_ci_status' && rawPrefetchRepo
+                    ? { ...tcItem.args, repo: normalizeRemoteRepoInput(rawPrefetchRepo) }
                     : tcItem.args;
                 const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
                   projectId: prefetchProj.id,
@@ -6861,11 +6866,13 @@ export default function App() {
               };
             } else {
               try {
+                const rawExecRepo =
+                  typeof tc.args?.repo === 'string' && tc.args.repo.trim()
+                    ? tc.args.repo
+                    : curProj.remoteRepo;
                 const effectiveArgs =
-                  (tc.name === 'git_ci_status' || tc.name === 'git_ci_wait') &&
-                  curProj.remoteRepo &&
-                  !tc.args?.repo
-                    ? { ...tc.args, repo: curProj.remoteRepo }
+                  (tc.name === 'git_ci_status' || tc.name === 'git_ci_wait') && rawExecRepo
+                    ? { ...tc.args, repo: normalizeRemoteRepoInput(rawExecRepo) }
                     : tc.args;
                 const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
                   projectId: curProj.id,
@@ -7265,7 +7272,7 @@ export default function App() {
           policy: targetProject.policy,
           toolName: 'git_ci_status',
           args: {
-            ...(watch.repo ? { repo: watch.repo } : {}),
+            ...(watch.repo ? { repo: normalizeRemoteRepoInput(watch.repo) } : {}),
             ...(watch.branch ? { branch: watch.branch } : {}),
             ...(typeof watch.runId === 'number' ? { run_id: watch.runId } : {}),
             wait: false,
@@ -8038,7 +8045,7 @@ export default function App() {
                 policy: 'watch',
                 toolName: 'git_ci_status',
                 args: {
-                  ...(proj.remoteRepo ? { repo: proj.remoteRepo } : {}),
+                  ...(proj.remoteRepo ? { repo: normalizeRemoteRepoInput(proj.remoteRepo) } : {}),
                   limit: 5,
                   wait: false,
                 },
@@ -9106,7 +9113,7 @@ export default function App() {
                       policy: 'watch',
                       toolName: 'git_ci_status',
                       args: {
-                        ...(curProj.remoteRepo ? { repo: curProj.remoteRepo } : {}),
+                        ...(curProj.remoteRepo ? { repo: normalizeRemoteRepoInput(curProj.remoteRepo) } : {}),
                         wait: false,
                       },
                       allowLocalShell: false,

@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type { RustGitSyncStatus } from '../../core/persistence';
+import { normalizeRemoteRepoInput } from '../../core/watchKnowledge';
 import type { AgentPolicy, ProjectSession, ProjectWatchConfig } from '../../types/mwai';
 import { PathPickerInput } from '../ui/PathPickerInput';
 
@@ -193,7 +194,7 @@ export function ProjectSettingsModal({
         description: description.trim() || undefined,
         rootPath: rootPath.trim(),
         gitDirOverride: gitDirOverride.trim() || undefined,
-        remoteRepo: remoteRepo.trim() || undefined,
+        remoteRepo: remoteRepo.trim() ? normalizeRemoteRepoInput(remoteRepo) || remoteRepo.trim() : undefined,
         policy,
         trustedAutoRelease,
         watchConfig: {
