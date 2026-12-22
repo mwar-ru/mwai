@@ -35,7 +35,6 @@ import {
   RotateCcw,
   Rows2,
   Search,
-  Settings,
   ShieldAlert,
   Square,
   Terminal,
@@ -71,6 +70,7 @@ import { parsePtyDisplayLine } from '../../core/ptyFormat';
 import { tokenizeCodeLines } from '../../core/syntaxHighlight';
 import { HighlightedTokenList } from '../chat/MarkdownRenderer';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
+import { filterProjectFileTree } from '../../core/contextualSearch';
 
 import {
   clampFilesSplitRatio,
@@ -120,6 +120,7 @@ interface AgentWorkspaceBarProps {
   onCancelCiWatch?: () => void;
   onOpenExternalUrl?: (url: string) => void;
   onOpenProjectSettings?: () => void;
+  bannersOnly?: boolean;
 }
 
 export function AgentWorkspaceBar({
@@ -151,6 +152,7 @@ export function AgentWorkspaceBar({
   onCancelCiWatch,
   onOpenExternalUrl,
   onOpenProjectSettings,
+  bannersOnly = false,
 }: AgentWorkspaceBarProps) {
   const [draggedTab, setDraggedTab] = useState<AgentPanelKey | null>(null);
   const [dragOverTab, setDragOverTab] = useState<AgentPanelKey | null>(null);
@@ -286,8 +288,19 @@ export function AgentWorkspaceBar({
     window.addEventListener('pointercancel', onCancel);
   };
 
+  void onOpenProjectSettings;
+  void onOpenSearch;
+  const hasAnyBanner =
+    project.policy === 'plan' ||
+    project.policy === 'watch' ||
+    Boolean(project.ciWatch) ||
+    pendingApprovals.length > 0;
+
+  if (bannersOnly && !hasAnyBanner) return null;
+
   return (
-    <div ref={barRef} className="mwai-chrome shrink-0 border-b">
+    <div ref={barRef} className={bannersOnly ? 'mwai-chrome shrink-0' : 'mwai-chrome shrink-0 border-b'}>
+      {!bannersOnly && (
       <div className="flex h-9 min-h-9 flex-nowrap items-center justify-between gap-1.5 px-2 sm:px-2.5">
         <div className="flex flex-nowrap items-center gap-1.5 min-w-0 text-xs overflow-hidden">
           <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[170px]">
@@ -532,33 +545,6 @@ export function AgentWorkspaceBar({
             </button>
           )}
 
-          {showUtilityInline && onOpenSearch && (
-            <button
-              type="button"
-              data-testid="agent-feed-search-button"
-              onClick={onOpenSearch}
-              aria-label="Поиск по сообщениям проекта"
-              title="Поиск по сообщениям (Ctrl+F)"
-              className="shrink-0 rounded-md border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900"
-            >
-              <Search className="h-3.5 w-3.5" />
-            </button>
-          )}
-
-          {onOpenProjectSettings && (
-            <button
-              type="button"
-              data-testid="agent-project-settings-btn"
-              onClick={onOpenProjectSettings}
-              aria-label={`Настройки проекта ${project.name}`}
-              title={`Настройки проекта «${project.name}» (пути, Git, авто-релиз, Watch)`}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-300/80 px-1.5 py-0.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap"
-            >
-              <Settings className="h-3.5 w-3.5 mwai-accent-text" />
-              {barWidth >= 920 && <span>Настройки</span>}
-            </button>
-          )}
-
           {hasBarOverflow && (
             <div ref={overflowMenuRef} className="relative shrink-0">
               <button
@@ -664,6 +650,7 @@ export function AgentWorkspaceBar({
           )}
         </div>
       </div>
+      )}
 
       {/* Plan policy read-only reminder */}
       {project.policy === 'plan' && (
@@ -925,6 +912,9 @@ interface AgentSidePanelProps {
   onClearPlan?: () => void;
   onTogglePreviewServer?: (start: boolean) => void;
   onOpenExternalUrl?: (url: string) => void;
+  fileTreeSearchOpen?: boolean;
+  onFileTreeSearchOpenChange?: (open: boolean) => void;
+  fileTreeSearchFocusNonce?: number;
 }
 
 function FileTreeItem({
@@ -939,6 +929,7 @@ function FileTreeItem({
   onRevealInExplorer,
   onMentionPath,
   onRefreshTree,
+  forceOpen = false,
 }: {
   node: ProjectFileNode;
   depth: number;
@@ -951,8 +942,10 @@ function FileTreeItem({
   onRevealInExplorer?: (relativePath: string) => void;
   onMentionPath?: (relativePath: string) => void;
   onRefreshTree?: () => void;
+  forceOpen?: boolean;
 }) {
   const [open, setOpen] = useState(true);
+  const isExpanded = forceOpen || open;
   const fullPath = joinDisplayPath(projectRootPath, node.path);
 
   if (node.kind === 'dir') {
@@ -960,8 +953,8 @@ function FileTreeItem({
       const items: ContextMenuItem[] = [
         {
           id: 'dir-toggle',
-          label: open ? 'Свернуть папку' : 'Развернуть папку',
-          icon: open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />,
+          label: isExpanded ? 'Свернуть папку' : 'Развернуть папку',
+          icon: isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />,
           onSelect: () => setOpen((o) => !o),
         },
       ];
@@ -1022,11 +1015,11 @@ function FileTreeItem({
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
           className="flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/60"
         >
-          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           <Folder className="h-3.5 w-3.5 text-amber-500" />
           <span className="truncate font-medium">{node.name}</span>
         </button>
-        {open &&
+        {isExpanded &&
           node.children?.map((child) => (
             <FileTreeItem
               key={child.path}
@@ -1041,6 +1034,7 @@ function FileTreeItem({
               onRevealInExplorer={onRevealInExplorer}
               onMentionPath={onMentionPath}
               onRefreshTree={onRefreshTree}
+              forceOpen={forceOpen}
             />
           ))}
       </div>
@@ -1180,6 +1174,9 @@ export function AgentSidePanel({
   onClearPlan,
   onTogglePreviewServer,
   onOpenExternalUrl,
+  fileTreeSearchOpen,
+  onFileTreeSearchOpenChange,
+  fileTreeSearchFocusNonce = 0,
 }: AgentSidePanelProps) {
   const bindContextMenu = useContextMenuBinder();
   const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
@@ -1219,6 +1216,29 @@ export function AgentSidePanel({
     h: 600,
   });
   const [tightPaneStage, setTightPaneStage] = useState<'tree' | 'preview'>('tree');
+  const [internalFileSearchOpen, setInternalFileSearchOpen] = useState(false);
+  const [fileTreeQuery, setFileTreeQuery] = useState('');
+  const fileTreeSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const isFileTreeSearchOpen =
+    fileTreeSearchOpen !== undefined ? fileTreeSearchOpen : internalFileSearchOpen;
+  const setFileTreeSearchOpenSafe = (next: boolean) => {
+    if (onFileTreeSearchOpenChange) onFileTreeSearchOpenChange(next);
+    else setInternalFileSearchOpen(next);
+  };
+  const filteredFileTree = useMemo(
+    () => filterProjectFileTree(project.files, fileTreeQuery),
+    [project.files, fileTreeQuery],
+  );
+  const hasFileTreeQuery = Boolean(fileTreeQuery.trim());
+
+  useEffect(() => {
+    if (!isFileTreeSearchOpen || tab !== 'files') return;
+    const raf = window.requestAnimationFrame(() => {
+      fileTreeSearchInputRef.current?.focus();
+      fileTreeSearchInputRef.current?.select();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [isFileTreeSearchOpen, fileTreeSearchFocusNonce, tab]);
 
   useEffect(() => {
     const el = panelSectionRef.current;
@@ -1498,6 +1518,7 @@ export function AgentSidePanel({
       aria-label="Инструментальная панель агента"
       data-testid={isOverlay ? 'agent-side-panel-overlay' : `agent-side-panel-${activeTab}`}
       data-overlay={isOverlay ? 'true' : 'false'}
+      data-search-zone={activeTab === 'files' ? 'files' : undefined}
       style={
         gridCellStyle
           ? gridCellStyle
@@ -1560,6 +1581,29 @@ export function AgentSidePanel({
         </div>
 
         <div className="flex shrink-0 flex-nowrap items-center gap-0.5">
+          {activeTab === 'files' && (
+            <button
+              type="button"
+              data-testid="files-search-button"
+              onClick={() => {
+                const next = !isFileTreeSearchOpen;
+                setFileTreeSearchOpenSafe(next);
+                if (next) {
+                  setTightPaneStage('tree');
+                }
+              }}
+              aria-pressed={isFileTreeSearchOpen}
+              title="Поиск по файлам проекта (Ctrl+F)"
+              aria-label="Поиск по файлам проекта"
+              className={`${isOverlay ? 'inline-flex' : 'inline-flex lg:hidden'} rounded p-1 transition-colors ${
+                isFileTreeSearchOpen
+                  ? 'mwai-accent-soft'
+                  : 'text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+              }`}
+            >
+              <Search className="h-3 w-3" />
+            </button>
+          )}
           {activeTab === 'files' && onRefreshProjectFiles && (
             <button
               type="button"
@@ -1861,6 +1905,7 @@ export function AgentSidePanel({
           <div
             ref={filesContainerRef}
             data-testid="files-panel-body"
+            data-search-zone="files"
             data-files-layout={resolvedFilesLayout}
             className="flex flex-1 flex-col min-h-0 min-w-0"
           >
@@ -1872,6 +1917,7 @@ export function AgentSidePanel({
               {showTreePane && (
                 <div
                   data-testid="files-tree-pane"
+                  data-search-zone="files"
                   style={
                     isHorizontalFiles
                       ? { flex: `0 0 ${splitPct}%` }
@@ -1887,6 +1933,54 @@ export function AgentSidePanel({
                         : 'min-h-[68px] overflow-y-auto p-1.5'
                   }
                 >
+                  {isFileTreeSearchOpen && (
+                    <div
+                      data-testid="file-tree-search-bar"
+                      className="sticky top-0 z-10 -mx-1.5 -mt-1.5 mb-1.5 flex items-center gap-1 border-b border-slate-300/70 bg-white/95 px-1.5 py-1 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-950/95"
+                    >
+                      <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      <input
+                        ref={fileTreeSearchInputRef}
+                        type="text"
+                        data-testid="file-tree-search-input"
+                        value={fileTreeQuery}
+                        onChange={(e) => setFileTreeQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setFileTreeSearchOpenSafe(false);
+                          }
+                        }}
+                        placeholder="Поиск по файлам…"
+                        aria-label="Поиск по названиям файлов в проекте"
+                        className="min-w-0 flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 outline-none dark:text-slate-100"
+                      />
+                      {hasFileTreeQuery && (
+                        <span
+                          data-testid="file-tree-search-count"
+                          className="shrink-0 font-mono text-[0.65625rem] tabular-nums text-slate-500 dark:text-slate-400"
+                        >
+                          {filteredFileTree.matchCount}
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (fileTreeQuery) {
+                            setFileTreeQuery('');
+                            fileTreeSearchInputRef.current?.focus();
+                          } else {
+                            setFileTreeSearchOpenSafe(false);
+                          }
+                        }}
+                        aria-label={fileTreeQuery ? 'Очистить поиск по файлам' : 'Закрыть поиск по файлам'}
+                        className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  )}
                   {isTightSpace && activeFilesLayoutMode === 'auto' && selectedFile && resolvedFilesLayout === 'tree' && (
                     <button
                       type="button"
@@ -1902,8 +1996,15 @@ export function AgentSidePanel({
                     <p className="px-2 py-1 text-xs text-slate-500 dark:text-slate-400">
                       Файлы пока не загружены или папка пуста.
                     </p>
+                  ) : filteredFileTree.nodes.length === 0 ? (
+                    <p
+                      data-testid="file-tree-search-empty"
+                      className="px-2 py-1 text-xs text-slate-500 dark:text-slate-400"
+                    >
+                      Файлы не найдены.
+                    </p>
                   ) : (
-                    project.files.map((node) => (
+                    filteredFileTree.nodes.map((node) => (
                       <FileTreeItem
                         key={node.path}
                         node={node}
@@ -1919,6 +2020,7 @@ export function AgentSidePanel({
                         onRevealInExplorer={onRevealProjectPathInExplorer}
                         onMentionPath={onMentionProjectPath}
                         onRefreshTree={onRefreshProjectFiles}
+                        forceOpen={hasFileTreeQuery}
                       />
                     ))
                   )}

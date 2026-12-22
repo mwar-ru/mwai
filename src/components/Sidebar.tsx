@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ChevronDown,
   ChevronRight,
@@ -10,7 +11,10 @@ import {
   MessageSquare,
   MessageSquarePlus,
   Pencil,
+  Pin,
+  PinOff,
   RefreshCw,
+  Search,
   Settings2,
   Sun,
   Trash2,
@@ -22,6 +26,7 @@ import type {
   ChatSession,
   ProjectSession,
 } from '../types/mwai';
+import { filterChatsByQuery, filterProjectsByQuery } from '../core/contextualSearch';
 import { useContextMenuBinder, type ContextMenuItem } from './ui/ContextMenu';
 
 interface SidebarProps {
@@ -48,6 +53,11 @@ interface SidebarProps {
   onDeleteProject?: (projectId: string) => void;
   onStopRequest: (requestId: string) => void;
   widthPx?: number;
+  searchOpen?: boolean;
+  onSearchOpenChange?: (open: boolean) => void;
+  searchFocusNonce?: number;
+  pinned?: boolean;
+  onTogglePin?: () => void;
 }
 
 export function Sidebar({
@@ -74,11 +84,46 @@ export function Sidebar({
   onDeleteProject,
   onStopRequest,
   widthPx,
+  searchOpen: controlledSearchOpen,
+  onSearchOpenChange,
+  searchFocusNonce = 0,
+  pinned = true,
+  onTogglePin,
 }: SidebarProps) {
   const [renderedMobile, setRenderedMobile] = useState(openMobile);
   const [chatsExpanded, setChatsExpanded] = useState(true);
   const [projectsExpanded, setProjectsExpanded] = useState(true);
+  const [internalSearchOpen, setInternalSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const desktopSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const mobileSearchInputRef = useRef<HTMLInputElement | null>(null);
   const bindContextMenu = useContextMenuBinder();
+
+  const searchOpen = controlledSearchOpen ?? internalSearchOpen;
+  const setSearchOpen = (next: boolean) => {
+    if (onSearchOpenChange) onSearchOpenChange(next);
+    else setInternalSearchOpen(next);
+    if (!next) setSearchQuery('');
+  };
+
+  useEffect(() => {
+    if (!searchOpen) return;
+    const raf = window.requestAnimationFrame(() => {
+      if (openMobile && mobileSearchInputRef.current) {
+        mobileSearchInputRef.current.focus();
+      } else {
+        desktopSearchInputRef.current?.focus();
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [searchOpen, searchFocusNonce, openMobile]);
+
+  const filteredChats = useMemo(() => filterChatsByQuery(chats, searchQuery), [chats, searchQuery]);
+  const filteredProjects = useMemo(
+    () => filterProjectsByQuery(projects, searchQuery),
+    [projects, searchQuery],
+  );
+  const hasActiveQuery = searchQuery.trim().length > 0;
 
   useEffect(() => {
     if (openMobile) {
@@ -107,7 +152,9 @@ export function Sidebar({
             <ChevronRight className="h-3 w-3" />
           )}
           <MessageSquare className="h-3 w-3" />
-          <span>Чаты ({chats.length})</span>
+          <span>
+            Чаты ({hasActiveQuery ? `${filteredChats.length}/${chats.length}` : chats.length})
+          </span>
         </button>
         <button
           type="button"
@@ -119,9 +166,13 @@ export function Sidebar({
           <MessageSquarePlus className="h-3.5 w-3.5" />
         </button>
       </div>
-      {chatsExpanded && (
+      {(chatsExpanded || hasActiveQuery) && (
         <div className="space-y-1">
-          {chats.map((chat) => {
+          {filteredChats.length === 0 ? (
+            <p className="px-2 py-1.5 text-[0.71875rem] text-slate-500 dark:text-slate-400">
+              Чаты не найдены
+            </p>
+          ) : filteredChats.map((chat) => {
             const isSelected = mode === 'chat' && chat.id === activeChatId;
             const isLastActive = mode !== 'chat' && chat.id === activeChatId;
             const isBusy = activeSlots.some(
@@ -255,7 +306,10 @@ export function Sidebar({
             <ChevronRight className="h-3 w-3" />
           )}
           <FolderGit2 className="h-3 w-3" />
-          <span>Проекты ({projects.length})</span>
+          <span>
+            Проекты (
+            {hasActiveQuery ? `${filteredProjects.length}/${projects.length}` : projects.length})
+          </span>
         </button>
         <button
           type="button"
@@ -267,9 +321,13 @@ export function Sidebar({
           <FolderPlus className="h-3.5 w-3.5" />
         </button>
       </div>
-      {projectsExpanded && (
+      {(projectsExpanded || hasActiveQuery) && (
         <div className="space-y-1">
-          {projects.map((proj) => {
+          {filteredProjects.length === 0 ? (
+            <p className="px-2 py-1.5 text-[0.71875rem] text-slate-500 dark:text-slate-400">
+              Проекты не найдены
+            </p>
+          ) : filteredProjects.map((proj) => {
             const isSelected = mode === 'agent' && proj.id === activeProjectId;
             const isLastActive = mode !== 'agent' && proj.id === activeProjectId;
             const isBusy = activeSlots.some(
@@ -415,6 +473,7 @@ export function Sidebar({
   const renderSidebarBody = (isDesktopColumn: boolean) => (
     <aside
       aria-label="История чатов и проектов"
+      data-search-zone="sidebar"
       data-testid={isDesktopColumn ? 'desktop-sidebar' : undefined}
       style={isDesktopColumn && widthPx ? { width: `${widthPx}px` } : undefined}
       className={`flex h-full shrink-0 flex-col border-r mwai-sidebar ${
@@ -442,15 +501,90 @@ export function Sidebar({
             Открыть проект
           </button>
         )}
+        {onTogglePin && (
+          <button
+            type="button"
+            data-testid={isDesktopColumn ? 'sidebar-pin-button' : 'sidebar-pin-button-drawer'}
+            onClick={onTogglePin}
+            aria-pressed={pinned}
+            title={
+              pinned
+                ? 'Открепить и свернуть левую панель (режим шторки)'
+                : 'Закрепить левую панель на экране'
+            }
+            aria-label={pinned ? 'Открепить левую панель' : 'Закрепить левую панель'}
+            className={`hidden lg:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+              pinned
+                ? 'border-slate-400/30 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/70'
+                : 'mwai-accent-soft'
+            }`}
+          >
+            {pinned ? <PinOff className="h-3.5 w-3.5" /> : <Pin className="h-3.5 w-3.5" />}
+          </button>
+        )}
         <button
           type="button"
+          data-testid={isDesktopColumn ? 'sidebar-search-button-desktop' : 'sidebar-search-button'}
+          onClick={() => setSearchOpen(!searchOpen)}
+          aria-pressed={searchOpen}
+          title="Поиск по чатам и проектам (Ctrl+F)"
+          aria-label="Поиск по чатам и проектам"
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+            pinned ? 'lg:hidden' : ''
+          } ${
+            searchOpen
+              ? 'mwai-accent-soft'
+              : 'border-slate-400/30 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/70'
+          }`}
+        >
+          <Search className="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          data-testid="sidebar-close-button"
           onClick={onCloseMobile}
           aria-label="Закрыть боковую панель"
-          className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70 lg:hidden"
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70 ${
+            pinned ? 'lg:hidden' : ''
+          }`}
         >
           <X className="h-4 w-4" />
         </button>
       </div>
+
+      {/* Collapsible sidebar search input */}
+      {searchOpen && (
+        <div
+          data-testid="sidebar-search-bar"
+          className="flex items-center gap-1 border-b border-slate-400/20 bg-white/60 px-2 py-1.5 dark:border-slate-700/50 dark:bg-slate-950/50"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <input
+            ref={isDesktopColumn ? desktopSearchInputRef : mobileSearchInputRef}
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                setSearchOpen(false);
+              }
+            }}
+            placeholder="Поиск чатов и проектов…"
+            aria-label="Поиск по чатам и проектам"
+            data-testid="sidebar-search-input"
+            className="min-w-0 flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 outline-none dark:text-slate-100"
+          />
+          <button
+            type="button"
+            onClick={() => setSearchOpen(false)}
+            aria-label="Закрыть поиск по списку"
+            className="rounded p-0.5 text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Sub-caption showing fixed chats folder */}
       {mode === 'chat' && (
@@ -521,30 +655,33 @@ export function Sidebar({
 
   return (
     <>
-      <div className="hidden lg:flex h-full">{renderSidebarBody(true)}</div>
-      {renderedMobile && (
-        <div
-          data-testid="mobile-sidebar-drawer"
-          className="fixed inset-0 z-40 flex lg:hidden"
-        >
+      {pinned && <div className="hidden lg:flex h-full">{renderSidebarBody(true)}</div>}
+      {renderedMobile &&
+        typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className={`fixed inset-0 bg-slate-950/50 backdrop-blur-[1px] ${
-              openMobile ? 'mwai-anim-backdrop-in' : 'mwai-anim-backdrop-out pointer-events-none'
-            }`}
-            onClick={(e) => {
-              if (e.target === e.currentTarget) onCloseMobile();
-            }}
-            aria-hidden="true"
-          />
-          <div
-            className={`relative z-10 h-full ${
-              openMobile ? 'mwai-anim-drawer-left-in' : 'mwai-anim-drawer-left-out pointer-events-none'
-            }`}
+            data-testid="mobile-sidebar-drawer"
+            className={`fixed inset-0 z-50 flex ${pinned ? 'lg:hidden' : ''}`}
           >
-            {renderSidebarBody(false)}
-          </div>
-        </div>
-      )}
+            <div
+              className={`fixed inset-0 bg-slate-950/50 backdrop-blur-[1px] ${
+                openMobile ? 'mwai-anim-backdrop-in' : 'mwai-anim-backdrop-out pointer-events-none'
+              }`}
+              onClick={(e) => {
+                if (e.target === e.currentTarget) onCloseMobile();
+              }}
+              aria-hidden="true"
+            />
+            <div
+              className={`relative z-10 h-full ${
+                openMobile ? 'mwai-anim-drawer-left-in' : 'mwai-anim-drawer-left-out pointer-events-none'
+              }`}
+            >
+              {renderSidebarBody(false)}
+            </div>
+          </div>,
+          document.body,
+        )}
     </>
   );
 }

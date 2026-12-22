@@ -191,12 +191,13 @@ export function MessageFeed({
   }, [findOpen]);
 
   useEffect(() => {
+    if (onFindOpenChange) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (matchGlobalHotkey(e) === 'open_find') {
         e.preventDefault();
         setFindOpen(true);
         requestAnimationFrame(() => searchInputRef.current?.focus());
-      } else if (e.key === 'Escape' && findOpen && !onFindOpenChange) {
+      } else if (e.key === 'Escape' && findOpen) {
         setFindOpen(false);
       }
     };
@@ -606,7 +607,7 @@ export function MessageFeed({
   };
 
   return (
-    <div className="relative flex flex-1 flex-col min-h-0 min-w-0">
+    <div data-search-zone="feed" className="relative flex flex-1 flex-col min-h-0 min-w-0">
       {findOpen && (
         <div
           data-testid="feed-search-bar"

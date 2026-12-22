@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Search, SlidersHorizontal } from 'lucide-react';
 import {
   autoGenerateChatTitle,
   canAcquireProviderSlot,
@@ -8,6 +7,12 @@ import {
 } from './core/concurrency';
 import { resolveBackAction, type BackNavigationSource } from './core/backStack';
 import { matchGlobalHotkey } from './core/hotkeys';
+import {
+  extractSearchZoneFromElement,
+  getSearchZoneLabel,
+  resolveContextualSearchZone,
+  type SearchZone,
+} from './core/contextualSearch';
 import {
   DEFAULT_AGENT_PANEL_ORDER,
   DEFAULT_COLUMN_WIDTHS_BY_TIER,
@@ -891,6 +896,23 @@ export default function App() {
   const [systemLogFocusSeq, setSystemLogFocusSeq] = useState(0);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
+  const [sidebarSearchOpen, setSidebarSearchOpen] = useState(false);
+  const [sidebarSearchFocusNonce, setSidebarSearchFocusNonce] = useState(0);
+  const [sidebarPinned, setSidebarPinned] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      const saved = window.localStorage.getItem('mwai_sidebar_pinned_v1');
+      if (saved === '0' || saved === 'false') return false;
+      return true;
+    } catch {
+      return true;
+    }
+  });
+  const [fileTreeSearchOpen, setFileTreeSearchOpen] = useState(false);
+  const [fileTreeSearchFocusNonce, setFileTreeSearchFocusNonce] = useState(0);
+  const [topbarDrawerOpen, setTopbarDrawerOpen] = useState(false);
+  const [activeSearchZone, setActiveSearchZone] = useState<SearchZone>('feed');
+  const lastPointerZoneRef = useRef<SearchZone | null>(null);
   const [watchDigestModal, setWatchDigestModal] = useState<{
     open: boolean;
     projectId: string;
@@ -3743,7 +3765,94 @@ export default function App() {
     });
   };
 
+  const getCurrentContextualSearchZone = (): SearchZone => {
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof Element
+        ? document.activeElement
+        : null;
+    const isFilesPanelVisible =
+      mode === 'agent' &&
+      (isVerticalLayout ? agentSideTab === 'files' : Boolean(agentDesktopPanels.files));
+    const isSidebarVisible = (!isVerticalLayout && sidebarPinned) || sidebarMobileOpen;
+    return resolveContextualSearchZone({
+      sidebarMobileOpen,
+      filesVisible: isFilesPanelVisible,
+      sidebarVisible: isSidebarVisible,
+      activeElementZone: extractSearchZoneFromElement(activeEl),
+      lastPointerZone: lastPointerZoneRef.current,
+    });
+  };
+
+  const triggerContextualSearch = (explicitZone?: SearchZone) => {
+    const zone = explicitZone ?? getCurrentContextualSearchZone();
+    setActiveSearchZone(zone);
+    if (zone === 'sidebar') {
+      setSidebarSearchOpen(true);
+      setSidebarSearchFocusNonce((n) => n + 1);
+      return;
+    }
+    if (zone === 'files') {
+      const isFilesVisible =
+        mode === 'agent' &&
+        (isVerticalLayout ? agentSideTab === 'files' : Boolean(agentDesktopPanels.files));
+      if (isFilesVisible) {
+        setFileTreeSearchOpen(true);
+        setFileTreeSearchFocusNonce((n) => n + 1);
+        return;
+      }
+    }
+    setFindOpen(true);
+  };
+
+  useEffect(() => {
+    const updateZoneFromEvent = (target: EventTarget | null) => {
+      if (!(target instanceof Element)) return;
+      if (target.closest('[data-testid="global-search-button"]')) return;
+      const zone = extractSearchZoneFromElement(target);
+      if (zone) {
+        lastPointerZoneRef.current = zone;
+        setActiveSearchZone(zone);
+      }
+    };
+    const onPointerDown = (e: PointerEvent) => updateZoneFromEvent(e.target);
+    const onFocusIn = (e: FocusEvent) => updateZoneFromEvent(e.target);
+    window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('focusin', onFocusIn, true);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('focusin', onFocusIn, true);
+    };
+  }, []);
+
   const handleBackNavigation = (source: BackNavigationSource): boolean => {
+    if (topbarDrawerOpen && source === 'escape') {
+      setTopbarDrawerOpen(false);
+      return true;
+    }
+    if (sidebarSearchOpen && sidebarMobileOpen) {
+      setSidebarSearchOpen(false);
+      return true;
+    }
+    if (fileTreeSearchOpen && mode === 'agent') {
+      const activeEl =
+        typeof document !== 'undefined' && document.activeElement instanceof Element
+          ? document.activeElement
+          : null;
+      if (extractSearchZoneFromElement(activeEl) === 'files') {
+        setFileTreeSearchOpen(false);
+        return true;
+      }
+    }
+    if (sidebarSearchOpen) {
+      const activeEl =
+        typeof document !== 'undefined' && document.activeElement instanceof Element
+          ? document.activeElement
+          : null;
+      if (extractSearchZoneFromElement(activeEl) === 'sidebar') {
+        setSidebarSearchOpen(false);
+        return true;
+      }
+    }
     const action = resolveBackAction(
       {
         releaseNotesOpen,
@@ -3846,6 +3955,11 @@ export default function App() {
         setSettingsSection('updates_logs');
         setSettingsOpen(true);
         setSystemLogFocusSeq((n) => n + 1);
+        return;
+      }
+      if (action === 'open_find') {
+        e.preventDefault();
+        triggerContextualSearch();
         return;
       }
       if (!isDesktopPlatform(settings.platform)) return;
@@ -10523,6 +10637,77 @@ export default function App() {
         remoteSyncSummary={remoteSyncState ? formatRemoteSyncSummary(remoteSyncState) : null}
         remoteSyncing={Boolean(remoteSyncState?.syncing)}
         availableUpdateVersion={updateResult?.has_update ? updateResult.latest_version : null}
+        chatInfo={
+          mode === 'chat'
+            ? {
+                title: activeChat.title,
+                messageCount: activeChat.messages.length,
+                hasSystemPrompt: Boolean(activeChat.systemPrompt),
+              }
+            : undefined
+        }
+        agentControls={
+          mode === 'agent'
+            ? {
+                project: activeProject,
+                sideTab: agentSideTab,
+                isWideMultiColumn: !isVerticalLayout,
+                desktopPanels: agentDesktopPanels,
+                panelOrder: agentPanelOrder,
+                pinnedFiles,
+                showGrid2x2Control:
+                  !isVerticalLayout &&
+                  desktopOpenAgentTabs.length >= 2 &&
+                  (desktopAgentLayout.canToggleGrid2x2 || desktopAgentLayout.grid2x2Forced),
+                isGrid2x2Forced: desktopAgentLayout.grid2x2Forced,
+                gridRowCount:
+                  desktopAgentLayout.grid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount,
+                onChangeGridRowCount: (nextRows) => {
+                  if (desktopAgentLayout.grid2x2Forced && nextRows === 1) return;
+                  handleChangeGridRowCount(nextRows);
+                },
+                onChangePolicy: (pol) => {
+                  setProjects((prev) =>
+                    prev.map((p) => {
+                      if (p.id !== activeProject.id) return p;
+                      if (pol === 'watch') {
+                        return {
+                          ...p,
+                          policy: pol,
+                          watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
+                          watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
+                        };
+                      }
+                      return { ...p, policy: pol };
+                    }),
+                  );
+                  persistProjectPolicyToDisk(activeProject.id, pol);
+                  showToast(`Режим проекта «${activeProject.name}»: ${pol}`);
+                  if (pol === 'watch') {
+                    void runWatchCheckForProject(activeProject.id, true);
+                  }
+                },
+                onChangeSideTab: handleChangeAgentSideTab,
+                onToggleDesktopPanel: handleToggleDesktopPanel,
+                onReorderPanel: (fromKey, toKey) => {
+                  setAgentPanelOrder((prev) => reorderAgentPanelOrder(prev, fromKey, toKey));
+                },
+                onTogglePinFiles: () => setPinnedFiles((v) => !v),
+              }
+            : undefined
+        }
+        searchActive={
+          activeSearchZone === 'sidebar'
+            ? sidebarSearchOpen
+            : activeSearchZone === 'files'
+              ? fileTreeSearchOpen
+              : findOpen
+        }
+        searchTitle={getSearchZoneLabel(activeSearchZone, isDesktopPlatform(settings.platform))}
+        drawerOpen={topbarDrawerOpen}
+        onDrawerOpenChange={setTopbarDrawerOpen}
+        showSidebarToggleOnDesktop={!sidebarPinned}
+        onTriggerSearch={() => triggerContextualSearch()}
         analyticsSlot={
           <ScopeAnalyticsControl
             mode={mode}
@@ -10576,6 +10761,22 @@ export default function App() {
           activeSlots={activeSlots}
           keepAwakeActive={keepAwakeActive}
           widthPx={isVerticalLayout ? undefined : columnWidths.sidebar}
+          searchOpen={sidebarSearchOpen}
+          onSearchOpenChange={setSidebarSearchOpen}
+          searchFocusNonce={sidebarSearchFocusNonce}
+          pinned={sidebarPinned}
+          onTogglePin={() => {
+            setSidebarPinned((prev) => {
+              const next = !prev;
+              try {
+                window.localStorage.setItem('mwai_sidebar_pinned_v1', next ? '1' : '0');
+              } catch {
+                // ignore storage errors
+              }
+              return next;
+            });
+            setSidebarMobileOpen(false);
+          }}
           onCloseMobile={() => setSidebarMobileOpen(false)}
           onSelectChat={(chatId) => {
             setActiveChatId(chatId);
@@ -10603,6 +10804,7 @@ export default function App() {
           onStopRequest={stopRequest}
         />
 
+        {sidebarPinned && (
         <div
           role="separator"
           aria-orientation="vertical"
@@ -10622,59 +10824,12 @@ export default function App() {
         >
           <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
         </div>
+        )}
 
         <main className="flex flex-1 flex-col min-w-0 min-h-0">
-          {mode === 'chat' ? (
-            <div className="mwai-chrome flex items-center justify-between gap-2 border-b px-2.5 py-1 text-xs sm:px-3">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <h1 className="truncate text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
-                  {activeChat.title}
-                </h1>
-                <span className="hidden md:inline shrink-0 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
-                  · {activeChat.messages.length} сообщ.
-                </span>
-                {activeChat.systemPrompt && (
-                  <>
-                    <span aria-hidden="true" className="hidden sm:inline text-slate-400">
-                      ·
-                    </span>
-                    <span className="hidden sm:inline truncate max-w-[200px] text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                      Промпт задан
-                    </span>
-                  </>
-                )}
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  data-testid="chat-feed-search-button"
-                  onClick={() => setFindOpen((v) => !v)}
-                  aria-pressed={findOpen}
-                  aria-label="Поиск по ленте сообщений"
-                  title={isDesktopPlatform(settings.platform) ? 'Поиск по ленте (Ctrl+F)' : 'Поиск по ленте'}
-                  className={`inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[0.71875rem] font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    findOpen
-                      ? 'mwai-accent-soft'
-                      : 'border-slate-400/35 bg-white/30 text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70'
-                  }`}
-                >
-                  <Search className="h-3.5 w-3.5" />
-                  <span className="hidden sm:inline">Поиск</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="chat-settings-btn"
-                  onClick={() => setEditingChat(activeChat)}
-                  title="Настройки чата: название и системный промпт"
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-400/35 bg-white/30 px-2.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70 whitespace-nowrap shrink-0"
-                >
-                  <SlidersHorizontal className="h-3.5 w-3.5" />
-                  <span>Настройки чата</span>
-                </button>
-              </div>
-            </div>
-          ) : (
+          {mode === 'agent' && (
             <AgentWorkspaceBar
+              bannersOnly
               project={activeProject}
               sideTab={agentSideTab}
               isWideMultiColumn={!isVerticalLayout}
@@ -10893,6 +11048,9 @@ export default function App() {
                 onChangeFilesLayoutMode={setFilesPanelLayoutMode}
                 filesSplitRatio={filesPanelSplitRatio}
                 onChangeFilesSplitRatio={setFilesPanelSplitRatio}
+                fileTreeSearchOpen={fileTreeSearchOpen}
+                onFileTreeSearchOpenChange={setFileTreeSearchOpen}
+                fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
                 onAddSlashCommand={handleAddSlashCommand}
                 onDeleteSlashCommand={handleDeleteSlashCommand}
                 onClose={() => handleChangeAgentSideTab('none')}
@@ -11192,6 +11350,9 @@ export default function App() {
                                 onChangeFilesLayoutMode={setFilesPanelLayoutMode}
                                 filesSplitRatio={filesPanelSplitRatio}
                                 onChangeFilesSplitRatio={setFilesPanelSplitRatio}
+                                fileTreeSearchOpen={fileTreeSearchOpen}
+                                onFileTreeSearchOpenChange={setFileTreeSearchOpen}
+                                fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
                                 platform={settings.platform}
                                 isTauri={isTauriRuntime()}
                                 isAgentRunning={isCurrentScopeBusy}
@@ -11476,6 +11637,9 @@ export default function App() {
                                         onChangeFilesLayoutMode={setFilesPanelLayoutMode}
                                         filesSplitRatio={filesPanelSplitRatio}
                                         onChangeFilesSplitRatio={setFilesPanelSplitRatio}
+                                        fileTreeSearchOpen={fileTreeSearchOpen}
+                                        onFileTreeSearchOpenChange={setFileTreeSearchOpen}
+                                        fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
                                         platform={settings.platform}
                                         isTauri={isTauriRuntime()}
                                         isAgentRunning={isCurrentScopeBusy}
@@ -11621,6 +11785,9 @@ export default function App() {
                         onChangeFilesLayoutMode={setFilesPanelLayoutMode}
                         filesSplitRatio={filesPanelSplitRatio}
                         onChangeFilesSplitRatio={setFilesPanelSplitRatio}
+                        fileTreeSearchOpen={fileTreeSearchOpen}
+                        onFileTreeSearchOpenChange={setFileTreeSearchOpen}
+                        fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
                         platform={settings.platform}
                         isTauri={isTauriRuntime()}
                         isAgentRunning={isCurrentScopeBusy}
