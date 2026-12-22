@@ -1,6 +1,7 @@
 import type {
   ChatSession,
   McpServerConfig,
+  PlatformKind,
   ProjectSession,
   ProviderConfig,
   SettingsState,
@@ -648,7 +649,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.3.3 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.3.4 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',
@@ -665,3 +666,29 @@ export const SEED_LOGS: SystemLogEntry[] = [
     message: 'Сработала защита #1 (truncated tool call) на шаге 1 — попытка сохранена с in_context=false',
   },
 ];
+
+export function sanitizeSeedProjectsForPlatform(
+  projects: ProjectSession[],
+  platform: PlatformKind,
+): ProjectSession[] {
+  if (platform === 'windows' || platform === 'web') return projects;
+  const baseDir =
+    platform === 'android' ? '/storage/emulated/0/Documents' : '~/Projects';
+  return projects.map((proj) => {
+    const isSeedId = proj.id === 'proj-mwai' || proj.id === 'proj-docs-tool';
+    if (!isSeedId) return proj;
+    const slug = proj.id === 'proj-docs-tool' ? 'llama-swap-configs' : 'mwai';
+    const nextRoot = /^[a-zA-Z]:[\\/]/.test(proj.rootPath || '')
+      ? `${baseDir}/${slug}`
+      : proj.rootPath;
+    const nextGitOverride =
+      proj.gitDirOverride && /^[a-zA-Z]:[\\/]/.test(proj.gitDirOverride)
+        ? undefined
+        : proj.gitDirOverride;
+    return {
+      ...proj,
+      rootPath: nextRoot,
+      gitDirOverride: nextGitOverride,
+    };
+  });
+}

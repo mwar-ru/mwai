@@ -145,7 +145,7 @@ export function ProjectSettingsModal({
             <FolderGit2 className="h-4 w-4 shrink-0 mwai-accent-text" />
             <div className="min-w-0">
               <h3 className="truncate text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Настройки проекта
+                Настройки проекта «{project.name}»
               </h3>
               <p className="truncate font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
                 {project.gitBranch} · {project.hasAgentsMd ? 'AGENTS.md найден' : 'без AGENTS.md'}

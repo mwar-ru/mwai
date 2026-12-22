@@ -303,11 +303,15 @@ export function removeSavedRemoteHost(
  */
 export function detectClientDeviceLabel(opts?: {
   customName?: string | null;
+  nativeDeviceName?: string | null;
   platform?: string | null;
   userAgent?: string | null;
 }): string {
   const custom = opts?.customName?.trim();
   if (custom) return custom;
+
+  const nativeName = opts?.nativeDeviceName?.trim();
+  if (nativeName) return nativeName;
 
   const ua =
     opts?.userAgent ??

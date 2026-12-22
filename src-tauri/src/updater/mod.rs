@@ -22,6 +22,10 @@ pub struct AppVersionInfo {
     pub arch: String,
     pub platform_key: String,
     pub repo: String,
+    #[serde(default)]
+    pub os_display: String,
+    #[serde(default)]
+    pub device_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,16 +183,315 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
+pub fn parse_linux_os_release_pretty_name(raw: &str) -> Option<String> {
+    let mut fallback_name: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("PRETTY_NAME=") {
+            let clean = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("NAME=") {
+            let clean = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !clean.is_empty() {
+                fallback_name = Some(clean.to_string());
+            }
+        }
+    }
+    fallback_name
+}
+
+pub fn format_windows_os_display(
+    product_name: Option<&str>,
+    display_version: Option<&str>,
+    build_number: Option<u32>,
+) -> String {
+    let mut base = product_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Windows")
+        .to_string();
+    if let Some(build) = build_number {
+        if build >= 22000 && base.contains("Windows 10") {
+            base = base.replace("Windows 10", "Windows 11");
+        } else if build >= 22000 && !base.contains("Windows 11") {
+            base = "Windows 11".to_string();
+        } else if build >= 10240 && build < 22000 && !base.contains("Windows 10") {
+            base = "Windows 10".to_string();
+        }
+    }
+    if let Some(ver) = display_version.map(str::trim).filter(|s| !s.is_empty()) {
+        if !base.to_ascii_lowercase().contains(&ver.to_ascii_lowercase()) {
+            return format!("{base} ({ver})");
+        }
+    }
+    base
+}
+
+fn title_case_android_brand(brand: &str) -> String {
+    let trimmed = brand.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "oneplus" => "OnePlus".to_string(),
+        "samsung" => "Samsung".to_string(),
+        "google" => "Google".to_string(),
+        "xiaomi" => "Xiaomi".to_string(),
+        "redmi" => "Redmi".to_string(),
+        "poco" => "POCO".to_string(),
+        "realme" => "realme".to_string(),
+        "oppo" => "OPPO".to_string(),
+        "vivo" => "vivo".to_string(),
+        "asus" => "ASUS".to_string(),
+        "sony" => "Sony".to_string(),
+        "huawei" => "HUAWEI".to_string(),
+        "honor" => "HONOR".to_string(),
+        "motorola" => "Motorola".to_string(),
+        "nothing" => "Nothing".to_string(),
+        _ => {
+            let mut chars = trimmed.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+pub fn format_android_device_label(
+    android_release: Option<&str>,
+    brand: Option<&str>,
+    market_name: Option<&str>,
+    model: Option<&str>,
+) -> (String, String) {
+    let rel = android_release
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let os_display = match rel {
+        Some(v) => format!("Android {v}"),
+        None => "Android".to_string(),
+    };
+
+    let clean_brand = brand
+        .map(title_case_android_brand)
+        .filter(|s| !s.is_empty() && s.to_ascii_lowercase() != "unknown");
+    let clean_market = market_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.to_ascii_lowercase() != "unknown")
+        .map(|s| s.to_string());
+    let clean_model = model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.to_ascii_lowercase() != "unknown")
+        .map(|s| s.to_string());
+
+    let mut hw = String::new();
+    if let Some(market) = &clean_market {
+        if let Some(b) = &clean_brand {
+            if market.to_ascii_lowercase().starts_with(&b.to_ascii_lowercase()) {
+                hw = market.clone();
+            } else {
+                hw = format!("{b} {market}");
+            }
+        } else {
+            hw = market.clone();
+        }
+    } else if let Some(m) = &clean_model {
+        if let Some(b) = &clean_brand {
+            if m.to_ascii_lowercase().starts_with(&b.to_ascii_lowercase()) {
+                hw = m.clone();
+            } else {
+                hw = format!("{b} {m}");
+            }
+        } else {
+            hw = m.clone();
+        }
+    } else if let Some(b) = &clean_brand {
+        hw = b.clone();
+    }
+
+    if let Some(m) = &clean_model {
+        if !hw.is_empty() && !hw.to_ascii_lowercase().contains(&m.to_ascii_lowercase()) {
+            hw = format!("{hw} ({m})");
+        }
+    }
+
+    let device_name = if hw.is_empty() {
+        os_display.clone()
+    } else {
+        format!("{hw} · {os_display}")
+    };
+    (os_display, device_name)
+}
+
+pub fn detect_os_display_and_device_name() -> (String, String) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let pc_name = std::env::var("COMPUTERNAME")
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let mut product_name: Option<String> = None;
+        let mut display_version: Option<String> = None;
+        let mut build_number: Option<u32> = None;
+
+        if let Ok(out) = std::process::Command::new("reg.exe")
+            .args([
+                "query",
+                r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    let parts: Vec<&str> = trimmed.split("REG_SZ").collect();
+                    if parts.len() == 2 {
+                        let key = parts[0].trim();
+                        let val = parts[1].trim();
+                        if !val.is_empty() {
+                            match key {
+                                "ProductName" => product_name = Some(val.to_string()),
+                                "DisplayVersion" => display_version = Some(val.to_string()),
+                                "CurrentBuildNumber" | "CurrentBuild" => {
+                                    if build_number.is_none() {
+                                        build_number = val.parse::<u32>().ok();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let os_display = format_windows_os_display(
+            product_name.as_deref(),
+            display_version.as_deref(),
+            build_number,
+        );
+        let device_name = match pc_name {
+            Some(host) => format!("{os_display} · {host}"),
+            None => os_display.clone(),
+        };
+        return (os_display, device_name);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let os_display = std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|raw| parse_linux_os_release_pretty_name(&raw))
+            .unwrap_or_else(|| "Linux".to_string());
+
+        let host_name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+            .ok()
+            .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let device_name = match host_name {
+            Some(host) => format!("{os_display} · {host}"),
+            None => os_display.clone(),
+        };
+        return (os_display, device_name);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let ver = std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let os_display = match ver {
+            Some(v) => format!("macOS {v}"),
+            None => "macOS".to_string(),
+        };
+        let host_name = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("HOSTNAME")
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let device_name = match host_name {
+            Some(host) => format!("{os_display} · {host}"),
+            None => os_display.clone(),
+        };
+        return (os_display, device_name);
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let getprop = |prop: &str| -> Option<String> {
+            std::process::Command::new("getprop")
+                .arg(prop)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let rel = getprop("ro.build.version.release");
+        let brand = getprop("ro.product.brand").or_else(|| getprop("ro.product.manufacturer"));
+        let market = getprop("ro.product.marketname")
+            .or_else(|| getprop("ro.product.vendor.market.name"))
+            .or_else(|| getprop("ro.oppo.market.name"))
+            .or_else(|| getprop("ro.config.marketing_name"))
+            .or_else(|| getprop("ro.product.odm.marketname"));
+        let model = getprop("ro.product.model");
+        return format_android_device_label(
+            rel.as_deref(),
+            brand.as_deref(),
+            market.as_deref(),
+            model.as_deref(),
+        );
+    }
+
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "android"
+    )))]
+    {
+        let os = std::env::consts::OS.to_string();
+        (os.clone(), os)
+    }
+}
+
 pub fn app_version_info() -> AppVersionInfo {
     let os = std::env::consts::OS.to_string();
     let arch = std::env::consts::ARCH.to_string();
     let platform_key = detect_platform_key(&os, &arch).to_string();
+    let (os_display, device_name) = detect_os_display_and_device_name();
     AppVersionInfo {
         version: CURRENT_VERSION.to_string(),
         os,
         arch,
         platform_key,
         repo: DEFAULT_GITHUB_REPO.to_string(),
+        os_display,
+        device_name,
     }
 }
 
@@ -1333,5 +1636,29 @@ mod tests {
         assert_eq!(atom_items.len(), 1);
         assert_eq!(atom_items[0].version, "0.1.16");
         assert!(atom_items[0].body.contains("Fast update"));
+    }
+
+    #[test]
+    fn test_device_and_os_display_helpers() {
+        assert_eq!(
+            format_windows_os_display(Some("Windows 10 Pro"), Some("24H2"), Some(26100)),
+            "Windows 11 Pro (24H2)"
+        );
+        assert_eq!(
+            format_windows_os_display(Some("Windows 10 Home"), Some("22H2"), Some(19045)),
+            "Windows 10 Home (22H2)"
+        );
+        assert_eq!(
+            parse_linux_os_release_pretty_name("NAME=\"Arch Linux\"\nPRETTY_NAME=\"Arch Linux\"\n"),
+            Some("Arch Linux".to_string())
+        );
+        let (os_disp, dev_name) = format_android_device_label(
+            Some("12"),
+            Some("oneplus"),
+            Some("OnePlus 7T"),
+            Some("HD1900"),
+        );
+        assert_eq!(os_disp, "Android 12");
+        assert_eq!(dev_name, "OnePlus 7T (HD1900) · Android 12");
     }
 }

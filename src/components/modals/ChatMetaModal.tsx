@@ -52,7 +52,7 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
       >
         <div className="mb-4 flex items-center justify-between">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-            Параметры чата
+            Настройки чата
           </h2>
           <button
             type="button"

@@ -255,3 +255,105 @@ test('selectBackupsToKeep always retains at least 1 newest backup per unique dev
   assert.ok(kept.some((b) => b.path === '/b/pc-13.json'));
 });
 
+test('Remote Host and OS autostart settings remain strictly local across portable sync export and import', () => {
+  const hostSettings = {
+    ...SEED_SETTINGS,
+    platform: 'windows' as const,
+    remoteHostEnabled: true,
+    remoteHostAutoStart: true,
+    remoteHostPort: 19444,
+    remoteHostToken: 'mwai-host-secret',
+    remoteHostAllowRememberToken: false,
+    remoteConnectedHost: 'http://192.168.1.50:18480',
+    remoteClientDeviceName: 'HOME-PC',
+    minimizeToTray: false,
+    autostartEnabled: true,
+  };
+
+  const exportedJson = buildPortableSettingsJson({
+    appVersion: '0.3.4',
+    deviceName: 'Windows 11 · HOME-PC',
+    settings: hostSettings,
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+  const exportedObj = JSON.parse(exportedJson);
+
+  assert.equal(exportedObj.settings.remoteHostEnabled, undefined);
+  assert.equal(exportedObj.settings.remoteHostAutoStart, undefined);
+  assert.equal(exportedObj.settings.remoteHostPort, undefined);
+  assert.equal(exportedObj.settings.remoteHostToken, undefined);
+  assert.equal(exportedObj.settings.remoteHostAllowRememberToken, undefined);
+  assert.equal(exportedObj.settings.remoteConnectedHost, undefined);
+  assert.equal(exportedObj.settings.remoteClientDeviceName, undefined);
+  assert.equal(exportedObj.settings.minimizeToTray, undefined);
+  assert.equal(exportedObj.settings.autostartEnabled, undefined);
+
+  // Even if a legacy config file manually contains remoteHostEnabled/remoteHostAutoStart, import must keep local values
+  const legacyPayload = JSON.stringify({
+    ...exportedObj,
+    settings: {
+      ...exportedObj.settings,
+      remoteHostEnabled: true,
+      remoteHostAutoStart: true,
+      remoteHostPort: 22222,
+      remoteHostAllowRememberToken: false,
+      minimizeToTray: false,
+      autostartEnabled: true,
+      theme: 'light',
+    },
+  });
+
+  const targetLocalSettings = {
+    ...SEED_SETTINGS,
+    platform: 'linux' as const,
+    remoteHostEnabled: false,
+    remoteHostAutoStart: false,
+    remoteHostPort: 18480,
+    remoteHostToken: 'mwai-local-keep',
+    remoteHostAllowRememberToken: true,
+    remoteConnectedHost: null,
+    remoteClientDeviceName: 'Workstation-Arch',
+    minimizeToTray: true,
+    autostartEnabled: false,
+  };
+
+  const merged = parseAndMergePortableSettings(legacyPayload, {
+    settings: targetLocalSettings,
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+
+  assert.equal(merged.settings.theme, 'light');
+  assert.equal(merged.settings.remoteHostEnabled, false);
+  assert.equal(merged.settings.remoteHostAutoStart, false);
+  assert.equal(merged.settings.remoteHostPort, 18480);
+  assert.equal(merged.settings.remoteHostToken, 'mwai-local-keep');
+  assert.equal(merged.settings.remoteHostAllowRememberToken, true);
+  assert.equal(merged.settings.remoteConnectedHost, null);
+  assert.equal(merged.settings.remoteClientDeviceName, 'Workstation-Arch');
+  assert.equal(merged.settings.minimizeToTray, true);
+  assert.equal(merged.settings.autostartEnabled, false);
+});
+
+test('sanitizeSeedProjectsForPlatform strips Windows C:\\ paths on Linux, macOS, and Android', async () => {
+  const { SEED_PROJECTS, sanitizeSeedProjectsForPlatform } = await import('../data/seedData.ts');
+  const linuxProjects = sanitizeSeedProjectsForPlatform(SEED_PROJECTS, 'linux');
+  assert.equal(linuxProjects[0].rootPath, '~/Projects/mwai');
+  assert.equal(linuxProjects[0].gitDirOverride, undefined);
+  assert.equal(linuxProjects[1].rootPath, '~/Projects/llama-swap-configs');
+
+  const androidProjects = sanitizeSeedProjectsForPlatform(SEED_PROJECTS, 'android');
+  assert.equal(androidProjects[0].rootPath, '/storage/emulated/0/Documents/mwai');
+  assert.equal(androidProjects[0].gitDirOverride, undefined);
+
+  const winProjects = sanitizeSeedProjectsForPlatform(SEED_PROJECTS, 'windows');
+  assert.equal(winProjects[0].rootPath, 'C:\\Projects\\mwai');
+  assert.equal(winProjects[0].gitDirOverride, 'C:\\GitRepos\\mwai.git');
+});
+
+

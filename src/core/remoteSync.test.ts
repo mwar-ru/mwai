@@ -176,9 +176,24 @@ test('detectClientDeviceLabel formats Android OS + device model (e.g. Android 12
   assert.equal(
     detectClientDeviceLabel({
       customName: 'OnePlus 7T (дом)',
+      nativeDeviceName: 'OnePlus 7T (HD1900) · Android 12',
       userAgent: 'Mozilla/5.0 (Linux; Android 12; HD1900)',
     }),
     'OnePlus 7T (дом)',
+  );
+  assert.equal(
+    detectClientDeviceLabel({
+      nativeDeviceName: 'OnePlus 7T (HD1900) · Android 12',
+      platform: 'android',
+    }),
+    'OnePlus 7T (HD1900) · Android 12',
+  );
+  assert.equal(
+    detectClientDeviceLabel({
+      nativeDeviceName: 'Windows 11 Pro (24H2) · WORKSTATION',
+      platform: 'windows',
+    }),
+    'Windows 11 Pro (24H2) · WORKSTATION',
   );
   assert.equal(
     detectClientDeviceLabel({ platform: 'windows', userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64)' }),

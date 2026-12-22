@@ -155,6 +155,23 @@ struct PersistedDesktopPrefs {
     minimize_to_tray: bool,
     #[serde(default)]
     autostart_enabled: bool,
+    #[serde(default)]
+    chats_dir: Option<String>,
+}
+
+fn resolve_persisted_chats_dir(raw: Option<&str>) -> Option<PathBuf> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.starts_with("<AppData>") {
+        return None;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return None;
+        }
+    }
+    Some(PathBuf::from(trimmed))
 }
 
 fn default_true() -> bool {
@@ -191,7 +208,20 @@ impl AppState {
 
     pub fn load_with_base_dir(base_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&base_dir);
-        let chats_dir = base_dir.join("chats");
+
+        let prefs_path = base_dir.join("settings.json");
+        let prefs: PersistedDesktopPrefs = fs::read_to_string(&prefs_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or(PersistedDesktopPrefs {
+                minimize_to_tray: true,
+                autostart_enabled: false,
+                chats_dir: None,
+            });
+
+        let chats_dir = resolve_persisted_chats_dir(prefs.chats_dir.as_deref())
+            .filter(|dir| fs::create_dir_all(dir).is_ok())
+            .unwrap_or_else(|| base_dir.join("chats"));
         let _ = fs::create_dir_all(&chats_dir);
 
         let secrets_path = base_dir.join("secrets.json");
@@ -282,14 +312,6 @@ impl AppState {
             .filter(|v: &Vec<SlashCommandDef>| !v.is_empty())
             .unwrap_or_else(builtin_slash_commands);
 
-        let prefs_path = base_dir.join("settings.json");
-        let prefs: PersistedDesktopPrefs = fs::read_to_string(&prefs_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or(PersistedDesktopPrefs {
-                minimize_to_tray: true,
-                autostart_enabled: false,
-            });
         let autostart_enabled = if cfg!(not(target_os = "android")) {
             crate::system::is_autostart_enabled()
         } else {
@@ -682,9 +704,98 @@ impl AppState {
         let prefs = PersistedDesktopPrefs {
             minimize_to_tray: self.minimize_to_tray,
             autostart_enabled: self.autostart_enabled,
+            chats_dir: Some(self.chats_dir.to_string_lossy().into_owned()),
         };
         let serialized = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
         fs::write(&path, serialized).map_err(|e| e.to_string())
+    }
+
+    pub fn set_chats_dir(&mut self, new_dir: &str) -> Result<(String, Vec<ChatSession>), String> {
+        let trimmed = new_dir.trim();
+        let target_dir = if trimmed.is_empty() || trimmed.starts_with("<AppData>") {
+            self.data_dir.join("chats")
+        } else {
+            resolve_persisted_chats_dir(Some(trimmed))
+                .ok_or_else(|| format!("Несовместимый путь папки чатов: {trimmed}"))?
+        };
+
+        fs::create_dir_all(&target_dir).map_err(|e| {
+            format!(
+                "Не удалось открыть или создать папку чатов «{}»: {e}",
+                target_dir.display()
+            )
+        })?;
+
+        if target_dir != self.chats_dir {
+            // Migrate existing chats into the target folder if they are not already present there
+            for chat in &self.chats {
+                if chat.messages.is_empty() && chat.id == "chat-default" {
+                    continue;
+                }
+                let safe_id: String = chat
+                    .id
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                if safe_id.is_empty() {
+                    continue;
+                }
+                let dest = target_dir.join(format!("{safe_id}.json"));
+                if !dest.exists() {
+                    let mut migrated = chat.clone();
+                    migrated.storage_file = dest.to_string_lossy().into_owned();
+                    if let Ok(serialized) = serde_json::to_string_pretty(&migrated) {
+                        let _ = fs::write(&dest, serialized);
+                    }
+                }
+            }
+        }
+
+        // Load all chat sessions present in the selected directory
+        let mut by_id: HashMap<String, ChatSession> = HashMap::new();
+        if let Ok(entries) = fs::read_dir(&target_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Ok(raw) = fs::read_to_string(&path) {
+                        if let Ok(mut session) = serde_json::from_str::<ChatSession>(&raw) {
+                            session.storage_file = path.to_string_lossy().into_owned();
+                            let replace = by_id
+                                .get(&session.id)
+                                .map(|cur| session.updated_at > cur.updated_at)
+                                .unwrap_or(true);
+                            if replace {
+                                by_id.insert(session.id.clone(), session);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut next_chats: Vec<ChatSession> = by_id.into_values().collect();
+        next_chats.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        if next_chats.is_empty() {
+            let now = Utc::now();
+            next_chats.push(ChatSession {
+                id: "chat-default".to_string(),
+                title: "Новый чат".to_string(),
+                auto_titled: true,
+                system_prompt: String::new(),
+                storage_file: target_dir
+                    .join("chat-default.json")
+                    .to_string_lossy()
+                    .into_owned(),
+                created_at: now,
+                updated_at: now,
+                messages: Vec::new(),
+            });
+        }
+
+        self.chats_dir = target_dir.clone();
+        self.chats = next_chats.clone();
+        self.save_desktop_prefs()?;
+        Ok((target_dir.to_string_lossy().into_owned(), next_chats))
     }
 
     pub fn save_providers(&self) -> Result<(), String> {

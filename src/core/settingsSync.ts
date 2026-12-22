@@ -391,9 +391,16 @@ export function stripSecretsFromSettings(settings: SettingsState): Partial<Setti
   delete copy.settingsSyncEnabled;
   delete copy.settingsSyncLastSyncedAt;
   delete copy.settingsSyncHistory;
-  delete copy.remoteConnectedHost;
+  // Remote Host / Remote Client and host OS startup settings are strictly device-local
+  delete copy.remoteHostEnabled;
+  delete copy.remoteHostAutoStart;
+  delete copy.remoteHostPort;
   delete copy.remoteHostToken;
+  delete copy.remoteHostAllowRememberToken;
+  delete copy.remoteConnectedHost;
   delete copy.remoteClientDeviceName;
+  delete copy.minimizeToTray;
+  delete copy.autostartEnabled;
   if (copy.telegramConfig) {
     copy.telegramConfig = {
       ...copy.telegramConfig,
@@ -655,9 +662,15 @@ export function parseAndMergePortableSettings(
     settingsSyncEnabled: current.settings.settingsSyncEnabled,
     settingsSyncFilePath: current.settings.settingsSyncFilePath,
     settingsSyncLastSyncedAt: new Date().toISOString(),
-    remoteConnectedHost: current.settings.remoteConnectedHost,
+    remoteHostEnabled: current.settings.remoteHostEnabled,
+    remoteHostAutoStart: current.settings.remoteHostAutoStart,
+    remoteHostPort: current.settings.remoteHostPort,
     remoteHostToken: current.settings.remoteHostToken,
+    remoteHostAllowRememberToken: current.settings.remoteHostAllowRememberToken,
+    remoteConnectedHost: current.settings.remoteConnectedHost,
     remoteClientDeviceName: current.settings.remoteClientDeviceName,
+    minimizeToTray: current.settings.minimizeToTray,
+    autostartEnabled: current.settings.autostartEnabled,
     modelContextOverrides: {
       ...(current.settings.modelContextOverrides ?? {}),
       ...(incomingSettings.modelContextOverrides ?? {}),

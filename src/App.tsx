@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Search } from 'lucide-react';
+import { Search, SlidersHorizontal } from 'lucide-react';
 import {
   autoGenerateChatTitle,
   canAcquireProviderSlot,
@@ -48,6 +48,7 @@ import {
   SEED_PROVIDERS,
   SEED_SETTINGS,
   SEED_SLASH_COMMANDS,
+  sanitizeSeedProjectsForPlatform,
 } from './data/seedData';
 import type {
   ActiveRequestSlot,
@@ -779,6 +780,9 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
 
   const [currentVersion, setCurrentVersion] = useState<string>(FALLBACK_APP_VERSION);
+  const [nativeDeviceLabel, setNativeDeviceLabel] = useState<string>('');
+  const nativeDeviceLabelRef = useRef<string>(nativeDeviceLabel);
+  nativeDeviceLabelRef.current = nativeDeviceLabel;
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -1194,9 +1198,16 @@ export default function App() {
     });
   };
 
+  const getDetectedDeviceDefaultLabel = () =>
+    detectClientDeviceLabel({
+      nativeDeviceName: nativeDeviceLabelRef.current,
+      platform: settingsRef.current.platform,
+    });
+
   const getClientDeviceLabel = () =>
     detectClientDeviceLabel({
       customName: settingsRef.current.remoteClientDeviceName,
+      nativeDeviceName: nativeDeviceLabelRef.current,
       platform: settingsRef.current.platform,
     });
 
@@ -1329,8 +1340,77 @@ export default function App() {
     }
   };
 
-  const handleUpdateProjectPatch = (projectId: string, patch: Partial<ProjectSession>) => {
-    setProjects((prev) => prev.map((p) => (p.id === projectId ? { ...p, ...patch } : p)));
+  const handleApplyChatsFolder = async (
+    rawPath: string,
+  ): Promise<{ ok: boolean; summary: string; appliedPath?: string }> => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      return { ok: false, summary: 'Укажите непустой путь к папке чатов.' };
+    }
+    if (isRemoteClientConnected()) {
+      return {
+        ok: false,
+        summary: 'Отключитесь от Remote Host, чтобы изменить локальную папку хранения чатов.',
+      };
+    }
+    if (!isTauriRuntime()) {
+      setSettings((prev) => ({
+        ...prev,
+        chatsFolder: trimmed,
+        platformPaths: {
+          ...prev.platformPaths,
+          [prev.platform]: {
+            ...prev.platformPaths?.[prev.platform],
+            chatsFolder: trimmed,
+          },
+        },
+      }));
+      const summary = `Папка чатов сохранена: ${trimmed}`;
+      showToast(summary);
+      return { ok: true, summary, appliedPath: trimmed };
+    }
+    try {
+      const res = await invokeBackend<{ chats_dir: string; chats: RustChatSession[] }>(
+        'set_chats_dir',
+        { chatsDir: trimmed },
+      );
+      if (!res) {
+        throw new Error('Не получен ответ от бэкенда для смены папки чатов.');
+      }
+      const nextChats = Array.isArray(res.chats) ? res.chats.map(mapRustChatToUi) : [];
+      setSettings((prev) => ({
+        ...prev,
+        chatsFolder: res.chats_dir,
+        platformPaths: {
+          ...prev.platformPaths,
+          [prev.platform]: {
+            ...prev.platformPaths?.[prev.platform],
+            chatsFolder: res.chats_dir,
+          },
+        },
+      }));
+      if (nextChats.length > 0) {
+        setChats(nextChats);
+        setActiveChatId((prevId) =>
+          nextChats.some((c) => c.id === prevId) ? prevId : nextChats[0].id,
+        );
+      } else {
+        const sep = res.chats_dir.includes('\\') ? '\\' : '/';
+        const cleanDir = res.chats_dir.replace(/[\\/]+$/, '');
+        setChats((prev) =>
+          prev.map((c) => ({ ...c, storageFile: `${cleanDir}${sep}${c.id}.json` })),
+        );
+      }
+      const summary = `Папка чатов сохранена и применена: ${res.chats_dir}`;
+      appendLog('info', 'chats::dir', `${summary} (чатов: ${nextChats.length})`);
+      showToast(summary);
+      return { ok: true, summary, appliedPath: res.chats_dir };
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось применить папку чатов');
+      appendLog('error', 'chats::dir', msg);
+      showToast(msg);
+      return { ok: false, summary: msg };
+    }
   };
 
   const handleAddSelfLearningRule = (rule: {
@@ -1479,9 +1559,18 @@ export default function App() {
         slashCommands: slashCommandsRef.current,
         selfLearningRules: selfLearningRulesRef.current,
       });
+      const prevChatsFolder = settingsRef.current.chatsFolder;
       lastSyncPayloadRef.current = merged.rawPayload;
       setSettings(merged.settings);
       setProviders(merged.providers);
+      if (
+        isTauriRuntime() &&
+        !isRemoteClientConnected() &&
+        merged.settings.chatsFolder.trim() &&
+        merged.settings.chatsFolder.trim() !== prevChatsFolder.trim()
+      ) {
+        void handleApplyChatsFolder(merged.settings.chatsFolder);
+      }
       setMcpServers(merged.mcpServers);
       setSlashCommands(merged.slashCommands);
       setSelfLearningRules(merged.selfLearningRules);
@@ -1964,6 +2053,11 @@ export default function App() {
             resolvedVersion = info.version;
             setCurrentVersion(info.version);
           }
+          if (!cancelled && info?.device_name?.trim()) {
+            const devName = info.device_name.trim();
+            setNativeDeviceLabel(devName);
+            nativeDeviceLabelRef.current = devName;
+          }
           const snap = await invokeBackend<{
             chats_dir?: string;
             providers?: RustProviderConfig[];
@@ -1977,6 +2071,9 @@ export default function App() {
             autostart_enabled?: boolean;
             is_desktop?: boolean;
           }>('get_workspace_snapshot');
+          const resolvedRuntimePlatform =
+            detectedPlatform ??
+            (snap?.is_desktop === false ? 'android' : settingsRef.current.platform);
           if (
             !cancelled &&
             (detectedPlatform ||
@@ -2054,6 +2151,8 @@ export default function App() {
               mappedProjects.some((p) => p.id === prev) ? prev : targetProjectId,
             );
             void hydrateProjectDetails(targetProjectId);
+          } else if (!cancelled && resolvedRuntimePlatform !== 'windows') {
+            setProjects((prev) => sanitizeSeedProjectsForPlatform(prev, resolvedRuntimePlatform));
           }
           if (
             !cancelled &&
@@ -2996,16 +3095,19 @@ export default function App() {
     showToast(getQuitToastMessage(settings.platform));
   };
 
-  const handleUpdateSettings = (patch: Partial<SettingsState>) => {
+  const handleUpdateSettings = (patch: Partial<SettingsState>): void | Promise<void> => {
     setSettings((prev) => ({ ...prev, ...patch }));
     if (isTauriRuntime() && typeof patch.minimizeToTray === 'boolean') {
-      void invokeBackend('set_minimize_to_tray', { enabled: patch.minimizeToTray }).catch((err) => {
-        showToast(`Не удалось сохранить настройку трея: ${formatError(err, 'ошибка записи')}`);
-      });
+      return invokeBackend('set_minimize_to_tray', { enabled: patch.minimizeToTray })
+        .then(() => undefined)
+        .catch((err) => {
+          showToast(`Не удалось сохранить настройку трея: ${formatError(err, 'ошибка записи')}`);
+          throw err;
+        });
     }
     if (isTauriRuntime() && typeof patch.autostartEnabled === 'boolean') {
       const requested = patch.autostartEnabled;
-      void invokeBackend<boolean>('set_autostart_enabled', { enabled: requested })
+      return invokeBackend<boolean>('set_autostart_enabled', { enabled: requested })
         .then((applied) => {
           if (typeof applied === 'boolean') {
             setSettings((prev) => ({ ...prev, autostartEnabled: applied }));
@@ -3016,12 +3118,15 @@ export default function App() {
           showToast(
             `Не удалось изменить автозапуск: ${formatError(err, 'ошибка регистрации в ОС')}`,
           );
+          throw err;
         });
     }
     if (isTauriRuntime() && typeof patch.keepAwakeDesktop === 'boolean') {
-      void invokeBackend('set_keep_awake_enabled', { enabled: patch.keepAwakeDesktop }).catch(() => {
-        // Non-fatal on Android or headless builds
-      });
+      return invokeBackend('set_keep_awake_enabled', { enabled: patch.keepAwakeDesktop })
+        .then(() => undefined)
+        .catch(() => {
+          // Non-fatal on Android or headless builds
+        });
     }
   };
 
@@ -9748,10 +9853,13 @@ export default function App() {
                 </button>
                 <button
                   type="button"
+                  data-testid="chat-settings-btn"
                   onClick={() => setEditingChat(activeChat)}
-                  className="h-7 rounded-md border border-slate-400/35 bg-white/30 px-2.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70 whitespace-nowrap shrink-0"
+                  title="Настройки чата: название и системный промпт"
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-400/35 bg-white/30 px-2.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-white/55 dark:border-slate-700/70 dark:bg-slate-900/45 dark:text-slate-300 dark:hover:bg-slate-800/70 whitespace-nowrap shrink-0"
                 >
-                  Название и промпт
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                  <span>Настройки чата</span>
                 </button>
               </div>
             </div>
@@ -9780,6 +9888,7 @@ export default function App() {
                   prev.map((p) => (p.id === activeProject.id ? { ...p, policy: pol } : p)),
                 );
                 persistProjectPolicyToDisk(activeProject.id, pol);
+                showToast(`Режим проекта «${activeProject.name}»: ${pol}`);
               }}
               onChangeSideTab={handleChangeAgentSideTab}
               onToggleDesktopPanel={handleToggleDesktopPanel}
@@ -9789,6 +9898,7 @@ export default function App() {
               onTogglePinFiles={() => setPinnedFiles((v) => !v)}
               onResolveApproval={handleResolveApproval}
               onSwitchProjectPrompt={() => setProjectPickerOpen(true)}
+              onOpenProjectSettings={() => setEditingProject(activeProject)}
               onOpenSearch={() => setFindOpen((v) => !v)}
               onToggleWatchRunning={() => handleToggleWatchRunning(activeProject.id)}
               onRunWatchCheckNow={() => {
@@ -10460,6 +10570,7 @@ export default function App() {
         modelReasoningOverrides={settings.modelReasoningOverrides}
         favoriteModelKeys={favoriteModelKeys}
         syncBackups={syncBackups}
+        detectedDeviceLabel={getDetectedDeviceDefaultLabel()}
         onUpdateModelContextOverride={handleUpdateModelContextOverride}
         onUpdateModelReasoningOverride={handleUpdateModelReasoningOverride}
         onToggleFavoriteModel={handleToggleFavoriteModel}
@@ -10519,7 +10630,7 @@ export default function App() {
         isTauri={isTauriRuntime()}
         selfLearningRules={selfLearningRules}
         activeProject={activeProject}
-        onUpdateProject={handleUpdateProjectPatch}
+        onApplyChatsFolder={handleApplyChatsFolder}
         onAddSelfLearningRule={handleAddSelfLearningRule}
         onUpdateSelfLearningRule={handleUpdateSelfLearningRule}
         onDeleteSelfLearningRule={handleDeleteSelfLearningRule}
@@ -10611,7 +10722,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-1/2 z-50 -translate-x-1/2 max-w-[calc(100vw-2rem)] break-words rounded-lg border border-slate-700 bg-slate-900/95 backdrop-blur-md px-4 py-2 text-center text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800/95 mwai-anim-pop-up-in"
+          className="fixed bottom-5 left-1/2 z-[80] -translate-x-1/2 max-w-[calc(100vw-2rem)] break-words rounded-lg border border-slate-700 bg-slate-900/95 backdrop-blur-md px-4 py-2 text-center text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800/95 mwai-anim-pop-up-in"
         >
           {toast}
         </div>

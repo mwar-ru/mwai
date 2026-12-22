@@ -362,6 +362,22 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
+#[derive(Serialize)]
+struct SetChatsDirResult {
+    chats_dir: String,
+    chats: Vec<app_state::ChatSession>,
+}
+
+#[tauri::command]
+async fn set_chats_dir(
+    state: State<'_, SharedState>,
+    chats_dir: String,
+) -> Result<SetChatsDirResult, String> {
+    let mut guard = state.write().await;
+    let (chats_dir, chats) = guard.set_chats_dir(&chats_dir)?;
+    Ok(SetChatsDirResult { chats_dir, chats })
+}
+
 #[tauri::command]
 async fn save_chat_session(
     state: State<'_, SharedState>,
@@ -1204,6 +1220,17 @@ fn toggle_fullscreen(app: AppHandle) -> Result<bool, String> {
     }
 }
 
+#[cfg(not(target_os = "android"))]
+fn dialog_filepath_to_string(fp: tauri_plugin_dialog::FilePath) -> String {
+    match fp.into_path() {
+        Ok(p) => p.to_string_lossy().into_owned(),
+        Err(orig) => {
+            let s = orig.to_string();
+            s.strip_prefix("file:///").unwrap_or(&s).to_string()
+        }
+    }
+}
+
 #[tauri::command]
 async fn pick_directory(
     app: AppHandle,
@@ -1224,7 +1251,7 @@ async fn pick_directory(
                     builder = builder.set_directory(path);
                 }
             }
-            builder.blocking_pick_folder().map(|fp| fp.to_string())
+            builder.blocking_pick_folder().map(dialog_filepath_to_string)
         })
         .await
         .map_err(|e| format!("Ошибка диалога выбора папки: {e}"))
@@ -1265,7 +1292,7 @@ async fn pick_file(
                 let refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
                 builder = builder.add_filter(label, &refs);
             }
-            builder.blocking_pick_file().map(|fp| fp.to_string())
+            builder.blocking_pick_file().map(dialog_filepath_to_string)
         })
         .await
         .map_err(|e| format!("Ошибка диалога выбора файла: {e}"))
@@ -1310,7 +1337,7 @@ async fn pick_save_file(
                 let refs: Vec<&str> = exts.iter().map(|s| s.as_str()).collect();
                 builder = builder.add_filter(label, &refs);
             }
-            builder.blocking_save_file().map(|fp| fp.to_string())
+            builder.blocking_save_file().map(dialog_filepath_to_string)
         })
         .await
         .map_err(|e| format!("Ошибка диалога сохранения файла: {e}"))
@@ -2662,6 +2689,7 @@ pub fn run() {
             set_keep_awake_enabled,
             set_minimize_to_tray,
             set_autostart_enabled,
+            set_chats_dir,
             quit_app,
             detect_godot_migration,
             read_godot_config_file,

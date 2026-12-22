@@ -1,5 +1,6 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowLeft,
   Bell,
   BookOpen,
@@ -17,6 +18,7 @@ import {
   Globe,
   History,
   KeyRound,
+  Loader2,
   Maximize2,
   Palette,
   Pencil,
@@ -182,9 +184,10 @@ interface SettingsDrawerProps {
   modelReasoningOverrides?: Record<string, ReasoningEffort>;
   favoriteModelKeys?: string[];
   syncBackups?: SyncBackupMeta[];
+  detectedDeviceLabel?: string;
   systemLogFocusSeq?: number;
   onClose: () => void;
-  onUpdateSettings: (patch: Partial<SettingsState>) => void;
+  onUpdateSettings: (patch: Partial<SettingsState>) => void | Promise<void>;
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
   onUpdateModelContextOverride?: (
@@ -237,7 +240,11 @@ interface SettingsDrawerProps {
   isTauri: boolean;
   selfLearningRules: SelfLearningRule[];
   activeProject?: ProjectSession;
-  onUpdateProject?: (projectId: string, patch: Partial<ProjectSession>) => void;
+  onApplyChatsFolder?: (
+    nextPath: string,
+  ) =>
+    | Promise<{ ok: boolean; summary: string; appliedPath?: string }>
+    | { ok: boolean; summary: string; appliedPath?: string };
   onAddSelfLearningRule: (rule: {
     scope: SelfLearningScope;
     projectId?: string;
@@ -262,6 +269,59 @@ interface SettingsDrawerProps {
     serviceUrl?: string,
     serviceToken?: string,
   ) => Promise<{ ok: boolean; summary: string }>;
+}
+
+const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
+  chatsFolder: 'Папка хранения чатов',
+  projectsContextFolder: 'Папка контекстов проектов',
+  gitAuthorName: 'Имя автора Git',
+  gitAuthorEmail: 'Email автора Git',
+  gitService: 'Git-сервис',
+  gitServiceUrl: 'URL Git-сервиса',
+  gitServiceToken: 'Токен доступа Git',
+  unlimitedAgentSteps: 'Лимит шагов агента',
+  maxAgentSteps: 'Лимит шагов агента',
+  allowLocalShellTool: 'Локальная команда агента',
+  generationParams: 'Параметры генерации LLM',
+  autoCompactThresholdPct: 'Порог авто-компактификации',
+  promptTemplates: 'Базовые инструкции',
+  autoSelfLearn: 'Авто-самообучение',
+  webSearchEnabled: 'Веб-поиск',
+  settingsSyncFilePath: 'Файл синхронизации',
+  settingsSyncEnabled: 'Автосинхронизация настроек',
+  watchKnowledgeFolder: 'Папка базы знаний Watch',
+  telegramConfig: 'Настройки Telegram',
+  theme: 'Тема оформления',
+  accentColor: 'Акцентный цвет',
+  gradientEnabled: 'Градиент фона',
+  accentIntensity: 'Насыщенность акцента',
+  wallpaperIntensity: 'Интенсивность узора',
+  bubbleSurfaceMode: 'Стиль пузырей',
+  bubbleOpacity: 'Прозрачность пузырей',
+  wallpaper: 'Обои',
+  wallpaperSeed: 'Вариант узора',
+  uiScaleLandscape: 'Масштаб интерфейса (ПК)',
+  uiScalePortrait: 'Масштаб интерфейса (моб.)',
+  keepAwakeDesktop: 'Блокировка сна ОС',
+  soundsEnabled: 'Звуковые сигналы',
+  notificationsEnabled: 'Уведомления ОС',
+  autostartEnabled: 'Автозапуск при старте ОС',
+  minimizeToTray: 'Сворачивание в трей',
+  platform: 'Профиль платформы',
+  remoteHostPort: 'Порт Remote Host',
+  remoteHostAutoStart: 'Автозапуск Remote Host',
+  remoteHostAllowRememberToken: 'Запоминание токена клиентами',
+  remoteClientDeviceName: 'Имя устройства',
+  autoCheckUpdates: 'Автопроверка обновлений',
+};
+
+function describeSettingsPatch(patch: Partial<SettingsState>): string {
+  const keys = Object.keys(patch) as Array<keyof SettingsState>;
+  if (keys.length === 0) return 'Настройки';
+  const labels = Array.from(
+    new Set(keys.map((k) => SETTINGS_PATCH_LABELS[k] || 'Настройки')),
+  );
+  return labels.slice(0, 2).join(' · ');
 }
 
 export function SettingsDrawer({
@@ -296,27 +356,28 @@ export function SettingsDrawer({
   modelReasoningOverrides,
   favoriteModelKeys = [],
   syncBackups = [],
+  detectedDeviceLabel,
   systemLogFocusSeq = 0,
   onClose,
-  onUpdateSettings,
-  onUpdateProvider,
-  onToggleFavoriteModel,
-  onUpdateModelContextOverride,
-  onUpdateModelReasoningOverride,
+  onUpdateSettings: onUpdateSettingsProp,
+  onUpdateProvider: onUpdateProviderProp,
+  onToggleFavoriteModel: onToggleFavoriteModelProp,
+  onUpdateModelContextOverride: onUpdateModelContextOverrideProp,
+  onUpdateModelReasoningOverride: onUpdateModelReasoningOverrideProp,
   onAddCustomProvider,
-  onSaveProviderApiKey,
+  onSaveProviderApiKey: onSaveProviderApiKeyProp,
   onRefreshProviderModels,
   onDeleteProvider,
-  onToggleMcp,
-  onAddMcp,
-  onUpdateMcp,
-  onDeleteMcp,
+  onToggleMcp: onToggleMcpProp,
+  onAddMcp: onAddMcpProp,
+  onUpdateMcp: onUpdateMcpProp,
+  onDeleteMcp: onDeleteMcpProp,
   onProbeMcp,
-  onAddSlashCommand,
-  onUpdateSlashCommand,
-  onDeleteSlashCommand,
+  onAddSlashCommand: onAddSlashCommandProp,
+  onUpdateSlashCommand: onUpdateSlashCommandProp,
+  onDeleteSlashCommand: onDeleteSlashCommandProp,
   onRunSlashCommand,
-  onToggleRemoteHost,
+  onToggleRemoteHost: onToggleRemoteHostProp,
   onRegenerateRemoteHostToken,
   onForgetSavedRemoteHost,
   onConnectRemoteHost,
@@ -333,10 +394,10 @@ export function SettingsDrawer({
   isTauri,
   selfLearningRules,
   activeProject,
-  onUpdateProject,
-  onAddSelfLearningRule,
-  onUpdateSelfLearningRule,
-  onDeleteSelfLearningRule,
+  onApplyChatsFolder,
+  onAddSelfLearningRule: onAddSelfLearningRuleProp,
+  onUpdateSelfLearningRule: onUpdateSelfLearningRuleProp,
+  onDeleteSelfLearningRule: onDeleteSelfLearningRuleProp,
   onExportActiveMarkdown,
   onExportWorkspaceBackup,
   onImportWorkspaceBackup,
@@ -353,6 +414,224 @@ export function SettingsDrawer({
   const setSection = (next: SettingsSection) => {
     if (onSectionChange) onSectionChange(next);
     else setInternalSection(next);
+  };
+
+  type SaveFeedbackState = {
+    seq: number;
+    status: 'saving' | 'saved' | 'error';
+    label: string;
+    detail?: string;
+  };
+  const [saveFeedback, setSaveFeedback] = useState<SaveFeedbackState | null>(null);
+  const saveFeedbackSeqRef = useRef(0);
+  const saveFeedbackTimerRef = useRef<number | null>(null);
+  const [appliedChatsFolder, setAppliedChatsFolder] = useState(settings.chatsFolder);
+  const [chatsFolderBusy, setChatsFolderBusy] = useState(false);
+  const [chatsFolderNotice, setChatsFolderNotice] = useState<{ ok: boolean; text: string } | null>(
+    null,
+  );
+
+  const pushSaveFeedback = (
+    status: SaveFeedbackState['status'],
+    label: string,
+    detail?: string,
+  ) => {
+    if (saveFeedbackTimerRef.current !== null) {
+      window.clearTimeout(saveFeedbackTimerRef.current);
+      saveFeedbackTimerRef.current = null;
+    }
+    const seq = ++saveFeedbackSeqRef.current;
+    setSaveFeedback({ seq, status, label, detail });
+    if (status !== 'saving') {
+      saveFeedbackTimerRef.current = window.setTimeout(
+        () => {
+          setSaveFeedback((prev) => (prev?.seq === seq ? null : prev));
+        },
+        status === 'error' ? 6000 : 3400,
+      );
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (saveFeedbackTimerRef.current !== null) {
+        window.clearTimeout(saveFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      setAppliedChatsFolder(settings.chatsFolder);
+      setChatsFolderNotice(null);
+      setSaveFeedback(null);
+    }
+  }, [open, settings.chatsFolder]);
+
+  const onUpdateSettings = (patch: Partial<SettingsState>) => {
+    const keys = Object.keys(patch) as Array<keyof SettingsState>;
+    const isChatsDraftOnly = keys.length === 1 && keys[0] === 'chatsFolder';
+    if (isChatsDraftOnly) {
+      return onUpdateSettingsProp(patch);
+    }
+    const label = describeSettingsPatch(patch);
+    const res = onUpdateSettingsProp(patch);
+    if (res && typeof (res as Promise<unknown>).then === 'function') {
+      pushSaveFeedback('saving', label);
+      void (res as Promise<void>)
+        .then(() => pushSaveFeedback('saved', label))
+        .catch((err) =>
+          pushSaveFeedback('error', label, formatError(err, 'Не удалось применить')),
+        );
+    } else {
+      pushSaveFeedback('saved', label);
+    }
+    return res;
+  };
+
+  const onUpdateProvider = (providerId: string, patch: Partial<ProviderConfig>) => {
+    onUpdateProviderProp(providerId, patch);
+    const provName = providers.find((p) => p.id === providerId)?.name;
+    pushSaveFeedback('saved', provName ? `Провайдер «${provName}»` : 'Настройки провайдера');
+  };
+
+  const onToggleFavoriteModel = onToggleFavoriteModelProp
+    ? (providerId: string, modelId: string) => {
+        onToggleFavoriteModelProp(providerId, modelId);
+        pushSaveFeedback('saved', 'Избранная модель');
+      }
+    : undefined;
+
+  const onUpdateModelContextOverride = onUpdateModelContextOverrideProp
+    ? (providerId: string, modelId: string, limit: number | null) => {
+        onUpdateModelContextOverrideProp(providerId, modelId, limit);
+        pushSaveFeedback('saved', 'Лимит контекста модели');
+      }
+    : undefined;
+
+  const onUpdateModelReasoningOverride = onUpdateModelReasoningOverrideProp
+    ? (providerId: string, modelId: string, effort: ReasoningEffort | null) => {
+        onUpdateModelReasoningOverrideProp(providerId, modelId, effort);
+        pushSaveFeedback('saved', 'Уровень размышлений модели');
+      }
+    : undefined;
+
+  const onSaveProviderApiKey = async (providerId: string, apiKey: string) => {
+    pushSaveFeedback('saving', 'API-ключ провайдера');
+    try {
+      await onSaveProviderApiKeyProp(providerId, apiKey);
+      const provName = providers.find((p) => p.id === providerId)?.name;
+      pushSaveFeedback('saved', provName ? `Ключ «${provName}»` : 'API-ключ провайдера');
+    } catch (err) {
+      pushSaveFeedback('error', 'API-ключ провайдера', formatError(err, 'Ошибка сохранения'));
+      throw err;
+    }
+  };
+
+  const onToggleMcp = (mcpId: string) => {
+    onToggleMcpProp(mcpId);
+    pushSaveFeedback('saved', 'Статус MCP-сервера');
+  };
+  const onAddMcp = (server: McpServerConfig) => {
+    onAddMcpProp(server);
+    pushSaveFeedback('saved', `MCP «${server.name}» добавлен`);
+  };
+  const onUpdateMcp = (mcpId: string, patch: Partial<McpServerConfig>) => {
+    onUpdateMcpProp(mcpId, patch);
+    pushSaveFeedback('saved', 'MCP-сервер обновлён');
+  };
+  const onDeleteMcp = (mcpId: string) => {
+    onDeleteMcpProp(mcpId);
+    pushSaveFeedback('saved', 'MCP-сервер удалён');
+  };
+
+  const onAddSlashCommand = (cmd: SlashCommandConfig) => {
+    onAddSlashCommandProp(cmd);
+    pushSaveFeedback('saved', `Команда ${cmd.command} добавлена`);
+  };
+  const onUpdateSlashCommand = (originalCommand: string, next: SlashCommandConfig) => {
+    onUpdateSlashCommandProp(originalCommand, next);
+    pushSaveFeedback('saved', `Команда ${next.command} обновлена`);
+  };
+  const onDeleteSlashCommand = (commandName: string) => {
+    onDeleteSlashCommandProp(commandName);
+    pushSaveFeedback('saved', `Команда ${commandName} удалена`);
+  };
+
+  const onAddSelfLearningRule = (rule: {
+    scope: SelfLearningScope;
+    projectId?: string;
+    category: SelfLearningCategory;
+    ruleText: string;
+  }) => {
+    onAddSelfLearningRuleProp(rule);
+    pushSaveFeedback('saved', 'Правило памяти добавлено');
+  };
+  const onUpdateSelfLearningRule = (ruleId: string, patch: Partial<SelfLearningRule>) => {
+    onUpdateSelfLearningRuleProp(ruleId, patch);
+    pushSaveFeedback('saved', 'Правило памяти обновлено');
+  };
+  const onDeleteSelfLearningRule = (ruleId: string) => {
+    onDeleteSelfLearningRuleProp(ruleId);
+    pushSaveFeedback('saved', 'Правило памяти удалено');
+  };
+
+  const onToggleRemoteHost = async (
+    enabled: boolean,
+    port: number,
+    requirePassword: boolean,
+    allowRememberTokenOverride?: boolean,
+    explicitTokenOverride?: string,
+  ) => {
+    pushSaveFeedback('saving', enabled ? 'Запуск Remote Host' : 'Остановка Remote Host');
+    try {
+      await onToggleRemoteHostProp(
+        enabled,
+        port,
+        requirePassword,
+        allowRememberTokenOverride,
+        explicitTokenOverride,
+      );
+      pushSaveFeedback('saved', enabled ? 'Remote Host запущен' : 'Remote Host остановлен');
+    } catch (err) {
+      pushSaveFeedback('error', 'Remote Host', formatError(err, 'Ошибка изменения'));
+      throw err;
+    }
+  };
+
+  const handleCommitChatsFolder = async (rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) {
+      const errMsg = 'Укажите непустой путь к папке чатов.';
+      setChatsFolderNotice({ ok: false, text: errMsg });
+      pushSaveFeedback('error', 'Папка хранения чатов', errMsg);
+      return;
+    }
+    if (!onApplyChatsFolder) {
+      onUpdateSettingsProp({ chatsFolder: trimmed });
+      setAppliedChatsFolder(trimmed);
+      setChatsFolderNotice({ ok: true, text: `Папка чатов сохранена: ${trimmed}` });
+      pushSaveFeedback('saved', 'Папка хранения чатов');
+      return;
+    }
+    setChatsFolderBusy(true);
+    pushSaveFeedback('saving', 'Папка хранения чатов');
+    try {
+      const res = await onApplyChatsFolder(trimmed);
+      setChatsFolderNotice({ ok: res.ok, text: res.summary });
+      if (res.ok) {
+        setAppliedChatsFolder(res.appliedPath ?? trimmed);
+        pushSaveFeedback('saved', 'Папка хранения чатов');
+      } else {
+        pushSaveFeedback('error', 'Папка хранения чатов', res.summary);
+      }
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось применить папку чатов');
+      setChatsFolderNotice({ ok: false, text: msg });
+      pushSaveFeedback('error', 'Папка хранения чатов', msg);
+    } finally {
+      setChatsFolderBusy(false);
+    }
   };
   const [newProvName, setNewProvName] = useState('');
   const [newProvUrl, setNewProvUrl] = useState('http://127.0.0.1:8081/v1');
@@ -660,14 +939,47 @@ export function SettingsDrawer({
                 : hubItems.find((i) => i.id === section)?.title}
             </h2>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Закрыть настройки"
-            className="shrink-0 rounded-lg p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2 min-w-0">
+            {saveFeedback && (
+              <div
+                key={saveFeedback.seq}
+                role="status"
+                aria-live="polite"
+                data-testid="settings-save-status"
+                title={saveFeedback.detail || saveFeedback.label}
+                className={`inline-flex max-w-[16rem] sm:max-w-[24rem] items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[0.6875rem] font-medium transition-opacity mwai-anim-pop-up-in ${
+                  saveFeedback.status === 'saved'
+                    ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : saveFeedback.status === 'error'
+                      ? 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                      : 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                }`}
+              >
+                {saveFeedback.status === 'saving' ? (
+                  <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                ) : saveFeedback.status === 'error' ? (
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                )}
+                <span className="truncate">
+                  {saveFeedback.status === 'saving'
+                    ? `Применение: ${saveFeedback.label}`
+                    : saveFeedback.status === 'error'
+                      ? `${saveFeedback.label}: ${saveFeedback.detail || 'ошибка'}`
+                      : `Сохранено: ${saveFeedback.label}`}
+                </span>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Закрыть настройки"
+              className="shrink-0 rounded-lg p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Drawer body: vertical mobile Hub/Back vs persistent multi-column desktop rail */}
@@ -2235,11 +2547,35 @@ export function SettingsDrawer({
                     mode="directory"
                     label="Фиксированная папка хранения отдельных чатов"
                     value={settings.chatsFolder}
-                    onChange={(val) => onUpdateSettings({ chatsFolder: val })}
+                    onChange={(val) => {
+                      setChatsFolderNotice(null);
+                      onUpdateSettings({ chatsFolder: val });
+                    }}
+                    onCommit={(val) => {
+                      void handleCommitChatsFolder(val);
+                    }}
+                    commitButtonLabel={chatsFolderBusy ? 'Применяю…' : 'Применить'}
+                    helperText={
+                      settings.chatsFolder.trim() !== appliedChatsFolder.trim()
+                        ? 'Путь изменён — нажмите «Применить» или Enter, чтобы сохранить и перенести папку чатов.'
+                        : 'Общая папка приложения: в ней сохраняются и загружаются отдельные JSON-файлы чатов.'
+                    }
                     placeholder="C:\Users\...\Documents\mwai\chats"
                     dialogTitle="Выберите папку хранения чатов"
                     testId="input-chats-folder"
                   />
+                  {chatsFolderNotice && (
+                    <div
+                      data-testid="chats-folder-notice"
+                      className={`rounded-lg px-2.5 py-1.5 text-[0.6875rem] ${
+                        chatsFolderNotice.ok
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      }`}
+                    >
+                      {chatsFolderNotice.text}
+                    </div>
+                  )}
                   <PathPickerInput
                     mode="directory"
                     label="Общая папка контекстов проектов"
@@ -2382,6 +2718,11 @@ export function SettingsDrawer({
                             settings.gitServiceToken ?? '',
                           );
                           setGitIdentityNotice({ ok: res.ok, text: res.summary });
+                          pushSaveFeedback(
+                            res.ok ? 'saved' : 'error',
+                            'Параметры Git и сервиса',
+                            res.ok ? undefined : res.summary,
+                          );
                         } finally {
                           setGitIdentityBusy(false);
                         }
@@ -2447,30 +2788,11 @@ export function SettingsDrawer({
                   </div>
                 </div>
 
-                {activeProject && onUpdateProject && (
-                  <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50">
-                    <input
-                      type="checkbox"
-                      checked={Boolean(activeProject.trustedAutoRelease)}
-                      onChange={(e) =>
-                        onUpdateProject(activeProject.id, {
-                          trustedAutoRelease: e.target.checked,
-                        })
-                      }
-                      data-testid="toggle-trusted-auto-release"
-                      className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
-                    />
-                    <div>
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">
-                        Доверенный авто-релиз Git для «{activeProject.name}»
-                      </div>
-                      <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                        Разрешает агенту автономно делать commit, tag и push релизов в рамках этого
-                        репозитория без подтверждения каждого шага (force-push всё равно ограничен).
-                      </div>
-                    </div>
-                  </label>
-                )}
+                <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5 text-[0.6875rem] leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+                  Раздел содержит только общие параметры приложения. Индивидуальные настройки проекта (папка,{' '}
+                  <code className="font-mono">--git-dir</code>, удалённый репозиторий, доверенный авто-релиз Git и Watch) и системный промпт чата открываются кнопкой{' '}
+                  <strong className="text-slate-800 dark:text-slate-200">«Настройки»</strong> в верхней панели самого проекта или чата.
+                </div>
 
                 <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
                   <input
@@ -3989,7 +4311,7 @@ export function SettingsDrawer({
                         Запускать автоматически при старте программы
                       </div>
                       <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
-                        Поднимает Remote Host при запуске mwai с тем же постоянным токеном.
+                        Поднимает Remote Host при запуске mwai с тем же постоянным токеном (локально для этого устройства, не синхронизируется).
                       </div>
                     </div>
                     <input
@@ -4130,16 +4452,28 @@ export function SettingsDrawer({
 
                 <label className="block space-y-1">
                   <span className="text-[0.65625rem] text-slate-600 dark:text-slate-400">
-                    Имя этого устройства (отображается в сообщениях, отправленных с клиента):
+                    Имя этого устройства (отображается в сообщениях и истории синхронизации):
                   </span>
                   <input
                     type="text"
                     value={settings.remoteClientDeviceName ?? ''}
                     onChange={(e) => onUpdateSettings({ remoteClientDeviceName: e.target.value })}
-                    placeholder={detectClientDeviceLabel()}
+                    placeholder={
+                      detectedDeviceLabel?.trim() ||
+                      detectClientDeviceLabel({ platform: settings.platform })
+                    }
                     aria-label="Имя этого устройства"
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                   />
+                  {!(settings.remoteClientDeviceName ?? '').trim() && (
+                    <span className="block text-[0.625rem] text-slate-500 dark:text-slate-400">
+                      Определено автоматически:{' '}
+                      <span className="font-mono text-slate-700 dark:text-slate-300">
+                        {detectedDeviceLabel?.trim() ||
+                          detectClientDeviceLabel({ platform: settings.platform })}
+                      </span>
+                    </span>
+                  )}
                 </label>
 
                 <input

@@ -625,9 +625,34 @@ pub async fn run_oneshot_shell_command(
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "sh".to_string());
+            .unwrap_or_else(|| "/bin/sh".to_string());
+        let shell_name = Path::new(&shell)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sh");
+        let wrapped = if shell_name.ends_with("bash") {
+            format!(
+                "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$HOME/bin:$PATH\"; \
+                 [ -f \"$HOME/.profile\" ] && . \"$HOME/.profile\" >/dev/null 2>&1 || true; \
+                 shopt -s expand_aliases 2>/dev/null || true; \
+                 [ -f \"$HOME/.bash_aliases\" ] && . \"$HOME/.bash_aliases\" >/dev/null 2>&1 || true; \
+                 {trimmed}"
+            )
+        } else if shell_name.ends_with("zsh") {
+            format!(
+                "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$HOME/bin:$PATH\"; \
+                 [ -f \"$HOME/.zprofile\" ] && . \"$HOME/.zprofile\" >/dev/null 2>&1 || true; \
+                 {trimmed}"
+            )
+        } else {
+            format!(
+                "export PATH=\"$HOME/.local/bin:$HOME/.cargo/bin:$HOME/bin:$PATH\"; \
+                 [ -f \"$HOME/.profile\" ] && . \"$HOME/.profile\" >/dev/null 2>&1 || true; \
+                 {trimmed}"
+            )
+        };
         let mut c = tokio::process::Command::new(shell);
-        c.args(["-c", trimmed]);
+        c.args(["-c", &wrapped]);
         c
     };
 
