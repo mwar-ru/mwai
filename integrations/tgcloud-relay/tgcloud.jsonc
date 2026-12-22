@@ -1,0 +1,8 @@
+{
+  // Telegram Serverless (tgcloud) config for mwai multi-device fan-out relay.
+  // Stores incoming Telegram updates in a shared ring buffer so every mwai device
+  // receives ALL updates using its own independent offset without `getUpdates` races.
+  "name": "mwai-tg-relay",
+  "version": "1.0.0",
+  "runtime": "v8"
+}

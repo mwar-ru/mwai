@@ -16,12 +16,17 @@ import {
   evaluateTelegramUpdateTarget,
   extractTargetDeviceFromText,
   filterTelegramHookLogs,
+  forgetTelegramUser,
   formatTelegramTriggerMessage,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
   parseIncomingTelegramReply,
+  parseRelayPollResponse,
+  recordTelegramUserContact,
   summarizeForTelegramMessage,
   TELEGRAM_BOT_COMMANDS,
+  toggleSaveTelegramUser,
+  updateTelegramUserAlias,
   withTelegramDeviceSignature,
 } from './triggersTelegram';
 
@@ -354,5 +359,124 @@ test('Telegram hook log classifier and filter support start, buttons, messages, 
   assert.equal(filterTelegramHookLogs(logs, { category: 'button_click' }).length, 1);
   assert.equal(filterTelegramHookLogs(logs, { category: 'all', query: 'linux laptop' }).length, 1);
 });
+
+test('v0.4.0 classifies external_start/webhook, filters/sorts by target device, manages Telegram users, and parses relay payloads', () => {
+  assert.equal(
+    classifyTelegramHookCategory({ text: '/start', authorized: false }),
+    'external_start',
+  );
+  assert.equal(
+    classifyTelegramHookCategory({ text: '/start ref123', authorized: false }),
+    'external_start',
+  );
+  assert.equal(
+    classifyTelegramHookCategory({ text: 'hello', authorized: false }),
+    'unauthorized',
+  );
+  assert.equal(
+    classifyTelegramHookCategory({ isWebhook: true }),
+    'webhook',
+  );
+
+  const logs = [
+    ...appendTelegramHookLog([], {
+      id: 'l1',
+      timestamp: '2026-12-22T10:00:00.000Z',
+      category: 'command',
+      status: 'handled',
+      direction: 'in',
+      deviceName: 'HOME-PC',
+      targetDevice: 'Zeta-Node',
+      summary: 'A',
+    }),
+    ...appendTelegramHookLog([], {
+      id: 'l2',
+      timestamp: '2026-12-22T10:05:00.000Z',
+      category: 'webhook',
+      status: 'sent',
+      direction: 'out',
+      deviceName: 'HOME-PC',
+      targetDevice: null,
+      summary: 'B',
+    }),
+    ...appendTelegramHookLog([], {
+      id: 'l3',
+      timestamp: '2026-12-22T10:02:00.000Z',
+      category: 'other_device',
+      status: 'skipped',
+      direction: 'in',
+      deviceName: 'HOME-PC',
+      targetDevice: 'Alpha-Laptop',
+      summary: 'C',
+    }),
+  ];
+
+  assert.equal(
+    filterTelegramHookLogs(logs, { category: 'all', targetDevice: 'Alpha-Laptop' })[0]?.id,
+    'l3',
+  );
+  assert.equal(
+    filterTelegramHookLogs(logs, { category: 'all', targetDevice: 'untargeted' })[0]?.id,
+    'l2',
+  );
+  assert.deepEqual(
+    filterTelegramHookLogs(logs, { category: 'all', sortBy: 'oldest' }).map((l) => l.id),
+    ['l1', 'l3', 'l2'],
+  );
+  assert.deepEqual(
+    filterTelegramHookLogs(logs, { category: 'all', sortBy: 'device' }).map((l) => l.id),
+    ['l3', 'l2', 'l1'],
+  );
+
+  let users = recordTelegramUserContact([], {
+    chatId: '500',
+    fromId: '500',
+    fromName: '@stranger',
+    action: '/start',
+    category: 'external_start',
+    isAuthorized: false,
+    timestamp: '2026-12-22T10:00:00.000Z',
+  });
+  users = recordTelegramUserContact(users, {
+    chatId: '500',
+    fromId: '500',
+    fromName: '@stranger',
+    action: 'hi',
+    category: 'unauthorized',
+    isAuthorized: false,
+    timestamp: '2026-12-22T10:01:00.000Z',
+  });
+  assert.equal(users.length, 1);
+  assert.equal(users[0].interactionsCount, 2);
+
+  users = toggleSaveTelegramUser(users, users[0].key);
+  assert.equal(users[0].saved, true);
+  users = updateTelegramUserAlias(users, users[0].key, 'Коллега');
+  assert.equal(users[0].alias, 'Коллега');
+  users = forgetTelegramUser(users, users[0].key);
+  assert.equal(users.length, 0);
+
+  const relayRes = parseRelayPollResponse(
+    JSON.stringify({
+      ok: true,
+      next_offset: 77,
+      events: [
+        {
+          updateId: 76,
+          chatId: '12345',
+          fromId: '12345',
+          fromName: '@mwar',
+          text: '/status',
+          isCallback: false,
+        },
+      ],
+    }),
+  );
+  assert.equal(relayRes.next_offset, 77);
+  assert.equal(relayRes.messages.length, 1);
+  assert.equal(relayRes.messages[0].chat_id, '12345');
+  assert.equal(relayRes.messages[0].text, '/status');
+});
+
 
 

@@ -1112,12 +1112,14 @@ export function buildTriggerDigestAttachment(payload: TriggerEventPayload): {
 
 export type TelegramHookEventCategory =
   | 'bot_start'
+  | 'external_start'
   | 'button_click'
   | 'command'
   | 'message'
   | 'outgoing'
   | 'other_device'
   | 'unauthorized'
+  | 'webhook'
   | 'error';
 
 export type TelegramHookEventStatus = 'handled' | 'sent' | 'skipped' | 'blocked' | 'error';
@@ -1140,17 +1142,19 @@ export interface TelegramHookLogEntry {
 }
 
 export const TELEGRAM_HOOK_LOG_STORAGE_KEY = 'mwai_tg_hook_log_v1';
-export const MAX_TELEGRAM_HOOK_LOGS = 200;
+export const MAX_TELEGRAM_HOOK_LOGS = 250;
 
 export const TELEGRAM_HOOK_CATEGORY_LABELS: Record<'all' | TelegramHookEventCategory, string> = {
   all: 'Все',
   bot_start: 'Старт бота',
+  external_start: 'Чужой /start',
   message: 'Сообщения',
   button_click: 'Кнопки',
   command: 'Команды',
   outgoing: 'Исходящие',
   other_device: 'Другое устройство',
   unauthorized: 'Чужой чат',
+  webhook: 'Вебхуки',
   error: 'Ошибки',
 };
 
@@ -1160,13 +1164,17 @@ export function classifyTelegramHookCategory(input: {
   authorized?: boolean;
   targetedToThisDevice?: boolean;
   isError?: boolean;
+  isWebhook?: boolean;
 }): TelegramHookEventCategory {
   if (input.isError) return 'error';
-  if (input.authorized === false) return 'unauthorized';
-  if (input.targetedToThisDevice === false) return 'other_device';
-  if (input.isCallback) return 'button_click';
+  if (input.isWebhook) return 'webhook';
   const raw = (input.text ?? '').trim();
   const firstToken = raw.split(/\s+/)[0]?.toLowerCase().split('@')[0] ?? '';
+  if (input.authorized === false) {
+    return firstToken === '/start' ? 'external_start' : 'unauthorized';
+  }
+  if (input.targetedToThisDevice === false) return 'other_device';
+  if (input.isCallback) return 'button_click';
   if (firstToken === '/start') return 'bot_start';
   const parsed = parseIncomingTelegramReply(raw);
   if (parsed.type !== 'prompt') return 'command';
@@ -1210,14 +1218,40 @@ export function appendTelegramHookLog(
   return [nextEntry, ...existing].slice(0, maxEntries);
 }
 
+export type TelegramHookSortMode = 'newest' | 'oldest' | 'device';
+
 export function filterTelegramHookLogs(
   entries: TelegramHookLogEntry[],
-  filter: { category: 'all' | TelegramHookEventCategory; query?: string },
+  filter: {
+    category: 'all' | TelegramHookEventCategory;
+    query?: string;
+    targetDevice?: string;
+    ownDeviceName?: string;
+    sortBy?: TelegramHookSortMode;
+  },
 ): TelegramHookLogEntry[] {
   const q = (filter.query ?? '').trim().toLowerCase();
-  return entries.filter((item) => {
+  const deviceFilter = (filter.targetDevice ?? 'all').trim();
+  const ownName = normalizeTelegramDeviceName(filter.ownDeviceName).toLowerCase();
+  const ownTag = buildTelegramDeviceTag(filter.ownDeviceName);
+
+  const filtered = entries.filter((item) => {
     if (filter.category !== 'all' && item.category !== filter.category) {
       return false;
+    }
+    if (deviceFilter && deviceFilter !== 'all') {
+      const target = normalizeTelegramDeviceName(item.targetDevice).toLowerCase();
+      if (deviceFilter === 'untargeted') {
+        if (target) return false;
+      } else if (deviceFilter === 'this_device') {
+        const matchesOwn =
+          (ownName && target === ownName) ||
+          (ownTag && target === `#${ownTag}`) ||
+          item.deviceName.toLowerCase() === ownName;
+        if (!matchesOwn) return false;
+      } else if (target !== deviceFilter.toLowerCase() && item.deviceName.toLowerCase() !== deviceFilter.toLowerCase()) {
+        return false;
+      }
     }
     if (!q) return true;
     const haystack = [
@@ -1234,5 +1268,266 @@ export function filterTelegramHookLogs(
       .toLowerCase();
     return haystack.includes(q);
   });
+
+  const sortBy = filter.sortBy ?? 'newest';
+  if (sortBy === 'oldest') {
+    return [...filtered].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  }
+  if (sortBy === 'device') {
+    return [...filtered].sort((a, b) => {
+      const da = normalizeTelegramDeviceName(a.targetDevice || a.deviceName || 'zzz').toLowerCase();
+      const db = normalizeTelegramDeviceName(b.targetDevice || b.deviceName || 'zzz').toLowerCase();
+      const cmp = da.localeCompare(db, 'ru');
+      return cmp !== 0 ? cmp : b.timestamp.localeCompare(a.timestamp);
+    });
+  }
+  return [...filtered].sort((a, b) => b.timestamp.localeCompare(a.timestamp));
+}
+
+export interface TelegramUserContact {
+  key: string; // `${chatId}:${fromId || chatId}`
+  chatId: string;
+  fromId?: string | null;
+  fromName?: string | null;
+  alias?: string;
+  saved: boolean;
+  isAuthorized: boolean;
+  lastAction?: string;
+  lastCategory?: TelegramHookEventCategory;
+  lastSeenAt: string;
+  interactionsCount: number;
+}
+
+export const TELEGRAM_USERS_STORAGE_KEY = 'mwai_tg_users_v1';
+const MAX_RECENT_TELEGRAM_USERS = 80;
+
+export function buildTelegramUserKey(chatId: string, fromId?: string | null): string {
+  const c = chatId.trim();
+  const f = (fromId ?? '').trim();
+  return `${c}:${f || c}`;
+}
+
+export function loadTelegramUsers(): TelegramUserContact[] {
+  try {
+    if (typeof localStorage === 'undefined') return [];
+    const raw = localStorage.getItem(TELEGRAM_USERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.slice(0, MAX_RECENT_TELEGRAM_USERS) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveTelegramUsers(users: TelegramUserContact[]): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      TELEGRAM_USERS_STORAGE_KEY,
+      JSON.stringify(users.slice(0, MAX_RECENT_TELEGRAM_USERS)),
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function recordTelegramUserContact(
+  existing: TelegramUserContact[],
+  input: {
+    chatId: string;
+    fromId?: string | null;
+    fromName?: string | null;
+    action?: string;
+    category?: TelegramHookEventCategory;
+    isAuthorized: boolean;
+    timestamp?: string;
+  },
+): TelegramUserContact[] {
+  const chatId = input.chatId.trim();
+  if (!chatId) return existing;
+  const key = buildTelegramUserKey(chatId, input.fromId);
+  const nowIso = input.timestamp || new Date().toISOString();
+  const idx = existing.findIndex((u) => u.key === key);
+  let next: TelegramUserContact[];
+  if (idx >= 0) {
+    const prev = existing[idx];
+    const updated: TelegramUserContact = {
+      ...prev,
+      fromId: input.fromId ?? prev.fromId,
+      fromName: input.fromName || prev.fromName,
+      isAuthorized: input.isAuthorized,
+      lastAction: input.action ?? prev.lastAction,
+      lastCategory: input.category ?? prev.lastCategory,
+      lastSeenAt: nowIso,
+      interactionsCount: prev.interactionsCount + 1,
+    };
+    next = [updated, ...existing.slice(0, idx), ...existing.slice(idx + 1)];
+  } else {
+    const created: TelegramUserContact = {
+      key,
+      chatId,
+      fromId: input.fromId ?? null,
+      fromName: input.fromName ?? null,
+      saved: false,
+      isAuthorized: input.isAuthorized,
+      lastAction: input.action,
+      lastCategory: input.category,
+      lastSeenAt: nowIso,
+      interactionsCount: 1,
+    };
+    next = [created, ...existing];
+  }
+  // Always keep ALL saved users; prune only oldest unsaved entries beyond cap
+  const savedUsers = next.filter((u) => u.saved);
+  const unsavedUsers = next.filter((u) => !u.saved).slice(0, Math.max(20, MAX_RECENT_TELEGRAM_USERS - savedUsers.length));
+  return [...savedUsers, ...unsavedUsers].sort((a, b) => b.lastSeenAt.localeCompare(a.lastSeenAt));
+}
+
+export function toggleSaveTelegramUser(
+  users: TelegramUserContact[],
+  key: string,
+  alias?: string,
+): TelegramUserContact[] {
+  return users.map((u) =>
+    u.key === key
+      ? {
+          ...u,
+          saved: !u.saved,
+          alias: alias !== undefined ? alias.trim() || undefined : u.alias,
+        }
+      : u,
+  );
+}
+
+export function updateTelegramUserAlias(
+  users: TelegramUserContact[],
+  key: string,
+  alias: string,
+): TelegramUserContact[] {
+  return users.map((u) => (u.key === key ? { ...u, alias: alias.trim() || undefined } : u));
+}
+
+export function forgetTelegramUser(users: TelegramUserContact[], key: string): TelegramUserContact[] {
+  return users.filter((u) => u.key !== key);
+}
+
+const TELEGRAM_RELAY_OFFSET_PREFIX = 'mwai_tg_relay_offset_v1_';
+
+export function buildRelayOffsetStorageKey(relayUrl: string, deviceTag?: string | null): string {
+  const clean = `${relayUrl.trim().toLowerCase()}::${(deviceTag ?? '').trim().toLowerCase()}`;
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i += 1) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${TELEGRAM_RELAY_OFFSET_PREFIX}${(hash >>> 0).toString(16)}`;
+}
+
+export function loadSavedRelayOffset(relayUrl: string, deviceTag?: string | null): number | null {
+  try {
+    if (typeof localStorage === 'undefined' || !relayUrl.trim()) return null;
+    const raw = localStorage.getItem(buildRelayOffsetStorageKey(relayUrl, deviceTag));
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSavedRelayOffset(
+  relayUrl: string,
+  offset: number,
+  deviceTag?: string | null,
+): void {
+  try {
+    if (typeof localStorage === 'undefined' || !relayUrl.trim()) return;
+    if (Number.isInteger(offset) && offset > 0) {
+      localStorage.setItem(buildRelayOffsetStorageKey(relayUrl, deviceTag), String(offset));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export interface NormalizedTelegramUpdateItem {
+  update_id: number;
+  message_id: number;
+  chat_id: string;
+  from_id: string | null;
+  from_name: string | null;
+  text: string;
+  date_unix: number;
+  callback_query_id?: string | null;
+  is_callback?: boolean;
+  update_kind?: string;
+  reply_to_message_id?: number | null;
+  reply_to_text?: string | null;
+  callback_message_text?: string | null;
+  raw_json?: string | null;
+}
+
+/**
+ * Parses a JSON response from a `tgcloud` / HTTP relay endpoint into the same
+ * normalized update structure returned by native `telegram_poll_updates`.
+ */
+export function parseRelayPollResponse(bodyText: string): {
+  next_offset: number;
+  messages: NormalizedTelegramUpdateItem[];
+} {
+  const parsed = JSON.parse(bodyText) as {
+    next_offset?: number;
+    nextOffset?: number;
+    cursor?: number;
+    messages?: NormalizedTelegramUpdateItem[];
+    events?: Array<Record<string, unknown>>;
+  };
+  const nextOffset =
+    typeof parsed.next_offset === 'number'
+      ? parsed.next_offset
+      : typeof parsed.nextOffset === 'number'
+        ? parsed.nextOffset
+        : typeof parsed.cursor === 'number'
+          ? parsed.cursor
+          : 0;
+
+  if (Array.isArray(parsed.messages)) {
+    return { next_offset: nextOffset, messages: parsed.messages };
+  }
+
+  const events = Array.isArray(parsed.events) ? parsed.events : [];
+  const messages: NormalizedTelegramUpdateItem[] = [];
+  for (const ev of events) {
+    const updateId = Number(ev.update_id ?? ev.updateId ?? 0);
+    const chatId = String(ev.chat_id ?? ev.chatId ?? '').trim();
+    if (!chatId) continue;
+    messages.push({
+      update_id: Number.isFinite(updateId) ? updateId : 0,
+      message_id: Number(ev.message_id ?? ev.messageId ?? 0) || 0,
+      chat_id: chatId,
+      from_id: ev.from_id != null ? String(ev.from_id) : ev.fromId != null ? String(ev.fromId) : null,
+      from_name: typeof ev.from_name === 'string' ? ev.from_name : typeof ev.fromName === 'string' ? ev.fromName : null,
+      text: typeof ev.text === 'string' ? ev.text : '',
+      date_unix: Number(ev.date_unix ?? ev.dateUnix ?? 0) || 0,
+      callback_query_id:
+        typeof ev.callback_query_id === 'string'
+          ? ev.callback_query_id
+          : typeof ev.callbackQueryId === 'string'
+            ? ev.callbackQueryId
+            : null,
+      is_callback: Boolean(ev.is_callback ?? ev.isCallback),
+      update_kind: typeof ev.update_kind === 'string' ? ev.update_kind : undefined,
+      reply_to_message_id:
+        ev.reply_to_message_id != null ? Number(ev.reply_to_message_id) : null,
+      reply_to_text: typeof ev.reply_to_text === 'string' ? ev.reply_to_text : null,
+      callback_message_text:
+        typeof ev.callback_message_text === 'string' ? ev.callback_message_text : null,
+      raw_json:
+        typeof ev.raw_json === 'string'
+          ? ev.raw_json
+          : JSON.stringify(ev, null, 2).slice(0, 4000),
+    });
+  }
+  return { next_offset: nextOffset, messages };
 }
 

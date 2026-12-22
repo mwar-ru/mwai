@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  Bookmark,
   Bot,
   CheckCircle2,
   ChevronDown,
@@ -10,6 +11,7 @@ import {
   FileText,
   FolderOpen,
   Monitor,
+  Plus,
   Radio,
   RotateCcw,
   ScrollText,
@@ -18,8 +20,17 @@ import {
   ShieldCheck,
   Terminal,
   Trash2,
+  Users,
+  Webhook,
 } from 'lucide-react';
-import type { SettingsState, TelegramTriggerConfig, TriggerEventKind } from '../../types/mwai';
+import type {
+  NotificationChannelConfig,
+  ProjectSession,
+  SettingsState,
+  TelegramTriggerConfig,
+  TelegramUpdateTransport,
+  TriggerEventKind,
+} from '../../types/mwai';
 import {
   DEFAULT_WATCH_DIGEST_TEMPLATE,
   DEFAULT_WATCH_KNOWLEDGE_FOLDER,
@@ -33,7 +44,14 @@ import {
   TRIGGER_EVENT_DESCRIPTORS,
   type TelegramHookEventCategory,
   type TelegramHookLogEntry,
+  type TelegramHookSortMode,
+  type TelegramUserContact,
 } from '../../core/triggersTelegram';
+import {
+  createDefaultTelegramChannel,
+  createDefaultWebhookChannel,
+  validateWebhookUrl,
+} from '../../core/notificationChannels';
 import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
 import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
 import { PathPickerInput } from '../ui/PathPickerInput';
@@ -46,15 +64,23 @@ interface WatchTelegramSettingsPanelProps {
   deviceLabel?: string;
   hookLogs?: TelegramHookLogEntry[];
   onClearHookLogs?: () => void;
+  projects?: ProjectSession[];
+  telegramUsers?: TelegramUserContact[];
+  onToggleSaveTelegramUser?: (key: string, alias?: string) => void;
+  onUpdateTelegramUserAlias?: (key: string, alias: string) => void;
+  onForgetTelegramUser?: (key: string) => void;
+  onTestNotificationChannel?: (channel: NotificationChannelConfig) => Promise<string>;
 }
 
 const HOOK_FILTER_ORDER: Array<'all' | TelegramHookEventCategory> = [
   'all',
   'bot_start',
+  'external_start',
   'message',
   'button_click',
   'command',
   'outgoing',
+  'webhook',
   'other_device',
   'unauthorized',
   'error',
@@ -62,10 +88,12 @@ const HOOK_FILTER_ORDER: Array<'all' | TelegramHookEventCategory> = [
 
 const HOOK_CATEGORY_BADGE_CLASS: Record<TelegramHookEventCategory, string> = {
   bot_start: 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+  external_start: 'border-orange-500/40 bg-orange-500/12 text-orange-700 dark:text-orange-300',
   message: 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300',
   button_click: 'border-violet-500/35 bg-violet-500/12 text-violet-700 dark:text-violet-300',
   command: 'border-indigo-500/35 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300',
   outgoing: 'border-teal-500/35 bg-teal-500/12 text-teal-700 dark:text-teal-300',
+  webhook: 'border-cyan-500/35 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300',
   other_device: 'border-amber-500/35 bg-amber-500/12 text-amber-700 dark:text-amber-300',
   unauthorized: 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300',
   error: 'border-rose-500/40 bg-rose-500/15 text-rose-700 dark:text-rose-300',
@@ -93,6 +121,12 @@ export function WatchTelegramSettingsPanel({
   deviceLabel,
   hookLogs = [],
   onClearHookLogs,
+  projects = [],
+  telegramUsers = [],
+  onToggleSaveTelegramUser,
+  onUpdateTelegramUserAlias,
+  onForgetTelegramUser,
+  onTestNotificationChannel,
 }: WatchTelegramSettingsPanelProps) {
   const tg: TelegramTriggerConfig = {
     ...createDefaultTelegramTriggerConfig(),
@@ -107,16 +141,29 @@ export function WatchTelegramSettingsPanel({
     },
   };
 
+  const channels = settings.notificationChannels ?? [];
+
   const [showToken, setShowToken] = useState(false);
+  const [showRelaySecret, setShowRelaySecret] = useState(false);
   const [busyAction, setBusyAction] = useState<'verify' | 'test' | 'profile' | 'commands' | null>(null);
+  const [busyChannelId, setBusyChannelId] = useState<string | null>(null);
   const [statusFeedback, setStatusFeedback] = useState<{
     kind: 'ok' | 'error';
     text: string;
   } | null>(null);
+  const [channelFeedback, setChannelFeedback] = useState<
+    Record<string, { kind: 'ok' | 'error'; text: string }>
+  >({});
   const [copiedUserpicCmd, setCopiedUserpicCmd] = useState(false);
   const [hookFilter, setHookFilter] = useState<'all' | TelegramHookEventCategory>('all');
   const [hookQuery, setHookQuery] = useState('');
+  const [hookDeviceFilter, setHookDeviceFilter] = useState<string>('all');
+  const [hookSortBy, setHookSortBy] = useState<TelegramHookSortMode>('newest');
   const [expandedHookIds, setExpandedHookIds] = useState<Record<string, boolean>>({});
+  const [showOnlySavedUsers, setShowOnlySavedUsers] = useState(false);
+  const [editingAliasKey, setEditingAliasKey] = useState<string | null>(null);
+  const [aliasDraft, setAliasDraft] = useState('');
+  const [revealedWebhookSecrets, setRevealedWebhookSecrets] = useState<Record<string, boolean>>({});
 
   const effectiveDeviceName =
     deviceLabel?.trim() ||
@@ -124,10 +171,114 @@ export function WatchTelegramSettingsPanel({
     `${settings.platform.toUpperCase()} устройство`;
   const effectiveDeviceTag = buildTelegramDeviceTag(effectiveDeviceName);
 
+  const availableDevices = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of hookLogs) {
+      if (entry.targetDevice?.trim()) set.add(entry.targetDevice.trim());
+      if (entry.deviceName?.trim()) set.add(entry.deviceName.trim());
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, 'ru'));
+  }, [hookLogs]);
+
   const filteredHookLogs = useMemo(
-    () => filterTelegramHookLogs(hookLogs, { category: hookFilter, query: hookQuery }),
-    [hookLogs, hookFilter, hookQuery],
+    () =>
+      filterTelegramHookLogs(hookLogs, {
+        category: hookFilter,
+        query: hookQuery,
+        targetDevice: hookDeviceFilter,
+        ownDeviceName: effectiveDeviceName,
+        sortBy: hookSortBy,
+      }),
+    [hookLogs, hookFilter, hookQuery, hookDeviceFilter, effectiveDeviceName, hookSortBy],
   );
+
+  const visibleUsers = useMemo(
+    () => (showOnlySavedUsers ? telegramUsers.filter((u) => u.saved) : telegramUsers),
+    [telegramUsers, showOnlySavedUsers],
+  );
+
+  const savedUsers = useMemo(() => telegramUsers.filter((u) => u.saved), [telegramUsers]);
+
+  const updateChannels = (next: NotificationChannelConfig[]) => {
+    onUpdateSettings({ notificationChannels: next });
+  };
+
+  const patchChannel = (id: string, patch: Partial<NotificationChannelConfig>) => {
+    updateChannels(channels.map((ch) => (ch.id === id ? { ...ch, ...patch } : ch)));
+  };
+
+  const toggleChannelEvent = (id: string, kind: TriggerEventKind, checked: boolean) => {
+    updateChannels(
+      channels.map((ch) =>
+        ch.id === id ? { ...ch, events: { ...ch.events, [kind]: checked } } : ch,
+      ),
+    );
+  };
+
+  const toggleChannelProject = (id: string, projectId: string, checked: boolean) => {
+    updateChannels(
+      channels.map((ch) => {
+        if (ch.id !== id) return ch;
+        const base = ch.projectScope === 'all' ? projects.map((p) => p.id) : ch.projectScope;
+        const nextScope = checked
+          ? Array.from(new Set([...base, projectId]))
+          : base.filter((pid) => pid !== projectId);
+        return { ...ch, projectScope: nextScope };
+      }),
+    );
+  };
+
+  const handleAddTelegramChannel = (presetChatId?: string, presetName?: string) => {
+    const next = createDefaultTelegramChannel(tg, {
+      name: presetName || `Telegram канал ${channels.filter((c) => c.type === 'telegram').length + 1}`,
+      enabled: true,
+      telegramChatId: presetChatId ?? '',
+    });
+    updateChannels([...channels, next]);
+  };
+
+  const handleAddWebhookChannel = () => {
+    const next = createDefaultWebhookChannel({
+      name: `Webhook ${channels.filter((c) => c.type === 'webhook').length + 1}`,
+      enabled: true,
+    });
+    updateChannels([...channels, next]);
+  };
+
+  const handleAppendChatIdToAllowed = (chatId: string) => {
+    const existing = tg.targetChatId
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!existing.includes(chatId)) {
+      patchTelegram({ targetChatId: [...existing, chatId].join(', ') });
+      setStatusFeedback({
+        kind: 'ok',
+        text: `ID ${chatId} добавлен в список разрешённых получателей Telegram.`,
+      });
+    }
+  };
+
+  const handleTestChannel = async (ch: NotificationChannelConfig) => {
+    if (!onTestNotificationChannel) return;
+    setBusyChannelId(ch.id);
+    setChannelFeedback((prev) => {
+      const copy = { ...prev };
+      delete copy[ch.id];
+      return copy;
+    });
+    try {
+      const msg = await onTestNotificationChannel(ch);
+      setChannelFeedback((prev) => ({ ...prev, [ch.id]: { kind: 'ok', text: msg } }));
+    } catch (err) {
+      setChannelFeedback((prev) => ({
+        ...prev,
+        [ch.id]: { kind: 'error', text: formatError(err, 'Ошибка теста канала') },
+      }));
+    } finally {
+      setBusyChannelId(null);
+    }
+  };
 
   const toggleHookExpand = (id: string) => {
     setExpandedHookIds((prev) => ({ ...prev, [id]: !prev[id] }));
@@ -324,10 +475,10 @@ export function WatchTelegramSettingsPanel({
         <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/50">
           <div>
             <div className="font-medium text-slate-800 dark:text-slate-100">
-              Дублировать события Watch (сбой / восстановление CI) в чат проекта
+              Дублировать события Watch (запуск / успех / сбой CI) в чат проекта
             </div>
             <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
-              Показывает краткое системное уведомление прямо в ленте проекта, даже если Telegram-бот не подключён.
+              Пишет системный комментарий прямо в ленте проекта при старте нового Actions, успешном завершении и сбоях — работает независимо от Telegram.
             </div>
           </div>
           <input
@@ -480,9 +631,110 @@ export function WatchTelegramSettingsPanel({
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
             <p className="mt-1 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-              Ответы из Telegram принимаются строго от указанных ID (защита доступа).
+              Ответы из Telegram принимаются строго от указанных ID (можно через запятую).
             </p>
           </div>
+        </div>
+
+        {/* Transport selector: Direct getUpdates vs Telegram Serverless (tgcloud) Relay */}
+        <div
+          data-testid="tg-transport-section"
+          className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3 space-y-2.5 dark:border-slate-800 dark:bg-slate-950/45"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="font-semibold text-slate-800 dark:text-slate-100">
+              Режим получения обновлений Telegram
+            </div>
+            <div className="inline-flex rounded-lg border border-slate-300 bg-white p-0.5 dark:border-slate-700 dark:bg-slate-900">
+              {([
+                { id: 'direct', label: 'Прямой getUpdates' },
+                { id: 'relay', label: 'Relay / tgcloud (все устройства)' },
+              ] as Array<{ id: TelegramUpdateTransport; label: string }>).map((opt) => {
+                const active = (tg.updateTransport || 'direct') === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`tg-transport-${opt.id}`}
+                    onClick={() => patchTelegram({ updateTransport: opt.id })}
+                    className={`rounded-md px-2.5 py-1 text-[0.6875rem] font-medium transition ${
+                      active
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          {(tg.updateTransport || 'direct') === 'relay' ? (
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                <div>
+                  <label
+                    htmlFor="tg-relay-url-input"
+                    className="mb-1 block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    URL endpoint релея (из <code>tgcloud push</code>)
+                  </label>
+                  <input
+                    id="tg-relay-url-input"
+                    data-testid="tg-relay-url-input"
+                    type="url"
+                    value={tg.relayUrl ?? ''}
+                    onChange={(e) => patchTelegram({ relayUrl: e.target.value })}
+                    placeholder="https://.../api/events"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="tg-relay-secret-input"
+                    className="mb-1 block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300"
+                  >
+                    Секрет релея (<code>MWAI_RELAY_SECRET</code>)
+                  </label>
+                  <div className="flex items-center gap-1">
+                    <input
+                      id="tg-relay-secret-input"
+                      data-testid="tg-relay-secret-input"
+                      type={showRelaySecret ? 'text' : 'password'}
+                      value={tg.relayAuthToken ?? ''}
+                      onChange={(e) => patchTelegram({ relayAuthToken: e.target.value })}
+                      placeholder="Секрет (Bearer token)"
+                      className="flex-1 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowRelaySecret((v) => !v)}
+                      aria-label={showRelaySecret ? 'Скрыть секрет релея' : 'Показать секрет релея'}
+                      className="rounded-lg border border-slate-300 p-1.5 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                    >
+                      {showRelaySecret ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="rounded-lg border border-sky-500/20 bg-sky-500/5 px-2.5 py-2 text-[0.6875rem] leading-relaxed text-slate-600 dark:text-slate-300">
+                <strong>Что нужно помимо токена бота:</strong> развернуть готовый шаблон из{' '}
+                <code>integrations/tgcloud-relay/</code> (<code>npx tgcloud push</code>), задать{' '}
+                <code>MWAI_RELAY_SECRET</code> и указать полученный URL <code>/api/events</code>{' '}
+                на каждом устройстве. Тогда <strong>все события</strong> приходят на все устройства
+                независимо (по личному offset), а фильтрация по целевому девайсу и «чужой /start»
+                выполняется прямо здесь. Секрет релея не синхронизируется между устройствами.
+              </div>
+            </div>
+          ) : (
+            <p className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+              В прямом режиме бот опрашивается через <code>getUpdates</code> без стороннего
+              сервера. Если подключено 2+ устройства к одному боту, переключитесь на{' '}
+              <strong>Relay / tgcloud</strong>, чтобы каждое устройство гарантированно видело все
+              события.
+            </p>
+          )}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -741,7 +993,161 @@ export function WatchTelegramSettingsPanel({
           </div>
         </div>
 
-        {/* Structured Telegram Hook Log Viewer */}
+        {/* Recent & Saved Telegram Users Directory */}
+        <div
+          data-testid="tg-users-section"
+          className="space-y-2.5 border-t border-slate-200/80 pt-3 dark:border-slate-800"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Users className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+              <div>
+                <div className="font-semibold text-slate-800 dark:text-slate-100">
+                  Пользователи Telegram ({telegramUsers.length} · сохранённых: {savedUsers.length})
+                </div>
+                <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                  Все, кто обращался к боту (включая чужие /start). Можно запомнить контакт с именем и добавить в получатели пушей.
+                </div>
+              </div>
+            </div>
+            <label className="inline-flex items-center gap-1.5 text-[0.6875rem] text-slate-600 dark:text-slate-300">
+              <input
+                type="checkbox"
+                checked={showOnlySavedUsers}
+                onChange={(e) => setShowOnlySavedUsers(e.target.checked)}
+                className="h-3.5 w-3.5 accent-sky-600"
+              />
+              Только сохранённые
+            </label>
+          </div>
+
+          {visibleUsers.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-300/80 bg-slate-50/60 px-3 py-3 text-center text-[0.6875rem] text-slate-500 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-400">
+              {showOnlySavedUsers
+                ? 'Сохранённых контактов пока нет — нажмите на закладку у нужного пользователя.'
+                : 'Пока никто не писал боту.'}
+            </div>
+          ) : (
+            <div className="max-h-60 overflow-y-auto divide-y divide-slate-200/70 rounded-lg border border-slate-200/80 bg-slate-50/60 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/50">
+              {visibleUsers.map((user) => {
+                const isEditing = editingAliasKey === user.key;
+                return (
+                  <div
+                    key={user.key}
+                    data-testid="tg-user-row"
+                    className="flex flex-wrap items-center gap-2 px-3 py-2 text-[0.71875rem]"
+                  >
+                    <button
+                      type="button"
+                      data-testid="tg-user-save-toggle"
+                      title={user.saved ? 'Убрать из сохранённых' : 'Запомнить пользователя'}
+                      onClick={() => onToggleSaveTelegramUser?.(user.key)}
+                      className={`rounded p-1 transition ${
+                        user.saved
+                          ? 'text-amber-500 bg-amber-500/12'
+                          : 'text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <Bookmark className="h-3.5 w-3.5" fill={user.saved ? 'currentColor' : 'none'} />
+                    </button>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                          {user.alias || user.fromName || user.chatId}
+                        </span>
+                        {user.alias && user.fromName && (
+                          <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                            ({user.fromName})
+                          </span>
+                        )}
+                        <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono text-[0.625rem] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                          {user.chatId}
+                        </code>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[0.625rem] font-medium ${
+                            user.isAuthorized
+                              ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-orange-500/12 text-orange-700 dark:text-orange-300'
+                          }`}
+                        >
+                          {user.isAuthorized ? 'Разрешён' : 'Внешний'}
+                        </span>
+                      </div>
+                      <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                        Событий: {user.interactionsCount} · {formatHookTime(user.lastSeenAt)}
+                        {user.lastAction ? ` · «${user.lastAction}»` : ''}
+                      </div>
+                      {isEditing && (
+                        <div className="mt-1 flex items-center gap-1">
+                          <input
+                            type="text"
+                            value={aliasDraft}
+                            onChange={(e) => setAliasDraft(e.target.value)}
+                            placeholder="Заметка / имя (например: Личный TG)"
+                            className="flex-1 min-w-0 rounded border border-slate-300 bg-white px-2 py-0.5 text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUpdateTelegramUserAlias?.(user.key, aliasDraft);
+                              setEditingAliasKey(null);
+                            }}
+                            className="rounded bg-sky-600 px-2 py-0.5 text-[0.65625rem] font-medium text-white hover:bg-sky-500"
+                          >
+                            ОК
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingAliasKey(isEditing ? null : user.key);
+                          setAliasDraft(user.alias || user.fromName || '');
+                        }}
+                        className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[0.625rem] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        Имя
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleAppendChatIdToAllowed(user.chatId)}
+                        className="rounded border border-sky-400/50 bg-sky-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                      >
+                        В получатели
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleAddTelegramChannel(
+                            user.chatId,
+                            `TG: ${user.alias || user.fromName || user.chatId}`,
+                          )
+                        }
+                        className="rounded border border-emerald-400/50 bg-emerald-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                      >
+                        + Канал
+                      </button>
+                      <button
+                        type="button"
+                        title="Забыть контакт"
+                        onClick={() => onForgetTelegramUser?.(user.key)}
+                        className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+
+        {/* Structured Telegram & Webhook Event Log Viewer */}
         <div
           data-testid="tg-hook-log-section"
           className="space-y-3 border-t border-slate-200/80 pt-3 dark:border-slate-800"
@@ -751,10 +1157,10 @@ export function WatchTelegramSettingsPanel({
               <ScrollText className="h-4 w-4 text-sky-600 dark:text-sky-400" />
               <div>
                 <div className="font-semibold text-slate-800 dark:text-slate-100">
-                  Лог хуков и событий Telegram ({hookLogs.length})
+                  Лог хуков и событий Telegram / Webhook ({hookLogs.length})
                 </div>
                 <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                  Локальная история входящих и исходящих событий бота с фильтрацией и сырым JSON.
+                  Все входящие/исходящие события с фильтрацией по типу, целевому устройству и сортировкой.
                 </div>
               </div>
             </div>
@@ -801,16 +1207,45 @@ export function WatchTelegramSettingsPanel({
             })}
           </div>
 
-          <div className="relative">
-            <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              data-testid="tg-hook-log-search"
-              value={hookQuery}
-              onChange={(e) => setHookQuery(e.target.value)}
-              placeholder="Поиск по тексту, команде, отправителю, chat_id или устройству…"
-              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto_auto]">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                data-testid="tg-hook-log-search"
+                value={hookQuery}
+                onChange={(e) => setHookQuery(e.target.value)}
+                placeholder="Поиск по тексту, команде, отправителю, chat_id или устройству…"
+                className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <select
+              data-testid="tg-hook-device-filter"
+              value={hookDeviceFilter}
+              onChange={(e) => setHookDeviceFilter(e.target.value)}
+              aria-label="Фильтр по целевому устройству"
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            >
+              <option value="all">Все устройства</option>
+              <option value="this_device">Это устройство ({effectiveDeviceName})</option>
+              <option value="untargeted">Без адресата</option>
+              {availableDevices.map((dev) => (
+                <option key={dev} value={dev}>
+                  {dev}
+                </option>
+              ))}
+            </select>
+            <select
+              data-testid="tg-hook-sort-select"
+              value={hookSortBy}
+              onChange={(e) => setHookSortBy(e.target.value as TelegramHookSortMode)}
+              aria-label="Сортировка событий"
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            >
+              <option value="newest">Сначала новые</option>
+              <option value="oldest">Сначала старые</option>
+              <option value="device">По устройству</option>
+            </select>
           </div>
 
           {filteredHookLogs.length === 0 ? (
@@ -901,6 +1336,334 @@ export function WatchTelegramSettingsPanel({
             </div>
           )}
         </div>
+      </section>
+
+      {/* Unified Multi-Channel Notification Destinations (Telegram / Webhook) */}
+      <section
+        data-testid="notification-channels-section"
+        className="rounded-xl border border-slate-300/60 bg-white/75 p-4 space-y-3.5 dark:border-slate-800 dark:bg-slate-900/65"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-2.5">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-700 dark:text-cyan-300">
+              <Webhook className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Каналы уведомлений (мульти-назначение)
+              </h3>
+              <p className="mt-0.5 text-[0.71875rem] text-slate-500 dark:text-slate-400">
+                Настройте отдельные цели по проектам и событиям: например, один проект пушить в Telegram ЛС, другой — на HTTP Webhook (единый формат <code>mwai-event-v1</code> с поддержкой ответа). Если список пуст, используется основной Telegram-бот выше.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              data-testid="add-telegram-channel-btn"
+              onClick={() => handleAddTelegramChannel()}
+              className="inline-flex items-center gap-1 rounded-lg border border-sky-400/60 bg-sky-500/10 px-2.5 py-1.5 text-[0.6875rem] font-semibold text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Telegram
+            </button>
+            <button
+              type="button"
+              data-testid="add-webhook-channel-btn"
+              onClick={handleAddWebhookChannel}
+              className="inline-flex items-center gap-1 rounded-lg border border-cyan-400/60 bg-cyan-500/10 px-2.5 py-1.5 text-[0.6875rem] font-semibold text-cyan-700 hover:bg-cyan-500/20 dark:text-cyan-300"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              Webhook
+            </button>
+          </div>
+        </div>
+
+        {channels.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-slate-300/80 bg-slate-50/60 px-3 py-4 text-center text-[0.71875rem] text-slate-500 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-400">
+            Отдельные каналы ещё не заданы — сейчас все уведомления идут через основной Telegram-бот. Добавьте канал Telegram или Webhook для гибкой маршрутизации по проектам.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {channels.map((ch) => {
+              const fb = channelFeedback[ch.id];
+              const webhookValid = ch.type === 'webhook' ? validateWebhookUrl(ch.webhookUrl || '') : { ok: true };
+              const showSecret = Boolean(revealedWebhookSecrets[ch.id]);
+              return (
+                <div
+                  key={ch.id}
+                  data-testid={`notification-channel-${ch.type}`}
+                  className="rounded-lg border border-slate-300/70 bg-slate-50/70 p-3 space-y-2.5 dark:border-slate-700/80 dark:bg-slate-950/50"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={ch.enabled}
+                      onChange={(e) => patchChannel(ch.id, { enabled: e.target.checked })}
+                      className="h-4 w-4 accent-cyan-600 shrink-0"
+                    />
+                    <span
+                      className={`rounded border px-1.5 py-0.5 text-[0.625rem] font-semibold uppercase ${
+                        ch.type === 'telegram'
+                          ? 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                          : 'border-cyan-500/35 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300'
+                      }`}
+                    >
+                      {ch.type}
+                    </span>
+                    <input
+                      type="text"
+                      value={ch.name}
+                      onChange={(e) => patchChannel(ch.id, { name: e.target.value })}
+                      className="flex-1 min-w-[140px] rounded border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-900 outline-none focus:border-cyan-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyChannelId === ch.id}
+                      onClick={() => void handleTestChannel(ch)}
+                      className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Send className="h-3 w-3" />
+                      {busyChannelId === ch.id ? 'Тест…' : 'Тест'}
+                    </button>
+                    <button
+                      type="button"
+                      title="Удалить канал"
+                      onClick={() => updateChannels(channels.filter((x) => x.id !== ch.id))}
+                      className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-950/40 dark:hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  {ch.type === 'telegram' ? (
+                    <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+                      <input
+                        type="text"
+                        value={ch.telegramChatId ?? ''}
+                        onChange={(e) => patchChannel(ch.id, { telegramChatId: e.target.value })}
+                        placeholder="Telegram Chat ID получателя"
+                        className="rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                      {savedUsers.length > 0 && (
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) patchChannel(ch.id, { telegramChatId: e.target.value });
+                          }}
+                          className="rounded border border-slate-300 bg-white px-2 py-1.5 text-[0.6875rem] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                        >
+                          <option value="">Выбрать из сохранённых…</option>
+                          {savedUsers.map((u) => (
+                            <option key={u.key} value={u.chatId}>
+                              {u.alias || u.fromName || u.chatId} ({u.chatId})
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[auto_1fr_90px]">
+                        <select
+                          value={ch.webhookMethod || 'POST'}
+                          onChange={(e) =>
+                            patchChannel(ch.id, { webhookMethod: e.target.value as 'POST' | 'PUT' })
+                          }
+                          className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-[0.71875rem] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        >
+                          <option value="POST">POST</option>
+                          <option value="PUT">PUT</option>
+                        </select>
+                        <input
+                          type="url"
+                          value={ch.webhookUrl ?? ''}
+                          onChange={(e) => patchChannel(ch.id, { webhookUrl: e.target.value })}
+                          placeholder="https://example.com/mwai-webhook"
+                          className={`rounded border bg-white px-2.5 py-1.5 font-mono text-[0.71875rem] text-slate-900 outline-none dark:bg-slate-900 dark:text-slate-100 ${
+                            ch.webhookUrl && !webhookValid.ok
+                              ? 'border-rose-500'
+                              : 'border-slate-300 focus:border-cyan-500 dark:border-slate-700'
+                          }`}
+                        />
+                        <input
+                          type="number"
+                          min={2}
+                          max={60}
+                          value={ch.webhookTimeoutSec ?? 15}
+                          onChange={(e) =>
+                            patchChannel(ch.id, { webhookTimeoutSec: Number(e.target.value) || 15 })
+                          }
+                          title="Таймаут ожидания ответа (сек)"
+                          className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-[0.71875rem] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        <input
+                          type="text"
+                          value={ch.webhookAuthHeaderName ?? ''}
+                          onChange={(e) => patchChannel(ch.id, { webhookAuthHeaderName: e.target.value })}
+                          placeholder="Заголовок авторизации (напр. Authorization)"
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1 font-mono text-[0.6875rem] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                        <div className="flex items-center gap-1">
+                          <input
+                            type={showSecret ? 'text' : 'password'}
+                            value={ch.webhookAuthHeaderValue ?? ''}
+                            onChange={(e) =>
+                              patchChannel(ch.id, { webhookAuthHeaderValue: e.target.value })
+                            }
+                            placeholder="Значение (напр. Bearer ... — локально)"
+                            className="flex-1 min-w-0 rounded border border-slate-300 bg-white px-2.5 py-1 font-mono text-[0.6875rem] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setRevealedWebhookSecrets((p) => ({ ...p, [ch.id]: !p[ch.id] }))
+                            }
+                            className="rounded border border-slate-300 p-1 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
+                          >
+                            {showSecret ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_100px]">
+                        <input
+                          type="url"
+                          value={ch.webhookReplyPollUrl ?? ''}
+                          onChange={(e) => patchChannel(ch.id, { webhookReplyPollUrl: e.target.value })}
+                          placeholder="URL опроса ответов (опц., аналог getUpdates)"
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1 font-mono text-[0.6875rem] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                        <input
+                          type="number"
+                          min={5}
+                          max={300}
+                          value={ch.webhookReplyPollIntervalSec ?? 10}
+                          onChange={(e) =>
+                            patchChannel(ch.id, {
+                              webhookReplyPollIntervalSec: Number(e.target.value) || 10,
+                            })
+                          }
+                          title="Интервал опроса ответов (сек)"
+                          className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        />
+                      </div>
+                      <label className="inline-flex items-center gap-1.5 text-[0.6875rem] text-slate-600 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(ch.webhookWaitForReply)}
+                          onChange={(e) => patchChannel(ch.id, { webhookWaitForReply: e.target.checked })}
+                          className="h-3.5 w-3.5 accent-cyan-600"
+                        />
+                        Ждать синхронный ответ (JSON <code>{`{ action, reply }`}</code> или текст)
+                      </label>
+                    </div>
+                  )}
+
+                  {/* Scope & options */}
+                  <div className="flex flex-wrap items-center gap-3 border-t border-slate-200/70 pt-2 text-[0.6875rem] dark:border-slate-800">
+                    <label className="inline-flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={ch.projectScope === 'all'}
+                        onChange={(e) =>
+                          patchChannel(ch.id, {
+                            projectScope: e.target.checked ? 'all' : projects.map((p) => p.id),
+                          })
+                        }
+                        className="h-3.5 w-3.5 accent-cyan-600"
+                      />
+                      Все проекты
+                    </label>
+                    <label className="inline-flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={ch.includeDeviceSignature}
+                        onChange={(e) =>
+                          patchChannel(ch.id, { includeDeviceSignature: e.target.checked })
+                        }
+                        className="h-3.5 w-3.5 accent-cyan-600"
+                      />
+                      Подпись устройства
+                    </label>
+                    <label className="inline-flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={ch.attachMarkdownDigest}
+                        onChange={(e) =>
+                          patchChannel(ch.id, { attachMarkdownDigest: e.target.checked })
+                        }
+                        className="h-3.5 w-3.5 accent-cyan-600"
+                      />
+                      .md-детали
+                    </label>
+                  </div>
+
+                  {ch.projectScope !== 'all' && projects.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {projects.map((p) => {
+                        const checked = ch.projectScope !== 'all' && ch.projectScope.includes(p.id);
+                        return (
+                          <label
+                            key={p.id}
+                            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[0.65625rem] ${
+                              checked
+                                ? 'border-cyan-500/50 bg-cyan-500/12 text-cyan-800 dark:text-cyan-200'
+                                : 'border-slate-300/70 bg-white/70 text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) => toggleChannelProject(ch.id, p.id, e.target.checked)}
+                              className="h-3 w-3 accent-cyan-600"
+                            />
+                            {p.name}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap gap-1.5">
+                    {TRIGGER_EVENT_DESCRIPTORS.map((ev) => (
+                      <label
+                        key={ev.kind}
+                        className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[0.65625rem] ${
+                          ch.events[ev.kind]
+                            ? 'border-sky-500/45 bg-sky-500/10 text-sky-800 dark:text-sky-200'
+                            : 'border-slate-300/60 bg-white/60 text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={Boolean(ch.events[ev.kind])}
+                          onChange={(e) => toggleChannelEvent(ch.id, ev.kind, e.target.checked)}
+                          className="h-3 w-3 accent-sky-600"
+                        />
+                        {ev.label}
+                      </label>
+                    ))}
+                  </div>
+
+                  {fb && (
+                    <div
+                      className={`rounded border px-2.5 py-1.5 text-[0.6875rem] ${
+                        fb.kind === 'ok'
+                          ? 'border-emerald-300 bg-emerald-50/80 text-emerald-900 dark:border-emerald-500/40 dark:bg-emerald-950/35 dark:text-emerald-200'
+                          : 'border-rose-300 bg-rose-50/80 text-rose-900 dark:border-rose-500/40 dark:bg-rose-950/35 dark:text-rose-200'
+                      }`}
+                    >
+                      {fb.text}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
     </div>
   );

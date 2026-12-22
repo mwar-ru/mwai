@@ -95,12 +95,13 @@ import { PathPickerInput } from '../ui/PathPickerInput';
 import { McpToolsInspector } from './McpToolsInspector';
 import { PromptMemoryPanel } from './PromptMemoryPanel';
 import { WatchTelegramSettingsPanel } from './WatchTelegramSettingsPanel';
-import type { TelegramHookLogEntry } from '../../core/triggersTelegram';
+import type { TelegramHookLogEntry, TelegramUserContact } from '../../core/triggersTelegram';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type {
   BubbleSurfaceMode,
   GitServiceKind,
   McpServerConfig,
+  NotificationChannelConfig,
   PlatformKind,
   ProjectSession,
   ProviderConfig,
@@ -178,6 +179,12 @@ interface SettingsDrawerProps {
   onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
   telegramHookLogs?: TelegramHookLogEntry[];
   onClearTelegramHookLogs?: () => void;
+  projects?: ProjectSession[];
+  telegramUsers?: TelegramUserContact[];
+  onToggleSaveTelegramUser?: (key: string, alias?: string) => void;
+  onUpdateTelegramUserAlias?: (key: string, alias: string) => void;
+  onForgetTelegramUser?: (key: string) => void;
+  onTestNotificationChannel?: (channel: NotificationChannelConfig) => Promise<string>;
   pendingAndroidApkPath: string | null;
   remoteHostStatus: RemoteHostStatusUi | null;
   remoteProbeStatus: RemoteProbeResultUi | null;
@@ -356,6 +363,12 @@ export function SettingsDrawer({
   onSyncTelegramCommands,
   telegramHookLogs = [],
   onClearTelegramHookLogs,
+  projects = [],
+  telegramUsers = [],
+  onToggleSaveTelegramUser,
+  onUpdateTelegramUserAlias,
+  onForgetTelegramUser,
+  onTestNotificationChannel,
   pendingAndroidApkPath,
   remoteHostStatus,
   remoteProbeStatus,
@@ -5048,6 +5061,12 @@ export function SettingsDrawer({
               deviceLabel={detectedDeviceLabel}
               hookLogs={telegramHookLogs}
               onClearHookLogs={onClearTelegramHookLogs}
+              projects={projects}
+              telegramUsers={telegramUsers}
+              onToggleSaveTelegramUser={onToggleSaveTelegramUser}
+              onUpdateTelegramUserAlias={onUpdateTelegramUserAlias}
+              onForgetTelegramUser={onForgetTelegramUser}
+              onTestNotificationChannel={onTestNotificationChannel}
             />
           )}
           </div>

@@ -74,6 +74,7 @@ import type {
   McpServerConfig,
   MessageItem,
   ModelCapabilityRecord,
+  NotificationChannelConfig,
   PlanStepStatus,
   PreviewServerStatus,
   ProjectSession,
@@ -309,20 +310,39 @@ import {
   classifyTelegramHookCategory,
   encodeTelegramCallbackData,
   evaluateTelegramUpdateTarget,
+  forgetTelegramUser,
   formatTelegramTriggerMessage,
   isAuthorizedTelegramChat,
-  isTriggerEnabled,
+  loadSavedRelayOffset,
   loadSavedTelegramOffset,
   loadTelegramHookLogs,
+  loadTelegramUsers,
   parseIncomingTelegramReply,
+  parseRelayPollResponse,
+  recordTelegramUserContact,
+  saveSavedRelayOffset,
   saveSavedTelegramOffset,
   saveTelegramHookLogs,
+  saveTelegramUsers,
   summarizeForTelegramMessage,
   TELEGRAM_BOT_COMMANDS,
+  toggleSaveTelegramUser,
+  updateTelegramUserAlias,
   withTelegramDeviceSignature,
+  type NormalizedTelegramUpdateItem,
+  type TelegramHookEventCategory,
   type TelegramHookLogEntry,
+  type TelegramUserContact,
   type TriggerEventPayload,
 } from './core/triggersTelegram';
+import {
+  buildUnifiedNotificationEnvelope,
+  getMatchingNotificationChannels,
+  parseWebhookReplyBody,
+  resolveEffectiveNotificationChannels,
+  validateWebhookUrl,
+  type ParsedWebhookReply,
+} from './core/notificationChannels';
 import {
   buildThemeCssVars,
   clampUiScale,
@@ -930,9 +950,27 @@ export default function App() {
     markdown: string;
   } | null>(null);
   const watchCheckInFlightRef = useRef<Set<string>>(new Set());
-  const watchLastAlertKeyRef = useRef<Map<string, string>>(new Map());
+  const watchLastCiStateRef = useRef<
+    Map<string, { runId?: number; phase: string; key: string }>
+  >(
+    (() => {
+      try {
+        if (typeof localStorage === 'undefined') return new Map();
+        const raw = localStorage.getItem('mwai_watch_ci_state_v1');
+        if (!raw) return new Map();
+        const obj = JSON.parse(raw) as Record<
+          string,
+          { runId?: number; phase: string; key: string }
+        >;
+        return new Map(Object.entries(obj));
+      } catch {
+        return new Map();
+      }
+    })(),
+  );
   const watchRateLimitUntilRef = useRef<Map<string, number>>(new Map());
   const telegramPollOffsetRef = useRef<number | null>(null);
+  const relayPollOffsetRef = useRef<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const [currentVersion, setCurrentVersion] = useState<string>(FALLBACK_APP_VERSION);
@@ -999,6 +1037,9 @@ export default function App() {
   const [telegramHookLogs, setTelegramHookLogs] = useState<TelegramHookLogEntry[]>(() =>
     loadTelegramHookLogs(),
   );
+  const [telegramUsers, setTelegramUsers] = useState<TelegramUserContact[]>(() =>
+    loadTelegramUsers(),
+  );
 
   const recordTelegramHookLog = (
     entry: Omit<TelegramHookLogEntry, 'id' | 'timestamp' | 'deviceName'> & {
@@ -1019,6 +1060,46 @@ export default function App() {
   const handleClearTelegramHookLogs = () => {
     setTelegramHookLogs([]);
     saveTelegramHookLogs([]);
+  };
+
+  const recordTelegramUserInteraction = (input: {
+    chatId: string;
+    fromId?: string | null;
+    fromName?: string | null;
+    action?: string;
+    category?: TelegramHookEventCategory;
+    isAuthorized: boolean;
+  }) => {
+    if (!input.chatId.trim()) return;
+    setTelegramUsers((prev) => {
+      const next = recordTelegramUserContact(prev, input);
+      saveTelegramUsers(next);
+      return next;
+    });
+  };
+
+  const handleToggleSaveTelegramUser = (key: string, alias?: string) => {
+    setTelegramUsers((prev) => {
+      const next = toggleSaveTelegramUser(prev, key, alias);
+      saveTelegramUsers(next);
+      return next;
+    });
+  };
+
+  const handleUpdateTelegramUserAlias = (key: string, alias: string) => {
+    setTelegramUsers((prev) => {
+      const next = updateTelegramUserAlias(prev, key, alias);
+      saveTelegramUsers(next);
+      return next;
+    });
+  };
+
+  const handleForgetTelegramUser = (key: string) => {
+    setTelegramUsers((prev) => {
+      const next = forgetTelegramUser(prev, key);
+      saveTelegramUsers(next);
+      return next;
+    });
   };
 
   useEffect(() => {
@@ -5622,6 +5703,7 @@ export default function App() {
     let lastVisibleAnswer = '';
     let anyMutatedInRun = false;
     let emittedTriggerInRun = false;
+    const emittedCiOutcomeKeysInRun = new Set<string>();
     const supervisorHistory: SupervisorHistoryEntry[] = [];
     const runToolOutcomes: string[] = [];
     const runErrorsAndGuardrails: string[] = [];
@@ -5969,6 +6051,13 @@ export default function App() {
           appendLog('error', 'agent::loop', msg);
           playUiSound('error', settingsRef.current.soundsEnabled);
           notifyModelOutcome('error');
+          void dispatchTriggerEvent({
+            kind: 'agent_error',
+            projectId: targetProject.id,
+            projectName: targetProject.name,
+            title: `Ошибка агента (${targetProject.policy.toUpperCase()})`,
+            summary: msg,
+          });
           showToast(msg);
           hadFatalError = true;
           break;
@@ -6003,9 +6092,17 @@ export default function App() {
         break;
       }
       if (snap.status === 'error') {
-        appendLog('error', 'agent::loop', snap.error || 'Ошибка LLM');
+        const errText = snap.error || 'Ошибка LLM';
+        appendLog('error', 'agent::loop', errText);
         playUiSound('error', settingsRef.current.soundsEnabled);
         notifyModelOutcome('error');
+        void dispatchTriggerEvent({
+          kind: 'agent_error',
+          projectId: targetProject.id,
+          projectName: targetProject.name,
+          title: `Ошибка агента (${targetProject.policy.toUpperCase()})`,
+          summary: errText,
+        });
         hadFatalError = true;
         break;
       }
@@ -6570,7 +6667,12 @@ export default function App() {
               : 'Агент слежения зафиксировал важное событие.';
           const detailsMd =
             typeof tc.args?.details_md === 'string' ? tc.args.details_md : undefined;
-          const kind = tc.args?.kind === 'ci_failed' ? 'ci_failed' : 'watch_alert';
+          const kind =
+            tc.args?.kind === 'ci_failed'
+              ? 'ci_failed'
+              : tc.args?.kind === 'ci_passed'
+                ? 'ci_passed'
+                : 'watch_alert';
           emittedTriggerInRun = true;
           await dispatchTriggerEvent({
             kind,
@@ -6717,17 +6819,51 @@ export default function App() {
           ),
         );
 
-        // Non-blocking suspended CI wait: park agent and hand off to background CI watcher
-        if (
-          (tc.name === 'git_ci_wait' || (tc.name === 'git_ci_status' && Boolean(tc.args?.wait))) &&
-          !Boolean(tc.args?.blocking)
-        ) {
+        // Dispatch CI trigger events directly during active Build/Plan/Auto/Watch runs
+        // (e.g. when Build pushes a release, hits a CI error, and starts fixing it itself).
+        if (tc.name === 'git_ci_wait' || tc.name === 'git_ci_status') {
           const parsedCi = parseCiToolOutcome(
             execResult.summary,
             execResult.output,
             execResult.status,
           );
-          if (parsedCi.phase === 'pending') {
+          if (parsedCi.phase === 'failure' || parsedCi.phase === 'success') {
+            const ciDedupKey = `${parsedCi.phase}:${parsedCi.runId ?? execResult.summary}`;
+            if (!emittedCiOutcomeKeysInRun.has(ciDedupKey)) {
+              emittedCiOutcomeKeysInRun.add(ciDedupKey);
+              const isSuccess = parsedCi.phase === 'success';
+              void dispatchTriggerEvent({
+                kind: isSuccess ? 'ci_passed' : 'ci_failed',
+                projectId: curProj.id,
+                projectName: curProj.name,
+                title: isSuccess
+                  ? `Сборка CI${parsedCi.runId ? ` #${parsedCi.runId}` : ''} прошла успешно (${curProj.policy.toUpperCase()})`
+                  : `Сборка CI${parsedCi.runId ? ` #${parsedCi.runId}` : ''} упала (${curProj.policy.toUpperCase()})`,
+                summary: execResult.summary,
+                actionRequired: isSuccess
+                  ? undefined
+                  : 'агент получил ошибку CI — проверьте детали во вложении.',
+                detailsMarkdown: isSuccess
+                  ? `# CI Passed · ${curProj.name}\n\n- **Режим:** ${curProj.policy.toUpperCase()}\n- **Ветка:** ${parsedCi.branch ?? curProj.gitBranch}\n- **Run ID:** ${parsedCi.runId ?? '—'}\n${parsedCi.webUrl ? `- **Ссылка:** ${parsedCi.webUrl}\n` : ''}\n\`\`\`\n${execResult.output.slice(0, 12000)}\n\`\`\`\n`
+                  : buildCiFailureDigestMarkdown({
+                      projectName: curProj.name,
+                      summary: execResult.summary,
+                      rawOutput: execResult.output,
+                      runId: parsedCi.runId,
+                      branch: parsedCi.branch ?? curProj.gitBranch,
+                      webUrl: parsedCi.webUrl,
+                    }),
+                url: parsedCi.webUrl,
+              });
+            }
+          }
+
+          // Non-blocking suspended CI wait: park agent and hand off to background CI watcher
+          if (
+            (tc.name === 'git_ci_wait' || Boolean(tc.args?.wait)) &&
+            !Boolean(tc.args?.blocking) &&
+            parsedCi.phase === 'pending'
+          ) {
             const rawPoll = Number(
               tc.args?.poll_interval_sec ?? tc.args?.pollIntervalSec ?? 20,
             );
@@ -6778,6 +6914,14 @@ export default function App() {
                 temporaryContext: false,
               },
             ]);
+            void dispatchTriggerEvent({
+              kind: 'watch_alert',
+              projectId: curProj.id,
+              projectName: curProj.name,
+              title: `Агент (${curProj.policy.toUpperCase()}) ожидает CI${watch.runId ? ` #${watch.runId}` : ''}`,
+              summary: execResult.summary,
+              url: watch.webUrl,
+            });
             appendLog(
               'info',
               'agent::ci_watch',
@@ -7241,89 +7385,359 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projects]);
 
-  // --- Trigger Events + Serverless Telegram Bot + Watch Mode Monitoring ---
+  // --- Trigger Events + Unified Multi-Channel Push (Telegram / Webhook) + Watch Mode Monitoring ---
+  const executeWebhookReplyAction = (reply: ParsedWebhookReply, sourceLabel: string) => {
+    if (!reply.hasReply) return;
+    const ownTag = buildTelegramDeviceTag(getClientDeviceLabel());
+    if (reply.targetDeviceTag && ownTag && reply.targetDeviceTag !== ownTag) {
+      return;
+    }
+    const curProj =
+      projectsRef.current.find((p) => p.id === activeProjectIdRef.current) ||
+      projectsRef.current[0];
+
+    switch (reply.action) {
+      case 'stop':
+        if (curProj?.watchState?.running) {
+          handleToggleWatchRunning(curProj.id, true);
+        }
+        stopScopeExecution(modeRef.current, curProj?.id || activeProjectIdRef.current);
+        break;
+      case 'build':
+      case 'plan':
+      case 'watch':
+      case 'auto':
+        if (curProj) {
+          const nextPolicy = reply.action;
+          const nextProjects = projectsRef.current.map((p) =>
+            p.id === curProj.id ? { ...p, policy: nextPolicy as AgentPolicy } : p,
+          );
+          projectsRef.current = nextProjects;
+          setProjects(nextProjects);
+          persistProjectPolicyToDisk(curProj.id, nextPolicy);
+          setMode('agent');
+        }
+        break;
+      case 'check':
+        if (curProj) void runWatchCheckForProject(curProj.id, false, true);
+        break;
+      case 'ci':
+        if (curProj) void runWatchCheckForProject(curProj.id, true, true);
+        break;
+      case 'compact':
+        runManualScopeCompaction({
+          scopeType: modeRef.current,
+          scopeId:
+            modeRef.current === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current,
+          fromRemoteHost: true,
+        });
+        break;
+      case 'status':
+        appendLog('info', 'webhook::reply', `Запрошен статус через ${sourceLabel}`);
+        break;
+      case 'prompt':
+      default:
+        if (reply.text.trim()) {
+          handleSendMessage({
+            text: reply.text.trim(),
+            noContext: false,
+            tempContext: false,
+            attachments: [],
+            sourceDevice: sourceLabel,
+            fromRemoteClient: true,
+          });
+        }
+        break;
+    }
+  };
+
   const dispatchTriggerEvent = async (payload: TriggerEventPayload): Promise<boolean> => {
     const cfg = settingsRef.current.telegramConfig;
     const deviceName = payload.deviceName || getClientDeviceLabel();
     const signedPayload: TriggerEventPayload = { ...payload, deviceName };
     appendLog('info', 'trigger::event', `[${payload.kind}] ${payload.projectName}: ${payload.title}`);
-    if (!isTriggerEnabled(cfg, payload.kind) || !cfg) {
+
+    const channels = getMatchingNotificationChannels(
+      resolveEffectiveNotificationChannels(settingsRef.current),
+      payload.kind,
+      payload.projectId,
+    );
+    if (channels.length === 0) {
       return false;
     }
-    const text = formatTelegramTriggerMessage(signedPayload);
-    const firstChatId = cfg.targetChatId
-      .split(/[\s,;]+/)
-      .map((s) => s.trim())
-      .filter(Boolean)[0];
-    if (!firstChatId) return false;
 
-    if (!isTauriRuntime()) {
-      appendLog(
-        'info',
-        'telegram::preview',
-        `Триггер [${payload.kind}] подготовлен для Telegram chat ${firstChatId}`,
-      );
-      recordTelegramHookLog({
-        category: 'outgoing',
-        status: 'sent',
-        direction: 'out',
-        chatId: firstChatId,
-        action: payload.kind,
-        summary: `[Превью] ${payload.projectName}: ${payload.title}`,
-        rawPreview: text,
-      });
-      return true;
+    let deliveredAny = false;
+    const token = cfg?.botToken?.trim() || '';
+
+    for (const ch of channels) {
+      if (ch.type === 'telegram') {
+        const chatId = (ch.telegramChatId || '')
+          .split(/[\s,;]+/)
+          .map((s) => s.trim())
+          .filter(Boolean)[0];
+        if (!chatId) continue;
+        const msgPayload = ch.includeDeviceSignature
+          ? signedPayload
+          : { ...payload, deviceName: undefined };
+        const text = formatTelegramTriggerMessage(msgPayload);
+
+        if (!isTauriRuntime()) {
+          appendLog(
+            'info',
+            'telegram::preview',
+            `Триггер [${payload.kind}] подготовлен для канала «${ch.name}» (chat ${chatId})`,
+          );
+          recordTelegramHookLog({
+            category: 'outgoing',
+            status: 'sent',
+            direction: 'out',
+            chatId,
+            action: payload.kind,
+            summary: `[Превью · ${ch.name}] ${payload.projectName}: ${payload.title}`,
+            rawPreview: text,
+          });
+          deliveredAny = true;
+          continue;
+        }
+        if (!token) continue;
+        try {
+          await invokeBackend('telegram_send_message', {
+            botToken: token,
+            chatId,
+            text,
+            replyMarkup: buildTriggerQuickActionsMarkup(
+              ch.includeDeviceSignature ? deviceName : undefined,
+            ),
+          });
+          recordTelegramHookLog({
+            category: 'outgoing',
+            status: 'sent',
+            direction: 'out',
+            chatId,
+            action: payload.kind,
+            summary: `[${ch.name}] ${payload.projectName}: ${payload.title}`,
+            rawPreview: text,
+          });
+          const shouldAttachMd =
+            Boolean(ch.attachMarkdownDigest) &&
+            (Boolean(payload.detailsMarkdown) ||
+              payload.kind === 'ci_failed' ||
+              payload.kind === 'watch_alert' ||
+              payload.kind === 'agent_finished');
+          if (shouldAttachMd) {
+            const doc = buildTriggerDigestAttachment(msgPayload);
+            await invokeBackend('telegram_send_document', {
+              botToken: token,
+              chatId,
+              filename: doc.filename,
+              content: doc.content,
+              caption: `Полная сводка: ${payload.projectName} (${payload.kind})${ch.includeDeviceSignature ? ` · ${deviceName}` : ''}`,
+            });
+          }
+          deliveredAny = true;
+        } catch (err) {
+          const errMsg = formatError(err, `Ошибка отправки в канал «${ch.name}»`);
+          appendLog('warn', 'telegram::send', errMsg);
+          recordTelegramHookLog({
+            category: 'error',
+            status: 'error',
+            direction: 'out',
+            chatId,
+            action: payload.kind,
+            summary: errMsg,
+          });
+        }
+      } else if (ch.type === 'webhook') {
+        const url = (ch.webhookUrl || '').trim();
+        const valid = validateWebhookUrl(url);
+        if (!valid.ok) continue;
+        const envelope = buildUnifiedNotificationEnvelope(
+          ch.includeDeviceSignature ? signedPayload : { ...payload, deviceName: undefined },
+          ch.includeDeviceSignature ? deviceName : null,
+          ch.includeDeviceSignature,
+        );
+        if (!ch.attachMarkdownDigest) {
+          delete envelope.detailsMarkdown;
+        }
+        const bodyJson = JSON.stringify(envelope, null, 2);
+
+        if (!isTauriRuntime()) {
+          recordTelegramHookLog({
+            category: 'webhook',
+            status: 'sent',
+            direction: 'out',
+            action: payload.kind,
+            summary: `[Превью · ${ch.name}] ${ch.webhookMethod || 'POST'} ${url}`,
+            rawPreview: bodyJson.slice(0, 4000),
+          });
+          deliveredAny = true;
+          continue;
+        }
+
+        try {
+          const resp = await invokeBackend<{ status: number; ok: boolean; body: string }>(
+            'http_webhook_request',
+            {
+              url,
+              method: ch.webhookMethod || 'POST',
+              body: JSON.stringify(envelope),
+              authHeaderName: ch.webhookAuthHeaderName?.trim() || null,
+              authHeaderValue: ch.webhookAuthHeaderValue?.trim() || null,
+              timeoutSecs: Math.max(2, Math.min(60, Number(ch.webhookTimeoutSec) || 15)),
+            },
+          );
+          if (!resp) {
+            throw new Error('Пустой ответ от HTTP-модуля вебхука.');
+          }
+          recordTelegramHookLog({
+            category: resp.ok ? 'webhook' : 'error',
+            status: resp.ok ? 'sent' : 'error',
+            direction: 'out',
+            action: payload.kind,
+            summary: `[${ch.name}] HTTP ${resp.status} · ${payload.projectName}: ${payload.title}`,
+            rawPreview: `REQUEST:\n${bodyJson.slice(0, 1800)}\n\nRESPONSE (${resp.status}):\n${(resp.body || '').slice(0, 1800)}`,
+          });
+          if (resp.ok) {
+            deliveredAny = true;
+            if (ch.webhookWaitForReply && resp.body) {
+              const parsedReply = parseWebhookReplyBody(resp.body);
+              if (parsedReply.hasReply) {
+                recordTelegramHookLog({
+                  category: 'webhook',
+                  status: 'handled',
+                  direction: 'in',
+                  action: parsedReply.action || 'prompt',
+                  summary: `[${ch.name}] Ответ от вебхука: ${(parsedReply.text || parsedReply.action || '').slice(0, 120)}`,
+                  rawPreview: resp.body.slice(0, 2000),
+                });
+                executeWebhookReplyAction(parsedReply, `Webhook:${ch.name}`);
+              }
+            }
+          }
+        } catch (err) {
+          const errMsg = formatError(err, `Ошибка вебхука «${ch.name}»`);
+          appendLog('warn', 'webhook::send', errMsg);
+          recordTelegramHookLog({
+            category: 'error',
+            status: 'error',
+            direction: 'out',
+            action: payload.kind,
+            summary: `[${ch.name}] ${errMsg}`,
+          });
+        }
+      }
     }
 
-    const token = cfg.botToken?.trim() || '';
-    if (!token) return false;
+    return deliveredAny;
+  };
 
-    try {
+  const handleTestNotificationChannel = async (
+    channel: NotificationChannelConfig,
+  ): Promise<string> => {
+    const deviceName = getClientDeviceLabel();
+    const samplePayload: TriggerEventPayload = {
+      kind: 'watch_alert',
+      projectId: activeProject.id,
+      projectName: activeProject.name,
+      deviceName,
+      title: `Тест канала «${channel.name}» · mwai v${currentVersion}`,
+      summary: 'Проверка единого формата уведомлений (mwai-event-v1).',
+      detailsMarkdown: renderWatchDigestMarkdown({
+        template: settingsRef.current.watchDigestTemplate,
+        project: activeProject,
+        ciStatus: activeProject.ciWatch?.statusText || 'ожидает проверки',
+        overview: `Тестовая выжимка с устройства «${deviceName}» для канала «${channel.name}».`,
+      }),
+    };
+
+    if (channel.type === 'telegram') {
+      const token = settingsRef.current.telegramConfig?.botToken?.trim() || '';
+      const chatId = (channel.telegramChatId || '')
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)[0];
+      if (!chatId) throw new Error('Укажите Chat ID получателя для этого Telegram-канала.');
+      if (!isTauriRuntime()) {
+        recordTelegramHookLog({
+          category: 'outgoing',
+          status: 'sent',
+          direction: 'out',
+          chatId,
+          action: 'test_channel',
+          summary: `[Превью · ${channel.name}] Тест Telegram-канала`,
+          rawPreview: formatTelegramTriggerMessage(samplePayload),
+        });
+        return `В веб-превью сформировано тестовое уведомление для «${channel.name}» (chat ${chatId}).`;
+      }
+      if (!token) throw new Error('Укажите токен Telegram-бота (@BotFather).');
+      const text = formatTelegramTriggerMessage(
+        channel.includeDeviceSignature ? samplePayload : { ...samplePayload, deviceName: undefined },
+      );
       await invokeBackend('telegram_send_message', {
         botToken: token,
-        chatId: firstChatId,
+        chatId,
         text,
-        replyMarkup: buildTriggerQuickActionsMarkup(deviceName),
+        replyMarkup: buildTriggerQuickActionsMarkup(
+          channel.includeDeviceSignature ? deviceName : undefined,
+        ),
       });
       recordTelegramHookLog({
         category: 'outgoing',
         status: 'sent',
         direction: 'out',
-        chatId: firstChatId,
-        action: payload.kind,
-        summary: `${payload.projectName}: ${payload.title}`,
+        chatId,
+        action: 'test_channel',
+        summary: `[${channel.name}] Тест Telegram-канала отправлен`,
         rawPreview: text,
       });
-      const shouldAttachMd =
-        Boolean(cfg.attachMarkdownDigest) &&
-        (Boolean(payload.detailsMarkdown) ||
-          payload.kind === 'ci_failed' ||
-          payload.kind === 'watch_alert' ||
-          payload.kind === 'agent_finished');
-      if (shouldAttachMd) {
-        const doc = buildTriggerDigestAttachment(signedPayload);
-        await invokeBackend('telegram_send_document', {
-          botToken: token,
-          chatId: firstChatId,
-          filename: doc.filename,
-          content: doc.content,
-          caption: `Полная сводка: ${payload.projectName} (${payload.kind}) · ${deviceName}`,
-        });
-      }
-      return true;
-    } catch (err) {
-      const errMsg = formatError(err, 'Ошибка отправки события в Telegram');
-      appendLog('warn', 'telegram::send', errMsg);
-      recordTelegramHookLog({
-        category: 'error',
-        status: 'error',
-        direction: 'out',
-        chatId: firstChatId,
-        action: payload.kind,
-        summary: errMsg,
-      });
-      return false;
+      return `Тестовое сообщение отправлено в канал «${channel.name}» (${chatId}).`;
     }
+
+    const url = (channel.webhookUrl || '').trim();
+    const valid = validateWebhookUrl(url);
+    if (!valid.ok) throw new Error(valid.error || 'Некорректный URL вебхука.');
+    const envelope = buildUnifiedNotificationEnvelope(
+      channel.includeDeviceSignature ? samplePayload : { ...samplePayload, deviceName: undefined },
+      channel.includeDeviceSignature ? deviceName : null,
+      channel.includeDeviceSignature,
+    );
+    if (!isTauriRuntime()) {
+      recordTelegramHookLog({
+        category: 'webhook',
+        status: 'sent',
+        direction: 'out',
+        action: 'test_webhook',
+        summary: `[Превью · ${channel.name}] ${channel.webhookMethod || 'POST'} ${url}`,
+        rawPreview: JSON.stringify(envelope, null, 2).slice(0, 3500),
+      });
+      return `В веб-превью сформирован JSON (mwai-event-v1) для «${channel.name}». Реальная отправка выполняется в нативном приложении mwai.`;
+    }
+    const resp = await invokeBackend<{ status: number; ok: boolean; body: string }>(
+      'http_webhook_request',
+      {
+        url,
+        method: channel.webhookMethod || 'POST',
+        body: JSON.stringify(envelope),
+        authHeaderName: channel.webhookAuthHeaderName?.trim() || null,
+        authHeaderValue: channel.webhookAuthHeaderValue?.trim() || null,
+        timeoutSecs: Math.max(2, Math.min(60, Number(channel.webhookTimeoutSec) || 15)),
+      },
+    );
+    if (!resp) {
+      throw new Error('Пустой ответ от HTTP-модуля вебхука.');
+    }
+    recordTelegramHookLog({
+      category: resp.ok ? 'webhook' : 'error',
+      status: resp.ok ? 'sent' : 'error',
+      direction: 'out',
+      action: 'test_webhook',
+      summary: `[${channel.name}] Тест HTTP ${resp.status}`,
+      rawPreview: (resp.body || '').slice(0, 2000),
+    });
+    if (!resp.ok) {
+      throw new Error(`Вебхук вернул HTTP ${resp.status}: ${(resp.body || '').slice(0, 200)}`);
+    }
+    return `Вебхук «${channel.name}» ответил HTTP ${resp.status}${resp.body ? ` (${resp.body.slice(0, 80)})` : ''}.`;
   };
 
   const handleSyncTelegramCommands = async (tokenOverride?: string): Promise<string> => {
@@ -7461,6 +7875,8 @@ export default function App() {
       let ciAlertKey = '';
       let ciAlertUrl: string | undefined;
       let ciErrorDigestMd = '';
+      let ciRunId: number | undefined;
+      let ciPhase: 'pending' | 'success' | 'failure' | 'error' | 'unknown' = 'unknown';
 
       if (isTauriRuntime()) {
         if (proj.rootPath.trim()) {
@@ -7509,6 +7925,9 @@ export default function App() {
               });
               if (ciRes && ciRes.status !== 'blocked') {
                 const parsed = parseCiToolOutcome(ciRes.summary, ciRes.output, ciRes.status);
+                ciPhase = parsed.phase;
+                ciRunId = parsed.runId;
+                ciAlertUrl = parsed.webUrl;
                 const refHint =
                   parsed.branch && !ciRes.summary.includes(parsed.branch)
                     ? ` (${parsed.branch})`
@@ -7517,7 +7936,6 @@ export default function App() {
                 if (parsed.phase === 'failure') {
                   hasAlert = true;
                   ciAlertKey = String(parsed.runId || ciRes.summary);
-                  ciAlertUrl = parsed.webUrl;
                   alertsText = `Обнаружен сбой CI: ${ciRes.summary}\n\n${ciRes.output.slice(0, 12000)}`;
                   ciErrorDigestMd = buildCiFailureDigestMarkdown({
                     projectName: proj.name,
@@ -7615,20 +8033,39 @@ export default function App() {
 
       appendLog(ciCheckFailed ? 'warn' : 'info', 'agent::watch', `Watch [${proj.name}]: ${summaryLine}`);
 
+      const persistWatchCiStateMap = () => {
+        try {
+          if (typeof localStorage === 'undefined') return;
+          const obj: Record<string, { runId?: number; phase: string; key: string }> = {};
+          watchLastCiStateRef.current.forEach((val, k) => {
+            obj[k] = val;
+          });
+          localStorage.setItem('mwai_watch_ci_state_v1', JSON.stringify(obj));
+        } catch {
+          // ignore storage errors
+        }
+      };
+
       const shouldPostToChat = settingsRef.current.watchPostToChat ?? true;
-      const hadBaseline = watchLastAlertKeyRef.current.has(proj.id);
-      const prevAlertKey = watchLastAlertKeyRef.current.get(proj.id);
+      const prevCi = watchLastCiStateRef.current.get(proj.id);
+      const hadBaseline = Boolean(prevCi);
+      const nextCiKey = ciAlertKey || (ciRunId ? String(ciRunId) : ciSummary);
+      const hasNewRunId = Boolean(ciRunId && prevCi?.runId && prevCi.runId !== ciRunId);
+      const phaseChanged = Boolean(prevCi && prevCi.phase !== ciPhase);
 
       if (hasAlert) {
-        const nextKey = ciAlertKey || '__alert__';
-        const isNewAlert = prevAlertKey !== nextKey;
-        watchLastAlertKeyRef.current.set(proj.id, nextKey);
-        // Flash Windows taskbar ONLY when a genuinely NEW CI failure occurs during background Watch
-        // (never on the initial baseline check of an already-failed run, and never on repeated polls).
-        if (!manual && hadBaseline && isNewAlert) {
+        const isNewFailure =
+          !prevCi || prevCi.phase !== 'failure' || hasNewRunId || prevCi.key !== nextCiKey;
+        watchLastCiStateRef.current.set(proj.id, {
+          runId: ciRunId,
+          phase: 'failure',
+          key: nextCiKey,
+        });
+        persistWatchCiStateMap();
+        if (!manual && hadBaseline && isNewFailure) {
           notifyModelOutcome('error');
         }
-        if (manual || (hadBaseline && isNewAlert)) {
+        if (manual || (hadBaseline && isNewFailure)) {
           if (shouldPostToChat) {
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
@@ -7655,24 +8092,86 @@ export default function App() {
             url: ciAlertUrl,
           });
         }
-      } else if (!ciCheckFailed) {
-        const recoveredFromFailure = hadBaseline && prevAlertKey && prevAlertKey !== '__ok__';
-        watchLastAlertKeyRef.current.set(proj.id, '__ok__');
-        if (recoveredFromFailure && shouldPostToChat) {
-          updateMessagesForScope('agent', proj.id, (prev) => [
-            ...prev,
-            {
-              id: `watch-ok-${Date.now()}`,
-              role: 'assistant',
-              isSystemTrigger: true,
-              systemTriggerSummary: `Watch: CI снова успешен — ${ciSummary}`,
-              content: `**Watch [${proj.name}]**: сборка восстановлена — ${ciSummary}`,
-              createdAt: formatTime(),
-              inContext: false,
-              temporaryContext: false,
-            },
-          ]);
+      } else if (!ciCheckFailed && ciPhase === 'pending') {
+        watchLastCiStateRef.current.set(proj.id, {
+          runId: ciRunId,
+          phase: 'pending',
+          key: nextCiKey,
+        });
+        persistWatchCiStateMap();
+        if (manual || (hadBaseline && (hasNewRunId || phaseChanged))) {
+          if (shouldPostToChat) {
+            updateMessagesForScope('agent', proj.id, (prev) => [
+              ...prev,
+              {
+                id: `watch-pending-${Date.now()}`,
+                role: 'assistant',
+                isSystemTrigger: true,
+                systemTriggerSummary: `Watch: выполняется CI — ${ciSummary}`,
+                content: `**Watch [${proj.name}]**: запущен новый Actions/CI — ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}`,
+                createdAt: formatTime(),
+                inContext: false,
+                temporaryContext: false,
+              },
+            ]);
+          }
+          void dispatchTriggerEvent({
+            kind: 'watch_alert',
+            projectId: proj.id,
+            projectName: proj.name,
+            title: 'Watch: запущен новый CI',
+            summary: ciSummary,
+            url: ciAlertUrl,
+          });
         }
+        if (manual) {
+          showToast(`Watch [${proj.name}]: ${ciSummary}`);
+        }
+      } else if (!ciCheckFailed && ciPhase === 'success') {
+        const recoveredFromFailure = prevCi?.phase === 'failure';
+        const isNotableSuccess =
+          hadBaseline && (hasNewRunId || prevCi?.phase === 'pending' || recoveredFromFailure);
+        watchLastCiStateRef.current.set(proj.id, {
+          runId: ciRunId,
+          phase: 'success',
+          key: nextCiKey,
+        });
+        persistWatchCiStateMap();
+        if (!manual && isNotableSuccess) {
+          notifyModelOutcome('result');
+        }
+        if (manual || isNotableSuccess) {
+          const title = recoveredFromFailure
+            ? 'Watch: сборка восстановлена'
+            : 'Watch: сборка успешно завершена';
+          if (shouldPostToChat) {
+            updateMessagesForScope('agent', proj.id, (prev) => [
+              ...prev,
+              {
+                id: `watch-ok-${Date.now()}`,
+                role: 'assistant',
+                isSystemTrigger: true,
+                systemTriggerSummary: `${title} — ${ciSummary}`,
+                content: `**${title} [${proj.name}]**: ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}`,
+                createdAt: formatTime(),
+                inContext: false,
+                temporaryContext: false,
+              },
+            ]);
+          }
+          void dispatchTriggerEvent({
+            kind: 'ci_passed',
+            projectId: proj.id,
+            projectName: proj.name,
+            title,
+            summary: ciSummary,
+            url: ciAlertUrl,
+          });
+        }
+        if (manual) {
+          showToast(`Watch [${proj.name}]: ${ciSummary}`);
+        }
+      } else if (!ciCheckFailed) {
         if (manual) {
           showToast(`Watch [${proj.name}]: ${ciSummary}`);
         }
@@ -7834,27 +8333,38 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [projects]);
 
-  // Serverless interactive Telegram Bot replies & inline menu via getUpdates long-polling (desktop/Android Tauri)
+  // Serverless interactive Telegram Bot replies & inline menu via direct getUpdates OR tgcloud relay (desktop/Android Tauri)
   useEffect(() => {
     const tg = settings.telegramConfig;
-    if (
-      !isTauriRuntime() ||
-      !tg?.enabled ||
-      !tg.interactivePollingEnabled ||
-      !tg.botToken?.trim() ||
-      !tg.targetChatId?.trim()
-    ) {
+    const transport = tg?.updateTransport || 'direct';
+    const token = tg?.botToken?.trim() || '';
+    const allowedTargets = tg?.targetChatId?.trim() || '';
+    const relayUrl = tg?.relayUrl?.trim() || '';
+    const relaySecret = tg?.relayAuthToken?.trim() || '';
+
+    if (!isTauriRuntime() || !tg?.enabled || !tg.interactivePollingEnabled) {
+      return;
+    }
+    if (transport === 'relay') {
+      if (!relayUrl || !relaySecret) return;
+    } else if (!token || !allowedTargets) {
       return;
     }
 
     let cancelled = false;
-    const token = tg.botToken.trim();
-    const allowedTargets = tg.targetChatId.trim();
+    const ownDeviceTagForRelay = buildTelegramDeviceTag(getClientDeviceLabel());
 
-    if (telegramSyncedCommandsTokenRef.current !== token) {
+    if (token && telegramSyncedCommandsTokenRef.current !== token) {
       void handleSyncTelegramCommands(token).catch(() => {});
     }
-    if (telegramPollOffsetRef.current === null) {
+    if (transport === 'relay') {
+      if (relayPollOffsetRef.current === null) {
+        const restored = loadSavedRelayOffset(relayUrl, ownDeviceTagForRelay);
+        if (restored !== null) {
+          relayPollOffsetRef.current = restored;
+        }
+      }
+    } else if (telegramPollOffsetRef.current === null) {
       const restored = loadSavedTelegramOffset(token);
       if (restored !== null) {
         telegramPollOffsetRef.current = restored;
@@ -7949,60 +8459,97 @@ export default function App() {
     const pollLoop = async () => {
       while (!cancelled) {
         try {
-          const pollRes = await invokeBackend<{
-            next_offset: number;
-            messages: Array<{
-              update_id: number;
-              message_id: number;
-              chat_id: string;
-              from_id: string | null;
-              from_name: string | null;
-              text: string;
-              date_unix: number;
-              callback_query_id?: string | null;
-              is_callback?: boolean;
-              update_kind?: string;
-              reply_to_message_id?: number | null;
-              reply_to_text?: string | null;
-              callback_message_text?: string | null;
-              raw_json?: string | null;
-            }>;
-          }>('telegram_poll_updates', {
-            botToken: token,
-            offset: telegramPollOffsetRef.current,
-            timeoutSecs: 20,
-          });
-
-          if (cancelled) break;
-          if (pollRes && typeof pollRes.next_offset === 'number' && pollRes.next_offset > 0) {
-            telegramPollOffsetRef.current = pollRes.next_offset;
-            saveSavedTelegramOffset(token, pollRes.next_offset);
+          let updates: NormalizedTelegramUpdateItem[] = [];
+          if (transport === 'relay') {
+            const sep = relayUrl.includes('?') ? '&' : '?';
+            const offsetParam = relayPollOffsetRef.current ?? 0;
+            const resp = await invokeBackend<{ status: number; ok: boolean; body: string }>(
+              'http_webhook_request',
+              {
+                url: `${relayUrl}${sep}offset=${encodeURIComponent(String(offsetParam))}`,
+                method: 'GET',
+                body: null,
+                authHeaderName: 'Authorization',
+                authHeaderValue: `Bearer ${relaySecret}`,
+                timeoutSecs: 15,
+              },
+            );
+            if (!resp || !resp.ok) {
+              throw new Error(`Relay вернул HTTP ${resp?.status ?? 'ERR'}`);
+            }
+            const parsedRelay = parseRelayPollResponse(resp.body || '{}');
+            if (cancelled) break;
+            if (parsedRelay.next_offset > 0) {
+              relayPollOffsetRef.current = parsedRelay.next_offset;
+              saveSavedRelayOffset(relayUrl, parsedRelay.next_offset, ownDeviceTagForRelay);
+            }
+            updates = parsedRelay.messages;
+            if (updates.length === 0) {
+              await new Promise((r) => window.setTimeout(r, 3500));
+              continue;
+            }
+          } else {
+            const pollRes = await invokeBackend<{
+              next_offset: number;
+              messages: NormalizedTelegramUpdateItem[];
+            }>('telegram_poll_updates', {
+              botToken: token,
+              offset: telegramPollOffsetRef.current,
+              timeoutSecs: 20,
+            });
+            if (cancelled) break;
+            if (pollRes && typeof pollRes.next_offset === 'number' && pollRes.next_offset > 0) {
+              telegramPollOffsetRef.current = pollRes.next_offset;
+              saveSavedTelegramOffset(token, pollRes.next_offset);
+            }
+            updates = pollRes?.messages ?? [];
           }
-          const updates = pollRes?.messages ?? [];
+
           if (Array.isArray(updates) && updates.length > 0) {
             for (const upd of updates) {
               const ownDeviceName = getClientDeviceLabel();
               const ownDeviceTag = buildTelegramDeviceTag(ownDeviceName);
               const sendSigned = (chatId: string, text: string, withQuickActions = false) =>
-                invokeBackend('telegram_send_message', {
-                  botToken: token,
-                  chatId,
-                  text: withTelegramDeviceSignature(text, ownDeviceName),
-                  ...(withQuickActions ? { replyMarkup: buildTriggerQuickActionsMarkup(ownDeviceName) } : {}),
-                }).catch(() => {});
+                token
+                  ? invokeBackend('telegram_send_message', {
+                      botToken: token,
+                      chatId,
+                      text: withTelegramDeviceSignature(text, ownDeviceName),
+                      ...(withQuickActions ? { replyMarkup: buildTriggerQuickActionsMarkup(ownDeviceName) } : {}),
+                    }).catch(() => {})
+                  : Promise.resolve();
 
-              const isAuth = isAuthorizedTelegramChat(allowedTargets, upd.chat_id, upd.from_id);
+              const isAuth = allowedTargets
+                ? isAuthorizedTelegramChat(allowedTargets, upd.chat_id, upd.from_id)
+                : false;
+
               if (!isAuth) {
+                const unauthCategory = classifyTelegramHookCategory({
+                  text: upd.text || '',
+                  isCallback: Boolean(upd.is_callback),
+                  authorized: false,
+                });
+                recordTelegramUserInteraction({
+                  chatId: upd.chat_id,
+                  fromId: upd.from_id,
+                  fromName: upd.from_name,
+                  action: (upd.text || '').slice(0, 64),
+                  category: unauthCategory,
+                  isAuthorized: false,
+                });
                 recordTelegramHookLog({
                   updateId: upd.update_id,
-                  category: 'unauthorized',
+                  category: unauthCategory,
                   status: 'blocked',
                   direction: 'in',
                   chatId: upd.chat_id,
                   fromName: upd.from_name,
                   fromId: upd.from_id,
                   action: (upd.text || '').slice(0, 64),
-                  summary: `Отклонён запрос из неразрешённого чата ${upd.chat_id}`,
+                  summary:
+                    unauthCategory === 'external_start'
+                      ? `Внешний /start от неавторизованного пользователя (${upd.from_name || upd.chat_id})`
+                      : `Отклонён запрос из неразрешённого чата ${upd.chat_id}`,
                   rawPreview: upd.raw_json || upd.text || undefined,
                 });
                 continue;
@@ -8016,6 +8563,14 @@ export default function App() {
                 callbackMessageText: upd.callback_message_text,
               });
               if (!routing.targetedToThisDevice) {
+                recordTelegramUserInteraction({
+                  chatId: upd.chat_id,
+                  fromId: upd.from_id,
+                  fromName: upd.from_name,
+                  action: (upd.text || '').slice(0, 64),
+                  category: 'other_device',
+                  isAuthorized: true,
+                });
                 recordTelegramHookLog({
                   updateId: upd.update_id,
                   category: 'other_device',
@@ -8039,6 +8594,14 @@ export default function App() {
                 authorized: true,
                 targetedToThisDevice: true,
               });
+              recordTelegramUserInteraction({
+                chatId: upd.chat_id,
+                fromId: upd.from_id,
+                fromName: upd.from_name,
+                action: parsed.type === 'prompt' ? 'message' : (upd.text || parsed.type).slice(0, 64),
+                category: hookCategory,
+                isAuthorized: true,
+              });
               recordTelegramHookLog({
                 updateId: upd.update_id,
                 category: hookCategory,
@@ -8059,6 +8622,9 @@ export default function App() {
                         : `Сообщение: ${(upd.text || '').slice(0, 120)}`,
                 rawPreview: upd.raw_json || upd.text || undefined,
               });
+              if (!token) {
+                continue;
+              }
 
               const allProjects = projectsRef.current;
               const curProj =
@@ -8684,7 +9250,64 @@ export default function App() {
     settings.telegramConfig?.interactivePollingEnabled,
     settings.telegramConfig?.botToken,
     settings.telegramConfig?.targetChatId,
+    settings.telegramConfig?.updateTransport,
+    settings.telegramConfig?.relayUrl,
+    settings.telegramConfig?.relayAuthToken,
   ]);
+
+  // Optional reply-polling loop for webhook channels with webhookReplyPollUrl
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const pollChannels = (settings.notificationChannels ?? []).filter(
+      (ch) =>
+        ch.enabled &&
+        ch.type === 'webhook' &&
+        Boolean(ch.webhookReplyPollUrl?.trim()) &&
+        validateWebhookUrl(ch.webhookReplyPollUrl || '').ok,
+    );
+    if (pollChannels.length === 0) return;
+
+    const timers = pollChannels.map((ch) => {
+      const intervalMs = Math.max(5, Number(ch.webhookReplyPollIntervalSec) || 10) * 1000;
+      return window.setInterval(() => {
+        void (async () => {
+          try {
+            const resp = await invokeBackend<{ status: number; ok: boolean; body: string }>(
+              'http_webhook_request',
+              {
+                url: ch.webhookReplyPollUrl!.trim(),
+                method: 'GET',
+                body: null,
+                authHeaderName: ch.webhookAuthHeaderName?.trim() || null,
+                authHeaderValue: ch.webhookAuthHeaderValue?.trim() || null,
+                timeoutSecs: Math.max(2, Math.min(30, Number(ch.webhookTimeoutSec) || 10)),
+              },
+            );
+            if (!resp || !resp.ok || !resp.body) return;
+            const parsed = parseWebhookReplyBody(resp.body);
+            if (parsed.hasReply) {
+              recordTelegramHookLog({
+                category: 'webhook',
+                status: 'handled',
+                direction: 'in',
+                action: parsed.action || 'prompt',
+                summary: `[${ch.name}] Ответ из очереди вебхука: ${(parsed.text || parsed.action || '').slice(0, 120)}`,
+                rawPreview: resp.body.slice(0, 2000),
+              });
+              executeWebhookReplyAction(parsed, `Webhook:${ch.name}`);
+            }
+          } catch {
+            // Avoid spamming logs on transient poll errors
+          }
+        })();
+      }, intervalMs);
+    });
+
+    return () => {
+      timers.forEach((t) => window.clearInterval(t));
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.notificationChannels]);
 
   const handleSendMessage = (payload: {
     text: string;
@@ -12167,6 +12790,12 @@ export default function App() {
         onSyncTelegramCommands={handleSyncTelegramCommands}
         telegramHookLogs={telegramHookLogs}
         onClearTelegramHookLogs={handleClearTelegramHookLogs}
+        projects={projects}
+        telegramUsers={telegramUsers}
+        onToggleSaveTelegramUser={handleToggleSaveTelegramUser}
+        onUpdateTelegramUserAlias={handleUpdateTelegramUserAlias}
+        onForgetTelegramUser={handleForgetTelegramUser}
+        onTestNotificationChannel={handleTestNotificationChannel}
         modelContextOverrides={settings.modelContextOverrides}
         modelReasoningOverrides={settings.modelReasoningOverrides}
         favoriteModelKeys={favoriteModelKeys}

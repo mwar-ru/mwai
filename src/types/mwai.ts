@@ -365,6 +365,8 @@ export interface TelegramBotProfileDraft {
   description: string;
 }
 
+export type TelegramUpdateTransport = 'direct' | 'relay';
+
 export interface TelegramTriggerConfig {
   enabled: boolean;
   botToken?: string;
@@ -373,8 +375,38 @@ export interface TelegramTriggerConfig {
   attachMarkdownDigest: boolean;
   interactivePollingEnabled: boolean;
   pollIntervalSec: number;
+  updateTransport?: TelegramUpdateTransport;
+  relayUrl?: string;
+  relayAuthToken?: string;
+  relayShowAllDevices?: boolean;
   events: Record<TriggerEventKind, boolean>;
   profile?: TelegramBotProfileDraft;
+}
+
+export type NotificationChannelType = 'telegram' | 'webhook';
+
+export interface NotificationChannelConfig {
+  id: string;
+  name: string;
+  type: NotificationChannelType;
+  enabled: boolean;
+  /** 'all' or array of project IDs subscribed to this channel */
+  projectScope: 'all' | string[];
+  events: Record<TriggerEventKind, boolean>;
+  includeDeviceSignature: boolean;
+  attachMarkdownDigest: boolean;
+  // Telegram destination fields (uses global bot token by default)
+  telegramChatId?: string;
+  telegramLabel?: string;
+  // Generic Webhook destination fields
+  webhookUrl?: string;
+  webhookMethod?: 'POST' | 'PUT';
+  webhookAuthHeaderName?: string;
+  webhookAuthHeaderValue?: string;
+  webhookTimeoutSec?: number;
+  webhookWaitForReply?: boolean;
+  webhookReplyPollUrl?: string;
+  webhookReplyPollIntervalSec?: number;
 }
 
 export interface PlatformPathsConfig {
@@ -410,6 +442,7 @@ export interface SettingsState {
   watchDigestTemplate?: string;
   syncPlansToKnowledgeFolder?: boolean;
   telegramConfig?: TelegramTriggerConfig;
+  notificationChannels?: NotificationChannelConfig[];
   gitAuthorName?: string;
   gitAuthorEmail?: string;
   gitService?: GitServiceKind;

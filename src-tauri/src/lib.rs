@@ -2790,6 +2790,26 @@ async fn telegram_poll_updates(
     telegram::poll_updates(&bot_token, offset, timeout_secs).await
 }
 
+#[tauri::command]
+async fn http_webhook_request(
+    url: String,
+    method: Option<String>,
+    body: Option<String>,
+    auth_header_name: Option<String>,
+    auth_header_value: Option<String>,
+    timeout_secs: Option<u64>,
+) -> Result<telegram::HttpWebhookResponse, String> {
+    telegram::http_webhook_request(
+        &url,
+        method.as_deref(),
+        body.as_deref(),
+        auth_header_name.as_deref(),
+        auth_header_value.as_deref(),
+        timeout_secs,
+    )
+    .await
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init_tracing();
@@ -3004,6 +3024,7 @@ pub fn run() {
             telegram_answer_callback_query,
             telegram_send_document,
             telegram_poll_updates,
+            http_webhook_request,
         ]);
 
     #[cfg(not(target_os = "android"))]

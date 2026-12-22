@@ -38,6 +38,13 @@ pub struct TelegramPollResult {
     pub messages: Vec<TelegramIncomingMessage>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct HttpWebhookResponse {
+    pub status: u16,
+    pub ok: bool,
+    pub body: String,
+}
+
 fn build_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(timeout_secs))
@@ -557,5 +564,59 @@ pub async fn poll_updates(
     Ok(TelegramPollResult {
         next_offset,
         messages,
+    })
+}
+
+/// Outbound HTTP request helper for generic webhooks, reply polling, and `tgcloud` relay endpoints.
+pub async fn http_webhook_request(
+    url: &str,
+    method: Option<&str>,
+    body: Option<&str>,
+    auth_header_name: Option<&str>,
+    auth_header_value: Option<&str>,
+    timeout_secs: Option<u64>,
+) -> Result<HttpWebhookResponse, String> {
+    let target = url.trim();
+    if !(target.starts_with("https://") || target.starts_with("http://")) {
+        return Err("Поддерживаются только URL с протоколом http:// или https://.".to_string());
+    }
+    let timeout = timeout_secs.unwrap_or(15).clamp(2, 60);
+    let client = build_client(timeout)?;
+    let verb = method.unwrap_or("POST").trim().to_ascii_uppercase();
+    let mut req = match verb.as_str() {
+        "GET" => client.get(target),
+        "PUT" => client.put(target),
+        _ => client.post(target),
+    };
+    if let (Some(h_name), Some(h_val)) = (
+        auth_header_name.map(str::trim).filter(|s| !s.is_empty()),
+        auth_header_value.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        req = req.header(h_name, h_val);
+    }
+    if let Some(payload) = body {
+        if verb != "GET" {
+            req = req
+                .header("Content-Type", "application/json; charset=utf-8")
+                .body(payload.to_string());
+        }
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка HTTP-запроса webhook/relay: {e}"))?;
+    let status = resp.status().as_u16();
+    let ok = resp.status().is_success();
+    let text = resp
+        .text()
+        .await
+        .unwrap_or_default()
+        .chars()
+        .take(32000)
+        .collect::<String>();
+    Ok(HttpWebhookResponse {
+        status,
+        ok,
+        body: text,
     })
 }

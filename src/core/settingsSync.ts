@@ -584,7 +584,14 @@ export function stripSecretsFromSettings(settings: SettingsState): Partial<Setti
     copy.telegramConfig = {
       ...copy.telegramConfig,
       botToken: undefined,
+      relayAuthToken: undefined,
     };
+  }
+  if (Array.isArray(copy.notificationChannels)) {
+    copy.notificationChannels = copy.notificationChannels.map((ch) => ({
+      ...ch,
+      webhookAuthHeaderValue: undefined,
+    }));
   }
   return copy;
 }
@@ -915,8 +922,22 @@ export function parseAndMergePortableSettings(
           ...(current.settings.telegramConfig ?? incomingSettings.telegramConfig!),
           ...(incomingSettings.telegramConfig ?? {}),
           botToken: current.settings.telegramConfig?.botToken,
+          relayAuthToken: current.settings.telegramConfig?.relayAuthToken,
         }
       : undefined;
+
+  const localWebhookSecretById = new Map<string, string | undefined>();
+  for (const ch of current.settings.notificationChannels ?? []) {
+    if (ch.webhookAuthHeaderValue) {
+      localWebhookSecretById.set(ch.id, ch.webhookAuthHeaderValue);
+    }
+  }
+  const mergedChannels = Array.isArray(incomingSettings.notificationChannels)
+    ? incomingSettings.notificationChannels.map((ch) => ({
+        ...ch,
+        webhookAuthHeaderValue: localWebhookSecretById.get(ch.id) ?? undefined,
+      }))
+    : current.settings.notificationChannels;
 
   const mergedHistory: SettingsSyncHistoryEntry[] = Array.isArray(obj.changeHistory)
     ? obj.changeHistory.slice(0, MAX_SETTINGS_SYNC_HISTORY)
@@ -932,6 +953,7 @@ export function parseAndMergePortableSettings(
     platformPaths: mergedPlatformPaths,
     settingsSyncHistory: mergedHistory,
     ...(mergedTelegram ? { telegramConfig: mergedTelegram } : {}),
+    ...(mergedChannels ? { notificationChannels: mergedChannels } : {}),
     gitServiceToken: current.settings.gitServiceToken,
     settingsSyncEnabled: current.settings.settingsSyncEnabled,
     settingsSyncFilePath: current.settings.settingsSyncFilePath,
