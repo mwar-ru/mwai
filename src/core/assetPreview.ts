@@ -141,7 +141,7 @@ export function normalizeAssetPreviewFromRaw(
   };
 }
 
-export const MIN_PREVIEW_ZOOM = 0.1;
+export const MIN_PREVIEW_ZOOM = 0.02;
 export const MAX_PREVIEW_ZOOM = 8;
 
 export interface PreviewTransformState {
@@ -156,28 +156,34 @@ export function clampPreviewZoom(zoom: number): number {
 }
 
 /**
- * Computes the largest scale <= 1 (or up to 2 for tiny icons if desired) that fits
- * an image inside a viewport box with padding.
+ * Computes the largest scale <= 1 that fits an image completely inside BOTH the width
+ * and height of a viewport box with adaptive padding on small panes.
  */
 export function computeFitZoom(
   viewportWidth: number,
   viewportHeight: number,
   imageWidth: number,
   imageHeight: number,
-  paddingPx = 24,
+  paddingPx = 16,
 ): number {
   if (
     !Number.isFinite(viewportWidth) ||
     !Number.isFinite(viewportHeight) ||
     !Number.isFinite(imageWidth) ||
     !Number.isFinite(imageHeight) ||
+    viewportWidth <= 0 ||
+    viewportHeight <= 0 ||
     imageWidth <= 0 ||
     imageHeight <= 0
   ) {
     return 1;
   }
-  const availW = Math.max(32, viewportWidth - paddingPx * 2);
-  const availH = Math.max(32, viewportHeight - paddingPx * 2);
+  const effectivePad = Math.max(
+    2,
+    Math.min(paddingPx, Math.floor(Math.min(viewportWidth, viewportHeight) * 0.12)),
+  );
+  const availW = Math.max(16, viewportWidth - effectivePad * 2);
+  const availH = Math.max(16, viewportHeight - effectivePad * 2);
   const fit = Math.min(availW / imageWidth, availH / imageHeight, 1);
   return clampPreviewZoom(Math.round(fit * 1000) / 1000);
 }

@@ -12,6 +12,7 @@ import {
   DEFAULT_AGENT_PANEL_ORDER,
   DEFAULT_COLUMN_WIDTHS_BY_TIER,
   DEFAULT_DESKTOP_COLUMN_WIDTHS,
+  DEFAULT_FILES_SPLIT_RATIO,
   DEFAULT_GRID2X2_RATIO,
   MIN_GRID_TOTAL_WIDTH_PX,
   MIN_HEALTHY_FEED_WIDTH_PX,
@@ -19,6 +20,7 @@ import {
   UI_COLUMNS_STORAGE_KEY,
   UI_NAV_STATE_STORAGE_KEY,
   clampDesktopColumnWidths,
+  clampFilesSplitRatio,
   clampGrid2x2Ratio,
   clampGridRowRatios,
   getActiveDesktopPanelTabs,
@@ -434,6 +436,7 @@ interface PersistedWorkspace {
   gridPanelRows?: Partial<Record<AgentPanelKey, number>>;
   gridRowRatios?: number[];
   filesPanelLayoutMode?: FilesPanelLayoutMode;
+  filesPanelSplitRatio?: number;
   grid2x2ColRatio?: number;
   grid2x2RowRatio?: number;
   grid2x2ExpandedPanel?: AgentPanelKey | null;
@@ -537,6 +540,9 @@ function loadWorkspace(): PersistedWorkspace {
           gridPanelRows: nav.gridPanelRows ?? parsed.gridPanelRows ?? {},
           gridRowRatios: nav.gridRowRatios ?? parsed.gridRowRatios,
           filesPanelLayoutMode: nav.filesPanelLayoutMode ?? parsed.filesPanelLayoutMode ?? 'auto',
+          filesPanelSplitRatio: clampFilesSplitRatio(
+            nav.filesPanelSplitRatio ?? parsed.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO,
+          ),
           grid2x2ColRatio: clampGrid2x2Ratio(nav.grid2x2ColRatio ?? parsed.grid2x2ColRatio),
           grid2x2RowRatio: clampGrid2x2Ratio(nav.grid2x2RowRatio ?? parsed.grid2x2RowRatio),
           grid2x2ExpandedPanel:
@@ -592,6 +598,7 @@ function loadWorkspace(): PersistedWorkspace {
     gridPanelRows: nav.gridPanelRows ?? {},
     gridRowRatios: nav.gridRowRatios,
     filesPanelLayoutMode: nav.filesPanelLayoutMode ?? 'auto',
+    filesPanelSplitRatio: clampFilesSplitRatio(nav.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO),
     grid2x2ColRatio: clampGrid2x2Ratio(nav.grid2x2ColRatio),
     grid2x2RowRatio: clampGrid2x2Ratio(nav.grid2x2RowRatio),
     grid2x2ExpandedPanel: nav.grid2x2ExpandedPanel ?? null,
@@ -761,6 +768,9 @@ export default function App() {
   );
   const [filesPanelLayoutMode, setFilesPanelLayoutMode] = useState<FilesPanelLayoutMode>(
     () => initial.filesPanelLayoutMode ?? 'auto',
+  );
+  const [filesPanelSplitRatio, setFilesPanelSplitRatio] = useState<number>(() =>
+    clampFilesSplitRatio(initial.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO),
   );
   const [preferGrid2x2, setPreferGrid2x2] = useState<boolean>(
     () => sanitizeGridRowCount(initial.gridRowCount ?? (initial.preferGrid2x2 ? 2 : 1)) > 1,
@@ -1087,6 +1097,7 @@ export default function App() {
         gridPanelRows,
         gridRowRatios,
         filesPanelLayoutMode,
+        filesPanelSplitRatio,
         grid2x2ColRatio,
         grid2x2RowRatio,
         grid2x2ExpandedPanel,
@@ -1108,6 +1119,7 @@ export default function App() {
     gridPanelRows,
     gridRowRatios,
     filesPanelLayoutMode,
+    filesPanelSplitRatio,
     grid2x2ColRatio,
     grid2x2RowRatio,
     grid2x2ExpandedPanel,
@@ -1132,6 +1144,7 @@ export default function App() {
         gridPanelRows,
         gridRowRatios,
         filesPanelLayoutMode,
+        filesPanelSplitRatio,
         grid2x2ColRatio,
         grid2x2RowRatio,
         grid2x2ExpandedPanel,
@@ -1163,6 +1176,7 @@ export default function App() {
     gridPanelRows,
     gridRowRatios,
     filesPanelLayoutMode,
+    filesPanelSplitRatio,
     grid2x2ColRatio,
     grid2x2RowRatio,
     grid2x2ExpandedPanel,
@@ -7146,7 +7160,7 @@ export default function App() {
                   webUrl: parsed.webUrl,
                 });
               } else if (parsed.phase === 'success') {
-                watchLastAlertKeyRef.current.delete(proj.id);
+                watchLastAlertKeyRef.current.set(proj.id, '__ok__');
               }
             }
           } catch {
@@ -7224,10 +7238,17 @@ export default function App() {
       appendLog('info', 'agent::watch', `Watch [${proj.name}]: ${summaryLine}`);
 
       if (hasAlert) {
-        notifyModelOutcome('error');
+        const hadBaseline = watchLastAlertKeyRef.current.has(proj.id);
         const prevAlertKey = watchLastAlertKeyRef.current.get(proj.id);
-        if (manual || !ciAlertKey || prevAlertKey !== ciAlertKey) {
-          if (ciAlertKey) watchLastAlertKeyRef.current.set(proj.id, ciAlertKey);
+        const nextKey = ciAlertKey || '__alert__';
+        const isNewAlert = prevAlertKey !== nextKey;
+        watchLastAlertKeyRef.current.set(proj.id, nextKey);
+        // Flash Windows taskbar ONLY when a genuinely NEW CI failure occurs during background Watch
+        // (never on the initial baseline check of an already-failed run, and never on repeated polls).
+        if (!manual && hadBaseline && isNewAlert) {
+          notifyModelOutcome('error');
+        }
+        if (manual || (hadBaseline && isNewAlert)) {
           void dispatchTriggerEvent({
             kind: 'ci_failed',
             projectId: proj.id,
@@ -7239,8 +7260,11 @@ export default function App() {
             url: ciAlertUrl,
           });
         }
-      } else if (manual) {
-        showToast(`Watch: сводка «${proj.name}» обновлена`);
+      } else {
+        watchLastAlertKeyRef.current.set(proj.id, '__ok__');
+        if (manual) {
+          showToast(`Watch: сводка «${proj.name}» обновлена`);
+        }
       }
     } catch (err) {
       const msg = formatError(err, 'Ошибка проверки Watch');
@@ -10630,6 +10654,8 @@ export default function App() {
                 slashCommands={slashCommands}
                 filesLayoutMode={filesPanelLayoutMode}
                 onChangeFilesLayoutMode={setFilesPanelLayoutMode}
+                filesSplitRatio={filesPanelSplitRatio}
+                onChangeFilesSplitRatio={setFilesPanelSplitRatio}
                 onAddSlashCommand={handleAddSlashCommand}
                 onDeleteSlashCommand={handleDeleteSlashCommand}
                 onClose={() => handleChangeAgentSideTab('none')}
@@ -10833,10 +10859,56 @@ export default function App() {
                           className="grid h-full shrink-0 min-h-0 overflow-hidden bg-slate-300/30 dark:bg-slate-900/50"
                         >
                           {gridGeom.cells.map((cell) => {
-                            const rowObj = multiRows.find((r) => r.panels.includes(cell.panel));
-                            const rowIdx = rowObj ? rowObj.rowIndex : 0;
-                            const rowPanels = rowObj?.panels ?? layout.visibleTabs;
-                            const idxInRow = rowPanels.indexOf(cell.panel);
+                            const spansFullCol = cell.gridColumn === '1 / 4';
+                            const spansFullRow = cell.gridRow === '1 / 4';
+                            const visualRowIdx = cell.gridRow.startsWith('3') ? 1 : 0;
+                            const sameRowCells = gridGeom.cells.filter((c) => {
+                              if (c.gridRow === '1 / 4' || cell.gridRow === '1 / 4') {
+                                return c.gridRow === cell.gridRow;
+                              }
+                              return (c.gridRow.startsWith('3') ? 1 : 0) === visualRowIdx;
+                            });
+                            const orderedRowPanels = [...sameRowCells]
+                              .sort((a, b) => (a.gridColumn.startsWith('3') ? 1 : 0) - (b.gridColumn.startsWith('3') ? 1 : 0))
+                              .map((c) => c.panel);
+                            const idxInVisualRow = orderedRowPanels.indexOf(cell.panel);
+                            const visualRowCount = gridGeom.cells.length >= 2 ? 2 : 1;
+                            const moveFromVisualGrid = (dir: 'up' | 'down') => {
+                              if (spansFullRow) {
+                                // Un-expand a full-column panel and place it cleanly in the requested row
+                                const others = gridGeom.cells
+                                  .filter((c) => c.panel !== cell.panel)
+                                  .map((c) => c.panel);
+                                const nextMap: Partial<Record<AgentPanelKey, number>> = {};
+                                if (dir === 'up') {
+                                  nextMap[cell.panel] = 0;
+                                  others.forEach((p, i) => {
+                                    nextMap[p] = i === 0 ? 0 : 1;
+                                  });
+                                } else {
+                                  nextMap[cell.panel] = 1;
+                                  others.forEach((p, i) => {
+                                    nextMap[p] = i === 0 ? 0 : 1;
+                                  });
+                                }
+                                setGrid2x2ExpandedPanel(null);
+                                setGridPanelRows(nextMap);
+                                return;
+                              }
+                              const seededRows: Partial<Record<AgentPanelKey, number>> = {};
+                              for (const c of gridGeom.cells) {
+                                seededRows[c.panel] = c.gridRow.startsWith('3') ? 1 : 0;
+                              }
+                              setGridPanelRows(
+                                movePanelBetweenGridRows(
+                                  seededRows,
+                                  layout.visibleTabs,
+                                  effectiveRows,
+                                  cell.panel,
+                                  dir,
+                                ),
+                              );
+                            };
                             return (
                               <AgentSidePanel
                                 key={`${activeProject.id}-grid-${cell.panel}`}
@@ -10867,26 +10939,22 @@ export default function App() {
                                 }
                                 onMovePanelOrder={(dir) =>
                                   setAgentPanelOrder((prev) =>
-                                    moveAgentPanelDirection(prev, rowPanels, cell.panel, dir),
+                                    moveAgentPanelDirection(prev, orderedRowPanels, cell.panel, dir),
                                   )
                                 }
-                                canMovePrev={idxInRow > 0}
-                                canMoveNext={idxInRow >= 0 && idxInRow < rowPanels.length - 1}
-                                onMovePanelRow={(dir) =>
-                                  setGridPanelRows((prev) =>
-                                    movePanelBetweenGridRows(
-                                      prev,
-                                      layout.visibleTabs,
-                                      effectiveRows,
-                                      cell.panel,
-                                      dir,
-                                    ),
-                                  )
-                                }
-                                canMoveRowUp={rowIdx > 0}
-                                canMoveRowDown={rowIdx < effectiveRows - 1}
+                                canMovePrev={!spansFullCol && idxInVisualRow > 0}
+                                canMoveNext={!spansFullCol && idxInVisualRow >= 0 && idxInVisualRow < orderedRowPanels.length - 1}
+                                movePrevTitle={spansFullCol ? 'Панель занимает всю ширину строки' : 'Сдвинуть влево'}
+                                moveNextTitle={spansFullCol ? 'Панель занимает всю ширину строки' : 'Сдвинуть вправо'}
+                                onMovePanelRow={moveFromVisualGrid}
+                                canMoveRowUp={spansFullRow || visualRowIdx > 0}
+                                canMoveRowDown={spansFullRow || visualRowIdx < visualRowCount - 1}
+                                moveRowUpTitle={spansFullRow ? 'Сжать в верхнюю строку' : 'В строку выше'}
+                                moveRowDownTitle={spansFullRow ? 'Сжать в нижнюю строку' : 'В строку ниже'}
                                 filesLayoutMode={filesPanelLayoutMode}
                                 onChangeFilesLayoutMode={setFilesPanelLayoutMode}
+                                filesSplitRatio={filesPanelSplitRatio}
+                                onChangeFilesSplitRatio={setFilesPanelSplitRatio}
                                 platform={settings.platform}
                                 isTauri={isTauriRuntime()}
                                 isAgentRunning={isCurrentScopeBusy}
@@ -11150,6 +11218,8 @@ export default function App() {
                                         }
                                         canMovePrev={pPos > 0}
                                         canMoveNext={pPos < rowObj.panels.length - 1}
+                                        movePrevTitle="Сдвинуть влево"
+                                        moveNextTitle="Сдвинуть вправо"
                                         onMovePanelRow={(dir) =>
                                           setGridPanelRows((prev) =>
                                             movePanelBetweenGridRows(
@@ -11161,10 +11231,14 @@ export default function App() {
                                             ),
                                           )
                                         }
-                                        canMoveRowUp={rowObj.rowIndex > 0}
+                                        canMoveRowUp={rowObj.rowIndex > 0 || rPos > 0}
                                         canMoveRowDown={rowObj.rowIndex < effectiveRows - 1}
+                                        moveRowUpTitle="В строку выше"
+                                        moveRowDownTitle="В строку ниже"
                                         filesLayoutMode={filesPanelLayoutMode}
                                         onChangeFilesLayoutMode={setFilesPanelLayoutMode}
+                                        filesSplitRatio={filesPanelSplitRatio}
+                                        onChangeFilesSplitRatio={setFilesPanelSplitRatio}
                                         platform={settings.platform}
                                         isTauri={isTauriRuntime()}
                                         isAgentRunning={isCurrentScopeBusy}
@@ -11281,26 +11355,35 @@ export default function App() {
                         }
                         canMovePrev={colIdx > 0}
                         canMoveNext={colIdx < layout.visibleTabs.length - 1}
+                        movePrevTitle="Сдвинуть влево"
+                        moveNextTitle="Сдвинуть вправо"
                         onMovePanelRow={
                           layout.visibleTabs.length >= 2
                             ? (dir) => {
                                 handleChangeGridRowCount(2);
-                                setGridPanelRows((prev) =>
-                                  movePanelBetweenGridRows(
-                                    prev,
-                                    layout.visibleTabs,
-                                    2,
-                                    panelTab,
-                                    dir,
-                                  ),
-                                );
+                                const nextMap: Partial<Record<AgentPanelKey, number>> = {};
+                                for (const t of layout.visibleTabs) {
+                                  nextMap[t] =
+                                    dir === 'up'
+                                      ? t === panelTab
+                                        ? 0
+                                        : 1
+                                      : t === panelTab
+                                        ? 1
+                                        : 0;
+                                }
+                                setGridPanelRows(nextMap);
                               }
                             : undefined
                         }
-                        canMoveRowUp={false}
+                        canMoveRowUp={layout.visibleTabs.length >= 2}
                         canMoveRowDown={layout.visibleTabs.length >= 2}
+                        moveRowUpTitle="Вынести в верхнюю строку"
+                        moveRowDownTitle="Вынести в нижнюю строку"
                         filesLayoutMode={filesPanelLayoutMode}
                         onChangeFilesLayoutMode={setFilesPanelLayoutMode}
+                        filesSplitRatio={filesPanelSplitRatio}
+                        onChangeFilesSplitRatio={setFilesPanelSplitRatio}
                         platform={settings.platform}
                         isTauri={isTauriRuntime()}
                         isAgentRunning={isCurrentScopeBusy}

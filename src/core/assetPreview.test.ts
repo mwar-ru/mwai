@@ -84,6 +84,10 @@ test('preview pan/zoom/pinch math clamps bounds, anchors focal point, and tracks
   assert.equal(computeFitZoom(448, 248, 2000, 1000, 24), 0.2);
   // Small 128x128 icon stays at 100% rather than upscaling on fit
   assert.equal(computeFitZoom(448, 248, 128, 128, 24), 1);
+  // Tall portrait screenshot fits BOTH width and height inside a short pane without clamping to 10%
+  const tallFit = computeFitZoom(220, 120, 771, 1367, 12);
+  assert.ok(tallFit < 0.1 && tallFit > 0.05, `expected tallFit in (0.05, 0.1), got ${tallFit}`);
+  assert.ok(1367 * tallFit <= 120);
 
   // Wheel up zooms in, wheel down zooms out
   assert.ok(computeWheelNextZoom(1, -120) > 1);

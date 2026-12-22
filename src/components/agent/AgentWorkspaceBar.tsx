@@ -25,6 +25,7 @@ import {
   ListChecks,
   Loader2,
   Maximize2,
+  MoreHorizontal,
   MoveLeft,
   MoveRight,
   Pin,
@@ -72,7 +73,9 @@ import { HighlightedTokenList } from '../chat/MarkdownRenderer';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 
 import {
+  clampFilesSplitRatio,
   DEFAULT_AGENT_PANEL_ORDER,
+  DEFAULT_FILES_SPLIT_RATIO,
   type AgentDesktopPanels,
   type AgentPanelKey,
   type AgentSidePanelTab,
@@ -107,7 +110,7 @@ interface AgentWorkspaceBarProps {
   onReorderPanel?: (from: AgentPanelKey, to: AgentPanelKey) => void;
   onTogglePinFiles: () => void;
   onResolveApproval: (approvalId: string, decision: 'approved' | 'rejected') => void;
-  onSwitchProjectPrompt: () => void;
+  onSwitchProjectPrompt?: () => void;
   onOpenSearch?: () => void;
   onToggleWatchRunning?: (running: boolean) => void;
   onRunWatchCheckNow?: () => void;
@@ -153,6 +156,10 @@ export function AgentWorkspaceBar({
   const [dragOverTab, setDragOverTab] = useState<AgentPanelKey | null>(null);
   const dragBtnRefs = useRef<Partial<Record<AgentPanelKey, HTMLButtonElement | null>>>({});
   const justDraggedRef = useRef(false);
+  const barRef = useRef<HTMLDivElement | null>(null);
+  const [barWidth, setBarWidth] = useState(1280);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   const bindContextMenu = useContextMenuBinder();
   const pendingApprovals = project.approvals.filter((a) => a.status === 'pending');
   const planSummary = useMemo(() => summarizePlanProgress(project.plan), [project.plan]);
@@ -163,6 +170,45 @@ export function AgentWorkspaceBar({
     terminal: isWideMultiColumn ? Boolean(desktopPanels?.terminal) : sideTab === 'terminal',
     preview: isWideMultiColumn ? Boolean(desktopPanels?.preview) : sideTab === 'preview',
   };
+
+  useEffect(() => {
+    const el = barRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (w && w > 0) setBarWidth(Math.round(w));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (overflowMenuRef.current && !overflowMenuRef.current.contains(e.target as Node)) {
+        setOverflowOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOverflowOpen(false);
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [overflowOpen]);
+
+  const showProjectMetaInline = barWidth >= 1020;
+  const showPanelLabelsInline = barWidth >= 760;
+  const showRowsInline = showGrid2x2Control && barWidth >= 860;
+  const showUtilityInline = barWidth >= 680;
+  const hasBarOverflow =
+    (!showRowsInline && showGrid2x2Control) ||
+    (!showUtilityInline && (filesActive || Boolean(onOpenSearch) || Boolean(onOpenProjectSettings))) ||
+    (!showProjectMetaInline && Boolean(project.gitBranch || project.hasAgentsMd || project.trustedAutoRelease));
+  void onSwitchProjectPrompt;
 
   const handlePanelPointerDown = (
     e: React.PointerEvent<HTMLButtonElement>,
@@ -241,60 +287,53 @@ export function AgentWorkspaceBar({
   };
 
   return (
-    <div className="mwai-chrome shrink-0 border-b">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1 sm:px-3">
-        <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
-          <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[180px]">
+    <div ref={barRef} className="mwai-chrome shrink-0 border-b">
+      <div className="flex h-9 min-h-9 flex-nowrap items-center justify-between gap-1.5 px-2 sm:px-2.5">
+        <div className="flex flex-nowrap items-center gap-1.5 min-w-0 text-xs overflow-hidden">
+          <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[170px]">
             {project.name}
           </span>
-          <span aria-hidden="true" className="text-slate-400">
-            ·
-          </span>
-          <span className="font-mono text-slate-600 dark:text-slate-400">{project.gitBranch}</span>
-          {project.hasAgentsMd && (
+          {showProjectMetaInline && (
             <>
-              <span aria-hidden="true" className="text-slate-400">
+              <span aria-hidden="true" className="shrink-0 text-slate-400">
                 ·
               </span>
-              <span className="font-mono text-emerald-700 dark:text-emerald-400">
-                AGENTS.md{project.agentsFilesCount > 1 ? ` (+${project.agentsFilesCount - 1})` : ''}
+              <span className="shrink-0 font-mono text-[0.71875rem] text-slate-600 dark:text-slate-400">
+                {project.gitBranch}
               </span>
-            </>
-          )}
-          {project.trustedAutoRelease && (
-            <>
-              <span aria-hidden="true" className="text-slate-400">
-                ·
-              </span>
-              <span
-                className="font-mono text-sky-700 dark:text-sky-400"
-                title="Включён доверенный авто-релиз Git для этого проекта"
-              >
-                Авто-релиз
-              </span>
-            </>
-          )}
-          {project.gitDirOverride && (
-            <>
-              <span aria-hidden="true" className="hidden xl:inline text-slate-400">
-                ·
-              </span>
-              <span
-                className="hidden xl:inline font-mono text-slate-500 dark:text-slate-400 truncate max-w-[200px]"
-                title={project.gitDirOverride}
-              >
-                --git-dir внешний
-              </span>
+              {project.hasAgentsMd && (
+                <>
+                  <span aria-hidden="true" className="shrink-0 text-slate-400">
+                    ·
+                  </span>
+                  <span className="shrink-0 font-mono text-[0.71875rem] text-emerald-700 dark:text-emerald-400">
+                    AGENTS.md{project.agentsFilesCount > 1 ? ` (+${project.agentsFilesCount - 1})` : ''}
+                  </span>
+                </>
+              )}
+              {project.trustedAutoRelease && barWidth >= 1180 && (
+                <>
+                  <span aria-hidden="true" className="shrink-0 text-slate-400">
+                    ·
+                  </span>
+                  <span
+                    className="shrink-0 font-mono text-[0.71875rem] text-sky-700 dark:text-sky-400"
+                    title="Включён доверенный авто-релиз Git для этого проекта"
+                  >
+                    Авто-релиз
+                  </span>
+                </>
+              )}
             </>
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex shrink-0 flex-nowrap items-center gap-1">
           {/* Segmented Agent Policy [Auto | Plan | Build | Watch] */}
           <div
             role="group"
             aria-label="Политика режима Агент"
-            className="flex items-center gap-0.5 rounded-lg bg-slate-200/80 p-0.5 dark:bg-slate-900"
+            className="flex shrink-0 items-center gap-0.5 rounded-md bg-slate-200/80 p-0.5 dark:bg-slate-900"
           >
             {(['auto', 'plan', 'build', 'watch'] as AgentPolicy[]).map((pol) => (
               <button
@@ -303,7 +342,7 @@ export function AgentWorkspaceBar({
                 data-testid={`agent-policy-${pol}`}
                 onClick={() => onChangePolicy(pol)}
                 aria-pressed={project.policy === pol}
-                className={`rounded-md px-2 py-0.5 text-xs font-medium capitalize transition-colors whitespace-nowrap ${
+                className={`rounded px-1.5 py-0.5 text-[0.6875rem] font-medium capitalize transition-colors whitespace-nowrap ${
                   project.policy === pol
                     ? pol === 'plan'
                       ? 'bg-amber-500 text-slate-950'
@@ -373,10 +412,10 @@ export function AgentWorkspaceBar({
                 data-panel-index={idx}
                 title={
                   onReorderPanel
-                    ? `${meta.label}: нажмите чтобы открыть/скрыть, зажмите и потяните (или ПКМ) чтобы поменять порядок столбцов`
+                    ? `${meta.label}: открыть/скрыть, зажмите и потяните (или ПКМ) для порядка`
                     : meta.label
                 }
-                className={`inline-flex select-none items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-all whitespace-nowrap tabular-nums ${
+                className={`inline-flex shrink-0 select-none items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.71875rem] font-medium transition-all whitespace-nowrap tabular-nums ${
                   onReorderPanel ? 'cursor-grab active:cursor-grabbing' : ''
                 } ${
                   isDropTarget ? 'ring-2 ring-sky-500/80 ring-offset-1 ring-offset-transparent scale-[1.04]' : ''
@@ -386,12 +425,12 @@ export function AgentWorkspaceBar({
                     : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
                 }`}
               >
-                {onReorderPanel && (
-                  <GripVertical className="h-3 w-3 shrink-0 opacity-45" aria-hidden="true" />
+                {onReorderPanel && showPanelLabelsInline && (
+                  <GripVertical className="h-3 w-3 shrink-0 opacity-40" aria-hidden="true" />
                 )}
                 {meta.icon}
-                <span>{meta.label}</span>
-                {panelKey === 'plan' && planSummary.total > 0 && (
+                {showPanelLabelsInline && <span>{meta.label}</span>}
+                {panelKey === 'plan' && planSummary.total > 0 && showPanelLabelsInline && (
                   <span className="font-mono text-[0.65625rem] opacity-80">
                     {planSummary.done}/{planSummary.total}
                   </span>
@@ -400,7 +439,7 @@ export function AgentWorkspaceBar({
             );
           })}
 
-          {showGrid2x2Control && (
+          {showRowsInline && (
             onChangeGridRowCount ? (
               <div
                 role="group"
@@ -411,12 +450,14 @@ export function AgentWorkspaceBar({
                     ? 'Для текущего размера окна используется сетка из 2–3 строк'
                     : 'Количество строк для открытых правых панелей'
                 }
-                className="inline-flex items-center gap-0.5 rounded-md border border-slate-300/80 bg-slate-200/70 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900"
+                className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-slate-300/80 bg-slate-200/70 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900"
               >
-                <span className="hidden xl:inline-flex items-center gap-1 pl-1.5 pr-1 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                  <LayoutGrid className="h-3 w-3" />
-                  Строк:
-                </span>
+                {barWidth >= 1140 && (
+                  <span className="inline-flex items-center gap-1 pl-1 pr-0.5 text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    <LayoutGrid className="h-3 w-3" />
+                    Строк:
+                  </span>
+                )}
                 {([1, 2, 3] as GridRowCount[]).map((cnt) => {
                   const effectiveRows = isGrid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount;
                   const active = effectiveRows === cnt;
@@ -437,7 +478,7 @@ export function AgentWorkspaceBar({
                             ? '1 строка (в ряд по колонкам)'
                             : `Разместить открытые панели в ${cnt} строки`
                       }
-                      className={`rounded px-1.5 py-0.5 font-mono text-[0.6875rem] font-semibold transition-colors ${
+                      className={`rounded px-1.5 py-0.5 font-mono text-[0.65625rem] font-semibold transition-colors ${
                         active
                           ? 'mwai-accent-soft shadow-xs'
                           : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -457,12 +498,12 @@ export function AgentWorkspaceBar({
                 aria-pressed={isGrid2x2Active}
                 title={
                   isGrid2x2Forced
-                    ? 'Сетка 2×2 включена принудительно для комфортной ширины колонок на текущем размере окна'
+                    ? 'Сетка 2×2 включена для комфортной ширины колонок'
                     : isGrid2x2Active
-                      ? 'Переключить панели обратно в отдельные столбцы'
-                      : 'Переключить открытые панели в компактную сетку 2×2'
+                      ? 'Вернуть панели в отдельные столбцы'
+                      : 'Переключить панели в сетку 2×2'
                 }
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.71875rem] font-medium transition-colors whitespace-nowrap ${
                   isGrid2x2Active
                     ? 'mwai-accent-soft'
                     : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
@@ -474,14 +515,14 @@ export function AgentWorkspaceBar({
             ) : null
           )}
 
-          {filesActive && (
+          {showUtilityInline && filesActive && (
             <button
               type="button"
               onClick={onTogglePinFiles}
               aria-pressed={pinnedFiles}
               title="Закрепить дерево файлов"
               aria-label="Закрепить дерево файлов"
-              className={`rounded-md border p-1.5 transition-colors ${
+              className={`shrink-0 rounded-md border p-1 transition-colors ${
                 pinnedFiles
                   ? 'mwai-accent-soft'
                   : 'border-slate-300/80 text-slate-600 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
@@ -491,14 +532,14 @@ export function AgentWorkspaceBar({
             </button>
           )}
 
-          {onOpenSearch && (
+          {showUtilityInline && onOpenSearch && (
             <button
               type="button"
               data-testid="agent-feed-search-button"
               onClick={onOpenSearch}
               aria-label="Поиск по сообщениям проекта"
               title="Поиск по сообщениям (Ctrl+F)"
-              className="rounded-md border border-slate-300/80 p-1.5 text-slate-600 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900"
+              className="shrink-0 rounded-md border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900"
             >
               <Search className="h-3.5 w-3.5" />
             </button>
@@ -511,28 +552,124 @@ export function AgentWorkspaceBar({
               onClick={onOpenProjectSettings}
               aria-label={`Настройки проекта ${project.name}`}
               title={`Настройки проекта «${project.name}» (пути, Git, авто-релиз, Watch)`}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-300/80 px-2 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap"
+              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-300/80 px-1.5 py-0.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap"
             >
               <Settings className="h-3.5 w-3.5 mwai-accent-text" />
-              <span className="hidden sm:inline">Настройки</span>
+              {barWidth >= 920 && <span>Настройки</span>}
             </button>
           )}
 
-          <button
-            type="button"
-            onClick={onSwitchProjectPrompt}
-            className="rounded-md border border-slate-300/80 px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap"
-          >
-            Папка
-          </button>
+          {hasBarOverflow && (
+            <div ref={overflowMenuRef} className="relative shrink-0">
+              <button
+                type="button"
+                data-testid="agent-bar-overflow-btn"
+                aria-haspopup="menu"
+                aria-expanded={overflowOpen}
+                aria-label="Ещё действия проекта"
+                title="Дополнительные действия и параметры сетки"
+                onClick={() => setOverflowOpen((v) => !v)}
+                className={`rounded-md border p-1 transition-colors ${
+                  overflowOpen
+                    ? 'mwai-accent-soft'
+                    : 'border-slate-300/80 text-slate-600 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
+                }`}
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" />
+              </button>
+              {overflowOpen && (
+                <div
+                  role="menu"
+                  className="mwai-popover absolute right-0 top-full z-50 mt-1 w-56 rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-xs shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+                >
+                  {!showProjectMetaInline && (
+                    <div className="mb-1 border-b border-slate-200/80 px-2 py-1 text-[0.6875rem] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                      <div className="font-mono text-slate-700 dark:text-slate-200">
+                        {project.gitBranch}
+                      </div>
+                      {project.hasAgentsMd && (
+                        <div className="font-mono text-emerald-700 dark:text-emerald-400">
+                          AGENTS.md{project.agentsFilesCount > 1 ? ` (+${project.agentsFilesCount - 1})` : ''}
+                        </div>
+                      )}
+                      {project.trustedAutoRelease && (
+                        <div className="text-sky-700 dark:text-sky-400">Авто-релиз Git</div>
+                      )}
+                    </div>
+                  )}
+                  {!showRowsInline && showGrid2x2Control && onChangeGridRowCount && (
+                    <div className="mb-1 border-b border-slate-200/80 px-2 py-1 dark:border-slate-800">
+                      <div className="mb-1 text-[0.65625rem] font-medium text-slate-500 dark:text-slate-400">
+                        Строк панелей
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {([1, 2, 3] as GridRowCount[]).map((cnt) => {
+                          const effectiveRows = isGrid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount;
+                          const active = effectiveRows === cnt;
+                          const disabled = isGrid2x2Forced && cnt === 1;
+                          return (
+                            <button
+                              key={cnt}
+                              type="button"
+                              disabled={disabled}
+                              data-testid={cnt === 2 ? 'agent-toggle-grid2x2' : `agent-grid-rows-${cnt}`}
+                              onClick={() => {
+                                onChangeGridRowCount(cnt);
+                                setOverflowOpen(false);
+                              }}
+                              className={`flex-1 rounded border py-0.5 font-mono text-[0.6875rem] font-semibold ${
+                                active
+                                  ? 'mwai-accent-soft'
+                                  : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                              } ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                            >
+                              {cnt}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                  {!showUtilityInline && filesActive && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onTogglePinFiles();
+                        setOverflowOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Pin className="h-3.5 w-3.5" />
+                      <span>{pinnedFiles ? 'Открепить дерево файлов' : 'Закрепить дерево файлов'}</span>
+                    </button>
+                  )}
+                  {!showUtilityInline && onOpenSearch && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        onOpenSearch();
+                        setOverflowOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                      <span>Поиск по сообщениям</span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Plan policy read-only reminder */}
       {project.policy === 'plan' && (
-        <div className="border-t border-amber-300/70 bg-amber-50/90 px-4 py-1.5 text-xs text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200 sm:px-6">
+        <div className="border-t border-amber-300/70 bg-amber-50/90 px-3 py-1 text-[0.71875rem] text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200">
           Режим <strong>Plan</strong>: мутирующие операции с файлами, Git-запись и локальный shell
-          строго заблокированы.
+          заблокированы.
         </div>
       )}
 
@@ -540,51 +677,40 @@ export function AgentWorkspaceBar({
       {project.policy === 'watch' && (
         <div
           data-testid="agent-watch-banner"
-          className="flex flex-wrap items-center justify-between gap-2 border-t border-teal-300/80 bg-teal-50/90 px-4 py-2 text-xs text-teal-950 dark:border-teal-500/35 dark:bg-teal-950/35 dark:text-teal-100 sm:px-6"
+          className="flex flex-wrap items-center justify-between gap-1.5 border-t border-teal-300/80 bg-teal-50/90 px-2.5 py-1 text-[0.71875rem] text-teal-950 dark:border-teal-500/35 dark:bg-teal-950/35 dark:text-teal-100"
         >
-          <div className="flex items-start gap-2 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0 flex-1">
             <Eye
-              className={`mt-0.5 h-4 w-4 shrink-0 ${
+              className={`h-3.5 w-3.5 shrink-0 ${
                 project.watchState?.running
                   ? 'text-teal-600 dark:text-teal-400 animate-pulse'
                   : 'text-slate-500 dark:text-slate-400'
               }`}
             />
-            <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5 font-semibold">
-                <span>
-                  Режим Watch (Слежение · только чтение):{' '}
-                  {project.watchState?.running ? 'активен' : 'на паузе'}
-                </span>
-                {project.remoteRepo && (
-                  <span className="font-mono font-normal opacity-80">· {project.remoteRepo}</span>
-                )}
-                {!project.rootPath && (
-                  <span className="font-normal opacity-75">· без локальной папки</span>
-                )}
-              </div>
-              <div className="mt-0.5 text-[0.71875rem] opacity-85">
-                {project.watchState?.lastSummary
-                  ? `${project.watchState.lastSummary} · проверок: ${project.watchState.checkCount}`
-                  : `Постоянное наблюдение за проектом/Git/CI (без пушей и правок кода) · проверок: ${project.watchState?.checkCount ?? 0}`}
-                {project.watchState?.lastCheckAt ? ` · ${project.watchState.lastCheckAt}` : ''}
-              </div>
-            </div>
+            <span className="truncate font-semibold">
+              Watch ({project.watchState?.running ? 'активен' : 'пауза'})
+              {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
+            </span>
+            <span className="hidden md:inline truncate opacity-80">
+              {project.watchState?.lastSummary
+                ? `· ${project.watchState.lastSummary} · проверок: ${project.watchState.checkCount}`
+                : `· проверок: ${project.watchState?.checkCount ?? 0}`}
+            </span>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div className="flex shrink-0 items-center gap-1">
             {onUpdateWatchInterval && (
               <select
                 aria-label="Интервал проверки Watch"
                 data-testid="watch-interval-select"
                 value={project.watchConfig?.intervalSec ?? 60}
                 onChange={(e) => onUpdateWatchInterval(Number(e.target.value))}
-                className="rounded-md border border-teal-300/80 bg-white/90 px-2 py-1 text-[0.71875rem] font-medium text-teal-950 outline-none dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-100"
+                className="rounded border border-teal-300/80 bg-white/90 px-1.5 py-0.5 text-[0.6875rem] font-medium text-teal-950 outline-none dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-100"
               >
                 <option value={30}>30с</option>
-                <option value={60}>1 мин</option>
-                <option value={180}>3 мин</option>
-                <option value={300}>5 мин</option>
+                <option value={60}>1м</option>
+                <option value={180}>3м</option>
+                <option value={300}>5м</option>
               </select>
             )}
             {onOpenWatchDigest && (
@@ -592,9 +718,9 @@ export function AgentWorkspaceBar({
                 type="button"
                 data-testid="watch-open-digest-btn"
                 onClick={onOpenWatchDigest}
-                className="inline-flex items-center gap-1 rounded-md border border-teal-300 bg-white/90 px-2.5 py-1 font-medium text-teal-900 hover:bg-teal-100 dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/60 whitespace-nowrap"
+                className="inline-flex items-center gap-1 rounded border border-teal-300 bg-white/90 px-2 py-0.5 text-[0.6875rem] font-medium text-teal-900 hover:bg-teal-100 dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/60 whitespace-nowrap"
               >
-                Сводка (.md)
+                Сводка
               </button>
             )}
             {onRunWatchCheckNow && (
@@ -602,10 +728,12 @@ export function AgentWorkspaceBar({
                 type="button"
                 data-testid="watch-check-now-btn"
                 onClick={onRunWatchCheckNow}
-                className="inline-flex items-center gap-1 rounded-md border border-teal-300 bg-white/90 px-2.5 py-1 font-medium text-teal-900 hover:bg-teal-100 dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/60 whitespace-nowrap"
+                title="Проверить сейчас"
+                aria-label="Проверить сейчас"
+                className="inline-flex items-center gap-1 rounded border border-teal-300 bg-white/90 px-2 py-0.5 text-[0.6875rem] font-medium text-teal-900 hover:bg-teal-100 dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/60 whitespace-nowrap"
               >
-                <RefreshCw className="h-3.5 w-3.5" />
-                Проверить сейчас
+                <RefreshCw className="h-3 w-3" />
+                <span className="hidden sm:inline">Проверить</span>
               </button>
             )}
             {onToggleWatchRunning && (
@@ -613,7 +741,7 @@ export function AgentWorkspaceBar({
                 type="button"
                 data-testid="watch-toggle-running-btn"
                 onClick={() => onToggleWatchRunning(!project.watchState?.running)}
-                className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-semibold whitespace-nowrap ${
+                className={`inline-flex items-center gap-1 rounded px-2 py-0.5 text-[0.6875rem] font-semibold whitespace-nowrap ${
                   project.watchState?.running
                     ? 'bg-rose-600 text-white hover:bg-rose-500'
                     : 'bg-teal-600 text-white hover:bg-teal-500'
@@ -621,13 +749,13 @@ export function AgentWorkspaceBar({
               >
                 {project.watchState?.running ? (
                   <>
-                    <Square className="h-3 w-3" />
-                    Остановить
+                    <Square className="h-2.5 w-2.5" />
+                    Стоп
                   </>
                 ) : (
                   <>
-                    <Play className="h-3 w-3" />
-                    Запустить Watch
+                    <Play className="h-2.5 w-2.5" />
+                    Старт
                   </>
                 )}
               </button>
@@ -759,11 +887,17 @@ interface AgentSidePanelProps {
   onMovePanelOrder?: (dir: 'prev' | 'next') => void;
   canMovePrev?: boolean;
   canMoveNext?: boolean;
+  movePrevTitle?: string;
+  moveNextTitle?: string;
   onMovePanelRow?: (dir: 'up' | 'down') => void;
   canMoveRowUp?: boolean;
   canMoveRowDown?: boolean;
+  moveRowUpTitle?: string;
+  moveRowDownTitle?: string;
   filesLayoutMode?: FilesPanelLayoutMode;
   onChangeFilesLayoutMode?: (mode: FilesPanelLayoutMode) => void;
+  filesSplitRatio?: number;
+  onChangeFilesSplitRatio?: (ratio: number) => void;
   widthPx?: number;
   platform: SettingsState['platform'];
   isTauri: boolean;
@@ -1008,11 +1142,17 @@ export function AgentSidePanel({
   onMovePanelOrder,
   canMovePrev = false,
   canMoveNext = false,
+  movePrevTitle,
+  moveNextTitle,
   onMovePanelRow,
   canMoveRowUp = false,
   canMoveRowDown = false,
+  moveRowUpTitle,
+  moveRowDownTitle,
   filesLayoutMode = 'auto',
   onChangeFilesLayoutMode,
+  filesSplitRatio,
+  onChangeFilesSplitRatio,
   widthPx,
   platform,
   isTauri,
@@ -1060,12 +1200,54 @@ export function AgentSidePanel({
     if (onChangeFilesLayoutMode) onChangeFilesLayoutMode(m);
     else setLocalFilesLayoutMode(m);
   };
+  const [localFilesSplitRatio, setLocalFilesSplitRatio] = useState<number>(DEFAULT_FILES_SPLIT_RATIO);
+  const activeFilesSplitRatio = clampFilesSplitRatio(
+    filesSplitRatio !== undefined ? filesSplitRatio : localFilesSplitRatio,
+  );
+  const handleSetFilesSplitRatio = (ratio: number) => {
+    const clamped = clampFilesSplitRatio(ratio);
+    if (onChangeFilesSplitRatio) onChangeFilesSplitRatio(clamped);
+    else setLocalFilesSplitRatio(clamped);
+  };
+  const panelSectionRef = useRef<HTMLElement | null>(null);
+  const [panelWidth, setPanelWidth] = useState<number>(widthPx ?? 420);
+  const [panelMenuOpen, setPanelMenuOpen] = useState(false);
+  const panelMenuRef = useRef<HTMLDivElement | null>(null);
   const filesContainerRef = useRef<HTMLDivElement | null>(null);
   const [filesContainerSize, setFilesContainerSize] = useState<{ w: number; h: number }>({
     w: 420,
     h: 600,
   });
   const [tightPaneStage, setTightPaneStage] = useState<'tree' | 'preview'>('tree');
+
+  useEffect(() => {
+    const el = panelSectionRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (w && w > 0) setPanelWidth(Math.round(w));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tab]);
+
+  useEffect(() => {
+    if (!panelMenuOpen) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (panelMenuRef.current && !panelMenuRef.current.contains(e.target as Node)) {
+        setPanelMenuOpen(false);
+      }
+    };
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPanelMenuOpen(false);
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    window.addEventListener('keydown', handleKey);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutside);
+      window.removeEventListener('keydown', handleKey);
+    };
+  }, [panelMenuOpen]);
 
   useEffect(() => {
     if (!isTauri || !project.previewRunning || !project.previewUrl || !liveReload || tab !== 'preview') {
@@ -1247,8 +1429,72 @@ export function AgentSidePanel({
 
   const isClosingOverlay = isOverlay && tab === 'none';
 
+  const hasMoveOrderActions = Boolean(onMovePanelOrder && (canMovePrev || canMoveNext));
+  const hasMoveRowActions = Boolean(onMovePanelRow && (canMoveRowUp || canMoveRowDown));
+  const hasAnyMoveControls = Boolean(onMovePanelOrder || onMovePanelRow || (gridExpandable && onToggleGridExpand));
+  const showInlineFilesLayout = activeTab === 'files' && panelWidth >= 560;
+  const showInlineArrows =
+    activeTab === 'files'
+      ? panelWidth >= (showInlineFilesLayout ? 720 : 380)
+      : panelWidth >= 340;
+  const showPanelOverflowMenu =
+    (activeTab === 'files' && !showInlineFilesLayout) ||
+    (!showInlineArrows && hasAnyMoveControls);
+
+  const filesLayoutOptions = [
+    { id: 'auto', label: 'Авто', title: 'Автоматически по размеру блока' },
+    { id: 'horizontal', label: 'Слева', title: 'Дерево слева, просмотр справа', icon: <Columns2 className="h-3 w-3" /> },
+    { id: 'vertical', label: 'Сверху', title: 'Дерево сверху, просмотр снизу', icon: <Rows2 className="h-3 w-3" /> },
+    { id: 'tree', label: 'Дерево', title: 'Только дерево файлов' },
+    { id: 'preview', label: 'Просмотр', title: 'Только просмотр файла' },
+  ] as const;
+
+  const startFilesSplitDrag = (
+    axis: 'horizontal' | 'vertical',
+    e: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const host = e.currentTarget.parentElement;
+    if (!host) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = host.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    document.body.style.cursor = axis === 'horizontal' ? 'col-resize' : 'row-resize';
+    document.body.style.userSelect = 'none';
+    let done = false;
+    const cleanup = () => {
+      if (done) return;
+      done = true;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('blur', cleanup);
+    };
+    const onMove = (me: PointerEvent) => {
+      if (me.pointerType === 'mouse' && me.buttons === 0) {
+        cleanup();
+        return;
+      }
+      const nextRatio =
+        axis === 'horizontal'
+          ? (me.clientX - rect.left) / rect.width
+          : (me.clientY - rect.top) / rect.height;
+      handleSetFilesSplitRatio(nextRatio);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+    window.addEventListener('mouseup', cleanup);
+    window.addEventListener('blur', cleanup);
+  };
+
   const panelContent = (
     <section
+      ref={panelSectionRef}
       aria-label="Инструментальная панель агента"
       data-testid={isOverlay ? 'agent-side-panel-overlay' : `agent-side-panel-${activeTab}`}
       data-overlay={isOverlay ? 'true' : 'false'}
@@ -1269,17 +1515,51 @@ export function AgentSidePanel({
             : `mwai-sidebar flex h-full shrink-0 flex-col border-l ${widthPx ? '' : 'w-[390px]'}`
       }
     >
-      <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-300/70 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
-        <span className="truncate">
-          {activeTab === 'plan'
-            ? 'План задачи и комментарии'
-            : activeTab === 'files'
-              ? 'Файлы проекта'
-              : activeTab === 'terminal'
-                ? 'Терминал (PTY)'
-                : 'HTML-демо (.mwai_preview/)'}
-        </span>
-        <div className="flex shrink-0 items-center gap-0.5">
+      {/* Single-line compact panel header */}
+      <div className="flex h-8 min-h-8 shrink-0 flex-nowrap items-center justify-between gap-1 border-b border-slate-300/70 px-2 text-[0.71875rem] font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate">
+            {activeTab === 'plan'
+              ? 'План'
+              : activeTab === 'files'
+                ? 'Файлы'
+                : activeTab === 'terminal'
+                  ? 'PTY'
+                  : 'HTML-демо'}
+          </span>
+          {showInlineFilesLayout && (
+            <div
+              role="group"
+              aria-label="Расположение дерева файлов и предпросмотра"
+              className="inline-flex shrink-0 flex-nowrap items-center gap-0.5 rounded bg-slate-200/75 p-0.5 text-[0.65625rem] font-medium dark:bg-slate-950/75"
+            >
+              {filesLayoutOptions.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  data-testid={`files-layout-${opt.id}`}
+                  aria-pressed={activeFilesLayoutMode === opt.id}
+                  onClick={() => {
+                    handleSetFilesLayoutMode(opt.id);
+                    if (opt.id === 'tree') setTightPaneStage('tree');
+                    if (opt.id === 'preview') setTightPaneStage('preview');
+                  }}
+                  title={opt.title}
+                  className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors whitespace-nowrap ${
+                    activeFilesLayoutMode === opt.id
+                      ? 'mwai-accent-soft shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {'icon' in opt ? opt.icon : null}
+                  <span>{opt.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="flex shrink-0 flex-nowrap items-center gap-0.5">
           {activeTab === 'files' && onRefreshProjectFiles && (
             <button
               type="button"
@@ -1288,62 +1568,66 @@ export function AgentSidePanel({
               aria-label="Обновить дерево файлов"
               className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
             >
-              <RefreshCw className="h-3.5 w-3.5" />
+              <RefreshCw className="h-3 w-3" />
             </button>
           )}
-          {onMovePanelOrder && (
+          {showInlineArrows && onMovePanelOrder && hasMoveOrderActions && (
             <>
-              <button
-                type="button"
-                disabled={!canMovePrev}
-                data-testid={`panel-move-prev-${activeTab}`}
-                onClick={() => onMovePanelOrder('prev')}
-                title="Переместить панель левее / выше по порядку"
-                aria-label={`Переместить панель ${activeTab} левее`}
-                className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-30 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-              >
-                <ArrowLeft className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                disabled={!canMoveNext}
-                data-testid={`panel-move-next-${activeTab}`}
-                onClick={() => onMovePanelOrder('next')}
-                title="Переместить панель правее / ниже по порядку"
-                aria-label={`Переместить панель ${activeTab} правее`}
-                className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-30 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-              >
-                <ArrowRight className="h-3 w-3" />
-              </button>
+              {canMovePrev && (
+                <button
+                  type="button"
+                  data-testid={`panel-move-prev-${activeTab}`}
+                  onClick={() => onMovePanelOrder('prev')}
+                  title={movePrevTitle || 'Переместить левее'}
+                  aria-label={`Переместить панель ${activeTab} левее`}
+                  className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                >
+                  <ArrowLeft className="h-3 w-3" />
+                </button>
+              )}
+              {canMoveNext && (
+                <button
+                  type="button"
+                  data-testid={`panel-move-next-${activeTab}`}
+                  onClick={() => onMovePanelOrder('next')}
+                  title={moveNextTitle || 'Переместить правее'}
+                  aria-label={`Переместить панель ${activeTab} правее`}
+                  className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                >
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              )}
             </>
           )}
-          {onMovePanelRow && (
+          {showInlineArrows && onMovePanelRow && hasMoveRowActions && (
             <>
-              <button
-                type="button"
-                disabled={!canMoveRowUp}
-                data-testid={`panel-move-up-${activeTab}`}
-                onClick={() => onMovePanelRow('up')}
-                title="Переместить в строку выше"
-                aria-label={`Переместить панель ${activeTab} в строку выше`}
-                className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-30 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-              >
-                <ArrowUp className="h-3 w-3" />
-              </button>
-              <button
-                type="button"
-                disabled={!canMoveRowDown}
-                data-testid={`panel-move-down-${activeTab}`}
-                onClick={() => onMovePanelRow('down')}
-                title="Переместить в строку ниже"
-                aria-label={`Переместить панель ${activeTab} в строку ниже`}
-                className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-30 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-              >
-                <ArrowDown className="h-3 w-3" />
-              </button>
+              {canMoveRowUp && (
+                <button
+                  type="button"
+                  data-testid={`panel-move-up-${activeTab}`}
+                  onClick={() => onMovePanelRow('up')}
+                  title={moveRowUpTitle || 'Переместить в строку выше'}
+                  aria-label={`Переместить панель ${activeTab} в строку выше`}
+                  className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                >
+                  <ArrowUp className="h-3 w-3" />
+                </button>
+              )}
+              {canMoveRowDown && (
+                <button
+                  type="button"
+                  data-testid={`panel-move-down-${activeTab}`}
+                  onClick={() => onMovePanelRow('down')}
+                  title={moveRowDownTitle || 'Переместить в строку ниже'}
+                  aria-label={`Переместить панель ${activeTab} в строку ниже`}
+                  className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                >
+                  <ArrowDown className="h-3 w-3" />
+                </button>
+              )}
             </>
           )}
-          {gridExpandable && onToggleGridExpand && (
+          {showInlineArrows && gridExpandable && onToggleGridExpand && (
             <button
               type="button"
               role="checkbox"
@@ -1353,30 +1637,191 @@ export function AgentSidePanel({
               title={
                 gridExpanded
                   ? `Блок расширен на свободную ячейку (${gridExpandDirection === 'vertical' ? 'по вертикали' : 'по горизонтали'})`
-                  : `Занять свободную ячейку 2×2 этим блоком (${gridExpandDirection === 'vertical' ? 'по вертикали' : 'по горизонтали'})`
+                  : `Занять свободную ячейку (${gridExpandDirection === 'vertical' ? 'по вертикали' : 'по горизонтали'})`
               }
-              aria-label={`Расширить панель ${activeTab} на свободную ячейку 2×2`}
-              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium transition-colors ${
+              aria-label={`Расширить панель ${activeTab} на свободную ячейку`}
+              className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[0.65625rem] font-medium transition-colors ${
                 gridExpanded
                   ? 'mwai-accent-soft'
                   : 'text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
               }`}
             >
               {gridExpanded ? (
-                <CheckSquare className="h-3.5 w-3.5" />
+                <CheckSquare className="h-3 w-3" />
               ) : (
-                <Square className="h-3.5 w-3.5" />
+                <Square className="h-3 w-3" />
               )}
               <Maximize2 className="h-2.5 w-2.5 opacity-80" />
             </button>
+          )}
+          {showPanelOverflowMenu && (
+            <div ref={panelMenuRef} className="relative">
+              <button
+                type="button"
+                data-testid={`panel-overflow-menu-${activeTab}`}
+                aria-haspopup="menu"
+                aria-expanded={panelMenuOpen}
+                aria-label="Параметры панели"
+                title="Макет и перемещение панели"
+                onClick={() => setPanelMenuOpen((v) => !v)}
+                className={`rounded p-1 transition-colors ${
+                  panelMenuOpen
+                    ? 'mwai-accent-soft'
+                    : 'text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                }`}
+              >
+                <MoreHorizontal className="h-3.5 w-3.5" />
+              </button>
+              {panelMenuOpen && (
+                <div
+                  role="menu"
+                  className="mwai-popover absolute right-0 top-full z-50 mt-1 w-52 rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-[0.71875rem] font-normal shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+                >
+                  {activeTab === 'files' && !showInlineFilesLayout && (
+                    <div className="mb-1 border-b border-slate-200/80 pb-1 dark:border-slate-800">
+                      <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
+                        Расположение
+                      </div>
+                      {filesLayoutOptions.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="menuitem"
+                          data-testid={`files-layout-${opt.id}`}
+                          aria-pressed={activeFilesLayoutMode === opt.id}
+                          onClick={() => {
+                            handleSetFilesLayoutMode(opt.id);
+                            if (opt.id === 'tree') setTightPaneStage('tree');
+                            if (opt.id === 'preview') setTightPaneStage('preview');
+                            setPanelMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
+                            activeFilesLayoutMode === opt.id
+                              ? 'mwai-accent-soft font-medium'
+                              : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            {'icon' in opt ? opt.icon : <LayoutGrid className="h-3 w-3 opacity-60" />}
+                            {opt.label}
+                          </span>
+                          {activeFilesLayoutMode === opt.id && <Check className="h-3 w-3" />}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {!showInlineArrows && (onMovePanelOrder || onMovePanelRow) && (
+                    <div className="mb-0.5">
+                      <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
+                        Позиция в сетке
+                      </div>
+                      {onMovePanelOrder && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={!canMovePrev}
+                            data-testid={`panel-move-prev-${activeTab}`}
+                            title={movePrevTitle}
+                            onClick={() => {
+                              onMovePanelOrder('prev');
+                              setPanelMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <ArrowLeft className="h-3 w-3" />
+                            <span>{movePrevTitle || 'Влево'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={!canMoveNext}
+                            data-testid={`panel-move-next-${activeTab}`}
+                            title={moveNextTitle}
+                            onClick={() => {
+                              onMovePanelOrder('next');
+                              setPanelMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <ArrowRight className="h-3 w-3" />
+                            <span>{moveNextTitle || 'Вправо'}</span>
+                          </button>
+                        </>
+                      )}
+                      {onMovePanelRow && (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={!canMoveRowUp}
+                            data-testid={`panel-move-up-${activeTab}`}
+                            title={moveRowUpTitle}
+                            onClick={() => {
+                              onMovePanelRow('up');
+                              setPanelMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <ArrowUp className="h-3 w-3" />
+                            <span>{moveRowUpTitle || 'В строку выше'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            disabled={!canMoveRowDown}
+                            data-testid={`panel-move-down-${activeTab}`}
+                            title={moveRowDownTitle}
+                            onClick={() => {
+                              onMovePanelRow('down');
+                              setPanelMenuOpen(false);
+                            }}
+                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            <ArrowDown className="h-3 w-3" />
+                            <span>{moveRowDownTitle || 'В строку ниже'}</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+
+                  {!showInlineArrows && gridExpandable && onToggleGridExpand && (
+                    <button
+                      type="button"
+                      role="menuitemcheckbox"
+                      aria-checked={gridExpanded}
+                      data-testid={`panel-grid-expand-${activeTab}`}
+                      onClick={() => {
+                        onToggleGridExpand();
+                        setPanelMenuOpen(false);
+                      }}
+                      className="mt-0.5 flex w-full items-center gap-2 rounded border-t border-slate-200/80 px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:border-slate-800 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      {gridExpanded ? (
+                        <CheckSquare className="h-3 w-3 mwai-accent-text" />
+                      ) : (
+                        <Square className="h-3 w-3" />
+                      )}
+                      <span>
+                        На свободную ячейку (
+                        {gridExpandDirection === 'vertical' ? 'высота' : 'ширина'})
+                      </span>
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           )}
           <button
             type="button"
             onClick={onClose}
             aria-label="Скрыть панель агента"
+            title="Скрыть панель"
             className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
-            <X className="h-3.5 w-3.5" />
+            <X className="h-3 w-3" />
           </button>
         </div>
       </div>
@@ -1395,7 +1840,7 @@ export function AgentSidePanel({
       {activeTab === 'files' && (() => {
         const isTightSpace =
           filesContainerSize.h > 0 &&
-          (filesContainerSize.h < 390 || filesContainerSize.w < 270);
+          (filesContainerSize.h < 300 || filesContainerSize.w < 240);
         const resolvedFilesLayout: 'horizontal' | 'vertical' | 'tree' | 'preview' =
           activeFilesLayoutMode === 'auto'
             ? isTightSpace
@@ -1410,64 +1855,15 @@ export function AgentSidePanel({
         const showTreePane = resolvedFilesLayout !== 'preview';
         const showPreviewPane = resolvedFilesLayout !== 'tree';
         const isHorizontalFiles = resolvedFilesLayout === 'horizontal';
+        const splitPct = Math.round(activeFilesSplitRatio * 1000) / 10;
 
         return (
           <div
             ref={filesContainerRef}
             data-testid="files-panel-body"
             data-files-layout={resolvedFilesLayout}
-            className="flex flex-1 flex-col min-h-0"
+            className="flex flex-1 flex-col min-h-0 min-w-0"
           >
-            {/* Compact layout switcher bar */}
-            <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b border-slate-300/60 bg-slate-100/60 px-2 py-1 text-[0.65625rem] dark:border-slate-800/80 dark:bg-slate-900/50">
-              <div
-                role="group"
-                aria-label="Расположение дерева файлов и предпросмотра"
-                className="inline-flex flex-wrap items-center gap-0.5 rounded bg-slate-200/75 p-0.5 dark:bg-slate-950/75"
-              >
-                {(
-                  [
-                    { id: 'auto', label: 'Авто', title: 'Автоматически по размеру блока' },
-                    { id: 'horizontal', label: 'Слева', title: 'Дерево слева (на всю высоту), просмотр справа', icon: <Columns2 className="h-2.5 w-2.5" /> },
-                    { id: 'vertical', label: 'Сверху', title: 'Дерево сверху, просмотр снизу', icon: <Rows2 className="h-2.5 w-2.5" /> },
-                    { id: 'tree', label: 'Дерево', title: 'Только дерево файлов' },
-                    { id: 'preview', label: 'Просмотр', title: 'Только просмотр файла' },
-                  ] as const
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    data-testid={`files-layout-${opt.id}`}
-                    aria-pressed={activeFilesLayoutMode === opt.id}
-                    onClick={() => {
-                      handleSetFilesLayoutMode(opt.id);
-                      if (opt.id === 'tree') setTightPaneStage('tree');
-                      if (opt.id === 'preview') setTightPaneStage('preview');
-                    }}
-                    title={opt.title}
-                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
-                      activeFilesLayoutMode === opt.id
-                        ? 'mwai-accent-soft shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    {'icon' in opt ? opt.icon : null}
-                    <span>{opt.label}</span>
-                  </button>
-                ))}
-              </div>
-              {isTightSpace && activeFilesLayoutMode === 'auto' && selectedFile && resolvedFilesLayout === 'tree' && (
-                <button
-                  type="button"
-                  data-testid="files-tight-open-preview"
-                  onClick={() => setTightPaneStage('preview')}
-                  className="rounded px-1.5 py-0.5 font-medium mwai-accent-text hover:bg-slate-200/70 dark:hover:bg-slate-800"
-                >
-                  Просмотр →
-                </button>
-              )}
-            </div>
-
             <div
               className={`flex flex-1 min-h-0 min-w-0 ${
                 isHorizontalFiles ? 'flex-row' : 'flex-col'
@@ -1476,14 +1872,32 @@ export function AgentSidePanel({
               {showTreePane && (
                 <div
                   data-testid="files-tree-pane"
+                  style={
+                    isHorizontalFiles
+                      ? { flex: `0 0 ${splitPct}%` }
+                      : resolvedFilesLayout === 'vertical'
+                        ? { flex: `0 0 ${splitPct}%` }
+                        : undefined
+                  }
                   className={
                     isHorizontalFiles
-                      ? 'w-[42%] min-w-[140px] max-w-[300px] h-full overflow-y-auto border-r border-slate-300/70 p-1.5 dark:border-slate-800'
+                      ? 'min-w-[96px] h-full overflow-y-auto p-1.5'
                       : resolvedFilesLayout === 'tree'
                         ? 'flex-1 h-full overflow-y-auto p-1.5'
-                        : 'max-h-[44%] min-h-[110px] shrink-0 overflow-y-auto border-b border-slate-300/70 p-1.5 dark:border-slate-800'
+                        : 'min-h-[68px] overflow-y-auto p-1.5'
                   }
                 >
+                  {isTightSpace && activeFilesLayoutMode === 'auto' && selectedFile && resolvedFilesLayout === 'tree' && (
+                    <button
+                      type="button"
+                      data-testid="files-tight-open-preview"
+                      onClick={() => setTightPaneStage('preview')}
+                      className="mb-1 flex w-full items-center justify-between rounded border border-slate-300/80 bg-slate-100/70 px-2 py-1 text-[0.6875rem] font-medium mwai-accent-text hover:bg-slate-200/70 dark:border-slate-800 dark:bg-slate-900/70 dark:hover:bg-slate-800"
+                    >
+                      <span className="truncate font-mono">{selectedFile.name}</span>
+                      <span className="shrink-0">Просмотр →</span>
+                    </button>
+                  )}
                   {project.files.length === 0 ? (
                     <p className="px-2 py-1 text-xs text-slate-500 dark:text-slate-400">
                       Файлы пока не загружены или папка пуста.
@@ -1511,15 +1925,50 @@ export function AgentSidePanel({
                 </div>
               )}
 
+              {showTreePane && showPreviewPane && (
+                <div
+                  role="separator"
+                  aria-orientation={isHorizontalFiles ? 'vertical' : 'horizontal'}
+                  aria-label={
+                    isHorizontalFiles
+                      ? 'Изменить ширину дерева файлов и предпросмотра'
+                      : 'Изменить высоту дерева файлов и предпросмотра'
+                  }
+                  data-testid="files-split-handle"
+                  onPointerDown={(e) =>
+                    startFilesSplitDrag(isHorizontalFiles ? 'horizontal' : 'vertical', e)
+                  }
+                  onDoubleClick={() => handleSetFilesSplitRatio(DEFAULT_FILES_SPLIT_RATIO)}
+                  title={
+                    isHorizontalFiles
+                      ? 'Потяните для изменения ширины (двойной клик — сброс)'
+                      : 'Потяните для изменения высоты (двойной клик — сброс)'
+                  }
+                  className={
+                    isHorizontalFiles
+                      ? 'group relative z-10 flex w-1.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80'
+                      : 'group relative z-10 flex h-1.5 w-full shrink-0 cursor-row-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80'
+                  }
+                >
+                  <span
+                    className={
+                      isHorizontalFiles
+                        ? 'h-8 w-0.5 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400'
+                        : 'h-0.5 w-8 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400'
+                    }
+                  />
+                </div>
+              )}
+
               {showPreviewPane && (
                 <div
                   data-testid="files-preview-pane"
-                  className="flex flex-1 flex-col min-h-0 min-w-0 overflow-hidden p-2.5"
+                  className="flex flex-1 flex-col min-h-0 min-w-0 overflow-hidden p-1.5"
                 >
                   {selectedFile ? (
-                    <div className="flex flex-1 flex-col min-h-0">
-                      <div className="mb-1.5 flex shrink-0 flex-wrap items-center justify-between gap-1.5">
-                        <div className="flex flex-wrap items-center gap-1 min-w-0">
+                    <div className="flex flex-1 flex-col min-h-0 min-w-0">
+                      <div className="mb-1 flex shrink-0 flex-nowrap items-center justify-between gap-1 min-w-0">
+                        <div className="flex flex-nowrap items-center gap-1 min-w-0 overflow-hidden">
                           {resolvedFilesLayout === 'preview' && (
                             <button
                               type="button"
@@ -1531,62 +1980,65 @@ export function AgentSidePanel({
                                   setTightPaneStage('tree');
                                 }
                               }}
-                              className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                             >
                               <ArrowLeft className="h-3 w-3" />
                               Дерево
                             </button>
                           )}
-                          <span className="font-mono text-[0.6875rem] text-slate-600 dark:text-slate-300 truncate">
+                          <span
+                            title={selectedFile.path}
+                            className="font-mono text-[0.65625rem] text-slate-600 dark:text-slate-300 truncate min-w-0"
+                          >
                             {selectedFile.path}
                           </span>
                           {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes) && (
-                            <span className="font-mono text-[0.65625rem] text-slate-400 dark:text-slate-500">
-                              · {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes)}
+                            <span className="hidden sm:inline shrink-0 font-mono text-[0.625rem] text-slate-400 dark:text-slate-500">
+                              {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes)}
                             </span>
                           )}
                           {imageDims &&
                             (loadedPreview?.kind === 'image' ||
                               (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) && (
-                              <span className="font-mono text-[0.65625rem] text-slate-400 dark:text-slate-500">
-                                · {imageDims.w}×{imageDims.h}px
+                              <span className="hidden sm:inline shrink-0 font-mono text-[0.625rem] text-slate-400 dark:text-slate-500">
+                                {imageDims.w}×{imageDims.h}
                               </span>
                             )}
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex flex-nowrap items-center gap-0.5 shrink-0">
                           {loadedPreview?.kind === 'svg' && (
                             <div
                               role="group"
                               aria-label="Режим просмотра SVG"
-                              className="inline-flex items-center rounded-md border border-slate-300/80 bg-slate-100 p-0.5 text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
+                              className="inline-flex items-center rounded border border-slate-300/80 bg-slate-100 p-0.5 text-[0.65625rem] dark:border-slate-700 dark:bg-slate-900"
                             >
                               <button
                                 type="button"
                                 data-testid="asset-svg-mode-visual"
                                 aria-pressed={svgViewMode === 'visual'}
                                 onClick={() => setSvgViewMode('visual')}
-                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                                title="Визуально"
+                                className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-medium transition-colors ${
                                   svgViewMode === 'visual'
                                     ? 'mwai-accent-soft'
                                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                                 }`}
                               >
                                 <Eye className="h-3 w-3" />
-                                Визуально
                               </button>
                               <button
                                 type="button"
                                 data-testid="asset-svg-mode-code"
                                 aria-pressed={svgViewMode === 'code'}
                                 onClick={() => setSvgViewMode('code')}
-                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                                title="Код SVG"
+                                className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-medium transition-colors ${
                                   svgViewMode === 'code'
                                     ? 'mwai-accent-soft'
                                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                                 }`}
                               >
                                 <Code2 className="h-3 w-3" />
-                                Код
                               </button>
                             </div>
                           )}
@@ -1596,7 +2048,7 @@ export function AgentSidePanel({
                               onClick={() => onOpenProjectPathInSystem(selectedFile.path)}
                               title="Открыть в системной программе"
                               aria-label="Открыть в системной программе"
-                              className="rounded border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              className="rounded border border-slate-300/80 p-0.5 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                             >
                               <ExternalLink className="h-3 w-3" />
                             </button>
@@ -1607,7 +2059,7 @@ export function AgentSidePanel({
                               onClick={() => onRevealProjectPathInExplorer(selectedFile.path)}
                               title="Показать в проводнике"
                               aria-label="Показать в проводнике"
-                              className="rounded border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                              className="rounded border border-slate-300/80 p-0.5 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                             >
                               <FolderOpen className="h-3 w-3" />
                             </button>
@@ -1740,8 +2192,8 @@ export function AgentSidePanel({
       {activeTab === 'terminal' && (
         <div className="flex flex-1 flex-col min-h-0 bg-slate-950 font-mono text-xs text-slate-200">
           {/* PTY controls toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-2.5 py-1.5 font-sans text-[0.6875rem]">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex flex-nowrap items-center justify-between gap-1.5 border-b border-slate-800 bg-slate-900/90 px-2 py-1 font-sans text-[0.65625rem]">
+            <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
                   ptyRunning ? 'bg-emerald-400' : 'bg-slate-500'
@@ -1753,13 +2205,13 @@ export function AgentSidePanel({
                   : ptyRunning
                     ? `PTY: ${ptyShellName || (isTauri ? 'shell' : 'превью')}`
                     : isTauri
-                      ? 'PTY остановлен'
-                      : 'Превью PTY'}
+                      ? 'Остановлен'
+                      : 'Превью'}
               </span>
             </div>
 
             {desktop && (
-              <div className="flex items-center gap-1">
+              <div className="flex shrink-0 flex-nowrap items-center gap-1">
                 <button
                   type="button"
                   onClick={onStartPty}
@@ -2144,9 +2596,9 @@ export function AgentSidePanel({
               }
               return { title: 'HTML-демо', items };
             })}
-            className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 px-2.5 py-1.5 text-[0.6875rem] dark:border-slate-800"
+            className="flex flex-nowrap items-center justify-between gap-1.5 border-b border-slate-300/70 px-2 py-1 text-[0.65625rem] dark:border-slate-800"
           >
-            <div className="flex min-w-0 items-center gap-1.5 font-mono text-slate-600 dark:text-slate-400">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden font-mono text-slate-600 dark:text-slate-400">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
                   project.previewRunning ? 'bg-emerald-500' : 'bg-slate-400'
@@ -2155,11 +2607,11 @@ export function AgentSidePanel({
               <span className="truncate">
                 {project.previewUrl ||
                   (isTauri
-                    ? '.mwai_preview/index.html (сервер остановлен)'
+                    ? '.mwai_preview/index.html (остановлен)'
                     : 'http://127.0.0.1/.mwai_preview/index.html')}
               </span>
             </div>
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="flex shrink-0 flex-nowrap items-center gap-1">
               <button
                 type="button"
                 data-testid="preview-live-reload-toggle"

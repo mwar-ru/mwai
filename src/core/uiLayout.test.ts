@@ -309,13 +309,19 @@ test('multi-row grid distributes panels across 1, 2, or 3 rows and moves panels 
         gridRowCount: 3,
         gridPanelRows: { files: 1, invalid: 2, preview: 2 },
         filesPanelLayoutMode: 'horizontal',
+        filesPanelSplitRatio: 0.35,
       }),
     ),
     {
       gridRowCount: 3,
       gridPanelRows: { files: 1, preview: 2 },
       filesPanelLayoutMode: 'horizontal',
+      filesPanelSplitRatio: 0.35,
     },
+  );
+  assert.equal(
+    parsePersistedUiNavState(JSON.stringify({ filesPanelSplitRatio: 0.99 })).filesPanelSplitRatio,
+    0.82,
   );
 });
 

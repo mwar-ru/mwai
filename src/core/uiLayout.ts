@@ -55,6 +55,17 @@ export interface PersistedUiNavState {
   grid2x2RowRatio?: number;
   grid2x2ExpandedPanel?: AgentPanelKey | null;
   filesPanelLayoutMode?: FilesPanelLayoutMode;
+  filesPanelSplitRatio?: number;
+}
+
+export const DEFAULT_FILES_SPLIT_RATIO = 0.42;
+export const MIN_FILES_SPLIT_RATIO = 0.18;
+export const MAX_FILES_SPLIT_RATIO = 0.82;
+
+export function clampFilesSplitRatio(value: unknown, fallback = DEFAULT_FILES_SPLIT_RATIO): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(MIN_FILES_SPLIT_RATIO, Math.min(MAX_FILES_SPLIT_RATIO, Math.round(n * 1000) / 1000));
 }
 
 export const DEFAULT_GRID2X2_RATIO = 0.5;
@@ -856,6 +867,9 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
       parsed.filesPanelLayoutMode === 'preview'
     ) {
       out.filesPanelLayoutMode = parsed.filesPanelLayoutMode;
+    }
+    if (typeof parsed.filesPanelSplitRatio === 'number' && Number.isFinite(parsed.filesPanelSplitRatio)) {
+      out.filesPanelSplitRatio = clampFilesSplitRatio(parsed.filesPanelSplitRatio);
     }
     if (typeof parsed.grid2x2ColRatio === 'number' && Number.isFinite(parsed.grid2x2ColRatio)) {
       out.grid2x2ColRatio = clampGrid2x2Ratio(parsed.grid2x2ColRatio);
