@@ -1,28 +1,40 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Brain,
   Check,
   Eye,
   EyeOff,
+  FileCode2,
   Pencil,
   Pin,
   Plus,
   RotateCcw,
+  ShieldAlert,
   Trash2,
   X,
 } from 'lucide-react';
 import type {
+  PromptTemplateKey,
   PromptTemplatesConfig,
   SelfLearningCategory,
   SelfLearningRule,
   SelfLearningScope,
 } from '../../types/mwai';
 import {
-  DEFAULT_AGENT_BASE_TEMPLATE,
-  DEFAULT_CHAT_BASE_TEMPLATE,
+  acknowledgePromptDefaultUpdate,
+  isPromptDefaultUpdatedSinceEdit,
+  isPromptTemplateModified,
+  PROMPT_PROTOCOL_ITEMS,
+  PROMPT_TEMPLATE_DEFAULTS,
   PROMPT_TEMPLATE_VARIABLES,
+  PROTOCOL_PROMPT_KEYS,
   renderPromptTemplate,
+  resetPromptTemplate,
+  resetProtocolPromptTemplates,
+  resolvePromptTemplate,
+  updatePromptTemplate,
 } from '../../core/promptMemory';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
 
@@ -65,9 +77,13 @@ export function PromptMemoryPanel({
   onDeleteRule,
 }: PromptMemoryPanelProps) {
   const [subTab, setSubTab] = useState<'templates' | 'memory'>('templates');
-  const [templateKind, setTemplateKind] = useState<'agent' | 'chat'>('agent');
+  const [templateKind, setTemplateKind] = useState<'agent' | 'chat' | 'protocol'>('agent');
+  const [selectedProtocolKey, setSelectedProtocolKey] =
+    useState<PromptTemplateKey>('toolFormatHeader');
   const [showPreview, setShowPreview] = useState(false);
+  const [showDefaultSource, setShowDefaultSource] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const protocolTextareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Self-learning filters & form state
   const [scopeFilter, setScopeFilter] = useState<'all' | 'global' | 'project'>('all');
@@ -77,52 +93,55 @@ export function PromptMemoryPanel({
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [editingRuleDraft, setEditingRuleDraft] = useState('');
 
-  const agentTemplate = promptTemplates?.agentBaseTemplate ?? DEFAULT_AGENT_BASE_TEMPLATE;
-  const chatTemplate = promptTemplates?.chatBaseTemplate ?? DEFAULT_CHAT_BASE_TEMPLATE;
+  const activeBaseKey: PromptTemplateKey =
+    templateKind === 'chat' ? 'chatBaseTemplate' : 'agentBaseTemplate';
+  const activeKey: PromptTemplateKey =
+    templateKind === 'protocol' ? selectedProtocolKey : activeBaseKey;
 
-  const activeTemplateValue = templateKind === 'agent' ? agentTemplate : chatTemplate;
-  const defaultTemplateValue =
-    templateKind === 'agent' ? DEFAULT_AGENT_BASE_TEMPLATE : DEFAULT_CHAT_BASE_TEMPLATE;
-  const isModified = activeTemplateValue.trim() !== defaultTemplateValue.trim();
+  const activeTemplateValue = resolvePromptTemplate(promptTemplates, activeKey);
+  const defaultTemplateValue = PROMPT_TEMPLATE_DEFAULTS[activeKey];
+  const isModified = isPromptTemplateModified(promptTemplates, activeKey);
+  const isDefaultOutdated = isPromptDefaultUpdatedSinceEdit(promptTemplates, activeKey);
 
-  const handleChangeTemplate = (value: string) => {
-    if (templateKind === 'agent') {
-      onUpdatePromptTemplates({
-        agentBaseTemplate: value,
-        chatBaseTemplate: chatTemplate,
-      });
-    } else {
-      onUpdatePromptTemplates({
-        agentBaseTemplate: agentTemplate,
-        chatBaseTemplate: value,
-      });
-    }
+  const modifiedProtocolCount = PROTOCOL_PROMPT_KEYS.filter((k) =>
+    isPromptTemplateModified(promptTemplates, k),
+  ).length;
+  const outdatedProtocolCount = PROTOCOL_PROMPT_KEYS.filter((k) =>
+    isPromptDefaultUpdatedSinceEdit(promptTemplates, k),
+  ).length;
+  const agentOutdated = isPromptDefaultUpdatedSinceEdit(promptTemplates, 'agentBaseTemplate');
+  const chatOutdated = isPromptDefaultUpdatedSinceEdit(promptTemplates, 'chatBaseTemplate');
+  const activeProtocolMeta =
+    PROMPT_PROTOCOL_ITEMS.find((item) => item.key === selectedProtocolKey) ??
+    PROMPT_PROTOCOL_ITEMS[0];
+
+  const handleChangeTemplate = (value: string, key: PromptTemplateKey = activeKey) => {
+    onUpdatePromptTemplates(updatePromptTemplate(promptTemplates, key, value));
   };
 
-  const handleResetTemplate = () => {
-    if (templateKind === 'agent') {
-      onUpdatePromptTemplates({
-        agentBaseTemplate: DEFAULT_AGENT_BASE_TEMPLATE,
-        chatBaseTemplate: chatTemplate,
-      });
-    } else {
-      onUpdatePromptTemplates({
-        agentBaseTemplate: agentTemplate,
-        chatBaseTemplate: DEFAULT_CHAT_BASE_TEMPLATE,
-      });
-    }
+  const handleResetTemplate = (key: PromptTemplateKey = activeKey) => {
+    onUpdatePromptTemplates(resetPromptTemplate(promptTemplates, key));
   };
 
-  const handleInsertVariable = (token: string) => {
-    const el = textareaRef.current;
+  const handleAcknowledgeOutdated = (key: PromptTemplateKey = activeKey) => {
+    onUpdatePromptTemplates(acknowledgePromptDefaultUpdate(promptTemplates, key));
+  };
+
+  const handleResetAllProtocol = () => {
+    onUpdatePromptTemplates(resetProtocolPromptTemplates(promptTemplates));
+  };
+
+  const handleInsertVariable = (token: string, useProtocol = false) => {
+    const el = useProtocol ? protocolTextareaRef.current : textareaRef.current;
+    const current = resolvePromptTemplate(promptTemplates, activeKey);
     if (!el) {
-      handleChangeTemplate(`${activeTemplateValue}\n${token}`);
+      handleChangeTemplate(`${current}\n${token}`, activeKey);
       return;
     }
-    const start = el.selectionStart ?? activeTemplateValue.length;
+    const start = el.selectionStart ?? current.length;
     const end = el.selectionEnd ?? start;
-    const next = activeTemplateValue.slice(0, start) + token + activeTemplateValue.slice(end);
-    handleChangeTemplate(next);
+    const next = current.slice(0, start) + token + current.slice(end);
+    handleChangeTemplate(next, activeKey);
     window.requestAnimationFrame(() => {
       el.focus();
       const pos = start + token.length;
@@ -131,7 +150,7 @@ export function PromptMemoryPanel({
   };
 
   const previewText = useMemo(() => {
-    if (!showPreview) return '';
+    if (!showPreview || templateKind === 'protocol') return '';
     return renderPromptTemplate(activeTemplateValue, {
       project_name: activeProjectName || 'mwai',
       root_path: '/workspace/project',
@@ -156,12 +175,18 @@ export function PromptMemoryPanel({
           .slice(0, 4)
           .map((r) => `- ${r.ruleText}`)
           .join('\n') || '(пока нет записей)',
-      tools_spec:
-        'project_read_file, project_edit_file, project_multi_edit, project_glob, project_grep, plan_create, plan_update_step, git_commit, git_tag, git_push…',
+      tools_spec: `${PROMPT_TEMPLATE_DEFAULTS.toolFormatHeader}\nproject_read_file, project_edit_file, project_multi_edit, project_glob, project_grep, plan_create, plan_update_step, git_commit, git_tag, git_push…`,
       current_date: new Date().toISOString().slice(0, 10),
       chat_system_prompt: 'Дополнительный контекст этого чата: Отвечай точно и структурированно.',
     });
-  }, [showPreview, activeTemplateValue, activeProjectName, activeProjectId, selfLearningRules]);
+  }, [
+    showPreview,
+    templateKind,
+    activeTemplateValue,
+    activeProjectName,
+    activeProjectId,
+    selfLearningRules,
+  ]);
 
   const filteredRules = useMemo(() => {
     return selfLearningRules
@@ -234,111 +259,376 @@ export function PromptMemoryPanel({
       {subTab === 'templates' && (
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex items-center gap-1 rounded-lg border border-slate-300/80 bg-white/70 p-0.5 dark:border-slate-800 dark:bg-slate-900/70">
+            <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-300/80 bg-white/70 p-0.5 dark:border-slate-800 dark:bg-slate-900/70">
               <button
                 type="button"
                 data-testid="template-select-agent"
                 onClick={() => setTemplateKind('agent')}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                   templateKind === 'agent'
                     ? 'mwai-accent-soft'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
-                Базовая инструкция Агента
+                <span>Агент</span>
+                {agentOutdated && (
+                  <AlertTriangle
+                    className="h-3 w-3 text-amber-600 dark:text-amber-400"
+                    aria-label="Стандартный промпт обновился"
+                  />
+                )}
               </button>
               <button
                 type="button"
                 data-testid="template-select-chat"
                 onClick={() => setTemplateKind('chat')}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                   templateKind === 'chat'
                     ? 'mwai-accent-soft'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
-                Базовая инструкция Чата
+                <span>Чат</span>
+                {chatOutdated && (
+                  <AlertTriangle
+                    className="h-3 w-3 text-amber-600 dark:text-amber-400"
+                    aria-label="Стандартный промпт обновился"
+                  />
+                )}
               </button>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <span
-                data-testid="template-status-label"
-                className={`text-[0.6875rem] font-medium ${
-                  isModified
-                    ? 'text-amber-700 dark:text-amber-400'
-                    : 'text-emerald-700 dark:text-emerald-400'
+              <button
+                type="button"
+                data-testid="template-select-protocol"
+                onClick={() => {
+                  setTemplateKind('protocol');
+                  setShowPreview(false);
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  templateKind === 'protocol'
+                    ? 'bg-amber-500/15 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
-                {isModified ? 'Изменено пользователем' : 'Стандартный шаблон'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setShowPreview((v) => !v)}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                {showPreview ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                {showPreview ? 'Скрыть итог' : 'Предпросмотр'}
-              </button>
-              <button
-                type="button"
-                disabled={!isModified}
-                data-testid="template-reset-default"
-                onClick={handleResetTemplate}
-                className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                Сбросить к стандарту
+                <ShieldAlert className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                <span>
+                  Протокол и защиты
+                  {modifiedProtocolCount > 0 ? ` (${modifiedProtocolCount})` : ''}
+                </span>
+                {outdatedProtocolCount > 0 && (
+                  <AlertTriangle
+                    className="h-3 w-3 text-amber-600 dark:text-amber-400"
+                    aria-label="Есть обновлённые стандартные промпты"
+                  />
+                )}
               </button>
             </div>
-          </div>
 
-          <p className="text-[0.71875rem] leading-relaxed text-slate-600 dark:text-slate-400">
-            Вы редактируете непосредственно основной системный промпт без скрытых обёрток. Используйте
-            переменные ниже — приложение подставит актуальные данные проекта, плана, AGENTS.md и
-            правил самообучения.
-          </p>
-
-          {/* Variable chips */}
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="text-[0.65625rem] font-medium text-slate-500 dark:text-slate-400">
-              Переменные:
-            </span>
-            {availableVars.map((v) => (
-              <button
-                key={v.token}
-                type="button"
-                title={v.label}
-                onClick={() => handleInsertVariable(v.token)}
-                className="rounded border border-slate-300/90 bg-white/80 px-1.5 py-0.5 font-mono text-[0.65625rem] text-sky-700 hover:border-sky-400 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-900 dark:text-sky-300 dark:hover:border-sky-500/60"
-              >
-                {v.token}
-              </button>
-            ))}
-          </div>
-
-          <textarea
-            ref={textareaRef}
-            rows={14}
-            value={activeTemplateValue}
-            onChange={(e) => handleChangeTemplate(e.target.value)}
-            aria-label={
-              templateKind === 'agent'
-                ? 'Базовая системная инструкция Агента'
-                : 'Базовая системная инструкция Чата'
-            }
-            data-testid="base-template-textarea"
-            className="w-full rounded-xl border border-slate-300 bg-white/90 p-3 font-mono text-[0.71875rem] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/90 dark:text-slate-100"
-          />
-
-          {showPreview && (
-            <div className="rounded-xl border border-slate-300/80 bg-slate-100/80 p-3 dark:border-slate-800 dark:bg-slate-950/80">
-              <div className="mb-1.5 text-[0.6875rem] font-semibold text-slate-700 dark:text-slate-300">
-                Итоговый системный промпт (пример подстановки)
+            {templateKind !== 'protocol' && (
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  data-testid="template-status-label"
+                  className={`text-[0.6875rem] font-medium ${
+                    isModified
+                      ? 'text-amber-700 dark:text-amber-400'
+                      : 'text-emerald-700 dark:text-emerald-400'
+                  }`}
+                >
+                  {isModified ? 'Изменено пользователем' : 'Стандартный шаблон'}
+                </span>
+                <button
+                  type="button"
+                  data-testid="template-toggle-default"
+                  onClick={() => setShowDefaultSource((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <FileCode2 className="h-3.5 w-3.5" />
+                  {showDefaultSource ? 'Скрыть стандарт' : 'Посмотреть стандарт'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowPreview((v) => !v)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  {showPreview ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  {showPreview ? 'Скрыть итог' : 'Предпросмотр'}
+                </button>
+                <button
+                  type="button"
+                  disabled={!isModified}
+                  data-testid="template-reset-default"
+                  onClick={() => handleResetTemplate(activeKey)}
+                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Сбросить к стандарту
+                </button>
               </div>
-              <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.6875rem] leading-relaxed text-slate-700 dark:text-slate-300">
-                {previewText}
-              </pre>
+            )}
+          </div>
+
+          {isDefaultOutdated && (
+            <div
+              role="status"
+              data-testid="template-outdated-banner"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/70 bg-amber-50/90 px-3 py-2 text-[0.71875rem] text-amber-900 dark:border-amber-500/50 dark:bg-amber-950/50 dark:text-amber-200"
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span>
+                  С момента сохранения этого промпта вручную стандартный промпт в приложении
+                  обновился. Ваша версия сохранена и не перезаписывалась.
+                </span>
+              </div>
+              <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowDefaultSource(true)}
+                  className="rounded-md border border-amber-400/80 bg-white/80 px-2 py-1 text-[0.6875rem] font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-500/50 dark:bg-amber-950/80 dark:text-amber-100 dark:hover:bg-amber-900/60"
+                >
+                  Посмотреть стандарт
+                </button>
+                <button
+                  type="button"
+                  data-testid="template-ack-outdated"
+                  onClick={() => handleAcknowledgeOutdated(activeKey)}
+                  className="rounded-md border border-amber-400/80 bg-white/80 px-2 py-1 text-[0.6875rem] font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-500/50 dark:bg-amber-950/80 dark:text-amber-100 dark:hover:bg-amber-900/60"
+                >
+                  Оставить мой
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleResetTemplate(activeKey)}
+                  className="rounded-md bg-amber-600 px-2 py-1 text-[0.6875rem] font-semibold text-white hover:bg-amber-700 dark:bg-amber-500 dark:text-slate-950 dark:hover:bg-amber-400"
+                >
+                  Сбросить к стандарту
+                </button>
+              </div>
+            </div>
+          )}
+
+          {templateKind !== 'protocol' ? (
+            <>
+              <p className="text-[0.71875rem] leading-relaxed text-slate-600 dark:text-slate-400">
+                Вы редактируете непосредственно основной системный промпт без скрытых обёрток.
+                При обновлении приложения ваши ручные правки сохраняются.
+              </p>
+
+              {/* Variable chips */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[0.65625rem] font-medium text-slate-500 dark:text-slate-400">
+                  Переменные:
+                </span>
+                {availableVars.map((v) => (
+                  <button
+                    key={v.token}
+                    type="button"
+                    title={v.label}
+                    onClick={() => handleInsertVariable(v.token, false)}
+                    className="rounded border border-slate-300/90 bg-white/80 px-1.5 py-0.5 font-mono text-[0.65625rem] text-sky-700 hover:border-sky-400 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-900 dark:text-sky-300 dark:hover:border-sky-500/60"
+                  >
+                    {v.token}
+                  </button>
+                ))}
+              </div>
+
+              <textarea
+                ref={textareaRef}
+                rows={13}
+                value={activeTemplateValue}
+                onChange={(e) => handleChangeTemplate(e.target.value, activeKey)}
+                aria-label={
+                  templateKind === 'agent'
+                    ? 'Базовая системная инструкция Агента'
+                    : 'Базовая системная инструкция Чата'
+                }
+                data-testid="base-template-textarea"
+                className="w-full rounded-xl border border-slate-300 bg-white/90 p-3 font-mono text-[0.71875rem] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/90 dark:text-slate-100"
+              />
+
+              {showDefaultSource && (
+                <div
+                  data-testid="template-default-viewer"
+                  className="rounded-xl border border-slate-300/90 bg-slate-100/90 p-3 dark:border-slate-700 dark:bg-slate-950/90"
+                >
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="text-[0.6875rem] font-semibold text-slate-700 dark:text-slate-300">
+                      Встроенный стандартный промпт (только чтение)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowDefaultSource(false)}
+                      className="text-[0.65625rem] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100"
+                    >
+                      Скрыть
+                    </button>
+                  </div>
+                  <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.6875rem] leading-relaxed text-slate-700 dark:text-slate-300">
+                    {defaultTemplateValue}
+                  </pre>
+                </div>
+              )}
+
+              {showPreview && (
+                <div className="rounded-xl border border-slate-300/80 bg-slate-100/80 p-3 dark:border-slate-800 dark:bg-slate-950/80">
+                  <div className="mb-1.5 text-[0.6875rem] font-semibold text-slate-700 dark:text-slate-300">
+                    Итоговый системный промпт (пример подстановки)
+                  </div>
+                  <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.6875rem] leading-relaxed text-slate-700 dark:text-slate-300">
+                    {previewText}
+                  </pre>
+                </div>
+              )}
+            </>
+          ) : (
+            <div className="space-y-3" data-testid="protocol-prompts-section">
+              <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-amber-400/70 bg-amber-50/85 px-3.5 py-2.5 dark:border-amber-500/45 dark:bg-amber-950/40">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="space-y-0.5">
+                    <div className="text-[0.75rem] font-semibold text-amber-900 dark:text-amber-200">
+                      Не рекомендуется редактировать без понимания того, как работает программа
+                    </div>
+                    <p className="text-[0.6875rem] leading-relaxed text-amber-800/90 dark:text-amber-200/80">
+                      Эти служебные промпты задают формат вызова инструментов и реакции супервизора
+                      при сбоях. При обновлениях приложения ваши ручные правки никогда не затираются.
+                    </p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={modifiedProtocolCount === 0}
+                  data-testid="protocol-reset-all"
+                  onClick={handleResetAllProtocol}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400/80 bg-white/80 px-2.5 py-1 text-[0.6875rem] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-amber-500/50 dark:bg-amber-950/70 dark:text-amber-100 dark:hover:bg-amber-900/60"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Сбросить все ({modifiedProtocolCount})
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 lg:grid-cols-[260px_minmax(0,1fr)] items-start">
+                <div className="divide-y divide-slate-200/80 rounded-xl border border-slate-200 bg-white/75 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/55">
+                  {PROMPT_PROTOCOL_ITEMS.map((item) => {
+                    const itemModified = isPromptTemplateModified(promptTemplates, item.key);
+                    const itemOutdated = isPromptDefaultUpdatedSinceEdit(promptTemplates, item.key);
+                    const active = item.key === selectedProtocolKey;
+                    return (
+                      <button
+                        key={item.key}
+                        type="button"
+                        data-testid={`protocol-item-${item.key}`}
+                        onClick={() => setSelectedProtocolKey(item.key)}
+                        className={`flex w-full items-start justify-between gap-2 px-3 py-2 text-left transition-colors ${
+                          active
+                            ? 'bg-sky-500/10 text-slate-900 dark:bg-sky-500/15 dark:text-slate-100'
+                            : 'text-slate-700 hover:bg-slate-100/80 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="text-[0.71875rem] font-medium leading-snug">
+                            {item.title}
+                          </div>
+                          <div
+                            className={`mt-0.5 text-[0.625rem] ${
+                              itemOutdated
+                                ? 'font-semibold text-amber-700 dark:text-amber-400'
+                                : itemModified
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-slate-500 dark:text-slate-400'
+                            }`}
+                          >
+                            {itemOutdated
+                              ? 'Стандарт обновлён после правки'
+                              : itemModified
+                                ? 'Изменено вручную'
+                                : 'Стандарт'}
+                          </div>
+                        </div>
+                        {itemOutdated && (
+                          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white/75 p-3 dark:border-slate-800 dark:bg-slate-900/55">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[0.75rem] font-semibold text-slate-900 dark:text-slate-100">
+                        {activeProtocolMeta.title}
+                      </div>
+                      <p className="mt-0.5 text-[0.6875rem] leading-relaxed text-slate-600 dark:text-slate-400">
+                        {activeProtocolMeta.description}
+                      </p>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="protocol-toggle-default"
+                        onClick={() => setShowDefaultSource((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <FileCode2 className="h-3.5 w-3.5" />
+                        {showDefaultSource ? 'Скрыть стандарт' : 'Посмотреть стандарт'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!isModified}
+                        data-testid="protocol-reset-item"
+                        onClick={() => handleResetTemplate(selectedProtocolKey)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" />
+                        Сбросить
+                      </button>
+                    </div>
+                  </div>
+
+                  {activeProtocolMeta.variables && activeProtocolMeta.variables.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[0.65625rem] font-medium text-slate-500 dark:text-slate-400">
+                        Переменные:
+                      </span>
+                      {activeProtocolMeta.variables.map((v) => (
+                        <button
+                          key={v.token}
+                          type="button"
+                          title={v.label}
+                          onClick={() => handleInsertVariable(v.token, true)}
+                          className="rounded border border-slate-300/90 bg-white/80 px-1.5 py-0.5 font-mono text-[0.65625rem] text-sky-700 hover:border-sky-400 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-900 dark:text-sky-300 dark:hover:border-sky-500/60"
+                        >
+                          {v.token}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  <textarea
+                    ref={protocolTextareaRef}
+                    rows={6}
+                    value={activeTemplateValue}
+                    onChange={(e) => handleChangeTemplate(e.target.value, selectedProtocolKey)}
+                    aria-label={activeProtocolMeta.title}
+                    data-testid="protocol-template-textarea"
+                    className="w-full rounded-lg border border-slate-300 bg-white/95 p-2.5 font-mono text-[0.71875rem] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/95 dark:text-slate-100"
+                  />
+
+                  {showDefaultSource && (
+                    <div
+                      data-testid="protocol-default-viewer"
+                      className="rounded-lg border border-slate-300/90 bg-slate-100/90 p-2.5 dark:border-slate-700 dark:bg-slate-950/90"
+                    >
+                      <div className="mb-1 text-[0.65625rem] font-semibold text-slate-700 dark:text-slate-300">
+                        Стандартный текст (только чтение)
+                      </div>
+                      <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-[0.6875rem] leading-relaxed text-slate-700 dark:text-slate-300">
+                        {defaultTemplateValue}
+                      </pre>
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           )}
         </div>

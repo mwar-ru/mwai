@@ -1,5 +1,6 @@
-import type { AgentPolicy, ProjectTaskPlan } from '../types/mwai';
+import type { AgentPolicy, ProjectTaskPlan, PromptTemplatesConfig } from '../types/mwai';
 import { summarizePlanProgress } from './agentPlan';
+import { renderPromptTemplate, resolvePromptTemplate } from './promptMemory';
 
 export type GuardrailId =
   | 'truncated_tool_call'
@@ -122,20 +123,25 @@ export function evaluateStreamCompleteness(params: {
   reasoning?: string | null;
   finishReason?: string | null;
   hasToolCalls: boolean;
+  promptTemplates?: PromptTemplatesConfig;
 }): StreamCompletenessDecision {
   if (params.hasToolCalls) {
     return { isIncomplete: false };
   }
   const fr = (params.finishReason ?? '').trim().toLowerCase();
   const trimmed = params.content.trim();
+  const buildContinuation = (reasonDetail: string) =>
+    renderPromptTemplate(
+      resolvePromptTemplate(params.promptTemplates, 'streamContinuationPrompt'),
+      { reason_detail: reasonDetail },
+    );
 
   if (fr === 'length' || fr === 'max_tokens') {
     return {
       isIncomplete: true,
       reason: 'length',
       summary: '⚙️ Система: Ответ модели оборвался по лимиту max_tokens — запрошено продолжение',
-      nudgePrompt:
-        'Системный супервизор (StreamContinuation): твой предыдущий вывод оборвался по лимиту токенов. Продолжи строго с места обрыва, заверши мысль или вызови нужный <tool_call>.',
+      nudgePrompt: buildContinuation('твой предыдущий вывод оборвался по лимиту токенов'),
     };
   }
 
@@ -144,8 +150,7 @@ export function evaluateStreamCompleteness(params: {
       isIncomplete: true,
       reason: 'stream_eof',
       summary: '⚙️ Система: Поток LLM оборвался без завершающего маркера — запрошено продолжение',
-      nudgePrompt:
-        'Системный супервизор (StreamContinuation): поток ответа внезапно прервался на сервере модели. Продолжи строго с места обрыва и выполни следующий шаг через <tool_call>.',
+      nudgePrompt: buildContinuation('поток ответа внезапно прервался на сервере модели'),
     };
   }
 
@@ -154,8 +159,7 @@ export function evaluateStreamCompleteness(params: {
       isIncomplete: true,
       reason: 'unclosed_think',
       summary: '⚙️ Система: Блок рассуждений <think> не был закрыт — запрошено завершение шага',
-      nudgePrompt:
-        'Системный супервизор (StreamContinuation): блок размышлений не завершился действием. Закрой рассуждения и сразу выполни следующий шаг через <tool_call>.',
+      nudgePrompt: buildContinuation('блок размышлений не завершился действием — закрой рассуждения'),
     };
   }
 
@@ -169,8 +173,9 @@ export function evaluateStreamCompleteness(params: {
         isIncomplete: true,
         reason: 'mid_word_cutoff',
         summary: '⚙️ Система: Обнаружен обрыв ответа на полуслове — запрошено продолжение',
-        nudgePrompt:
-          'Системный супервизор (StreamContinuation): ответ оборвался на полуслове без завершающей пунктуации или вызова инструмента. Продолжи ровно с места обрыва и вызови нужный <tool_call>.',
+        nudgePrompt: buildContinuation(
+          'ответ оборвался на полуслове без завершающей пунктуации или вызова инструмента',
+        ),
       };
     }
   }
@@ -189,6 +194,7 @@ export function evaluateNoToolResponse(params: {
   maxNudges?: number;
   totalNudgesUsed?: number;
   maxTotalNudges?: number;
+  promptTemplates?: PromptTemplatesConfig;
 }): SupervisorNudgeDecision {
   const {
     visibleText,
@@ -201,6 +207,7 @@ export function evaluateNoToolResponse(params: {
     maxNudges = 6,
     totalNudgesUsed = 0,
     maxTotalNudges = 24,
+    promptTemplates,
   } = params;
 
   const trimmed = visibleText.trim();
@@ -222,8 +229,7 @@ export function evaluateNoToolResponse(params: {
       guardrail: 'reasoning_loop_detector',
       issueLabel: 'reasoning loop — смена стратегии',
       summary: '⚙️ Система: Обнаружено зацикливание рассуждений — запрошен конкретный следующий шаг',
-      nudgePrompt:
-        'Системный супервизор (ReasoningLoopDetector): в рассуждениях обнаружены повторы без прогресса. Прекрати повторять анализ, выбери один конкретный минимальный инструмент (<tool_call>) или обнови план с новой стратегией.',
+      nudgePrompt: resolvePromptTemplate(promptTemplates, 'reasoningLoopPrompt'),
     };
   }
 
@@ -234,8 +240,7 @@ export function evaluateNoToolResponse(params: {
       guardrail: 'hallucination_guard',
       issueLabel: 'hallucination guard — правки не применены',
       summary: '⚙️ Система: Заявлены изменения файлов, но ни один инструмент записи не вызывался',
-      nudgePrompt:
-        'Системный супервизор (HallucinationGuard): ты сообщил об изменениях/коммите, но в этом прогоне не было выполнено ни одного успешного инструмента редактирования или Git-записи. Немедленно примени правки реально через <tool_call> (project_edit_file / project_multi_edit / project_write_file).',
+      nudgePrompt: resolvePromptTemplate(promptTemplates, 'hallucinationGuardPrompt'),
     };
   }
 
@@ -249,8 +254,7 @@ export function evaluateNoToolResponse(params: {
       guardrail: 'intent_nudge',
       issueLabel: 'intent nudge — переход к действию',
       summary: '⚙️ Система: Обнаружено намерение без вызова инструмента — агент возвращён к выполнению',
-      nudgePrompt:
-        'Системный супервизор (IntentNudge): ты описал намерение, но не вызвал ни одного инструмента. Немедленно выполни нужное действие через <tool_call>{"name": "...", "args": {...}}</tool_call> и доведи задачу до конца.',
+      nudgePrompt: resolvePromptTemplate(promptTemplates, 'intentNudgePrompt'),
     };
   }
 
@@ -266,7 +270,10 @@ export function evaluateNoToolResponse(params: {
       guardrail: 'unfinished_plan_guard',
       issueLabel: `незакрытый план (${planSummary.done}/${planSummary.total})`,
       summary: `⚙️ Система: В плане остались незавершённые шаги (${planSummary.openCount}) — продолжение работы`,
-      nudgePrompt: `Системный супервизор (PlanGuard): задача ещё не завершена — в плане остались открытые шаги: ${openTitles}. Продолжай выполнение через <tool_call>, либо отметь выполненные шаги через plan_update_step (done/skipped) перед финальным отчётом.`,
+      nudgePrompt: renderPromptTemplate(
+        resolvePromptTemplate(promptTemplates, 'planGuardPrompt'),
+        { open_steps: openTitles },
+      ),
     };
   }
 
@@ -277,8 +284,7 @@ export function evaluateNoToolResponse(params: {
       guardrail: 'self_check_guard',
       issueLabel: 'self-check — требуется проверка сборкой/тестами',
       summary: '⚙️ Система: Внесены правки кода без проверки — запрошен прогон тестов/сборки',
-      nudgePrompt:
-        'Системный супервизор (SelfCheckGuard): файлы проекта были изменены, но проверка (сборка, линтер или тесты) ещё не запускалась. Запусти подходящую команду проверки через project_run_command (и проверь git_status), убедись в отсутствии ошибок и только затем заверши задачу.',
+      nudgePrompt: resolvePromptTemplate(promptTemplates, 'selfCheckGuardPrompt'),
     };
   }
 

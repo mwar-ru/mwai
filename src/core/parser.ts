@@ -325,28 +325,169 @@ function stripBulletToolCalls(maskedText: string): { cleaned: string; hasTruncat
 }
 
 /**
+ * Finds the end index of a `<think>` block starting at `contentStart`, ignoring `</think>`
+ * mentions inside fenced code blocks or short matched inline backtick spans (e.g. when a model
+ * quotes the tag while reasoning about formatting).
+ */
+function findRealThinkClose(raw: string, contentStart: number): { closeStart: number; closeEnd: number } | null {
+  let i = contentStart;
+  let inFence = false;
+  let inInlineCode = false;
+  let inlineCodeStart = -1;
+
+  const matchesTag = (idx: number, tag: string) =>
+    raw.slice(idx, idx + tag.length).toLowerCase() === tag;
+
+  while (i < raw.length) {
+    // Handle fenced code blocks ```...```
+    if (raw.startsWith('```', i) && !inInlineCode) {
+      inFence = !inFence;
+      i += 3;
+      continue;
+    }
+    if (inFence) {
+      i += 1;
+      continue;
+    }
+
+    // Handle inline backtick spans (bounded so a stray unmatched backtick can't hide the real close)
+    if (raw[i] === '`') {
+      if (!inInlineCode) {
+        const nextTick = raw.indexOf('`', i + 1);
+        if (nextTick !== -1 && nextTick - i <= 260) {
+          inInlineCode = true;
+          inlineCodeStart = i;
+        }
+      } else {
+        inInlineCode = false;
+        inlineCodeStart = -1;
+      }
+      i += 1;
+      continue;
+    }
+    if (inInlineCode) {
+      if (i - inlineCodeStart > 260) {
+        inInlineCode = false;
+        inlineCodeStart = -1;
+      } else {
+        i += 1;
+        continue;
+      }
+    }
+
+    if (matchesTag(i, '</think>')) {
+      return { closeStart: i, closeEnd: i + 8 };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+/**
+ * Extracts `<think>...</think>` blocks safely without splitting prematurely on quoted `</think>`
+ * tags inside backticks or code fences.
+ */
+export function extractThinkBlocks(raw: string): { thinkingParts: string[]; remaining: string } {
+  const thinkingParts: string[] = [];
+  let remaining = '';
+  let cursor = 0;
+
+  while (cursor < raw.length) {
+    const lowerRest = raw.slice(cursor).toLowerCase();
+    const relOpen = lowerRest.indexOf('<think>');
+    if (relOpen === -1) {
+      remaining += raw.slice(cursor);
+      break;
+    }
+    const openStart = cursor + relOpen;
+    const contentStart = openStart + 7;
+    remaining += raw.slice(cursor, openStart);
+
+    const close = findRealThinkClose(raw, contentStart);
+    if (close) {
+      const inner = raw.slice(contentStart, close.closeStart).trim();
+      if (inner) thinkingParts.push(inner);
+      cursor = close.closeEnd;
+    } else {
+      // Unclosed trailing <think>
+      const inner = raw.slice(contentStart).trim();
+      if (inner) thinkingParts.push(inner);
+      cursor = raw.length;
+    }
+  }
+
+  return { thinkingParts, remaining };
+}
+
+export function stripThinkBlocks(raw: string): string {
+  return extractThinkBlocks(raw).remaining;
+}
+
+/**
+ * Recovers complete, balanced JSON tool calls (`{"name": "...", "args": {...}}`) emitted after
+ * an opening `<tool_call>` / `<mcp_call>` / `<api_call>` tag whose closing tag was omitted
+ * (for example when a local model stops early with `finish_reason=stop`).
+ */
+export function extractUnclosedTagJsonToolCalls(
+  maskedText: string,
+  restore: (val: string) => string,
+): { calls: ExtractedToolCall[]; remaining: string } {
+  const calls: ExtractedToolCall[] = [];
+  const openTagRe = /<(?:mcp_call|tool_call|api_call)\b[^>]*>/gi;
+  let out = '';
+  let cursor = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = openTagRe.exec(maskedText)) !== null) {
+    if (m.index < cursor) continue;
+    const tagStart = m.index;
+    const afterTag = tagStart + m[0].length;
+    let braceStart = afterTag;
+    while (braceStart < maskedText.length && /\s/.test(maskedText[braceStart])) {
+      braceStart += 1;
+    }
+    if (maskedText[braceStart] !== '{') {
+      continue;
+    }
+    const span = scanBalancedJsonSpan(maskedText, braceStart);
+    if (span.endIdx === -1) {
+      continue;
+    }
+    const jsonRaw = restore(maskedText.slice(braceStart, span.endIdx + 1));
+    const parsed = recoverJsonObject(jsonRaw);
+    if (!parsed || typeof parsed.name !== 'string' || !parsed.name.trim()) {
+      continue;
+    }
+    const rawArgs = parsed.arguments ?? parsed.args;
+    const args =
+      rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
+        ? (rawArgs as Record<string, unknown>)
+        : {};
+    calls.push({
+      name: parsed.name.trim(),
+      arguments: args,
+      rawFormat: 'xml',
+    });
+    out += maskedText.slice(cursor, tagStart);
+    cursor = span.endIdx + 1;
+    openTagRe.lastIndex = cursor;
+  }
+
+  out += maskedText.slice(cursor);
+  return { calls, remaining: out };
+}
+
+/**
  * Extracts `<think>...</think>` blocks, XML/BBCode/fenced tool calls
  * (including `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>`,
- * self-closing `<function=.../>`, and `<invoke name="...">`),
- * and cleans raw tool markup and empty `<details>` / `<summary>` shells
+ * self-closing `<function=.../>`, `<invoke name="...">`, and complete JSON inside unclosed
+ * `<tool_call>` wrappers), and cleans raw tool markup and empty `<details>` / `<summary>` shells
  * while preserving fenced code blocks and inline backtick mentions in prose.
  */
 export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
-  const thinkingParts: string[] = [];
   const toolCalls: ExtractedToolCall[] = [];
-  let text = raw;
-
-  text = text.replace(/<think>([\s\S]*?)<\/think>/gi, (_match, inner: string) => {
-    const trimmed = inner.trim();
-    if (trimmed) thinkingParts.push(trimmed);
-    return '';
-  });
-  // Handle unclosed trailing <think> block cleanly without leaking raw tag into visibleText
-  text = text.replace(/<think>([\s\S]*)$/i, (_match, inner: string) => {
-    const trimmed = inner.trim();
-    if (trimmed) thinkingParts.push(trimmed);
-    return '';
-  });
+  const { thinkingParts, remaining: afterThink } = extractThinkBlocks(raw);
+  let text = afterThink;
 
   // Mask non-tool code fences & inline code spans so prose examples of <tool_call> are never executed or stripped
   const { masked, restore } = maskNonToolCodeSpans(text);
@@ -392,6 +533,13 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
   if (standaloneXml.calls.length > 0) {
     toolCalls.push(...standaloneXml.calls);
     text = standaloneXml.remaining;
+  }
+
+  // Fallback: recover complete balanced JSON tool calls after unclosed <tool_call> tags
+  const unclosedJson = extractUnclosedTagJsonToolCalls(text, restore);
+  if (unclosedJson.calls.length > 0) {
+    toolCalls.push(...unclosedJson.calls);
+    text = unclosedJson.remaining;
   }
 
   // Fallback: extract ► / ▶ / ▸ tool_name { ...json... } blocks emitted after context drift/compaction

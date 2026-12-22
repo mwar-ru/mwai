@@ -6,11 +6,18 @@ import type {
 import { formatPlanForPrompt } from './agentPlan';
 import {
   DEFAULT_AGENT_BASE_TEMPLATE,
+  DEFAULT_TOOL_FORMAT_HEADER,
   formatPolicyRulesForPrompt,
   formatSelfLearningRulesForPrompt,
   renderPromptTemplate,
 } from './promptMemory';
-import { extractBulletToolCalls, parseAssistantPayload, stripToolCallMarkup } from './parser';
+import {
+  extractBulletToolCalls,
+  extractUnclosedTagJsonToolCalls,
+  parseAssistantPayload,
+  stripThinkBlocks,
+  stripToolCallMarkup,
+} from './parser';
 
 export interface AgentToolCallSpec {
   name: string;
@@ -91,6 +98,7 @@ export function buildAgentToolsSpec(params: {
   autoSelfLearn?: boolean;
   mcpPromptSection?: string;
   customCommandsPromptSection?: string;
+  toolFormatHeader?: string;
 }): string {
   const {
     policy,
@@ -100,6 +108,7 @@ export function buildAgentToolsSpec(params: {
     autoSelfLearn = true,
     mcpPromptSection,
     customCommandsPromptSection,
+    toolFormatHeader,
   } = params;
 
   const isReadOnly = policy === 'plan' || policy === 'watch';
@@ -136,9 +145,10 @@ export function buildAgentToolsSpec(params: {
       ]
     : [];
 
+  const resolvedFormatHeader = (toolFormatHeader?.trim() || DEFAULT_TOOL_FORMAT_HEADER).trim();
+
   return [
-    `Чтобы вызвать один или сразу несколько инструментов за шаг, выведи блоки строго в формате:`,
-    `<tool_call>{"name": "tool_name", "args": {...}}</tool_call>`,
+    resolvedFormatHeader,
     ``,
     `Планирование и контроль задачи:`,
     `- plan_create: {"title": "Название", "goal": "Цель", "steps": [{"title": "Шаг 1"}, ...]} — создать структурированный план (вызывай первым шагом!)`,
@@ -215,6 +225,7 @@ export function buildAgentSystemPrompt(params: {
   plan?: ProjectTaskPlan | null;
   selfLearningRules?: SelfLearningRule[];
   baseTemplate?: string;
+  toolFormatHeader?: string;
   mcpPromptSection?: string;
   customCommandsPromptSection?: string;
   currentDate?: string;
@@ -236,6 +247,7 @@ export function buildAgentSystemPrompt(params: {
     plan,
     selfLearningRules = [],
     baseTemplate,
+    toolFormatHeader,
     mcpPromptSection,
     customCommandsPromptSection,
     currentDate,
@@ -257,6 +269,7 @@ export function buildAgentSystemPrompt(params: {
     autoSelfLearn,
     mcpPromptSection,
     customCommandsPromptSection,
+    toolFormatHeader,
   });
 
   const template = baseTemplate?.trim() || DEFAULT_AGENT_BASE_TEMPLATE;
@@ -282,10 +295,9 @@ export function buildAgentSystemPrompt(params: {
 }
 
 export function detectTruncatedToolCall(rawText: string): boolean {
-  // Ignore <think>...</think>, non-tool code fences, and inline code spans so prose/reasoning never false-triggers
-  let cleaned = rawText
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
-    .replace(/<think>[\s\S]*$/i, '')
+  // Ignore <think>...</think> (including quoted </think> inside backticks/fences),
+  // non-tool code fences, and inline code spans so prose/reasoning never false-triggers
+  let cleaned = stripThinkBlocks(rawText)
     .replace(/```(?!(?:tool_call|mcp_call)\b)[\s\S]*?```/gi, '')
     .replace(/`[^`\n]+`/g, '');
 
@@ -309,11 +321,14 @@ export function detectTruncatedToolCall(rawText: string): boolean {
     '',
   );
 
+  // Strip recoverable complete balanced JSON tool calls after unclosed <tool_call> tags
+  cleaned = extractUnclosedTagJsonToolCalls(cleaned, (v) => v).remaining;
+
   if (extractBulletToolCalls(cleaned, (v) => v).hasTruncated) {
     return true;
   }
 
-  // Any remaining opening tool/function/invoke tag means a truncated call!
+  // Any remaining opening tool/function/invoke tag means a genuinely truncated call!
   return /<(?:tool_call|mcp_call|api_call)\b[^>]*>|<(?:function|invoke)(?:\s*=|\s+name\s*=)[^>]*>/i.test(
     cleaned,
   );

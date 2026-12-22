@@ -141,6 +141,8 @@ import {
   buildChatSystemPromptFromTemplate,
   buildSelfLearningReflectionPrompt,
   parseReflectionRules,
+  renderPromptTemplate,
+  resolvePromptTemplate,
   SEED_SELF_LEARNING_RULES,
   upsertSelfLearningRule,
 } from './core/promptMemory';
@@ -5429,6 +5431,7 @@ export default function App() {
       mcpPromptSection: buildMcpPromptSection(mcpServersRef.current, toolsByServer),
       customCommandsPromptSection: buildCustomCommandsPromptSection(slashCommands),
       baseTemplate: curSettings.promptTemplates?.agentBaseTemplate,
+      toolFormatHeader: curSettings.promptTemplates?.toolFormatHeader,
       agentsMdContent: combinedAgentsMd,
       plan: proj.plan,
       selfLearningRules: selfLearningRulesRef.current,
@@ -5891,7 +5894,7 @@ export default function App() {
                   stepIssueLabel: 'truncated tool call — сохранено для прозрачности',
                   rawContent: snap.content || m.rawContent,
                   thinking: parsed.thinking || m.thinking,
-                  content: cleanVisible || 'Вызов инструмента оборвался до закрытия тега </tool_call>.',
+                  content: cleanVisible || 'Вызов инструмента оборвался до закрытия тега `</tool_call>`.',
                 }
               : m,
           ),
@@ -5902,7 +5905,10 @@ export default function App() {
           `Сработала защита #${truncatedRetries} (truncated tool call) на шаге ${stepNumber}`,
         );
         if (truncatedRetries <= MAX_TRUNCATED_RETRIES) {
-          const triggerText = `Системный триггер #${truncatedRetries} (truncated tool call): предыдущий вызов инструмента был оборван. Повтори корректный <tool_call>{"name": "...", "args": {...}}</tool_call> (или <function=name><parameter=...>...</parameter></function>) полностью.`;
+          const triggerText = renderPromptTemplate(
+            resolvePromptTemplate(settingsRef.current.promptTemplates, 'truncatedToolRetryPrompt'),
+            { attempt: String(truncatedRetries) },
+          );
           updateMessagesForScope(scopeType, scopeId, (prev) => [
             ...prev,
             {
@@ -5931,6 +5937,7 @@ export default function App() {
           reasoning: parsed.thinking || snap.reasoning,
           finishReason: snap.usage?.finish_reason,
           hasToolCalls: false,
+          promptTemplates: settingsRef.current.promptTemplates,
         });
 
         if (completeness.isIncomplete && streamContinuationRetries < 2 && completeness.nudgePrompt) {
@@ -5994,6 +6001,7 @@ export default function App() {
           maxNudges: 6,
           totalNudgesUsed: totalNoToolNudges,
           maxTotalNudges: 24,
+          promptTemplates: settingsRef.current.promptTemplates,
         });
 
         updateMessagesForScope(scopeType, scopeId, (prev) =>

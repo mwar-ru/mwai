@@ -1,5 +1,6 @@
 import type {
   AgentPolicy,
+  PromptTemplateKey,
   PromptTemplatesConfig,
   SelfLearningCategory,
   SelfLearningRule,
@@ -10,6 +11,14 @@ export interface PromptTemplateVariableDoc {
   token: string;
   label: string;
   scope: 'agent' | 'chat' | 'both';
+}
+
+export interface PromptTemplateMeta {
+  key: PromptTemplateKey;
+  group: 'base' | 'protocol';
+  title: string;
+  description: string;
+  variables?: Array<{ token: string; label: string }>;
 }
 
 export const PROMPT_TEMPLATE_VARIABLES: PromptTemplateVariableDoc[] = [
@@ -73,6 +82,113 @@ export const DEFAULT_CHAT_BASE_TEMPLATE = `Ты — точный и полезн
 {{chat_tools_spec}}
 {{chat_system_prompt}}`;
 
+export const DEFAULT_TOOL_FORMAT_HEADER = `Чтобы вызвать один или сразу несколько инструментов за шаг, выведи блоки строго в формате:
+<tool_call>{"name": "tool_name", "args": {...}}</tool_call>`;
+
+export const DEFAULT_TRUNCATED_TOOL_RETRY_PROMPT =
+  'Системный триггер #{{attempt}} (truncated tool call): предыдущий вызов инструмента был оборван или не закрыт. Повтори корректный <tool_call>{"name": "...", "args": {...}}</tool_call> полностью, строго в этом одном формате и с закрывающим тегом </tool_call>.';
+
+export const DEFAULT_STREAM_CONTINUATION_PROMPT =
+  'Системный супервизор (StreamContinuation): {{reason_detail}}. Продолжи строго с места обрыва, заверши мысль или вызови нужный <tool_call>{"name": "...", "args": {...}}</tool_call>.';
+
+export const DEFAULT_INTENT_NUDGE_PROMPT =
+  'Системный супервизор (IntentNudge): ты описал намерение, но не вызвал ни одного инструмента. Немедленно выполни нужное действие через <tool_call>{"name": "...", "args": {...}}</tool_call> и доведи задачу до конца.';
+
+export const DEFAULT_PLAN_GUARD_PROMPT =
+  'Системный супервизор (PlanGuard): задача ещё не завершена — в плане остались открытые шаги: {{open_steps}}. Продолжай выполнение через <tool_call>, либо отметь выполненные шаги через plan_update_step (done/skipped) перед финальным отчётом.';
+
+export const DEFAULT_SELF_CHECK_GUARD_PROMPT =
+  'Системный супервизор (SelfCheckGuard): файлы проекта были изменены, но проверка (сборка, линтер или тесты) ещё не запускалась. Запусти подходящую команду проверки через project_run_command (и проверь git_status), убедись в отсутствии ошибок и только затем заверши задачу.';
+
+export const DEFAULT_HALLUCINATION_GUARD_PROMPT =
+  'Системный супервизор (HallucinationGuard): ты сообщил об изменениях/коммите, но в этом прогоне не было выполнено ни одного успешного инструмента редактирования или Git-записи. Немедленно примени правки реально через <tool_call> (project_edit_file / project_multi_edit / project_write_file).';
+
+export const DEFAULT_REASONING_LOOP_PROMPT =
+  'Системный супервизор (ReasoningLoopDetector): в рассуждениях обнаружены повторы без прогресса. Прекрати повторять анализ, выбери один конкретный минимальный инструмент (<tool_call>) или обнови план с новой стратегией.';
+
+export const PROMPT_TEMPLATE_DEFAULTS: Record<PromptTemplateKey, string> = {
+  agentBaseTemplate: DEFAULT_AGENT_BASE_TEMPLATE,
+  chatBaseTemplate: DEFAULT_CHAT_BASE_TEMPLATE,
+  toolFormatHeader: DEFAULT_TOOL_FORMAT_HEADER,
+  truncatedToolRetryPrompt: DEFAULT_TRUNCATED_TOOL_RETRY_PROMPT,
+  streamContinuationPrompt: DEFAULT_STREAM_CONTINUATION_PROMPT,
+  intentNudgePrompt: DEFAULT_INTENT_NUDGE_PROMPT,
+  planGuardPrompt: DEFAULT_PLAN_GUARD_PROMPT,
+  selfCheckGuardPrompt: DEFAULT_SELF_CHECK_GUARD_PROMPT,
+  hallucinationGuardPrompt: DEFAULT_HALLUCINATION_GUARD_PROMPT,
+  reasoningLoopPrompt: DEFAULT_REASONING_LOOP_PROMPT,
+};
+
+export const PROMPT_PROTOCOL_ITEMS: PromptTemplateMeta[] = [
+  {
+    key: 'toolFormatHeader',
+    group: 'protocol',
+    title: 'Заголовок формата вызова инструментов',
+    description: 'Вставляется в начало списка инструментов {{tools_spec}} и задаёт формат <tool_call>.',
+  },
+  {
+    key: 'truncatedToolRetryPrompt',
+    group: 'protocol',
+    title: 'Повтор при обрыве tool_call',
+    description: 'Отправляется модели, если вызов инструмента оборвался и не удалось восстановить JSON.',
+    variables: [{ token: '{{attempt}}', label: 'Номер попытки повтора' }],
+  },
+  {
+    key: 'streamContinuationPrompt',
+    group: 'protocol',
+    title: 'Авто-продолжение оборванного ответа',
+    description: 'Срабатывает при max_tokens, stream_eof, незакрытом <think> или обрыве на полуслове.',
+    variables: [{ token: '{{reason_detail}}', label: 'Краткое описание причины обрыва' }],
+  },
+  {
+    key: 'intentNudgePrompt',
+    group: 'protocol',
+    title: 'IntentNudge (намерение без действия)',
+    description: 'Напоминает модели вызвать инструмент, если она написала «сейчас проверю…», но ничего не вызвала.',
+  },
+  {
+    key: 'planGuardPrompt',
+    group: 'protocol',
+    title: 'PlanGuard (незакрытые шаги плана)',
+    description: 'Не даёт агенту завершить задачу, пока в плане остаются открытые шаги.',
+    variables: [{ token: '{{open_steps}}', label: 'Список открытых шагов плана' }],
+  },
+  {
+    key: 'selfCheckGuardPrompt',
+    group: 'protocol',
+    title: 'SelfCheckGuard (проверка после правок)',
+    description: 'Запрашивает запуск сборки/тестов, если файлы были изменены при включённом shell.',
+  },
+  {
+    key: 'hallucinationGuardPrompt',
+    group: 'protocol',
+    title: 'HallucinationGuard (заявленная правка без записи)',
+    description: 'Срабатывает, если модель утверждает, что изменила файл/коммит, но инструменты записи не вызывались.',
+  },
+  {
+    key: 'reasoningLoopPrompt',
+    group: 'protocol',
+    title: 'ReasoningLoopDetector (зацикливание мыслей)',
+    description: 'Просит модель сменить стратегию при повторяющихся рассуждениях без прогресса.',
+  },
+];
+
+export const PROTOCOL_PROMPT_KEYS: PromptTemplateKey[] = PROMPT_PROTOCOL_ITEMS.map((item) => item.key);
+
+/**
+ * Deterministic 32-bit FNV-1a hash (hex) for tracking whether a built-in default prompt
+ * changed since the user last saved a manual override.
+ */
+export function hashPromptText(text: string): string {
+  const normalized = text.replace(/\r\n/g, '\n').trim();
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
 export function getDefaultPromptTemplates(): PromptTemplatesConfig {
   return {
     agentBaseTemplate: DEFAULT_AGENT_BASE_TEMPLATE,
@@ -80,14 +196,130 @@ export function getDefaultPromptTemplates(): PromptTemplatesConfig {
   };
 }
 
+export function resolvePromptTemplate(
+  templates: PromptTemplatesConfig | undefined,
+  key: PromptTemplateKey,
+): string {
+  const raw = templates?.[key];
+  if (typeof raw === 'string' && raw.trim().length > 0) {
+    return raw;
+  }
+  return PROMPT_TEMPLATE_DEFAULTS[key];
+}
+
+export function isPromptTemplateModified(
+  templates: PromptTemplatesConfig | undefined,
+  key: PromptTemplateKey,
+): boolean {
+  const raw = templates?.[key];
+  if (typeof raw !== 'string' || raw.trim().length === 0) return false;
+  return raw.trim() !== PROMPT_TEMPLATE_DEFAULTS[key].trim();
+}
+
+/**
+ * True only when the user has a manual override that differs from the current built-in default
+ * AND the stored baseline hash captured at edit time no longer matches the current default hash.
+ */
+export function isPromptDefaultUpdatedSinceEdit(
+  templates: PromptTemplatesConfig | undefined,
+  key: PromptTemplateKey,
+): boolean {
+  if (!isPromptTemplateModified(templates, key)) return false;
+  const baseline = templates?.baseDefaultHashes?.[key];
+  if (!baseline) return false;
+  return baseline !== hashPromptText(PROMPT_TEMPLATE_DEFAULTS[key]);
+}
+
+export function getOutdatedPromptKeys(
+  templates: PromptTemplatesConfig | undefined,
+): PromptTemplateKey[] {
+  return (Object.keys(PROMPT_TEMPLATE_DEFAULTS) as PromptTemplateKey[]).filter((key) =>
+    isPromptDefaultUpdatedSinceEdit(templates, key),
+  );
+}
+
+/**
+ * Updates one prompt key without ever overwriting any other manual override or losing its baseline hash.
+ */
+export function updatePromptTemplate(
+  templates: PromptTemplatesConfig | undefined,
+  key: PromptTemplateKey,
+  nextValue: string,
+): PromptTemplatesConfig {
+  const base: PromptTemplatesConfig = {
+    agentBaseTemplate: templates?.agentBaseTemplate ?? DEFAULT_AGENT_BASE_TEMPLATE,
+    chatBaseTemplate: templates?.chatBaseTemplate ?? DEFAULT_CHAT_BASE_TEMPLATE,
+    ...(templates ?? {}),
+    baseDefaultHashes: { ...(templates?.baseDefaultHashes ?? {}) },
+  };
+  const nextHashes = { ...(base.baseDefaultHashes ?? {}) };
+  const matchesDefault = nextValue.trim() === PROMPT_TEMPLATE_DEFAULTS[key].trim();
+
+  if (key === 'agentBaseTemplate' || key === 'chatBaseTemplate') {
+    base[key] = nextValue;
+  } else if (matchesDefault || nextValue.trim().length === 0) {
+    delete base[key];
+  } else {
+    base[key] = nextValue;
+  }
+
+  if (matchesDefault || nextValue.trim().length === 0) {
+    delete nextHashes[key];
+  } else if (!nextHashes[key]) {
+    nextHashes[key] = hashPromptText(PROMPT_TEMPLATE_DEFAULTS[key]);
+  }
+
+  if (Object.keys(nextHashes).length > 0) {
+    base.baseDefaultHashes = nextHashes;
+  } else {
+    delete base.baseDefaultHashes;
+  }
+  return base;
+}
+
+export function acknowledgePromptDefaultUpdate(
+  templates: PromptTemplatesConfig | undefined,
+  key: PromptTemplateKey,
+): PromptTemplatesConfig {
+  const base: PromptTemplatesConfig = {
+    agentBaseTemplate: templates?.agentBaseTemplate ?? DEFAULT_AGENT_BASE_TEMPLATE,
+    chatBaseTemplate: templates?.chatBaseTemplate ?? DEFAULT_CHAT_BASE_TEMPLATE,
+    ...(templates ?? {}),
+  };
+  const nextHashes = { ...(templates?.baseDefaultHashes ?? {}) };
+  nextHashes[key] = hashPromptText(PROMPT_TEMPLATE_DEFAULTS[key]);
+  base.baseDefaultHashes = nextHashes;
+  return base;
+}
+
+export function resetPromptTemplate(
+  templates: PromptTemplatesConfig | undefined,
+  key: PromptTemplateKey,
+): PromptTemplatesConfig {
+  return updatePromptTemplate(templates, key, PROMPT_TEMPLATE_DEFAULTS[key]);
+}
+
+export function resetProtocolPromptTemplates(
+  templates: PromptTemplatesConfig | undefined,
+): PromptTemplatesConfig {
+  let next: PromptTemplatesConfig = {
+    agentBaseTemplate: templates?.agentBaseTemplate ?? DEFAULT_AGENT_BASE_TEMPLATE,
+    chatBaseTemplate: templates?.chatBaseTemplate ?? DEFAULT_CHAT_BASE_TEMPLATE,
+    ...(templates ?? {}),
+    baseDefaultHashes: { ...(templates?.baseDefaultHashes ?? {}) },
+  };
+  for (const key of PROTOCOL_PROMPT_KEYS) {
+    next = resetPromptTemplate(next, key);
+  }
+  return next;
+}
+
 export function isAgentTemplateModified(templates?: PromptTemplatesConfig): boolean {
-  if (!templates?.agentBaseTemplate) return false;
-  return templates.agentBaseTemplate.trim() !== DEFAULT_AGENT_BASE_TEMPLATE.trim();
+  return isPromptTemplateModified(templates, 'agentBaseTemplate');
 }
 
 export function isChatTemplateModified(templates?: PromptTemplatesConfig): boolean {
-  if (!templates?.chatBaseTemplate) return false;
-  return templates.chatBaseTemplate.trim() !== DEFAULT_CHAT_BASE_TEMPLATE.trim();
+  return isPromptTemplateModified(templates, 'chatBaseTemplate');
 }
 
 export function renderPromptTemplate(

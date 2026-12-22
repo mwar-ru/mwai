@@ -248,3 +248,58 @@ test('parseAssistantPayload parses ► / ▶ / ▸ bullet tool calls from post-c
   assert.equal(proseParsed.visibleText, prose);
 });
 
+test('parseAssistantPayload preserves full <think> when model quotes </think> inside backticks or code fences', () => {
+  const quotedThink = [
+    '<think>',
+    'Note: the format shown is `',
+    '</think>',
+    '',
+    '<tool_call>{"name": "tool_name", "args": {...}}` — weird, let me double check.',
+    'Still reasoning inside think block.',
+    '</think>',
+    'Готово, вызываю чтение файла.',
+  ].join('\n');
+
+  const parsed = parseAssistantPayload(quotedThink);
+  assert.ok(parsed.thinking);
+  assert.match(parsed.thinking!, /Note: the format shown is/);
+  assert.match(parsed.thinking!, /Still reasoning inside think block\./);
+  assert.equal(parsed.toolCalls.length, 0);
+  assert.equal(parsed.visibleText, 'Готово, вызываю чтение файла.');
+
+  const fencedThink = [
+    '<think>',
+    'Example:',
+    '```xml',
+    '</think>',
+    '```',
+    'Final reasoning line.',
+    '</think>',
+    'Ответ.',
+  ].join('\n');
+  const fencedParsed = parseAssistantPayload(fencedThink);
+  assert.match(fencedParsed.thinking || '', /Final reasoning line\./);
+  assert.equal(fencedParsed.visibleText, 'Ответ.');
+});
+
+test('parseAssistantPayload recovers complete balanced JSON inside unclosed <tool_call> tags while preserving truly truncated calls', () => {
+  const qwenUnclosed = [
+    '<think>Calling tools now.</think>',
+    '<tool_call>{"name": "plan_create", "args": {"title": "Audit", "steps": [{"title": "Read notes"}]}}',
+    '<tool_call>',
+    '{"name": "project_read_file", "args": {"path": "RELEASE_NOTES.md"}}',
+  ].join('\n');
+
+  const parsed = parseAssistantPayload(qwenUnclosed);
+  assert.equal(parsed.thinking, 'Calling tools now.');
+  assert.equal(parsed.toolCalls.length, 2);
+  assert.equal(parsed.toolCalls[0].name, 'plan_create');
+  assert.equal(parsed.toolCalls[1].name, 'project_read_file');
+  assert.deepEqual(parsed.toolCalls[1].arguments, { path: 'RELEASE_NOTES.md' });
+  assert.equal(parsed.visibleText, '');
+
+  // Backticked </tool_call> in fallback message must NOT be stripped
+  const fallback = 'Вызов инструмента оборвался до закрытия тега `</tool_call>`.';
+  assert.equal(stripToolCallMarkup(fallback), fallback);
+});
+

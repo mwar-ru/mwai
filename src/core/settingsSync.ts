@@ -1229,8 +1229,21 @@ function summarizeConflictSection(
       return `Шаги: ${s.unlimitedAgentSteps ? 'без лимита' : (s.maxAgentSteps ?? 40)}, поиск: ${s.webSearchEnabled ? 'вкл' : 'выкл'}, сжатие: ${s.autoCompactThresholdPct ?? 78}%`;
     case 'git':
       return `${s.gitAuthorName || 'без имени'} <${s.gitAuthorEmail || '—'}> · ${s.gitService ?? 'github'}`;
-    case 'prompts':
-      return `Агент: ${(s.promptTemplates?.agentBaseTemplate ?? '').length} симв., Чат: ${(s.promptTemplates?.chatBaseTemplate ?? '').length} симв.`;
+    case 'prompts': {
+      const pt = s.promptTemplates;
+      const protocolCount = [
+        pt?.toolFormatHeader,
+        pt?.truncatedToolRetryPrompt,
+        pt?.streamContinuationPrompt,
+        pt?.intentNudgePrompt,
+        pt?.planGuardPrompt,
+        pt?.selfCheckGuardPrompt,
+        pt?.hallucinationGuardPrompt,
+        pt?.reasoningLoopPrompt,
+      ].filter((v) => typeof v === 'string' && v.trim().length > 0).length;
+      const extra = protocolCount > 0 ? `, протокол: ${protocolCount} изм.` : '';
+      return `Агент: ${(pt?.agentBaseTemplate ?? '').length} симв., Чат: ${(pt?.chatBaseTemplate ?? '').length} симв.${extra}`;
+    }
     case 'telegram':
       return s.telegramConfig?.enabled
         ? `Вкл (${s.telegramConfig.botUsername || s.telegramConfig.targetChatId || 'бот'})`

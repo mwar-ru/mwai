@@ -199,9 +199,31 @@ export interface SelfLearningRule {
   updatedAt: string;
 }
 
+export type PromptTemplateKey =
+  | 'agentBaseTemplate'
+  | 'chatBaseTemplate'
+  | 'toolFormatHeader'
+  | 'truncatedToolRetryPrompt'
+  | 'streamContinuationPrompt'
+  | 'intentNudgePrompt'
+  | 'planGuardPrompt'
+  | 'selfCheckGuardPrompt'
+  | 'hallucinationGuardPrompt'
+  | 'reasoningLoopPrompt';
+
 export interface PromptTemplatesConfig {
   agentBaseTemplate: string;
   chatBaseTemplate: string;
+  toolFormatHeader?: string;
+  truncatedToolRetryPrompt?: string;
+  streamContinuationPrompt?: string;
+  intentNudgePrompt?: string;
+  planGuardPrompt?: string;
+  selfCheckGuardPrompt?: string;
+  hallucinationGuardPrompt?: string;
+  reasoningLoopPrompt?: string;
+  /** Baseline hashes of built-in defaults captured when a user first overrides each prompt. */
+  baseDefaultHashes?: Partial<Record<PromptTemplateKey, string>>;
 }
 
 export interface GenerationParams {
