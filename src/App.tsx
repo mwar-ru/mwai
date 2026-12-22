@@ -223,10 +223,12 @@ import {
 import {
   clampReasoningEffortForModel,
   learnCapabilityFromResponse,
+  learnSupportedReasoningLevelsFromError,
   loadCapabilityCache,
   loadFavoriteModelKeys,
   loadRecentModels,
   mergeDiscoveredCapabilities,
+  pruneProviderCapabilities,
   recordRecentModel,
   resolveModelCapability,
   saveCapabilityCache,
@@ -3610,15 +3612,129 @@ export default function App() {
     );
   };
 
+  const handleReasoningEffortError = (
+    providerId: string,
+    modelId: string,
+    errorText?: string | null,
+  ): { levels: ReasoningEffort[]; fallbackEffort: ReasoningEffort } | null => {
+    const learned = learnSupportedReasoningLevelsFromError(capabilityCacheRef.current, {
+      providerId,
+      modelId,
+      errorText,
+    });
+    if (!learned) return null;
+
+    capabilityCacheRef.current = learned.nextCache;
+    setCapabilityCache(learned.nextCache);
+    saveCapabilityCache(learned.nextCache);
+
+    const overrideKey = `${providerId}::${modelId}`;
+    const existingOverride = settingsRef.current.modelReasoningOverrides?.[overrideKey];
+    if (existingOverride && !learned.levels.includes(existingOverride)) {
+      setSettings((prev) => {
+        const nextOverrides = { ...(prev.modelReasoningOverrides ?? {}) };
+        delete nextOverrides[overrideKey];
+        return { ...prev, modelReasoningOverrides: nextOverrides };
+      });
+    }
+
+    if (
+      selectedProviderIdRef.current === providerId &&
+      selectedModelRef.current === modelId
+    ) {
+      reasoningEffortRef.current = learned.fallbackEffort;
+      setReasoningEffort(learned.fallbackEffort);
+    }
+
+    const levelsLabel = learned.levels.join(', ');
+    appendLog(
+      'warn',
+      'llm::reasoning',
+      `Модель ${modelId} не поддерживает выбранный уровень reasoning_effort. Запомнены уровни: [${levelsLabel}], переключено на «${learned.fallbackEffort}».`,
+    );
+    showToast(
+      `Модель поддерживает уровни: ${levelsLabel} — переключено на «${learned.fallbackEffort}»`,
+    );
+    return { levels: learned.levels, fallbackEffort: learned.fallbackEffort };
+  };
+
+  const pruneProviderReasoningOverrides = (providerId: string, keepModelIds?: string[]) => {
+    const prefix = `${providerId}::`;
+    const keepSet = keepModelIds ? new Set(keepModelIds) : null;
+    setSettings((prev) => {
+      const overrides = prev.modelReasoningOverrides;
+      if (!overrides) return prev;
+      let changed = false;
+      const next: Record<string, ReasoningEffort> = {};
+      for (const [k, v] of Object.entries(overrides)) {
+        if (!k.startsWith(prefix)) {
+          next[k] = v;
+          continue;
+        }
+        if (keepSet && keepSet.has(k.slice(prefix.length))) {
+          next[k] = v;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? { ...prev, modelReasoningOverrides: next } : prev;
+    });
+  };
+
   const handleRefreshProviderModels = async (
     providerId: string,
     baseUrlOverride?: string,
     apiKeyOverride?: string,
+    options?: { hard?: boolean },
   ): Promise<string> => {
     const target = providers.find((p) => p.id === providerId);
     if (!target) throw new Error('Провайдер не найден');
+    const isHard = Boolean(options?.hard);
     const urlToUse = baseUrlOverride?.trim() || target.baseUrl;
     const trimmedKey = apiKeyOverride?.trim() || '';
+
+    const applyCapabilityRefresh = (
+      activeModels: string[],
+      metaList: Array<{
+        id: string;
+        supports_thinking?: boolean | null;
+        supported_levels?: string[];
+        context_length?: number | null;
+      }>,
+      providerInfo: ProviderConfig,
+    ) => {
+      const baseCache = isHard
+        ? pruneProviderCapabilities(capabilityCacheRef.current, providerId)
+        : capabilityCacheRef.current;
+      const merged =
+        metaList.length > 0
+          ? mergeDiscoveredCapabilities(baseCache, providerId, metaList, providerInfo, {
+              preserveExisting: !isHard,
+            })
+          : baseCache;
+      const finalCache = isHard
+        ? merged
+        : pruneProviderCapabilities(merged, providerId, activeModels);
+
+      capabilityCacheRef.current = finalCache;
+      setCapabilityCache(finalCache);
+      saveCapabilityCache(finalCache);
+      pruneProviderReasoningOverrides(providerId, isHard ? undefined : activeModels);
+
+      if (isHard && selectedProviderIdRef.current === providerId) {
+        const activeModel = activeModels.includes(selectedModelRef.current)
+          ? selectedModelRef.current
+          : activeModels[0];
+        if (activeModel) {
+          const cap = resolveModelCapability(finalCache, providerInfo, activeModel);
+          setReasoningEffort((prevEffort) => {
+            const clamped = clampReasoningEffortForModel(prevEffort, cap);
+            reasoningEffortRef.current = clamped;
+            return clamped;
+          });
+        }
+      }
+    };
 
     if (isTauriRuntime()) {
       const updatedRust = await invokeBackend<RustProviderConfig>('refresh_provider_models', {
@@ -3641,56 +3757,42 @@ export default function App() {
         baseUrlOverride: urlToUse,
         apiKeyOverride: trimmedKey || null,
       }).catch(() => null);
-      if (details?.model_meta && details.model_meta.length > 0) {
-        setCapabilityCache((prev) =>
-          mergeDiscoveredCapabilities(
-            prev,
-            providerId,
-            details.model_meta!.map((m) => ({
-              id: m.id,
-              supports_thinking: m.supports_thinking ?? null,
-              supported_levels: m.supported_levels ?? [],
-              context_length: m.context_length ?? undefined,
-            })),
-            mapped,
-          ),
-        );
-      }
+      const metaList = (details?.model_meta ?? []).map((m) => ({
+        id: m.id,
+        supports_thinking: m.supports_thinking ?? null,
+        supported_levels: m.supported_levels ?? [],
+        context_length: m.context_length ?? undefined,
+      }));
+      applyCapabilityRefresh(mapped.models, metaList, mapped);
+
       if (selectedProviderId === providerId && !mapped.models.includes(selectedModel)) {
         setSelectedModel(mapped.models[0]);
       }
       appendLog(
         'info',
         'llm::models',
-        `Обновлён список моделей ${mapped.name}: ${mapped.models.length} шт. (n_ctx ${mapped.contextLength})`,
+        `Обновлён список моделей ${mapped.name}${isHard ? ' (hard reload — кэш сброшен)' : ''}: ${mapped.models.length} шт. (n_ctx ${mapped.contextLength})`,
       );
-      return `Загружено моделей: ${mapped.models.length} (n_ctx ${mapped.contextLength.toLocaleString('ru-RU')})`;
+      return `Загружено моделей: ${mapped.models.length} (n_ctx ${mapped.contextLength.toLocaleString('ru-RU')})${isHard ? ' · кэш сброшен' : ''}`;
     }
 
     const sessionKey = trimmedKey || previewKeysRef.current.get(providerId);
     const result = await fetchProviderModelsWeb(urlToUse, sessionKey);
     const savedUrl = result.resolvedUrl || urlToUse;
+    const updatedTarget: ProviderConfig = {
+      ...target,
+      baseUrl: savedUrl,
+      models: result.models,
+      contextLength: result.contextLength ?? target.contextLength,
+    };
     setProviders((prev) =>
-      prev.map((p) =>
-        p.id === providerId
-          ? {
-              ...p,
-              baseUrl: savedUrl,
-              models: result.models,
-              contextLength: result.contextLength ?? p.contextLength,
-            }
-          : p,
-      ),
+      prev.map((p) => (p.id === providerId ? updatedTarget : p)),
     );
-    if (result.modelDetails && result.modelDetails.length > 0) {
-      setCapabilityCache((prev) =>
-        mergeDiscoveredCapabilities(prev, providerId, result.modelDetails!, target),
-      );
-    }
+    applyCapabilityRefresh(result.models, result.modelDetails ?? [], updatedTarget);
     if (selectedProviderId === providerId && !result.models.includes(selectedModel)) {
       setSelectedModel(result.models[0]);
     }
-    return `Загружено моделей: ${result.models.length}`;
+    return `Загружено моделей: ${result.models.length}${isHard ? ' · кэш сброшен' : ''}`;
   };
 
   const handleSelectProviderModel = (providerId: string, modelId: string) => {
@@ -3739,6 +3841,11 @@ export default function App() {
       }
       return next;
     });
+    const pruned = pruneProviderCapabilities(capabilityCacheRef.current, providerId);
+    capabilityCacheRef.current = pruned;
+    setCapabilityCache(pruned);
+    saveCapabilityCache(pruned);
+    pruneProviderReasoningOverrides(providerId);
     previewKeysRef.current.delete(providerId);
     if (isTauriRuntime()) {
       void invokeBackend('delete_provider', { providerId }).catch(() => {});
@@ -5679,10 +5786,10 @@ export default function App() {
       conversation,
       provider,
       modelId,
-      effort,
       noContext,
       tempContext,
     } = opts;
+    let effort = opts.effort;
     const scopeType: AppMode = 'agent';
     const scopeId = targetProject.id;
     const scopeTitle = targetProject.name;
@@ -5850,6 +5957,7 @@ export default function App() {
 
       let snap: StreamSnapshot | null = null;
       let streamAttempt = 0;
+      let retriedReasoningEffort = false;
       const maxStreamRetries = 3;
 
       while (streamAttempt <= maxStreamRetries) {
@@ -6029,6 +6137,15 @@ export default function App() {
           if (nativeReqId) {
             setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
           }
+          if (!retriedReasoningEffort) {
+            const learned = handleReasoningEffortError(provider.id, modelId, msg);
+            if (learned) {
+              retriedReasoningEffort = true;
+              effort = learned.fallbackEffort;
+              markScopeRun(scopeType, scopeId, `Уровень «${learned.fallbackEffort}» — повтор…`);
+              continue;
+            }
+          }
           if (streamAttempt < maxStreamRetries && isRetryableStreamError(msg)) {
             streamAttempt += 1;
             const delayMs = computeRetryDelayMs(streamAttempt);
@@ -6063,6 +6180,15 @@ export default function App() {
           break;
         }
 
+        if (snap?.status === 'error' && snap.error && !retriedReasoningEffort) {
+          const learned = handleReasoningEffortError(provider.id, modelId, snap.error);
+          if (learned) {
+            retriedReasoningEffort = true;
+            effort = learned.fallbackEffort;
+            markScopeRun(scopeType, scopeId, `Уровень «${learned.fallbackEffort}» — повтор…`);
+            continue;
+          }
+        }
         if (
           snap?.status === 'error' &&
           streamAttempt < maxStreamRetries &&
@@ -9337,7 +9463,7 @@ export default function App() {
     const effectiveModel = payload.overrideModel || selectedModelRef.current;
     const forcedModelEffort =
       settingsRef.current.modelReasoningOverrides?.[`${provider.id}::${effectiveModel}`];
-    const effectiveEffort =
+    let effectiveEffort =
       payload.overrideReasoningEffort || forcedModelEffort || reasoningEffortRef.current;
 
     let effectiveText = payload.text;
@@ -9813,6 +9939,7 @@ export default function App() {
           const stripCompleteToolCallTags = (text: string) => stripToolCallMarkup(text);
 
           markScopeRun(scopeType, scopeId, 'Генерация ответа…');
+          let retriedChatReasoningEffort = false;
           try {
           for (let step = 0; step < MAX_CHAT_TOOL_STEPS; step++) {
             if (isScopeRunCancelled(scopeType, scopeId)) break;
@@ -9992,6 +10119,24 @@ export default function App() {
                 return prev;
               });
               if (finalSnap.status === 'error' && finalSnap.error) {
+                if (!retriedChatReasoningEffort) {
+                  const learned = handleReasoningEffortError(
+                    provider.id,
+                    effectiveModel,
+                    finalSnap.error,
+                  );
+                  if (learned) {
+                    retriedChatReasoningEffort = true;
+                    effectiveEffort = learned.fallbackEffort;
+                    step -= 1;
+                    markScopeRun(
+                      scopeType,
+                      scopeId,
+                      `Уровень «${learned.fallbackEffort}» — повтор…`,
+                    );
+                    continue;
+                  }
+                }
                 appendLog('error', 'llm::stream', finalSnap.error);
                 playUiSound('error', settingsRef.current.soundsEnabled);
                 notifyModelOutcome('error');
@@ -10174,6 +10319,7 @@ export default function App() {
           }
         } catch (err) {
           const msg = formatError(err, 'Ошибка запуска LLM');
+          handleReasoningEffortError(provider.id, effectiveModel, msg);
           updateMessagesForScope(scopeType, scopeId, (prev) =>
             prev.map((m) =>
               m.id === assistantMsgId
@@ -11770,9 +11916,9 @@ export default function App() {
                 recentModels={recentModels}
                 onSelectProviderModel={handleSelectProviderModel}
                 onToggleFavoriteModel={handleToggleFavoriteModel}
-                onRefreshProviderModels={async (pid) => {
+                onRefreshProviderModels={async (pid, options) => {
                   try {
-                    const msg = await handleRefreshProviderModels(pid);
+                    const msg = await handleRefreshProviderModels(pid, undefined, undefined, options);
                     showToast(msg);
                   } catch (err) {
                     showToast(formatError(err, 'Не удалось обновить модели'));

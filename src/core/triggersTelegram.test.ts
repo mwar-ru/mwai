@@ -18,6 +18,7 @@ import {
   filterTelegramHookLogs,
   forgetTelegramUser,
   formatTelegramTriggerMessage,
+  generateTelegramRelaySecret,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
   parseIncomingTelegramReply,
@@ -476,6 +477,11 @@ test('v0.4.0 classifies external_start/webhook, filters/sorts by target device, 
   assert.equal(relayRes.messages.length, 1);
   assert.equal(relayRes.messages[0].chat_id, '12345');
   assert.equal(relayRes.messages[0].text, '/status');
+
+  const secA = generateTelegramRelaySecret();
+  const secB = generateTelegramRelaySecret();
+  assert.match(secA, /^mwai-relay-[0-9a-f]{32}$/);
+  assert.notEqual(secA, secB);
 });
 
 

@@ -161,21 +161,37 @@ export function inferModelCapabilityHeuristic(
 
 /**
  * Merges discovered API metadata from /models or /props into the persistent capability cache.
- * Preserves stronger `observed` evidence unless API metadata explicitly upgrades it.
+ * - Soft mode (default, `preserveExisting: true`): keeps all existing cached records untouched
+ *   (only backfilling `contextLength` if missing) and adds records only for newly discovered models.
+ * - Hard mode (`preserveExisting: false`): rebuilds metadata from API discovery while still
+ *   respecting explicit `api_metadata` values.
  */
 export function mergeDiscoveredCapabilities(
   existing: Record<string, ModelCapabilityRecord>,
   providerId: string,
   details: DiscoveredModelMeta[],
   provider?: Pick<ProviderConfig, 'baseUrl' | 'reasoningEfforts'>,
+  options?: { preserveExisting?: boolean },
 ): Record<string, ModelCapabilityRecord> {
   if (!details || details.length === 0) return existing;
+  const preserveExisting = options?.preserveExisting ?? true;
   const next = { ...existing };
   const now = new Date().toISOString();
 
   for (const meta of details) {
     const key = makeModelKey(providerId, meta.id);
     const prev = next[key];
+
+    if (prev && preserveExisting) {
+      if (meta.context_length && !prev.contextLength) {
+        next[key] = {
+          ...prev,
+          contextLength: meta.context_length,
+          updatedAt: now,
+        };
+      }
+      continue;
+    }
 
     if (typeof meta.supports_thinking === 'boolean') {
       const apiLevels = normalizeReasoningLevels(meta.supported_levels);
@@ -184,7 +200,8 @@ export function mergeDiscoveredCapabilities(
         : ['none'];
 
       // If runtime previously observed real thinking tokens/tags, keep supportsThinking=true
-      const observedThinking = prev?.source === 'observed' && prev.supportsThinking === true;
+      const observedThinking =
+        preserveExisting && prev?.source === 'observed' && prev.supportsThinking === true;
       const supportsThinking = observedThinking ? true : meta.supports_thinking;
       const supportedLevels: ReasoningEffort[] =
         apiLevels.length > 0
@@ -221,6 +238,41 @@ export function mergeDiscoveredCapabilities(
   }
 
   return next;
+}
+
+/**
+ * Removes cached capabilities for a provider:
+ * - When `keepModelIds` is omitted: clears ALL cached entries for `providerId` (hard reload / delete provider).
+ * - When `keepModelIds` is provided: removes only entries for models that disappeared (soft reload).
+ */
+export function pruneProviderCapabilities(
+  existing: Record<string, ModelCapabilityRecord>,
+  providerId: string,
+  keepModelIds?: string[],
+): Record<string, ModelCapabilityRecord> {
+  const prefix = `${providerId}::`;
+  const keepSet = keepModelIds ? new Set(keepModelIds) : null;
+  let changed = false;
+  const next: Record<string, ModelCapabilityRecord> = {};
+
+  for (const [key, value] of Object.entries(existing)) {
+    if (!key.startsWith(prefix)) {
+      next[key] = value;
+      continue;
+    }
+    if (!keepSet) {
+      changed = true;
+      continue;
+    }
+    const modelId = value?.modelId ?? key.slice(prefix.length);
+    if (keepSet.has(modelId)) {
+      next[key] = value;
+    } else {
+      changed = true;
+    }
+  }
+
+  return changed ? next : existing;
 }
 
 /**
@@ -320,6 +372,93 @@ export function resolveModelCapability(
 }
 
 /**
+ * Picks the middle thinking level from a supported levels list.
+ * Prefers non-'none' levels when available:
+ * - ['low', 'high', 'xhigh'] -> 'high'
+ * - ['low', 'high'] -> 'high'
+ * - ['none', 'low', 'medium', 'high'] -> 'medium'
+ * - ['none'] -> 'none'
+ */
+export function pickMiddleReasoningEffort(levels: ReasoningEffort[]): ReasoningEffort {
+  const ordered = normalizeReasoningLevels(levels).sort(
+    (a, b) => ALL_REASONING_EFFORTS.indexOf(a) - ALL_REASONING_EFFORTS.indexOf(b),
+  );
+  if (ordered.length === 0) return 'medium';
+  const nonNone = ordered.filter((l) => l !== 'none');
+  const pool = nonNone.length > 0 ? nonNone : ordered;
+  return pool[Math.floor(pool.length / 2)];
+}
+
+/**
+ * Extracts supported `reasoning_effort` levels reported by a provider/template error, e.g.:
+ * `reasoning_effort "medium" is not supported by the chat template, supported levels: low, high, xhigh`
+ */
+export function parseSupportedReasoningLevelsFromError(
+  errorText?: string | null,
+): ReasoningEffort[] | null {
+  if (!errorText || !/reasoning[_\s-]?effort/i.test(errorText)) {
+    return null;
+  }
+
+  const listMatch = errorText.match(
+    /(?:supported\s+(?:levels?|values?|efforts?)|allowed\s+(?:levels?|values?|efforts?)|valid\s+(?:levels?|values?|efforts?)|available\s+(?:levels?|values?|efforts?)|must\s+be\s+one\s+of|expected\s+one\s+of|one\s+of)(?:\s+(?:are|is|include))?\s*[:=]?\s*(?:\[|\()?\s*([^\n.;\]\)]+)/i,
+  );
+  if (!listMatch) return null;
+
+  const rawTokens = listMatch[1]
+    .split(/[\s,|\/]+/)
+    .map((t) => t.replace(/^["'`\[\(]+|["'`\]\)]+$/g, '').trim().toLowerCase())
+    .filter(Boolean);
+
+  const normalized = normalizeReasoningLevels(rawTokens);
+  if (normalized.length === 0) return null;
+
+  normalized.sort((a, b) => ALL_REASONING_EFFORTS.indexOf(a) - ALL_REASONING_EFFORTS.indexOf(b));
+  return normalized;
+}
+
+/**
+ * Learns exact supported `reasoning_effort` levels from an API error message,
+ * persists them with `source: 'observed'`, and returns the middle fallback effort.
+ */
+export function learnSupportedReasoningLevelsFromError(
+  existing: Record<string, ModelCapabilityRecord>,
+  input: {
+    providerId: string;
+    modelId: string;
+    errorText?: string | null;
+  },
+): {
+  nextCache: Record<string, ModelCapabilityRecord>;
+  levels: ReasoningEffort[];
+  fallbackEffort: ReasoningEffort;
+} | null {
+  const levels = parseSupportedReasoningLevelsFromError(input.errorText);
+  if (!levels || levels.length === 0) return null;
+
+  const key = makeModelKey(input.providerId, input.modelId);
+  const prev = existing[key];
+  const fallbackEffort = pickMiddleReasoningEffort(levels);
+  const now = new Date().toISOString();
+
+  const nextCache: Record<string, ModelCapabilityRecord> = {
+    ...existing,
+    [key]: {
+      key,
+      providerId: input.providerId,
+      modelId: input.modelId,
+      supportsThinking: levels.some((l) => l !== 'none'),
+      supportedLevels: levels,
+      source: 'observed',
+      contextLength: prev?.contextLength,
+      updatedAt: now,
+    },
+  };
+
+  return { nextCache, levels, fallbackEffort };
+}
+
+/**
  * Ensures the currently selected reasoning effort is valid for the active model's capability.
  */
 export function clampReasoningEffortForModel(
@@ -330,9 +469,7 @@ export function clampReasoningEffortForModel(
   const levels = capability.supportedLevels;
   if (levels.length === 0) return current;
   if (levels.includes(current)) return current;
-  if (levels.includes('medium')) return 'medium';
-  if (levels.includes('low')) return 'low';
-  return levels[0];
+  return pickMiddleReasoningEffort(levels);
 }
 
 export function recordRecentModel(

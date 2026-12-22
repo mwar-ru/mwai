@@ -1411,6 +1411,19 @@ export function forgetTelegramUser(users: TelegramUserContact[], key: string): T
   return users.filter((u) => u.key !== key);
 }
 
+export function generateTelegramRelaySecret(): string {
+  const bytes = new Uint8Array(16);
+  if (typeof globalThis.crypto?.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `mwai-relay-${hex}`;
+}
+
 const TELEGRAM_RELAY_OFFSET_PREFIX = 'mwai_tg_relay_offset_v1_';
 
 export function buildRelayOffsetStorageKey(relayUrl: string, deviceTag?: string | null): string {

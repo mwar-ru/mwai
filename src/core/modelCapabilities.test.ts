@@ -5,8 +5,12 @@ import {
   clampReasoningEffortForModel,
   inferModelCapabilityHeuristic,
   learnCapabilityFromResponse,
+  learnSupportedReasoningLevelsFromError,
   makeModelKey,
   mergeDiscoveredCapabilities,
+  parseSupportedReasoningLevelsFromError,
+  pickMiddleReasoningEffort,
+  pruneProviderCapabilities,
   recordRecentModel,
   toggleFavoriteModelKey,
 } from './modelCapabilities';
@@ -95,4 +99,129 @@ test('favorites, recents, and unified search filter across providers and models'
 
   const thinkingOnly = buildSearchableModelList(SEED_PROVIDERS, {}, favs, recents, '', 'thinking');
   assert.ok(thinkingOnly.every((r) => r.capability.supportsThinking === true));
+});
+
+test('parseSupportedReasoningLevelsFromError, pickMiddleReasoningEffort, and learnSupportedReasoningLevelsFromError', () => {
+  const exactErr =
+    'reasoning_effort "medium" is not supported by the chat template, supported levels: low, high, xhigh';
+  assert.deepEqual(parseSupportedReasoningLevelsFromError(exactErr), ['low', 'high', 'xhigh']);
+
+  assert.deepEqual(
+    parseSupportedReasoningLevelsFromError(
+      'Invalid reasoning effort: allowed values are ["xhigh", "low", "none"]',
+    ),
+    ['none', 'low', 'xhigh'],
+  );
+  assert.equal(parseSupportedReasoningLevelsFromError('log levels: debug, info, warn'), null);
+
+  assert.equal(pickMiddleReasoningEffort(['low', 'high', 'xhigh']), 'high');
+  assert.equal(pickMiddleReasoningEffort(['low', 'high']), 'high');
+  assert.equal(pickMiddleReasoningEffort(['none', 'low', 'medium', 'high']), 'medium');
+  assert.equal(pickMiddleReasoningEffort(['none', 'low', 'high', 'xhigh']), 'high');
+  assert.equal(pickMiddleReasoningEffort(['none']), 'none');
+
+  const learned = learnSupportedReasoningLevelsFromError({}, {
+    providerId: 'local',
+    modelId: 'glm-4.5',
+    errorText: exactErr,
+  });
+  assert.ok(learned);
+  assert.equal(learned.fallbackEffort, 'high');
+  assert.deepEqual(learned.levels, ['low', 'high', 'xhigh']);
+
+  const rec = learned.nextCache[makeModelKey('local', 'glm-4.5')];
+  assert.equal(rec.source, 'observed');
+  assert.equal(rec.supportsThinking, true);
+  assert.deepEqual(rec.supportedLevels, ['low', 'high', 'xhigh']);
+  assert.equal(clampReasoningEffortForModel('medium', rec), 'high');
+});
+
+test('soft refresh preserves existing capabilities, adds new models, and removes disappeared ones; hard reload clears provider cache', () => {
+  const learned = learnSupportedReasoningLevelsFromError(
+    {
+      [makeModelKey('other', 'kept-other-model')]: {
+        key: makeModelKey('other', 'kept-other-model'),
+        providerId: 'other',
+        modelId: 'kept-other-model',
+        supportsThinking: true,
+        supportedLevels: ['low', 'high'],
+        source: 'observed',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      },
+      [makeModelKey('local', 'removed-model')]: {
+        key: makeModelKey('local', 'removed-model'),
+        providerId: 'local',
+        modelId: 'removed-model',
+        supportsThinking: false,
+        supportedLevels: ['none'],
+        source: 'observed',
+        updatedAt: '2026-12-22T00:00:00.000Z',
+      },
+    },
+    {
+      providerId: 'local',
+      modelId: 'existing-model',
+      errorText:
+        'reasoning_effort "medium" is not supported by the chat template, supported levels: low, high, xhigh',
+    },
+  );
+  assert.ok(learned);
+
+  // Soft reload: API returns existing-model (with generic metadata) + new-model; removed-model disappeared
+  const softMerged = mergeDiscoveredCapabilities(
+    learned.nextCache,
+    'local',
+    [
+      {
+        id: 'existing-model',
+        supports_thinking: true,
+        supported_levels: ['none', 'low', 'medium', 'high'],
+        context_length: 65536,
+      },
+      {
+        id: 'new-model',
+        supports_thinking: true,
+        supported_levels: ['low', 'medium', 'high'],
+        context_length: 131072,
+      },
+    ],
+    undefined,
+    { preserveExisting: true },
+  );
+  const softFinal = pruneProviderCapabilities(softMerged, 'local', ['existing-model', 'new-model']);
+
+  // Existing model keeps observed levels untouched (only backfills contextLength)
+  const existingAfterSoft = softFinal[makeModelKey('local', 'existing-model')];
+  assert.equal(existingAfterSoft.source, 'observed');
+  assert.deepEqual(existingAfterSoft.supportedLevels, ['low', 'high', 'xhigh']);
+  assert.equal(existingAfterSoft.contextLength, 65536);
+
+  // New model added, disappeared model removed, other provider untouched
+  assert.ok(softFinal[makeModelKey('local', 'new-model')]);
+  assert.equal(softFinal[makeModelKey('local', 'removed-model')], undefined);
+  assert.ok(softFinal[makeModelKey('other', 'kept-other-model')]);
+
+  // Hard reload: clears all cached entries for 'local' and rebuilds from API metadata
+  const hardPruned = pruneProviderCapabilities(softFinal, 'local');
+  assert.equal(hardPruned[makeModelKey('local', 'existing-model')], undefined);
+  assert.equal(hardPruned[makeModelKey('local', 'new-model')], undefined);
+  assert.ok(hardPruned[makeModelKey('other', 'kept-other-model')]);
+
+  const hardFinal = mergeDiscoveredCapabilities(
+    hardPruned,
+    'local',
+    [
+      {
+        id: 'existing-model',
+        supports_thinking: true,
+        supported_levels: ['none', 'low', 'medium', 'high'],
+        context_length: 65536,
+      },
+    ],
+    undefined,
+    { preserveExisting: false },
+  );
+  const existingAfterHard = hardFinal[makeModelKey('local', 'existing-model')];
+  assert.equal(existingAfterHard.source, 'api_metadata');
+  assert.deepEqual(existingAfterHard.supportedLevels, ['none', 'low', 'medium', 'high']);
 });

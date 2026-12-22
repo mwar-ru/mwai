@@ -10,6 +10,7 @@ import {
   EyeOff,
   FileText,
   FolderOpen,
+  KeyRound,
   Monitor,
   Plus,
   Radio,
@@ -39,6 +40,7 @@ import {
   buildTelegramDeviceTag,
   createDefaultTelegramTriggerConfig,
   filterTelegramHookLogs,
+  generateTelegramRelaySecret,
   TELEGRAM_BOT_COMMANDS,
   TELEGRAM_HOOK_CATEGORY_LABELS,
   TRIGGER_EVENT_DESCRIPTORS,
@@ -155,6 +157,8 @@ export function WatchTelegramSettingsPanel({
     Record<string, { kind: 'ok' | 'error'; text: string }>
   >({});
   const [copiedUserpicCmd, setCopiedUserpicCmd] = useState(false);
+  const [copiedRelayKey, setCopiedRelayKey] = useState<string | null>(null);
+  const [showRelayGuide, setShowRelayGuide] = useState(false);
   const [hookFilter, setHookFilter] = useState<'all' | TelegramHookEventCategory>('all');
   const [hookQuery, setHookQuery] = useState('');
   const [hookDeviceFilter, setHookDeviceFilter] = useState<string>('all');
@@ -709,6 +713,24 @@ export function WatchTelegramSettingsPanel({
                     />
                     <button
                       type="button"
+                      data-testid="tg-relay-generate-secret-btn"
+                      title="Сгенерировать новый MWAI_RELAY_SECRET"
+                      onClick={() => {
+                        const generated = generateTelegramRelaySecret();
+                        patchTelegram({ relayAuthToken: generated });
+                        setShowRelaySecret(true);
+                        setShowRelayGuide(true);
+                        navigator.clipboard?.writeText(generated).catch(() => {});
+                        setCopiedRelayKey('secret');
+                        setTimeout(() => setCopiedRelayKey((k) => (k === 'secret' ? null : k)), 1800);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-lg border border-sky-400/60 bg-sky-500/10 px-2 py-1.5 text-[0.6875rem] font-medium text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                    >
+                      <KeyRound className="h-3.5 w-3.5" />
+                      {copiedRelayKey === 'secret' ? 'Скопирован' : 'Создать'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setShowRelaySecret((v) => !v)}
                       aria-label={showRelaySecret ? 'Скрыть секрет релея' : 'Показать секрет релея'}
                       className="rounded-lg border border-slate-300 p-1.5 text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:hover:bg-slate-800"
@@ -718,21 +740,125 @@ export function WatchTelegramSettingsPanel({
                   </div>
                 </div>
               </div>
-              <div className="rounded-lg border border-sky-500/20 bg-sky-500/5 px-2.5 py-2 text-[0.6875rem] leading-relaxed text-slate-600 dark:text-slate-300">
-                <strong>Что нужно помимо токена бота:</strong> развернуть готовый шаблон из{' '}
-                <code>integrations/tgcloud-relay/</code> (<code>npx tgcloud push</code>), задать{' '}
-                <code>MWAI_RELAY_SECRET</code> и указать полученный URL <code>/api/events</code>{' '}
-                на каждом устройстве. Тогда <strong>все события</strong> приходят на все устройства
-                независимо (по личному offset), а фильтрация по целевому девайсу и «чужой /start»
-                выполняется прямо здесь. Секрет релея не синхронизируется между устройствами.
+
+              <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 px-3 py-2.5 text-[0.6875rem] leading-relaxed text-slate-700 space-y-2 dark:text-slate-300">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    <strong>Зачем нужен Relay:</strong> все события (включая чужие{' '}
+                    <code>/start</code>) приходят на каждое устройство по своему offset без гонки{' '}
+                    <code>getUpdates</code>. Секрет хранится только локально и не синхронизируется.
+                  </span>
+                  <button
+                    type="button"
+                    data-testid="tg-relay-guide-toggle"
+                    onClick={() => setShowRelayGuide((v) => !v)}
+                    className="inline-flex items-center gap-1 rounded border border-sky-400/50 bg-white px-2 py-0.5 font-medium text-sky-700 hover:bg-sky-50 dark:bg-slate-900 dark:text-sky-300 dark:hover:bg-slate-800"
+                  >
+                    {showRelayGuide ? (
+                      <>
+                        <ChevronDown className="h-3 w-3" />
+                        Скрыть инструкцию
+                      </>
+                    ) : (
+                      <>
+                        <ChevronRight className="h-3 w-3" />
+                        Пошаговая настройка
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {showRelayGuide && (() => {
+                  const copyCmd = (key: string, text: string) => {
+                    navigator.clipboard?.writeText(text).catch(() => {});
+                    setCopiedRelayKey(key);
+                    setTimeout(() => setCopiedRelayKey((k) => (k === key ? null : k)), 1500);
+                  };
+                  const secretCmd = `tgcloud secret set MWAI_RELAY_SECRET=${tg.relayAuthToken?.trim() || '<сгенерируйте-секрет-выше>'}`;
+                  const renderCmdRow = (key: string, label: string, cmd: string) => (
+                    <div key={key} className="flex items-center gap-1.5">
+                      <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400 shrink-0 w-16">
+                        {label}
+                      </span>
+                      <code className="flex-1 min-w-0 truncate rounded bg-white/90 px-2 py-1 font-mono text-[0.65625rem] text-slate-800 border border-slate-200 dark:bg-slate-950 dark:text-slate-200 dark:border-slate-800">
+                        {cmd}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => copyCmd(key, cmd)}
+                        className="shrink-0 inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-1 text-[0.625rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <Copy className="h-2.5 w-2.5" />
+                        {copiedRelayKey === key ? 'ОК' : 'Копировать'}
+                      </button>
+                    </div>
+                  );
+                  return (
+                    <div
+                      data-testid="tg-relay-steps"
+                      className="space-y-2 border-t border-sky-500/20 pt-2"
+                    >
+                      <div className="space-y-1">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Шаг 0. Если нет Node.js / npm (нужен только для <code>@tgcloud/cli</code>)
+                        </div>
+                        {renderCmdRow('win', 'Windows', 'winget install OpenJS.NodeJS.LTS')}
+                        {renderCmdRow('mac', 'macOS', 'brew install node')}
+                        {renderCmdRow('linux', 'Linux', 'sudo apt install -y nodejs npm')}
+                        <p className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                          После установки Node.js (или с сайта <code>nodejs.org</code>) откройте новый терминал.
+                        </p>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Шаг 1. В <code>@BotFather</code> включите Serverless
+                        </div>
+                        <p className="text-[0.65625rem] text-slate-600 dark:text-slate-400">
+                          Откройте бота в <code>@BotFather</code> → <strong>Serverless</strong> →{' '}
+                          <strong>CLI Access</strong> → <strong>Access Token</strong> (получите строку вида{' '}
+                          <code>app&lt;id&gt;:&lt;secret&gt;</code>).
+                        </p>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Шаг 2. Установите CLI и войдите
+                        </div>
+                        {renderCmdRow('install', 'Установка', 'npm install -g @tgcloud/cli')}
+                        {renderCmdRow('login', 'Вход', 'tgcloud login')}
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Шаг 3. Задайте секрет и задеплойте шаблон из репозитория
+                        </div>
+                        {renderCmdRow('cd', 'Папка', 'cd integrations/tgcloud-relay')}
+                        {renderCmdRow('setsec', 'Секрет', secretCmd)}
+                        {renderCmdRow('push', 'Деплой', 'tgcloud push')}
+                      </div>
+
+                      <div className="space-y-0.5">
+                        <div className="font-semibold text-slate-800 dark:text-slate-100">
+                          Шаг 4. Подключите остальные устройства
+                        </div>
+                        <p className="text-[0.65625rem] text-slate-600 dark:text-slate-400">
+                          Скопируйте выданный после <code>tgcloud push</code> адрес вида{' '}
+                          <code>https://&lt;app&gt;.tgcloud.ai/api/events</code> и тот же{' '}
+                          <code>MWAI_RELAY_SECRET</code> в поля выше на каждом устройстве.
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           ) : (
             <p className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
-              В прямом режиме бот опрашивается через <code>getUpdates</code> без стороннего
-              сервера. Если подключено 2+ устройства к одному боту, переключитесь на{' '}
-              <strong>Relay / tgcloud</strong>, чтобы каждое устройство гарантированно видело все
-              события.
+              Без <code>tgcloud</code> всё продолжает работать напрямую через{' '}
+              <code>getUpdates</code> (идеально для 1 устройства). Если к одному боту подключено
+              2+ устройства и нужно гарантированно видеть все события на каждом, переключитесь на{' '}
+              <strong>Relay / tgcloud</strong>.
             </p>
           )}
         </div>

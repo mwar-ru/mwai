@@ -216,6 +216,7 @@ interface SettingsDrawerProps {
     providerId: string,
     baseUrlOverride?: string,
     apiKeyOverride?: string,
+    options?: { hard?: boolean },
   ) => Promise<string>;
   onDeleteProvider: (providerId: string) => void;
   onToggleMcp: (mcpId: string) => void;
@@ -1121,7 +1122,9 @@ export function SettingsDrawer({
                           <button
                             type="button"
                             disabled={isRefreshing}
-                            onClick={async () => {
+                            title="Обычный клик — обновить список (сохранив кэш существующих моделей); Ctrl+ЛКМ — полный сброс кэша провайдера (hard reload)"
+                            onClick={async (e) => {
+                              const hard = e.ctrlKey || e.metaKey;
                               setRefreshingProvId(prov.id);
                               setProvStatus((prev) => {
                                 const next = { ...prev };
@@ -1133,6 +1136,7 @@ export function SettingsDrawer({
                                   prov.id,
                                   urlValue,
                                   keyValue.trim() || undefined,
+                                  { hard },
                                 );
                                 setProvStatus((prev) => ({
                                   ...prev,

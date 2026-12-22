@@ -56,7 +56,10 @@ interface ComposerProps {
   recentModels?: RecentModelEntry[];
   onSelectProviderModel: (providerId: string, model: string) => void;
   onToggleFavoriteModel?: (providerId: string, model: string) => void;
-  onRefreshProviderModels?: (providerId: string) => Promise<void> | void;
+  onRefreshProviderModels?: (
+    providerId: string,
+    options?: { hard?: boolean },
+  ) => Promise<void> | void;
   onSelectEffort: (effort: ReasoningEffort) => void;
   onToggleWebSearch: () => void;
   onSend: (payload: {

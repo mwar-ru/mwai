@@ -33,7 +33,10 @@ interface ModelProviderPickerProps {
   recentModels: RecentModelEntry[];
   onSelectProviderAndModel: (providerId: string, modelId: string) => void;
   onToggleFavoriteModel: (providerId: string, modelId: string) => void;
-  onRefreshProviderModels?: (providerId: string) => Promise<void> | void;
+  onRefreshProviderModels?: (
+    providerId: string,
+    options?: { hard?: boolean },
+  ) => Promise<void> | void;
 }
 
 export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
@@ -164,9 +167,10 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
   const handleRefresh = async (e: React.MouseEvent, providerId: string) => {
     e.stopPropagation();
     if (!onRefreshProviderModels || refreshingId) return;
+    const hard = e.ctrlKey || e.metaKey;
     setRefreshingId(providerId);
     try {
-      await onRefreshProviderModels(providerId);
+      await onRefreshProviderModels(providerId, { hard });
     } finally {
       setRefreshingId(null);
     }
@@ -385,7 +389,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
                       {onRefreshProviderModels && (
                         <button
                           type="button"
-                          title={`Обновить модели ${provider.name}`}
+                          title={`Обновить модели ${provider.name} (Ctrl+ЛКМ — полный сброс кэша)`}
                           onClick={(e) => void handleRefresh(e, provider.id)}
                           className="p-0.5 rounded hover:text-slate-800 dark:hover:text-slate-200 transition-colors"
                         >
