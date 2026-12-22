@@ -4,9 +4,313 @@ import type {
   ProjectTaskPlan,
   ProjectWatchConfig,
   ProjectWatchState,
+  ProviderConfig,
+  TriggerEventKind,
+  WatchAiAnalysisConfig,
 } from '../types/mwai';
+import { isLocalProviderUrl } from './providerPresets';
 
 export const DEFAULT_WATCH_KNOWLEDGE_FOLDER = '<AppData>/mwai/projects-knowledge';
+
+export const DEFAULT_WATCH_AI_INSTRUCTIONS =
+  'Подготовь краткую, релевантную и сразу готовую к пересылке другому ИИ или разработчику Markdown-выжимку: 1) суть события или главная причина сбоя, 2) точные файлы, строки, ошибки/замечания без лишнего шума, 3) что проверить или исправить в первую очередь.';
+
+export function createDefaultWatchAiAnalysisConfig(): WatchAiAnalysisConfig {
+  return {
+    enabled: true,
+    events: {
+      ci_failed: true,
+      agent_error: true,
+      ci_passed: false,
+      watch_alert: false,
+      agent_finished: false,
+      agent_approval_needed: false,
+    },
+    modelMode: 'auto_local',
+    providerId: '',
+    model: '',
+    customInstructions: '',
+  };
+}
+
+export function normalizeWatchAiAnalysisConfig(
+  raw?: Partial<WatchAiAnalysisConfig> | null,
+): WatchAiAnalysisConfig {
+  const base = createDefaultWatchAiAnalysisConfig();
+  if (!raw || typeof raw !== 'object') return base;
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : base.enabled,
+    events: {
+      ...base.events,
+      ...(raw.events && typeof raw.events === 'object' ? raw.events : {}),
+    },
+    modelMode: raw.modelMode === 'manual' ? 'manual' : 'auto_local',
+    providerId: typeof raw.providerId === 'string' ? raw.providerId.trim() : '',
+    model: typeof raw.model === 'string' ? raw.model.trim() : '',
+    customInstructions:
+      typeof raw.customInstructions === 'string' ? raw.customInstructions : '',
+  };
+}
+
+export function shouldRunWatchAiAnalysis(
+  config: Partial<WatchAiAnalysisConfig> | undefined | null,
+  kind: TriggerEventKind,
+): boolean {
+  const cfg = normalizeWatchAiAnalysisConfig(config);
+  return cfg.enabled && Boolean(cfg.events[kind]);
+}
+
+export type WatchAiTargetResolution =
+  | {
+      ok: true;
+      provider: ProviderConfig;
+      model: string;
+      source: 'manual' | 'auto_local';
+      label: string;
+    }
+  | {
+      ok: false;
+      provider: null;
+      model: null;
+      reason: string;
+    };
+
+export function resolveWatchAiTarget(params: {
+  config?: Partial<WatchAiAnalysisConfig> | null;
+  providers: ProviderConfig[];
+  selectedProviderId?: string;
+  selectedModel?: string;
+  favoriteModelKeys?: string[];
+}): WatchAiTargetResolution {
+  const cfg = normalizeWatchAiAnalysisConfig(params.config);
+  const providers = Array.isArray(params.providers) ? params.providers : [];
+  const favSet = new Set(params.favoriteModelKeys ?? []);
+
+  const pickModelForProvider = (
+    prov: ProviderConfig,
+    preferredModel?: string,
+  ): string | null => {
+    const models = Array.isArray(prov.models)
+      ? prov.models.map((m) => m.trim()).filter(Boolean)
+      : [];
+    if (models.length === 0) return null;
+    if (preferredModel && models.includes(preferredModel)) return preferredModel;
+    const provFavs = new Set(
+      Array.isArray(prov.favoriteModels) ? prov.favoriteModels : [],
+    );
+    const fav = models.find(
+      (m) => provFavs.has(m) || favSet.has(`${prov.id}::${m}`),
+    );
+    return fav ?? models[0];
+  };
+
+  if (cfg.modelMode === 'manual') {
+    if (!cfg.providerId) {
+      return {
+        ok: false,
+        provider: null,
+        model: null,
+        reason: 'Не выбран провайдер для ручного ИИ-анализа.',
+      };
+    }
+    const prov = providers.find((p) => p.id === cfg.providerId);
+    if (!prov) {
+      return {
+        ok: false,
+        provider: null,
+        model: null,
+        reason: 'Выбранный вручную провайдер не найден на этом устройстве.',
+      };
+    }
+    const chosenModel = cfg.model || pickModelForProvider(prov);
+    if (!chosenModel) {
+      return {
+        ok: false,
+        provider: null,
+        model: null,
+        reason: `У провайдера «${prov.name}» не выбрана модель.`,
+      };
+    }
+    return {
+      ok: true,
+      provider: prov,
+      model: chosenModel,
+      source: 'manual',
+      label: `${chosenModel} · ${prov.name}`,
+    };
+  }
+
+  // auto_local: strictly local providers only, never silently calls cloud/paid APIs
+  const localProvidersWithModels = providers.filter(
+    (p) =>
+      (!p.isOnline || isLocalProviderUrl(p.baseUrl)) &&
+      Array.isArray(p.models) &&
+      p.models.some((m) => m.trim().length > 0),
+  );
+
+  if (localProvidersWithModels.length === 0) {
+    return {
+      ok: false,
+      provider: null,
+      model: null,
+      reason: 'Нет доступной локальной модели (авто-режим использует только локальные провайдеры).',
+    };
+  }
+
+  const availableLocal = localProvidersWithModels.filter((p) => p.status !== 'unavailable');
+  if (availableLocal.length === 0) {
+    return {
+      ok: false,
+      provider: null,
+      model: null,
+      reason: 'Локальные провайдеры сейчас недоступны.',
+    };
+  }
+
+  const ranked = [...availableLocal].sort((a, b) => {
+    const score = (p: ProviderConfig) => {
+      let s = 0;
+      if (p.status === 'ok') s += 4;
+      if (params.selectedProviderId && p.id === params.selectedProviderId) s += 2;
+      return s;
+    };
+    return score(b) - score(a);
+  });
+
+  const chosenProvider = ranked[0];
+  const preferredModel =
+    params.selectedProviderId === chosenProvider.id ? params.selectedModel : undefined;
+  const chosenModel = pickModelForProvider(chosenProvider, preferredModel);
+  if (!chosenModel) {
+    return {
+      ok: false,
+      provider: null,
+      model: null,
+      reason: 'У доступных локальных провайдеров пустой список моделей.',
+    };
+  }
+
+  return {
+    ok: true,
+    provider: chosenProvider,
+    model: chosenModel,
+    source: 'auto_local',
+    label: `${chosenModel} · ${chosenProvider.name}`,
+  };
+}
+
+export function buildWatchAiAnalysisPrompt(params: {
+  projectName: string;
+  remoteRepo?: string;
+  branch?: string;
+  eventKind: TriggerEventKind;
+  eventTitle: string;
+  summary: string;
+  rawDetails: string;
+  customFocus?: string;
+  customInstructions?: string;
+}): string {
+  const instructions =
+    params.customInstructions?.trim() || DEFAULT_WATCH_AI_INSTRUCTIONS;
+  const focusBlock = params.customFocus?.trim()
+    ? `\nФокус наблюдения по проекту: ${params.customFocus.trim()}`
+    : '';
+  const rawClipped = params.rawDetails.trim().slice(0, 14000);
+
+  return [
+    'Ты — агент-наблюдатель (Watch) системы mwai. Твоя задача — сделать первичный разбор события и подготовить готовую Markdown-выжимку, которую пользователь сможет сразу переслать другому ИИ-агенту или разработчику без ручного разбора сырых логов.',
+    '',
+    `Проект: ${params.projectName}`,
+    ...(params.remoteRepo ? [`Репозиторий: ${params.remoteRepo}`] : []),
+    ...(params.branch ? [`Ветка: ${params.branch}`] : []),
+    `Событие: ${params.eventKind} — ${params.eventTitle}`,
+    `Краткий статус: ${params.summary}`,
+    focusBlock,
+    '',
+    `Требования к отчёту: ${instructions}`,
+    '',
+    'Строгий формат ответа (чистый Markdown на русском языке, БЕЗ обёртки ```markdown и БЕЗ лишних вступлений):',
+    '## Краткий вывод',
+    '(2–3 конкретных предложения: что произошло и в чём суть/первопричина)',
+    '',
+    '## Ключевые ошибки и замечания',
+    '- (конкретные файлы, строки, шаги CI, коды ошибок или важные наблюдения по билду/изменениям; не выдумывай факты, которых нет во входных данных)',
+    '',
+    '## Что делать дальше',
+    '1. (конкретный шаг для исправления или проверки)',
+    '',
+    'Входные данные события / логи:',
+    '```text',
+    rawClipped || params.summary,
+    '```',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+}
+
+function stripThinkingAndFences(raw: string): string {
+  let out = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const fenced = out.match(/^```(?:markdown|md)?\s*\n([\s\S]*?)\n```$/i);
+  if (fenced) {
+    out = fenced[1].trim();
+  }
+  return out;
+}
+
+export function composeWatchAiReportMarkdown(params: {
+  projectName: string;
+  eventKind: TriggerEventKind;
+  eventTitle: string;
+  modelLabel: string;
+  branch?: string | null;
+  runId?: number | string | null;
+  webUrl?: string | null;
+  updatedAt?: string;
+  aiAnalysisMarkdown: string;
+  rawDigestMarkdown?: string;
+}): string {
+  const cleanedAi = stripThinkingAndFences(params.aiAnalysisMarkdown);
+  const ts = params.updatedAt || new Date().toISOString();
+  const lines: string[] = [
+    `# Watch AI-отчёт — ${params.projectName}`,
+    '',
+    `- **Событие:** \`${params.eventKind}\` — ${params.eventTitle}`,
+    ...(params.branch ? [`- **Ветка:** \`${params.branch}\``] : []),
+    ...(params.runId ? [`- **Run ID:** \`${params.runId}\``] : []),
+    ...(params.webUrl ? [`- **Ссылка:** ${params.webUrl}`] : []),
+    `- **Агент-анализатор:** \`${params.modelLabel}\``,
+    `- **Сформировано:** ${ts}`,
+    '',
+    cleanedAi || '_Модель вернула пустой анализ._',
+  ];
+
+  const raw = params.rawDigestMarkdown?.trim();
+  if (raw) {
+    lines.push(
+      '',
+      '---',
+      '',
+      '<details>',
+      '<summary>Исходная техническая выжимка (без ИИ)</summary>',
+      '',
+      raw.slice(0, 15000),
+      '',
+      '</details>',
+    );
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+export function extractShortAiSummaryForChat(
+  aiAnalysisMarkdown: string,
+  maxLen = 900,
+): string {
+  const cleaned = stripThinkingAndFences(aiAnalysisMarkdown);
+  if (!cleaned) return '';
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen).trimEnd()}…`;
+}
 
 export const DEFAULT_WATCH_DIGEST_TEMPLATE = `# {{project_name}} — Сводка наблюдения (Watch)
 

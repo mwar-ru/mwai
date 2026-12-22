@@ -15,6 +15,7 @@ interface PathPickerInputProps {
   value: string;
   onChange: (nextPath: string) => void;
   onCommit?: (nextPath: string) => void;
+  commitOnBlur?: boolean;
   commitButtonLabel?: string;
   helperText?: string;
   mode: 'directory' | 'file' | 'save_file';
@@ -35,6 +36,7 @@ export function PathPickerInput({
   value,
   onChange,
   onCommit,
+  commitOnBlur = false,
   commitButtonLabel,
   helperText,
   mode,
@@ -123,6 +125,11 @@ export function PathPickerInput({
           onKeyDown={(e) => {
             if (e.key === 'Enter' && onCommit) {
               e.preventDefault();
+              onCommit(value);
+            }
+          }}
+          onBlur={() => {
+            if (commitOnBlur && onCommit) {
               onCommit(value);
             }
           }}

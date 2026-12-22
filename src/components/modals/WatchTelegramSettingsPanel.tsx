@@ -19,6 +19,7 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Sparkles,
   Terminal,
   Trash2,
   Users,
@@ -27,15 +28,21 @@ import {
 import type {
   NotificationChannelConfig,
   ProjectSession,
+  ProviderConfig,
   SettingsState,
   TelegramTriggerConfig,
   TelegramUpdateTransport,
   TriggerEventKind,
+  WatchAiAnalysisConfig,
 } from '../../types/mwai';
 import {
+  DEFAULT_WATCH_AI_INSTRUCTIONS,
   DEFAULT_WATCH_DIGEST_TEMPLATE,
   DEFAULT_WATCH_KNOWLEDGE_FOLDER,
+  normalizeWatchAiAnalysisConfig,
+  resolveWatchAiTarget,
 } from '../../core/watchKnowledge';
+import { isLocalProviderUrl } from '../../core/providerPresets';
 import {
   buildTelegramDeviceTag,
   createDefaultTelegramTriggerConfig,
@@ -59,6 +66,10 @@ import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
 
 interface WatchTelegramSettingsPanelProps {
   settings: SettingsState;
+  providers?: ProviderConfig[];
+  selectedProviderId?: string;
+  selectedModel?: string;
+  favoriteModelKeys?: string[];
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onTestTelegramTrigger?: () => Promise<string>;
   onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
@@ -117,6 +128,10 @@ function formatHookTime(iso: string): string {
 
 export function WatchTelegramSettingsPanel({
   settings,
+  providers = [],
+  selectedProviderId,
+  selectedModel,
+  favoriteModelKeys = [],
   onUpdateSettings,
   onTestTelegramTrigger,
   onSyncTelegramCommands,
@@ -143,6 +158,40 @@ export function WatchTelegramSettingsPanel({
       ...(settings.telegramConfig?.profile ?? {}),
     },
   };
+
+  const watchAi: WatchAiAnalysisConfig = useMemo(
+    () => normalizeWatchAiAnalysisConfig(settings.watchAiAnalysis),
+    [settings.watchAiAnalysis],
+  );
+
+  const resolvedWatchAiTarget = useMemo(
+    () =>
+      resolveWatchAiTarget({
+        config: watchAi,
+        providers,
+        selectedProviderId,
+        selectedModel,
+        favoriteModelKeys,
+      }),
+    [watchAi, providers, selectedProviderId, selectedModel, favoriteModelKeys],
+  );
+
+  const patchWatchAi = (patch: Partial<WatchAiAnalysisConfig>) => {
+    const next: WatchAiAnalysisConfig = {
+      ...watchAi,
+      ...patch,
+      events: {
+        ...watchAi.events,
+        ...(patch.events ?? {}),
+      },
+    };
+    onUpdateSettings({ watchAiAnalysis: next });
+  };
+
+  const selectedManualProvider = useMemo(
+    () => providers.find((p) => p.id === watchAi.providerId) ?? null,
+    [providers, watchAi.providerId],
+  );
 
   const channels = settings.notificationChannels ?? [];
 
@@ -505,6 +554,274 @@ export function WatchTelegramSettingsPanel({
             <code>{'{{overview}}'}</code>, <code>{'{{recent_changes}}'}</code>,{' '}
             <code>{'{{alerts}}'}</code>, <code>{'{{plan_summary}}'}</code>.
           </p>
+        </div>
+      </section>
+
+      {/* Primary AI Triage & Ready-to-Share .md Report for Watched Events */}
+      <section
+        data-testid="watch-ai-analysis-section"
+        className="rounded-xl border border-slate-300/60 bg-white/75 p-4 space-y-3.5 dark:border-slate-800 dark:bg-slate-900/65"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-700 dark:text-violet-300">
+              <Sparkles className="h-4 w-4" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                Первичный ИИ-анализ событий и готовый .md-отчёт
+              </h3>
+              <p className="mt-0.5 text-[0.71875rem] text-slate-500 dark:text-slate-400">
+                Агент-наблюдатель автоматически разбирает выбранные события (по умолчанию — сбои CI и ошибки агента) и формирует чистую <code>.md</code>-выжимку, которую можно сразу переслать в другой чат или разработчику без ручного разбора логов.
+              </p>
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 rounded-lg border border-slate-300/80 bg-slate-50 px-3 py-1.5 font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 shrink-0">
+            <input
+              type="checkbox"
+              data-testid="watch-ai-enabled-toggle"
+              checked={watchAi.enabled}
+              onChange={(e) => patchWatchAi({ enabled: e.target.checked })}
+              className="h-4 w-4 accent-violet-600"
+            />
+            Включить ИИ-разбор
+          </label>
+        </div>
+
+        <div className={watchAi.enabled ? 'space-y-3.5' : 'space-y-3.5 opacity-60 pointer-events-none'}>
+          {/* Model selection mode */}
+          <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3 space-y-2.5 dark:border-slate-800 dark:bg-slate-950/50">
+            <div className="font-medium text-slate-800 dark:text-slate-100">
+              Модель для первичного анализа
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label
+                className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 transition ${
+                  watchAi.modelMode === 'auto_local'
+                    ? 'border-violet-500/60 bg-violet-500/10 text-slate-900 dark:text-slate-50'
+                    : 'border-slate-200/80 bg-white/70 text-slate-700 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="watch-ai-model-mode"
+                  data-testid="watch-ai-mode-auto-local"
+                  checked={watchAi.modelMode === 'auto_local'}
+                  onChange={() => patchWatchAi({ modelMode: 'auto_local' })}
+                  className="mt-0.5 accent-violet-600"
+                />
+                <div className="min-w-0">
+                  <div className="font-medium">Авто: любая локальная модель</div>
+                  <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    По умолчанию использует только доступный локальный провайдер (облачные API без ручного выбора не расходуются).
+                  </div>
+                </div>
+              </label>
+
+              <label
+                className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 transition ${
+                  watchAi.modelMode === 'manual'
+                    ? 'border-violet-500/60 bg-violet-500/10 text-slate-900 dark:text-slate-50'
+                    : 'border-slate-200/80 bg-white/70 text-slate-700 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="watch-ai-model-mode"
+                  data-testid="watch-ai-mode-manual"
+                  checked={watchAi.modelMode === 'manual'}
+                  onChange={() => {
+                    const fallbackProv =
+                      providers.find((p) => p.id === watchAi.providerId) ||
+                      providers.find((p) => p.id === selectedProviderId) ||
+                      providers[0];
+                    const fallbackModel =
+                      watchAi.model ||
+                      (fallbackProv && selectedProviderId === fallbackProv.id && selectedModel
+                        ? selectedModel
+                        : fallbackProv?.models?.[0] || '');
+                    patchWatchAi({
+                      modelMode: 'manual',
+                      providerId: fallbackProv?.id ?? '',
+                      model: fallbackModel,
+                    });
+                  }}
+                  className="mt-0.5 accent-violet-600"
+                />
+                <div className="min-w-0">
+                  <div className="font-medium">Выбрать модель вручную</div>
+                  <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    Любой провайдер и модель (локальная или облачная) на ваш выбор.
+                  </div>
+                </div>
+              </label>
+            </div>
+
+            {watchAi.modelMode === 'manual' && (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 pt-1">
+                <div>
+                  <label
+                    htmlFor="watch-ai-provider-select"
+                    className="mb-1 block text-[0.6875rem] font-medium text-slate-600 dark:text-slate-300"
+                  >
+                    Провайдер
+                  </label>
+                  <select
+                    id="watch-ai-provider-select"
+                    data-testid="watch-ai-provider-select"
+                    value={watchAi.providerId ?? ''}
+                    onChange={(e) => {
+                      const nextProvId = e.target.value;
+                      const nextProv = providers.find((p) => p.id === nextProvId);
+                      const nextModel =
+                        nextProv?.favoriteModels?.[0] || nextProv?.models?.[0] || '';
+                      patchWatchAi({ providerId: nextProvId, model: nextModel });
+                    }}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-violet-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                  >
+                    <option value="">— Выберите провайдера —</option>
+                    {providers.map((p) => {
+                      const isLoc = !p.isOnline || isLocalProviderUrl(p.baseUrl);
+                      return (
+                        <option key={p.id} value={p.id}>
+                          {p.name} ({isLoc ? 'локальный' : 'облачный'})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="watch-ai-model-select"
+                    className="mb-1 block text-[0.6875rem] font-medium text-slate-600 dark:text-slate-300"
+                  >
+                    Модель
+                  </label>
+                  {selectedManualProvider && selectedManualProvider.models.length > 0 ? (
+                    <select
+                      id="watch-ai-model-select"
+                      data-testid="watch-ai-model-select"
+                      value={watchAi.model ?? ''}
+                      onChange={(e) => patchWatchAi({ model: e.target.value })}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-violet-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    >
+                      {!selectedManualProvider.models.includes(watchAi.model ?? '') &&
+                        watchAi.model && (
+                          <option value={watchAi.model}>{watchAi.model}</option>
+                        )}
+                      {selectedManualProvider.models.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      id="watch-ai-model-select"
+                      data-testid="watch-ai-model-input"
+                      type="text"
+                      value={watchAi.model ?? ''}
+                      onChange={(e) => patchWatchAi({ model: e.target.value })}
+                      placeholder="Введите ID модели…"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-violet-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                  )}
+                </div>
+              </div>
+            )}
+
+            <div
+              data-testid="watch-ai-resolved-status"
+              className={`rounded-md px-2.5 py-1.5 text-[0.6875rem] ${
+                resolvedWatchAiTarget.ok
+                  ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-500/10 text-amber-800 dark:text-amber-300'
+              }`}
+            >
+              {resolvedWatchAiTarget.ok ? (
+                <>
+                  Активный анализатор:{' '}
+                  <strong className="font-mono">{resolvedWatchAiTarget.label}</strong>
+                </>
+              ) : (
+                <>
+                  {resolvedWatchAiTarget.reason} При срабатывании будет отправлена обычная техническая выжимка без ИИ.
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Events matrix */}
+          <div className="space-y-1.5">
+            <div className="font-medium text-slate-700 dark:text-slate-300">
+              Для каких событий запускать первичный ИИ-разбор
+            </div>
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              {TRIGGER_EVENT_DESCRIPTORS.map((ev) => (
+                <label
+                  key={ev.kind}
+                  className="flex cursor-pointer items-start gap-2 rounded-lg border border-slate-200/80 bg-white/70 px-2.5 py-2 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900/50 dark:hover:bg-slate-800/60"
+                >
+                  <input
+                    type="checkbox"
+                    data-testid={`watch-ai-event-${ev.kind}`}
+                    checked={Boolean(watchAi.events[ev.kind])}
+                    onChange={(e) =>
+                      patchWatchAi({
+                        events: {
+                          ...watchAi.events,
+                          [ev.kind]: e.target.checked,
+                        },
+                      })
+                    }
+                    className="mt-0.5 h-3.5 w-3.5 accent-violet-600 shrink-0"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-medium text-slate-800 dark:text-slate-100">
+                      {ev.label}
+                    </div>
+                    <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      {ev.description}
+                    </div>
+                  </div>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          {/* Custom focus instructions */}
+          <div>
+            <div className="mb-1 flex items-center justify-between gap-2">
+              <label
+                htmlFor="watch-ai-instructions-input"
+                className="font-medium text-slate-700 dark:text-slate-300"
+              >
+                Что включать в готовый .md-отчёт (опционально)
+              </label>
+              {watchAi.customInstructions?.trim() && (
+                <button
+                  type="button"
+                  onClick={() => patchWatchAi({ customInstructions: '' })}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[0.6875rem] text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  По умолчанию
+                </button>
+              )}
+            </div>
+            <AutoGrowTextarea
+              id="watch-ai-instructions-input"
+              data-testid="watch-ai-instructions-input"
+              value={watchAi.customInstructions ?? ''}
+              onChange={(e) => patchWatchAi({ customInstructions: e.target.value })}
+              placeholder={DEFAULT_WATCH_AI_INSTRUCTIONS}
+              minRows={2}
+              maxHeightPx={160}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-[0.71875rem] leading-relaxed text-slate-800 outline-none focus:border-violet-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            />
+          </div>
         </div>
       </section>
 

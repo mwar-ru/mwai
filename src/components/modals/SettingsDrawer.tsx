@@ -165,6 +165,8 @@ interface SettingsDrawerProps {
   currentVersion: string;
   settings: SettingsState;
   providers: ProviderConfig[];
+  selectedProviderId?: string;
+  selectedModel?: string;
   mcpServers: McpServerConfig[];
   mcpProbes: Record<string, McpProbeResult>;
   slashCommands: SlashCommandConfig[];
@@ -308,6 +310,7 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   settingsSyncFilePath: 'Файл синхронизации',
   settingsSyncEnabled: 'Автосинхронизация настроек',
   watchKnowledgeFolder: 'Папка базы знаний Watch',
+  watchAiAnalysis: 'ИИ-анализ событий Watch',
   telegramConfig: 'Настройки Telegram',
   theme: 'Тема оформления',
   accentColor: 'Акцентный цвет',
@@ -350,6 +353,8 @@ export function SettingsDrawer({
   currentVersion,
   settings,
   providers,
+  selectedProviderId,
+  selectedModel,
   mcpServers,
   mcpProbes,
   slashCommands,
@@ -454,7 +459,7 @@ export function SettingsDrawer({
   const saveFeedbackSeqRef = useRef(0);
   const saveFeedbackTimerRef = useRef<number | null>(null);
   const [appliedChatsFolder, setAppliedChatsFolder] = useState(settings.chatsFolder);
-  const [chatsFolderBusy, setChatsFolderBusy] = useState(false);
+  const chatsFolderDebounceRef = useRef<number | null>(null);
   const [chatsFolderNotice, setChatsFolderNotice] = useState<{ ok: boolean; text: string } | null>(
     null,
   );
@@ -485,6 +490,9 @@ export function SettingsDrawer({
       if (saveFeedbackTimerRef.current !== null) {
         window.clearTimeout(saveFeedbackTimerRef.current);
       }
+      if (chatsFolderDebounceRef.current !== null) {
+        window.clearTimeout(chatsFolderDebounceRef.current);
+      }
     };
   }, []);
 
@@ -493,6 +501,10 @@ export function SettingsDrawer({
       setAppliedChatsFolder(settings.chatsFolder);
       setChatsFolderNotice(null);
       setSaveFeedback(null);
+      if (chatsFolderDebounceRef.current !== null) {
+        window.clearTimeout(chatsFolderDebounceRef.current);
+        chatsFolderDebounceRef.current = null;
+      }
     }
   }, [open, settings.chatsFolder]);
 
@@ -628,11 +640,18 @@ export function SettingsDrawer({
   };
 
   const handleCommitChatsFolder = async (rawPath: string) => {
+    if (chatsFolderDebounceRef.current !== null) {
+      window.clearTimeout(chatsFolderDebounceRef.current);
+      chatsFolderDebounceRef.current = null;
+    }
     const trimmed = rawPath.trim();
     if (!trimmed) {
       const errMsg = 'Укажите непустой путь к папке чатов.';
       setChatsFolderNotice({ ok: false, text: errMsg });
       pushSaveFeedback('error', 'Папка хранения чатов', errMsg);
+      return;
+    }
+    if (trimmed === appliedChatsFolder.trim()) {
       return;
     }
     if (!onApplyChatsFolder) {
@@ -642,7 +661,6 @@ export function SettingsDrawer({
       pushSaveFeedback('saved', 'Папка хранения чатов');
       return;
     }
-    setChatsFolderBusy(true);
     pushSaveFeedback('saving', 'Папка хранения чатов');
     try {
       const res = await onApplyChatsFolder(trimmed);
@@ -657,8 +675,6 @@ export function SettingsDrawer({
       const msg = formatError(err, 'Не удалось применить папку чатов');
       setChatsFolderNotice({ ok: false, text: msg });
       pushSaveFeedback('error', 'Папка хранения чатов', msg);
-    } finally {
-      setChatsFolderBusy(false);
     }
   };
   const [newProvName, setNewProvName] = useState('');
@@ -4116,16 +4132,20 @@ export function SettingsDrawer({
                     onChange={(val) => {
                       setChatsFolderNotice(null);
                       onUpdateSettings({ chatsFolder: val });
+                      if (chatsFolderDebounceRef.current !== null) {
+                        window.clearTimeout(chatsFolderDebounceRef.current);
+                      }
+                      if (val.trim()) {
+                        chatsFolderDebounceRef.current = window.setTimeout(() => {
+                          void handleCommitChatsFolder(val);
+                        }, 800);
+                      }
                     }}
                     onCommit={(val) => {
                       void handleCommitChatsFolder(val);
                     }}
-                    commitButtonLabel={chatsFolderBusy ? 'Применяю…' : 'Применить'}
-                    helperText={
-                      settings.chatsFolder.trim() !== appliedChatsFolder.trim()
-                        ? 'Путь изменён — нажмите «Применить» или Enter, чтобы сохранить и перенести папку чатов.'
-                        : 'Общая папка приложения: в ней сохраняются и загружаются отдельные JSON-файлы чатов.'
-                    }
+                    commitOnBlur
+                    helperText="Общая папка приложения: в ней сохраняются и загружаются отдельные JSON-файлы чатов. Изменения сохраняются автоматически."
                     placeholder="C:\Users\...\Documents\mwai\chats"
                     dialogTitle="Выберите папку хранения чатов"
                     testId="input-chats-folder"
@@ -5155,6 +5175,10 @@ export function SettingsDrawer({
           {section === 'watch_telegram' && (
             <WatchTelegramSettingsPanel
               settings={settings}
+              providers={providers}
+              selectedProviderId={selectedProviderId}
+              selectedModel={selectedModel}
+              favoriteModelKeys={favoriteModelKeys}
               onUpdateSettings={onUpdateSettings}
               onTestTelegramTrigger={onTestTelegramTrigger}
               onSyncTelegramCommands={onSyncTelegramCommands}

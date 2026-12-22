@@ -11,6 +11,7 @@ import type {
 import {
   DEFAULT_WATCH_DIGEST_TEMPLATE,
   DEFAULT_WATCH_KNOWLEDGE_FOLDER,
+  createDefaultWatchAiAnalysisConfig,
 } from '../core/watchKnowledge';
 import { createDefaultTelegramTriggerConfig } from '../core/triggersTelegram';
 
@@ -638,6 +639,7 @@ export const SEED_SETTINGS: SettingsState = {
   updateRepo: 'mwar-ru/mwai',
   watchKnowledgeFolder: DEFAULT_WATCH_KNOWLEDGE_FOLDER,
   watchDigestTemplate: DEFAULT_WATCH_DIGEST_TEMPLATE,
+  watchAiAnalysis: createDefaultWatchAiAnalysisConfig(),
   syncPlansToKnowledgeFolder: true,
   telegramConfig: createDefaultTelegramTriggerConfig(),
 };
@@ -648,7 +650,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.4.3 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.4.4 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

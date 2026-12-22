@@ -83,6 +83,7 @@ import type {
   RecentModelEntry,
   SelfLearningCategory,
   SelfLearningRule,
+  TriggerEventKind,
   SelfLearningScope,
   SettingsState,
   SlashCommandConfig,
@@ -296,15 +297,21 @@ import { buildFeedScopeKey } from './core/feedScrollMemory';
 import {
   DEFAULT_WATCH_DIGEST_TEMPLATE,
   DEFAULT_WATCH_KNOWLEDGE_FOLDER,
+  buildWatchAiAnalysisPrompt,
+  composeWatchAiReportMarkdown,
   createDefaultWatchConfig,
   createDefaultWatchState,
+  extractShortAiSummaryForChat,
   formatPlanMarkdown,
   isReadOnlyAgentPolicy,
   normalizeRemoteRepoInput,
+  normalizeWatchAiAnalysisConfig,
   readKnowledgeDocLocalMirror,
   renderWatchDigestMarkdown,
+  resolveWatchAiTarget,
   sanitizeProjectSlug,
   saveKnowledgeDocLocalMirror,
+  shouldRunWatchAiAnalysis,
 } from './core/watchKnowledge';
 import {
   appendTelegramHookLog,
@@ -6054,40 +6061,196 @@ export default function App() {
     timeoutMs = 18000,
   ): Promise<string | null> => {
     if (!isTauriRuntime()) return null;
+    const allProviders = providersRef.current;
     const provider =
-      providerOverride || providers.find((p) => p.id === selectedProviderId) || providers[0];
-    const model = modelOverride || selectedModel || provider?.models?.[0];
+      providerOverride ||
+      allProviders.find((p) => p.id === selectedProviderIdRef.current) ||
+      allProviders[0];
+    const model = modelOverride || selectedModelRef.current || provider?.models?.[0];
     if (!provider || !model) return null;
-    try {
-      const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
-        providerId: provider.id,
-        model,
-        messages: [{ role: 'user', content: prompt }],
-        reasoningEffort: 'none',
-        generationParams: { temperature: 0.2, max_tokens: 2048 },
-        scopeId: `bg-helper-${Date.now()}`,
-      });
-      if (!started?.request_id) return null;
-      const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        await new Promise((r) => window.setTimeout(r, 250));
-        const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
-          requestId: started.request_id,
-        }).catch(() => null);
-        if (!snap) return null;
-        if (snap.status === 'done') {
-          const text = snap.content.trim();
-          return text || null;
+
+    const cap = resolveModelCapability(capabilityCacheRef.current, provider, model);
+    let effort: ReasoningEffort = clampReasoningEffortForModel('none', cap);
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
+          providerId: provider.id,
+          model,
+          messages: [{ role: 'user', content: prompt }],
+          reasoningEffort: effort,
+          generationParams: { temperature: 0.2, max_tokens: 2048 },
+          scopeId: `bg-helper-${Date.now()}`,
+        });
+        if (!started?.request_id) return null;
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          await new Promise((r) => window.setTimeout(r, 250));
+          const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+            requestId: started.request_id,
+          }).catch(() => null);
+          if (!snap) return null;
+          if (snap.status === 'done') {
+            const text = snap.content.trim();
+            return text || null;
+          }
+          if (snap.status === 'error') {
+            if (attempt === 0 && snap.error) {
+              const adapted = handleReasoningEffortError(provider.id, model, snap.error);
+              if (adapted) {
+                effort = adapted.levels[0] ?? adapted.fallbackEffort;
+                break;
+              }
+            }
+            return null;
+          }
+          if (snap.status === 'stopped') {
+            return null;
+          }
         }
-        if (snap.status === 'error' || snap.status === 'stopped') {
+        if (Date.now() >= deadline) {
+          void invokeBackend('stop_llm_request', { requestId: started.request_id }).catch(() => {});
           return null;
         }
+      } catch (err) {
+        if (attempt === 0) {
+          const adapted = handleReasoningEffortError(
+            provider.id,
+            model,
+            formatError(err, ''),
+          );
+          if (adapted) {
+            effort = adapted.levels[0] ?? adapted.fallbackEffort;
+            continue;
+          }
+        }
+        return null;
       }
-      void invokeBackend('stop_llm_request', { requestId: started.request_id }).catch(() => {});
-      return null;
-    } catch {
+    }
+    return null;
+  };
+
+  const runWatchAiAnalysisForEvent = async (params: {
+    project?: ProjectSession | null;
+    projectName: string;
+    eventKind: TriggerEventKind;
+    eventTitle: string;
+    summary: string;
+    rawDetails: string;
+    branch?: string | null;
+    runId?: number | string | null;
+    webUrl?: string | null;
+  }): Promise<{
+    reportMarkdown: string;
+    chatSummary: string;
+    modelLabel: string;
+    savedPath: string;
+    filename: string;
+  } | null> => {
+    const cfg = normalizeWatchAiAnalysisConfig(settingsRef.current.watchAiAnalysis);
+    if (!shouldRunWatchAiAnalysis(cfg, params.eventKind)) return null;
+
+    const target = resolveWatchAiTarget({
+      config: cfg,
+      providers: providersRef.current,
+      selectedProviderId: selectedProviderIdRef.current,
+      selectedModel: selectedModelRef.current,
+      favoriteModelKeys,
+    });
+
+    if (!target.ok) {
+      appendLog(
+        'info',
+        'watch::ai',
+        `ИИ-разбор [${params.eventKind}] для «${params.projectName}» пропущен: ${target.reason}`,
+      );
       return null;
     }
+
+    if (!isTauriRuntime()) {
+      return null;
+    }
+
+    appendLog(
+      'info',
+      'watch::ai',
+      `Запускаю первичный ИИ-разбор [${params.eventKind}] для «${params.projectName}» через ${target.label}…`,
+    );
+
+    const prompt = buildWatchAiAnalysisPrompt({
+      projectName: params.projectName,
+      remoteRepo: params.project?.remoteRepo,
+      branch: params.branch ?? params.project?.gitBranch,
+      eventKind: params.eventKind,
+      eventTitle: params.eventTitle,
+      summary: params.summary,
+      rawDetails: params.rawDetails,
+      customFocus: params.project?.watchConfig?.customFocus,
+      customInstructions: cfg.customInstructions,
+    });
+
+    const aiText = await runQuickLlmTextCompletion(
+      prompt,
+      target.provider,
+      target.model,
+      60000,
+    );
+
+    if (!aiText) {
+      appendLog(
+        'warn',
+        'watch::ai',
+        `Не удалось получить ИИ-разбор [${params.eventKind}] от ${target.label} — использую обычную техническую выжимку.`,
+      );
+      return null;
+    }
+
+    const reportMarkdown = composeWatchAiReportMarkdown({
+      projectName: params.projectName,
+      eventKind: params.eventKind,
+      eventTitle: params.eventTitle,
+      modelLabel: target.label,
+      branch: params.branch ?? params.project?.gitBranch,
+      runId: params.runId,
+      webUrl: params.webUrl,
+      aiAnalysisMarkdown: aiText,
+      rawDigestMarkdown: params.rawDetails,
+    });
+
+    const chatSummary = extractShortAiSummaryForChat(aiText, 950);
+    const slug = sanitizeProjectSlug(params.projectName || params.project?.id || 'project');
+    const relFile =
+      params.eventKind === 'ci_failed' || params.eventKind === 'ci_passed'
+        ? 'LAST-CI-REPORT.md'
+        : 'LAST-EVENT-REPORT.md';
+    const baseDir = settingsRef.current.watchKnowledgeFolder || DEFAULT_WATCH_KNOWLEDGE_FOLDER;
+    saveKnowledgeDocLocalMirror(slug, relFile, reportMarkdown);
+    let savedPath = `${baseDir}/${slug}/${relFile}`;
+    try {
+      const p = await invokeBackend<string>('save_project_knowledge_doc', {
+        baseFolder: baseDir,
+        projectSlug: slug,
+        relativeFile: relFile,
+        content: reportMarkdown,
+      });
+      if (p) savedPath = p;
+    } catch (err) {
+      appendLog('warn', 'watch::ai', formatError(err, `Не удалось сохранить ${relFile}`));
+    }
+
+    appendLog(
+      'info',
+      'watch::ai',
+      `Готов ИИ-отчёт [${params.eventKind}] для «${params.projectName}» (${target.label}) → ${savedPath}`,
+    );
+
+    return {
+      reportMarkdown,
+      chatSummary,
+      modelLabel: target.label,
+      savedPath,
+      filename: `${slug}-${params.eventKind}-ai-report.md`,
+    };
   };
 
   const buildFreshAgentSystemPrompt = (proj: ProjectSession) => {
@@ -7964,13 +8127,43 @@ export default function App() {
   const dispatchTriggerEvent = async (payload: TriggerEventPayload): Promise<boolean> => {
     const cfg = settingsRef.current.telegramConfig;
     const deviceName = payload.deviceName || getClientDeviceLabel();
-    const signedPayload: TriggerEventPayload = { ...payload, deviceName };
+    let effectivePayload: TriggerEventPayload = { ...payload, deviceName };
     appendLog('info', 'trigger::event', `[${payload.kind}] ${payload.projectName}: ${payload.title}`);
+
+    if (
+      !payload.aiAnalyzed &&
+      shouldRunWatchAiAnalysis(settingsRef.current.watchAiAnalysis, payload.kind)
+    ) {
+      const targetProj = payload.projectId
+        ? projectsRef.current.find((p) => p.id === payload.projectId) ?? null
+        : null;
+      const aiRes = await runWatchAiAnalysisForEvent({
+        project: targetProj,
+        projectName: payload.projectName,
+        eventKind: payload.kind,
+        eventTitle: payload.title,
+        summary: payload.summary,
+        rawDetails: payload.detailsMarkdown || payload.summary,
+        branch: targetProj?.gitBranch,
+        webUrl: payload.url,
+      });
+      if (aiRes) {
+        effectivePayload = {
+          ...effectivePayload,
+          aiAnalyzed: true,
+          summary: `${payload.summary}\n\nИИ-разбор (${aiRes.modelLabel}):\n${aiRes.chatSummary.slice(0, 650)}`,
+          detailsMarkdown: aiRes.reportMarkdown,
+          attachmentFilename: payload.attachmentFilename || aiRes.filename,
+        };
+      }
+    }
+
+    const signedPayload: TriggerEventPayload = effectivePayload;
 
     const channels = getMatchingNotificationChannels(
       resolveEffectiveNotificationChannels(settingsRef.current),
-      payload.kind,
-      payload.projectId,
+      effectivePayload.kind,
+      effectivePayload.projectId,
     );
     if (channels.length === 0) {
       return false;
@@ -7988,7 +8181,7 @@ export default function App() {
         if (!chatId) continue;
         const msgPayload = ch.includeDeviceSignature
           ? signedPayload
-          : { ...payload, deviceName: undefined };
+          : { ...effectivePayload, deviceName: undefined };
         const text = formatTelegramTriggerMessage(msgPayload);
 
         if (!isTauriRuntime()) {
@@ -8030,10 +8223,10 @@ export default function App() {
           });
           const shouldAttachMd =
             Boolean(ch.attachMarkdownDigest) &&
-            (Boolean(payload.detailsMarkdown) ||
-              payload.kind === 'ci_failed' ||
-              payload.kind === 'watch_alert' ||
-              payload.kind === 'agent_finished');
+            (Boolean(effectivePayload.detailsMarkdown) ||
+              effectivePayload.kind === 'ci_failed' ||
+              effectivePayload.kind === 'watch_alert' ||
+              effectivePayload.kind === 'agent_finished');
           if (shouldAttachMd) {
             const doc = buildTriggerDigestAttachment(msgPayload);
             await invokeBackend('telegram_send_document', {
@@ -8062,7 +8255,9 @@ export default function App() {
         const valid = validateWebhookUrl(url);
         if (!valid.ok) continue;
         const envelope = buildUnifiedNotificationEnvelope(
-          ch.includeDeviceSignature ? signedPayload : { ...payload, deviceName: undefined },
+          ch.includeDeviceSignature
+            ? signedPayload
+            : { ...effectivePayload, deviceName: undefined },
           ch.includeDeviceSignature ? deviceName : null,
           ch.includeDeviceSignature,
         );
@@ -8576,7 +8771,48 @@ export default function App() {
           notifyModelOutcome('error');
         }
         if (manual || (hadBaseline && isNewFailure)) {
+          const aiFailReport = await runWatchAiAnalysisForEvent({
+            project: proj,
+            projectName: proj.name,
+            eventKind: 'ci_failed',
+            eventTitle: 'Watch обнаружил падение CI',
+            summary: ciSummary,
+            rawDetails: ciErrorDigestMd || alertsText,
+            branch: proj.gitBranch,
+            runId: ciRunId,
+            webUrl: ciAlertUrl,
+          });
+          if (aiFailReport) {
+            const enrichedOverview = renderWatchDigestMarkdown({
+              template: settingsRef.current.watchDigestTemplate || DEFAULT_WATCH_DIGEST_TEMPLATE,
+              project: proj,
+              updatedAt: nowIso,
+              ciStatus: ciSummary,
+              overview: proj.remoteRepo
+                ? `Наблюдение в режиме «Только чтение» за ${proj.remoteRepo} (ветка ${proj.gitBranch}).`
+                : `Наблюдение в режиме «Только чтение» за проектом ${proj.name} (ветка ${proj.gitBranch}).`,
+              recentChanges: gitSummary,
+              alerts: `${aiFailReport.chatSummary}\n\n_Полный готовый отчёт (${aiFailReport.modelLabel}): \`${aiFailReport.savedPath}\`_`,
+            });
+            saveKnowledgeDocLocalMirror(slug, 'OVERVIEW.md', enrichedOverview);
+            if (isTauriRuntime()) {
+              void invokeBackend<string>('save_project_knowledge_doc', {
+                baseFolder: baseDir,
+                projectSlug: slug,
+                relativeFile: 'OVERVIEW.md',
+                content: enrichedOverview,
+              }).catch(() => {});
+            }
+            setWatchDigestModal((prev) =>
+              prev && prev.open && prev.projectId === projectId
+                ? { ...prev, markdown: enrichedOverview }
+                : prev,
+            );
+          }
           if (shouldPostToChat) {
+            const aiChatBlock = aiFailReport
+              ? `\n\n---\n**Первичный ИИ-разбор** (\`${aiFailReport.modelLabel}\`):\n\n${aiFailReport.chatSummary}\n\n_Готовый .md-отчёт сохранён: \`${aiFailReport.savedPath}\`_`
+              : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
               {
@@ -8584,7 +8820,7 @@ export default function App() {
                 role: 'assistant',
                 isSystemTrigger: true,
                 systemTriggerSummary: `Watch: обнаружен сбой CI — ${ciSummary}`,
-                content: `**Watch [${proj.name}]**: ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}`,
+                content: `**Watch [${proj.name}]**: ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}${aiChatBlock}`,
                 createdAt: formatTime(),
                 inContext: false,
                 temporaryContext: false,
@@ -8596,10 +8832,14 @@ export default function App() {
             projectId: proj.id,
             projectName: proj.name,
             title: 'Watch обнаружил падение CI',
-            summary: ciSummary,
-            actionRequired: 'перешлите вложенный .md с ошибками агенту или отправьте команду на исправление.',
-            detailsMarkdown: ciErrorDigestMd || digestMd,
+            summary: aiFailReport
+              ? `${ciSummary}\n\nИИ-разбор (${aiFailReport.modelLabel}):\n${aiFailReport.chatSummary.slice(0, 650)}`
+              : ciSummary,
+            actionRequired: 'перешлите готовый вложенный .md-отчёт агенту или отправьте команду на исправление.',
+            detailsMarkdown: aiFailReport?.reportMarkdown || ciErrorDigestMd || digestMd,
+            attachmentFilename: aiFailReport?.filename,
             url: ciAlertUrl,
+            aiAnalyzed: true,
           });
         }
       } else if (!ciCheckFailed && ciPhase === 'pending') {
@@ -8610,7 +8850,21 @@ export default function App() {
         });
         persistWatchCiStateMap();
         if (manual || (hadBaseline && (hasNewRunId || phaseChanged))) {
+          const aiPendingReport = await runWatchAiAnalysisForEvent({
+            project: proj,
+            projectName: proj.name,
+            eventKind: 'watch_alert',
+            eventTitle: 'Watch: запущен новый CI',
+            summary: ciSummary,
+            rawDetails: `${ciSummary}\n\n${gitSummary}`,
+            branch: proj.gitBranch,
+            runId: ciRunId,
+            webUrl: ciAlertUrl,
+          });
           if (shouldPostToChat) {
+            const aiChatBlock = aiPendingReport
+              ? `\n\n---\n**Замечания наблюдателя** (\`${aiPendingReport.modelLabel}\`):\n\n${aiPendingReport.chatSummary}\n\n_Отчёт: \`${aiPendingReport.savedPath}\`_`
+              : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
               {
@@ -8618,7 +8872,7 @@ export default function App() {
                 role: 'assistant',
                 isSystemTrigger: true,
                 systemTriggerSummary: `Watch: выполняется CI — ${ciSummary}`,
-                content: `**Watch [${proj.name}]**: запущен новый Actions/CI — ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}`,
+                content: `**Watch [${proj.name}]**: запущен новый Actions/CI — ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}${aiChatBlock}`,
                 createdAt: formatTime(),
                 inContext: false,
                 temporaryContext: false,
@@ -8630,8 +8884,13 @@ export default function App() {
             projectId: proj.id,
             projectName: proj.name,
             title: 'Watch: запущен новый CI',
-            summary: ciSummary,
+            summary: aiPendingReport
+              ? `${ciSummary}\n\nИИ-разбор (${aiPendingReport.modelLabel}):\n${aiPendingReport.chatSummary.slice(0, 650)}`
+              : ciSummary,
+            detailsMarkdown: aiPendingReport?.reportMarkdown,
+            attachmentFilename: aiPendingReport?.filename,
             url: ciAlertUrl,
+            aiAnalyzed: true,
           });
         }
         if (manual) {
@@ -8654,7 +8913,21 @@ export default function App() {
           const title = recoveredFromFailure
             ? 'Watch: сборка восстановлена'
             : 'Watch: сборка успешно завершена';
+          const aiSuccessReport = await runWatchAiAnalysisForEvent({
+            project: proj,
+            projectName: proj.name,
+            eventKind: 'ci_passed',
+            eventTitle: title,
+            summary: ciSummary,
+            rawDetails: `${title}\n${ciSummary}\n\n${gitSummary}\n\n${digestMd}`,
+            branch: proj.gitBranch,
+            runId: ciRunId,
+            webUrl: ciAlertUrl,
+          });
           if (shouldPostToChat) {
+            const aiChatBlock = aiSuccessReport
+              ? `\n\n---\n**Отчёт наблюдателя** (\`${aiSuccessReport.modelLabel}\`):\n\n${aiSuccessReport.chatSummary}\n\n_Готовый .md-отчёт: \`${aiSuccessReport.savedPath}\`_`
+              : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
               {
@@ -8662,7 +8935,7 @@ export default function App() {
                 role: 'assistant',
                 isSystemTrigger: true,
                 systemTriggerSummary: `${title} — ${ciSummary}`,
-                content: `**${title} [${proj.name}]**: ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}`,
+                content: `**${title} [${proj.name}]**: ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}${aiChatBlock}`,
                 createdAt: formatTime(),
                 inContext: false,
                 temporaryContext: false,
@@ -8674,8 +8947,13 @@ export default function App() {
             projectId: proj.id,
             projectName: proj.name,
             title,
-            summary: ciSummary,
+            summary: aiSuccessReport
+              ? `${ciSummary}\n\nИИ-разбор (${aiSuccessReport.modelLabel}):\n${aiSuccessReport.chatSummary.slice(0, 650)}`
+              : ciSummary,
+            detailsMarkdown: aiSuccessReport?.reportMarkdown,
+            attachmentFilename: aiSuccessReport?.filename,
             url: ciAlertUrl,
+            aiAnalyzed: true,
           });
         }
         if (manual) {
@@ -13297,6 +13575,8 @@ export default function App() {
         currentVersion={currentVersion}
         settings={settings}
         providers={providers}
+        selectedProviderId={selectedProviderId}
+        selectedModel={selectedModel}
         mcpServers={mcpServers}
         mcpProbes={mcpProbes}
         slashCommands={slashCommands}

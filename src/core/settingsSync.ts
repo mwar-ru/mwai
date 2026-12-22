@@ -470,6 +470,9 @@ export function computePortableSettingsDiff(
   ) {
     changes.push('Параметры агента');
   }
+  if (stableJson(ps.watchAiAnalysis) !== stableJson(ns.watchAiAnalysis)) {
+    changes.push('ИИ-анализ событий Watch');
+  }
   if (stableJson(ps.promptTemplates) !== stableJson(ns.promptTemplates)) {
     changes.push('Шаблоны системных промптов');
   }
@@ -1303,6 +1306,7 @@ function extractSectionValue(
         webSearchEnabled: s.webSearchEnabled,
         syncPlansToKnowledgeFolder: s.syncPlansToKnowledgeFolder,
         watchDigestTemplate: s.watchDigestTemplate,
+        watchAiAnalysis: s.watchAiAnalysis,
       };
     case 'git':
       return {
@@ -1576,6 +1580,7 @@ export function resolveSyncConflictSelections(input: {
       webSearchEnabled: ls.webSearchEnabled,
       syncPlansToKnowledgeFolder: ls.syncPlansToKnowledgeFolder,
       watchDigestTemplate: ls.watchDigestTemplate,
+      watchAiAnalysis: ls.watchAiAnalysis,
     });
   }
   if (pick('git') === 'local') {

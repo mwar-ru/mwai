@@ -423,6 +423,17 @@ export interface SettingsSyncHistoryEntry {
   changes: string[];
 }
 
+export type WatchAiModelMode = 'auto_local' | 'manual';
+
+export interface WatchAiAnalysisConfig {
+  enabled: boolean;
+  events: Partial<Record<TriggerEventKind, boolean>>;
+  modelMode: WatchAiModelMode;
+  providerId?: string;
+  model?: string;
+  customInstructions?: string;
+}
+
 export interface SettingsState {
   theme: ThemeMode;
   wallpaper: WallpaperStyle;
@@ -440,6 +451,7 @@ export interface SettingsState {
   watchKnowledgeFolder?: string;
   platformPaths?: Partial<Record<PlatformKind, PlatformPathsConfig>>;
   watchDigestTemplate?: string;
+  watchAiAnalysis?: WatchAiAnalysisConfig;
   syncPlansToKnowledgeFolder?: boolean;
   telegramConfig?: TelegramTriggerConfig;
   notificationChannels?: NotificationChannelConfig[];

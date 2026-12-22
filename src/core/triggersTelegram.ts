@@ -16,6 +16,7 @@ export interface TriggerEventPayload {
   url?: string;
   timestampIso?: string;
   deviceName?: string;
+  aiAnalyzed?: boolean;
 }
 
 export function normalizeTelegramDeviceName(raw?: string | null): string {
