@@ -540,11 +540,53 @@ impl AppState {
         description: Option<String>,
         policy: Option<AgentPolicy>,
     ) -> Result<ProjectEntry, String> {
-        let proj = self
-            .projects
-            .iter_mut()
-            .find(|p| p.id == project_id)
-            .ok_or_else(|| format!("Project not found: {project_id}"))?;
+        let existing_idx = self.projects.iter().position(|p| p.id == project_id);
+        let idx = match existing_idx {
+            Some(i) => i,
+            None => {
+                let resolved_name = name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Project")
+                    .to_string();
+                let resolved_root = root_path
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string();
+                let has_agents = !resolved_root.is_empty()
+                    && std::path::Path::new(&resolved_root).join("AGENTS.md").is_file();
+                let entry = ProjectEntry {
+                    id: project_id.to_string(),
+                    name: resolved_name,
+                    root_path: resolved_root,
+                    remote_repo: remote_repo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    description: description
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    git_dir_override: git_dir_override
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    policy: policy.unwrap_or(AgentPolicy::Auto),
+                    has_agents_md: has_agents,
+                    preview_running: false,
+                    messages: Vec::new(),
+                };
+                self.projects.insert(0, entry);
+                0
+            }
+        };
+
+        let proj = &mut self.projects[idx];
 
         if let Some(n) = name {
             let trimmed = n.trim();

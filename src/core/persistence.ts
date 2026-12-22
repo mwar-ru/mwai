@@ -78,6 +78,19 @@ export interface RustGitStatusSummary {
   raw: string;
 }
 
+export interface RustGitSyncStatus {
+  branch: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  dirty_count: number;
+  clean: boolean;
+  last_commit: string | null;
+  has_git: boolean;
+  message: string;
+  output: string;
+}
+
 function formatDisplayTime(isoOrShort: string): string {
   if (/^\d{2}:\d{2}$/.test(isoOrShort)) return isoOrShort;
   const parsed = Date.parse(isoOrShort);

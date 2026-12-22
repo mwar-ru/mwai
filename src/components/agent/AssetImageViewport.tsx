@@ -42,6 +42,9 @@ export function AssetImageViewport({
 
   const [naturalDims, setNaturalDims] = useState<{ w: number; h: number } | null>(null);
   const [isDragging, setIsDragging] = useState(false);
+  const naturalDimsRef = useRef<{ w: number; h: number } | null>(null);
+  naturalDimsRef.current = naturalDims;
+  const userAdjustedZoomRef = useRef(false);
 
   const activePointersRef = useRef<Map<number, PointerPoint>>(new Map());
   const dragStartRef = useRef<{
@@ -61,26 +64,42 @@ export function AssetImageViewport({
   const fitToViewport = useCallback(
     (dims?: { w: number; h: number } | null) => {
       const box = containerRef.current?.getBoundingClientRect();
-      const targetDims = dims ?? naturalDims;
-      if (box && targetDims && targetDims.w > 0 && targetDims.h > 0) {
-        const fit = computeFitZoom(box.width, box.height, targetDims.w, targetDims.h, 24);
+      const targetDims = dims ?? naturalDimsRef.current;
+      userAdjustedZoomRef.current = false;
+      if (box && box.width > 8 && box.height > 8 && targetDims && targetDims.w > 0 && targetDims.h > 0) {
+        const fit = computeFitZoom(box.width, box.height, targetDims.w, targetDims.h, 16);
         setTransform({ zoom: fit, panX: 0, panY: 0 });
       } else {
         setTransform({ zoom: 1, panX: 0, panY: 0 });
       }
     },
-    [naturalDims],
+    [],
   );
 
   // Reset transform whenever asset source changes
   useEffect(() => {
     setNaturalDims(null);
+    naturalDimsRef.current = null;
+    userAdjustedZoomRef.current = false;
     setTransform({ zoom: 1, panX: 0, panY: 0 });
     activePointersRef.current.clear();
     dragStartRef.current = null;
     pinchStartRef.current = null;
     setIsDragging(false);
   }, [src]);
+
+  // Refit image smoothly when split-pane container resizes (unless user zoomed manually)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      if (!userAdjustedZoomRef.current && naturalDimsRef.current) {
+        fitToViewport(naturalDimsRef.current);
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [fitToViewport]);
 
   // Non-passive wheel listener so Ctrl+Wheel / trackpad pinch zooms the preview without zooming the whole window
   useEffect(() => {
@@ -90,6 +109,7 @@ export function AssetImageViewport({
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
       e.stopPropagation();
+      userAdjustedZoomRef.current = true;
       const rect = el.getBoundingClientRect();
       const focalX = e.clientX - (rect.left + rect.width / 2);
       const focalY = e.clientY - (rect.top + rect.height / 2);
@@ -219,13 +239,14 @@ export function AssetImageViewport({
   const zoomPercent = Math.round(transform.zoom * 100);
 
   const stepZoom = (factor: number) => {
+    userAdjustedZoomRef.current = true;
     setTransform((cur) => computeZoomAtPoint(cur, clampPreviewZoom(cur.zoom * factor), 0, 0));
   };
 
   return (
-    <div className="space-y-2">
+    <div className="flex flex-1 flex-col min-h-0 gap-1.5">
       {/* Zoom controls bar */}
-      <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-slate-300/80 bg-slate-100/80 px-2 py-1 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-900/75">
+      <div className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-slate-300/80 bg-slate-100/80 px-1.5 py-0.5 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-900/75">
         <button
           type="button"
           data-testid="asset-zoom-out"
@@ -248,10 +269,11 @@ export function AssetImageViewport({
           onChange={(e) => {
             const pct = Number(e.target.value);
             if (Number.isFinite(pct)) {
+              userAdjustedZoomRef.current = true;
               setTransform((cur) => computeZoomAtPoint(cur, pct / 100, 0, 0));
             }
           }}
-          className="h-1.5 min-w-[84px] flex-1 cursor-pointer accent-sky-500"
+          className="h-1.5 min-w-[64px] flex-1 cursor-pointer accent-sky-500"
         />
 
         <button
@@ -267,7 +289,7 @@ export function AssetImageViewport({
 
         <span
           data-testid="asset-zoom-percent"
-          className="w-11 text-right font-mono font-medium text-slate-700 dark:text-slate-200 tabular-nums"
+          className="w-10 text-right font-mono font-medium text-slate-700 dark:text-slate-200 tabular-nums"
         >
           {zoomPercent}%
         </span>
@@ -280,13 +302,16 @@ export function AssetImageViewport({
           className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 font-medium text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
         >
           <Minimize2 className="h-3 w-3" />
-          Вписать
+          <span className="hidden sm:inline">Вписать</span>
         </button>
 
         <button
           type="button"
           data-testid="asset-zoom-actual"
-          onClick={() => setTransform({ zoom: 1, panX: 0, panY: 0 })}
+          onClick={() => {
+            userAdjustedZoomRef.current = true;
+            setTransform({ zoom: 1, panX: 0, panY: 0 });
+          }}
           title="Масштаб 1:1 (100%)"
           className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 font-medium text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
         >
@@ -308,7 +333,7 @@ export function AssetImageViewport({
         onPointerCancel={handlePointerEnd}
         onDoubleClick={() => fitToViewport()}
         title="Перетаскивайте ЛКМ или пальцем · Ctrl+колёсико или сведение двумя пальцами — масштаб · Двойной клик — вписать"
-        className={`relative flex h-[300px] min-h-[220px] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-300/80 select-none touch-none dark:border-slate-800 bg-[length:16px_16px] bg-[image:linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16)),linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16))] bg-[position:0_0,8px_8px] ${
+        className={`relative flex flex-1 min-h-[120px] w-full items-center justify-center overflow-hidden rounded-xl border border-slate-300/80 select-none touch-none dark:border-slate-800 bg-[length:16px_16px] bg-[image:linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16)),linear-gradient(45deg,rgba(148,163,184,0.16)_25%,transparent_25%,transparent_75%,rgba(148,163,184,0.16)_75%,rgba(148,163,184,0.16))] bg-[position:0_0,8px_8px] ${
           isDragging ? 'cursor-grabbing' : 'cursor-grab'
         }`}
       >
@@ -322,6 +347,7 @@ export function AssetImageViewport({
             if (img.naturalWidth > 0 && img.naturalHeight > 0) {
               const dims = { w: img.naturalWidth, h: img.naturalHeight };
               setNaturalDims(dims);
+              naturalDimsRef.current = dims;
               onNaturalDimensions?.(dims);
               fitToViewport(dims);
             }

@@ -3,6 +3,9 @@ import type {
   McpServerConfig,
   PlatformKind,
   PlatformPathsConfig,
+  PortableProjectSyncEntry,
+  ProjectPlatformPathsConfig,
+  ProjectSession,
   ProviderConfig,
   SelfLearningRule,
   SettingsState,
@@ -66,6 +69,7 @@ export interface PortableSettingsPayload {
   mcpServers: McpServerConfig[];
   slashCommands: SlashCommandConfig[];
   selfLearningRules: SelfLearningRule[];
+  projects?: PortableProjectSyncEntry[];
 }
 
 export function isPortablePlaceholderPath(rawPath?: string | null): boolean {
@@ -170,6 +174,177 @@ export function sanitizePlatformPathsForTarget(
   return out;
 }
 
+export function sanitizeProjectPlatformPathsForTarget(
+  paths: ProjectPlatformPathsConfig | undefined,
+  targetPlatform: PlatformKind,
+): ProjectPlatformPathsConfig {
+  if (!paths) return {};
+  const out: ProjectPlatformPathsConfig = {};
+  if (paths.rootPath?.trim() && isPathCompatibleWithPlatform(paths.rootPath, targetPlatform)) {
+    out.rootPath = paths.rootPath.trim();
+  }
+  if (
+    paths.gitDirOverride?.trim() &&
+    isPathCompatibleWithPlatform(paths.gitDirOverride, targetPlatform)
+  ) {
+    out.gitDirOverride = paths.gitDirOverride.trim();
+  }
+  return out;
+}
+
+export function extractProjectPlatformPaths(
+  project: Pick<ProjectSession, 'rootPath' | 'gitDirOverride' | 'platformPaths'>,
+  currentPlatform: PlatformKind,
+  previousPlatformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>,
+): Partial<Record<PlatformKind, ProjectPlatformPathsConfig>> {
+  const merged: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>> = {
+    ...(previousPlatformPaths ?? {}),
+    ...(project.platformPaths ?? {}),
+  };
+  const own = sanitizeProjectPlatformPathsForTarget(
+    {
+      rootPath: project.rootPath,
+      gitDirOverride: project.gitDirOverride,
+    },
+    currentPlatform,
+  );
+  if (own.rootPath || own.gitDirOverride) {
+    merged[currentPlatform] = {
+      ...(merged[currentPlatform] ?? {}),
+      ...own,
+    };
+  }
+  return merged;
+}
+
+function normalizeRepoMatchKey(repo?: string): string {
+  return (repo ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\/[^/]+\//, '')
+    .replace(/\.git$/, '')
+    .replace(/\/+$/, '');
+}
+
+export function buildPortableProjectsList(
+  projects: ProjectSession[],
+  currentPlatform: PlatformKind,
+  previousProjects?: PortableProjectSyncEntry[],
+): PortableProjectSyncEntry[] {
+  const prevById = new Map((previousProjects ?? []).map((p) => [p.id, p]));
+  return projects.map((proj) => {
+    const prev = prevById.get(proj.id);
+    const platformPaths = extractProjectPlatformPaths(
+      proj,
+      currentPlatform,
+      prev?.platformPaths,
+    );
+    return {
+      id: proj.id,
+      name: proj.name,
+      description: proj.description,
+      remoteRepo: proj.remoteRepo,
+      policy: proj.policy,
+      trustedAutoRelease: proj.trustedAutoRelease,
+      watchConfig: proj.watchConfig ? { ...proj.watchConfig } : undefined,
+      platformPaths: Object.keys(platformPaths).length > 0 ? platformPaths : undefined,
+    };
+  });
+}
+
+export function mergePortableProjects(
+  incomingProjects: PortableProjectSyncEntry[] | undefined,
+  currentProjects: ProjectSession[],
+  targetPlatform: PlatformKind,
+): ProjectSession[] {
+  if (!Array.isArray(incomingProjects) || incomingProjects.length === 0) {
+    return currentProjects;
+  }
+  const matchedCurrentIds = new Set<string>();
+  const findExisting = (entry: PortableProjectSyncEntry): ProjectSession | undefined => {
+    const byId = currentProjects.find((p) => p.id === entry.id);
+    if (byId) return byId;
+    const normRepo = normalizeRepoMatchKey(entry.remoteRepo);
+    if (normRepo) {
+      const byRepo = currentProjects.find(
+        (p) => !matchedCurrentIds.has(p.id) && normalizeRepoMatchKey(p.remoteRepo) === normRepo,
+      );
+      if (byRepo) return byRepo;
+    }
+    const normName = entry.name.trim().toLowerCase();
+    return currentProjects.find(
+      (p) => !matchedCurrentIds.has(p.id) && p.name.trim().toLowerCase() === normName,
+    );
+  };
+
+  const mergedList: ProjectSession[] = incomingProjects.map((entry) => {
+    const existing = findExisting(entry);
+    if (existing) matchedCurrentIds.add(existing.id);
+
+    const combinedPlatformPaths: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>> = {
+      ...(existing?.platformPaths ?? {}),
+      ...(entry.platformPaths ?? {}),
+    };
+    const existingOwn = existing
+      ? sanitizeProjectPlatformPathsForTarget(
+          { rootPath: existing.rootPath, gitDirOverride: existing.gitDirOverride },
+          targetPlatform,
+        )
+      : {};
+    const targetFromIncoming = sanitizeProjectPlatformPathsForTarget(
+      entry.platformPaths?.[targetPlatform],
+      targetPlatform,
+    );
+    const resolvedRootPath =
+      targetFromIncoming.rootPath ?? existingOwn.rootPath ?? '';
+    const resolvedGitDir =
+      targetFromIncoming.gitDirOverride ?? existingOwn.gitDirOverride;
+
+    if (resolvedRootPath || resolvedGitDir) {
+      combinedPlatformPaths[targetPlatform] = {
+        ...(resolvedRootPath ? { rootPath: resolvedRootPath } : {}),
+        ...(resolvedGitDir ? { gitDirOverride: resolvedGitDir } : {}),
+      };
+    }
+
+    return {
+      id: existing?.id ?? entry.id,
+      name: entry.name || existing?.name || 'project',
+      description: entry.description ?? existing?.description,
+      rootPath: resolvedRootPath,
+      remoteRepo: entry.remoteRepo ?? existing?.remoteRepo,
+      gitBranch: existing?.gitBranch ?? 'main',
+      gitDirOverride: resolvedGitDir,
+      platformPaths:
+        Object.keys(combinedPlatformPaths).length > 0 ? combinedPlatformPaths : undefined,
+      policy: entry.policy ?? existing?.policy ?? 'auto',
+      trustedAutoRelease: entry.trustedAutoRelease ?? existing?.trustedAutoRelease,
+      hasAgentsMd: existing?.hasAgentsMd ?? false,
+      agentsFilesCount: existing?.agentsFilesCount ?? 0,
+      agentsMdContent: existing?.agentsMdContent,
+      previewRunning: existing?.previewRunning ?? false,
+      previewUrl: existing?.previewUrl ?? null,
+      previewHtml: existing?.previewHtml ?? '',
+      files: existing?.files ?? [],
+      messages: existing?.messages ?? [],
+      approvals: existing?.approvals ?? [],
+      ptyLines: existing?.ptyLines ?? [],
+      plan: existing?.plan ?? null,
+      ciWatch: existing?.ciWatch ?? null,
+      watchConfig: entry.watchConfig ?? existing?.watchConfig,
+      watchState: existing?.watchState,
+    };
+  });
+
+  // Keep any strictly local projects not present in the incoming file
+  for (const existing of currentProjects) {
+    if (!matchedCurrentIds.has(existing.id)) {
+      mergedList.push(existing);
+    }
+  }
+  return mergedList;
+}
+
 export function appendSettingsSyncHistory(
   existing: SettingsSyncHistoryEntry[] | undefined,
   entry: SettingsSyncHistoryEntry,
@@ -228,6 +403,7 @@ export function computePortableSettingsDiff(
     mcpServers: McpServerConfig[];
     slashCommands: SlashCommandConfig[];
     selfLearningRules: SelfLearningRule[];
+    projects?: PortableProjectSyncEntry[];
     platform?: PlatformKind;
   },
 ): string[] {
@@ -317,6 +493,12 @@ export function computePortableSettingsDiff(
   const prevRules = Array.isArray(prev.selfLearningRules) ? prev.selfLearningRules : [];
   if (stableJson(prevRules) !== stableJson(next.selfLearningRules)) {
     changes.push(`Правила памяти (${next.selfLearningRules.length})`);
+  }
+
+  if (next.projects && Array.isArray(prev.projects)) {
+    if (stableJson(prev.projects) !== stableJson(next.projects)) {
+      changes.push(`Проекты и алиасы путей (${next.projects.length})`);
+    }
   }
 
   return changes.slice(0, 6);
@@ -431,6 +613,7 @@ export function buildPortableSettingsJson(input: {
   mcpServers: McpServerConfig[];
   slashCommands: SlashCommandConfig[];
   selfLearningRules: SelfLearningRule[];
+  projects?: ProjectSession[];
   deviceName?: string;
   previousPayload?: Partial<PortableSettingsPayload> | null;
   existingHistory?: SettingsSyncHistoryEntry[];
@@ -448,20 +631,23 @@ export function buildPortableSettingsJson(input: {
   const strippedMcp = stripSecretsFromMcp(input.mcpServers);
   const clonedCommands = input.slashCommands.map((c) => ({ ...c }));
   const clonedRules = input.selfLearningRules.map((r) => ({ ...r }));
+  const portableProjects = input.projects
+    ? buildPortableProjectsList(input.projects, sourcePlatform, input.previousPayload?.projects)
+    : input.previousPayload?.projects;
 
   // Preserve OS-specific paths for every platform in the shared sync file without overwriting other OSes
   const mergedPlatformPaths: Partial<Record<PlatformKind, PlatformPathsConfig>> = {
     ...(input.settings.platformPaths ?? {}),
     ...(input.previousPayload?.platformPaths ?? {}),
   };
-  const currentOsPaths = sanitizePlatformPathsForTarget(
+  const currentOwnPaths = sanitizePlatformPathsForTarget(
     extractPlatformPathsFromSettings(input.settings),
     sourcePlatform,
   );
-  if (Object.keys(currentOsPaths).length > 0) {
+  if (Object.keys(currentOwnPaths).length > 0) {
     mergedPlatformPaths[sourcePlatform] = {
       ...(mergedPlatformPaths[sourcePlatform] ?? {}),
-      ...currentOsPaths,
+      ...currentOwnPaths,
     };
   }
 
@@ -480,6 +666,7 @@ export function buildPortableSettingsJson(input: {
           mcpServers: strippedMcp,
           slashCommands: clonedCommands,
           selfLearningRules: clonedRules,
+          projects: portableProjects,
           platform: sourcePlatform,
         });
 
@@ -510,6 +697,7 @@ export function buildPortableSettingsJson(input: {
     mcpServers: strippedMcp,
     slashCommands: clonedCommands,
     selfLearningRules: clonedRules,
+    ...(portableProjects ? { projects: portableProjects } : {}),
   };
   return JSON.stringify(payload, null, 2);
 }
@@ -527,6 +715,7 @@ export interface MergedPortableSettingsResult {
   mcpServers: McpServerConfig[];
   slashCommands: SlashCommandConfig[];
   selfLearningRules: SelfLearningRule[];
+  projects?: ProjectSession[];
   summary: string;
 }
 
@@ -543,6 +732,7 @@ export function parseAndMergePortableSettings(
     mcpServers: McpServerConfig[];
     slashCommands: SlashCommandConfig[];
     selfLearningRules: SelfLearningRule[];
+    projects?: ProjectSession[];
   },
 ): MergedPortableSettingsResult {
   let parsed: unknown;
@@ -721,6 +911,10 @@ export function parseAndMergePortableSettings(
     ? obj.selfLearningRules
     : current.selfLearningRules;
 
+  const mergedProjects = current.projects
+    ? mergePortableProjects(obj.projects, current.projects, targetPlatform)
+    : undefined;
+
   const skippedNote =
     skippedIncompatiblePaths.length > 0
       ? ` · пути другой ОС пропущены (${skippedIncompatiblePaths.length})`
@@ -739,6 +933,7 @@ export function parseAndMergePortableSettings(
     mcpServers: mergedMcp,
     slashCommands: mergedCommands,
     selfLearningRules: mergedRules,
+    ...(Array.isArray(obj.projects) ? { projects: obj.projects } : {}),
   };
 
   return {
@@ -754,6 +949,560 @@ export function parseAndMergePortableSettings(
     mcpServers: mergedMcp,
     slashCommands: mergedCommands,
     selfLearningRules: mergedRules,
-    summary: `Импортировано: ${mergedProviders.length} провайдеров, ${mergedMcp.length} MCP, ${mergedCommands.length} команд, ${mergedRules.length} правил памяти (локальные токены сохранены${skippedNote}).`,
+    ...(mergedProjects ? { projects: mergedProjects } : {}),
+    summary: `Импортировано: ${mergedProviders.length} провайдеров, ${mergedMcp.length} MCP, ${mergedCommands.length} команд, ${mergedRules.length} правил памяти${mergedProjects ? `, ${mergedProjects.length} проектов` : ''} (локальные токены сохранены${skippedNote}).`,
+  };
+}
+
+export interface MissingCorePathAlias {
+  field: keyof PlatformPathsConfig;
+  label: string;
+  description: string;
+  currentPath: string;
+  otherOsExamples: Array<{ platform: PlatformKind; path: string }>;
+}
+
+export interface MissingProjectPathAlias {
+  projectId: string;
+  projectName: string;
+  remoteRepo?: string;
+  otherOsExamples: Array<{ platform: PlatformKind; rootPath: string; gitDirOverride?: string }>;
+}
+
+export interface MissingOsPathAliasesResult {
+  corePaths: MissingCorePathAlias[];
+  projectPaths: MissingProjectPathAlias[];
+}
+
+const CORE_PATH_META: Array<{
+  field: keyof PlatformPathsConfig;
+  label: string;
+  description: string;
+}> = [
+  {
+    field: 'chatsFolder',
+    label: 'Фиксированная папка чатов',
+    description:
+      'Если указать здесь папку из OneDrive / Syncthing на этом устройстве, история чатов будет общей между устройствами.',
+  },
+  {
+    field: 'projectsContextFolder',
+    label: 'Общая папка контекстов проектов',
+    description: 'Локальный алиас для общих файлов контекста проектов.',
+  },
+  {
+    field: 'watchKnowledgeFolder',
+    label: 'Папка базы знаний Watch',
+    description: 'Папка для сохранения сводок наблюдения (.md) и отчётов CI.',
+  },
+];
+
+const ALL_PLATFORMS: PlatformKind[] = ['windows', 'linux', 'macos', 'android'];
+
+/**
+ * Finds core folders and imported projects that already have concrete paths configured
+ * for at least one other OS, but lack a dedicated compatible path on `targetPlatform`.
+ */
+export function findMissingOsPathAliases(input: {
+  settings: Pick<
+    SettingsState,
+    'platform' | 'chatsFolder' | 'projectsContextFolder' | 'watchKnowledgeFolder' | 'platformPaths'
+  >;
+  projects: ProjectSession[];
+  incomingPayload?: Partial<PortableSettingsPayload> | null;
+}): MissingOsPathAliasesResult {
+  const target = input.settings.platform;
+  const platformPaths = {
+    ...(input.settings.platformPaths ?? {}),
+    ...(input.incomingPayload?.platformPaths ?? {}),
+  };
+
+  const corePaths: MissingCorePathAlias[] = [];
+  for (const meta of CORE_PATH_META) {
+    const dedicated = platformPaths[target]?.[meta.field];
+    const currentRaw = (input.settings[meta.field] ?? '').trim();
+    const hasConfiguredDedicated =
+      Boolean(dedicated && dedicated.trim() && !isPortablePlaceholderPath(dedicated)) &&
+      isPathCompatibleWithPlatform(dedicated, target);
+    const hasConcreteCurrent =
+      Boolean(currentRaw && !isPortablePlaceholderPath(currentRaw)) &&
+      isPathCompatibleWithPlatform(currentRaw, target);
+
+    if (hasConfiguredDedicated || hasConcreteCurrent) continue;
+
+    const otherOsExamples: Array<{ platform: PlatformKind; path: string }> = [];
+    for (const plat of ALL_PLATFORMS) {
+      if (plat === target) continue;
+      const p = platformPaths[plat]?.[meta.field]?.trim();
+      if (p && !isPortablePlaceholderPath(p)) {
+        otherOsExamples.push({ platform: plat, path: p });
+      }
+    }
+    const rawIncoming = input.incomingPayload?.settings?.[meta.field];
+    const srcPlat = input.incomingPayload?.sourcePlatform;
+    if (
+      srcPlat &&
+      srcPlat !== target &&
+      typeof rawIncoming === 'string' &&
+      rawIncoming.trim() &&
+      !isPortablePlaceholderPath(rawIncoming) &&
+      !otherOsExamples.some((ex) => ex.platform === srcPlat)
+    ) {
+      otherOsExamples.push({ platform: srcPlat, path: rawIncoming.trim() });
+    }
+
+    if (otherOsExamples.length > 0) {
+      corePaths.push({
+        field: meta.field,
+        label: meta.label,
+        description: meta.description,
+        currentPath: currentRaw,
+        otherOsExamples,
+      });
+    }
+  }
+
+  const projectPaths: MissingProjectPathAlias[] = [];
+  for (const proj of input.projects) {
+    const dedicated = proj.platformPaths?.[target]?.rootPath?.trim();
+    const currentRoot = (proj.rootPath ?? '').trim();
+    const hasTargetRoot =
+      (Boolean(dedicated && !isPortablePlaceholderPath(dedicated)) &&
+        isPathCompatibleWithPlatform(dedicated, target)) ||
+      (Boolean(currentRoot && !isPortablePlaceholderPath(currentRoot)) &&
+        isPathCompatibleWithPlatform(currentRoot, target));
+    if (hasTargetRoot) continue;
+
+    const otherOsExamples: Array<{
+      platform: PlatformKind;
+      rootPath: string;
+      gitDirOverride?: string;
+    }> = [];
+    for (const plat of ALL_PLATFORMS) {
+      if (plat === target) continue;
+      const pp = proj.platformPaths?.[plat];
+      if (pp?.rootPath?.trim() && !isPortablePlaceholderPath(pp.rootPath)) {
+        otherOsExamples.push({
+          platform: plat,
+          rootPath: pp.rootPath.trim(),
+          gitDirOverride: pp.gitDirOverride?.trim() || undefined,
+        });
+      }
+    }
+    if (
+      otherOsExamples.length === 0 &&
+      currentRoot &&
+      !isPortablePlaceholderPath(currentRoot) &&
+      !isPathCompatibleWithPlatform(currentRoot, target)
+    ) {
+      const guessed = detectPathStylePlatform(currentRoot);
+      const plat: PlatformKind =
+        guessed === 'windows' || guessed === 'android' || guessed === 'macos' || guessed === 'linux'
+          ? guessed
+          : 'windows';
+      otherOsExamples.push({
+        platform: plat,
+        rootPath: currentRoot,
+        gitDirOverride: proj.gitDirOverride?.trim() || undefined,
+      });
+    }
+
+    if (otherOsExamples.length > 0) {
+      projectPaths.push({
+        projectId: proj.id,
+        projectName: proj.name,
+        remoteRepo: proj.remoteRepo,
+        otherOsExamples,
+      });
+    }
+  }
+
+  return { corePaths, projectPaths };
+}
+
+export type SyncConflictSectionId =
+  | 'appearance'
+  | 'agent'
+  | 'git'
+  | 'prompts'
+  | 'telegram'
+  | 'providers'
+  | 'overrides'
+  | 'mcp'
+  | 'commands'
+  | 'rules'
+  | 'projects';
+
+export interface SyncConflictItem {
+  id: SyncConflictSectionId;
+  title: string;
+  localSummary: string;
+  incomingSummary: string;
+  defaultChoice: 'local' | 'incoming';
+}
+
+export interface SyncConflictAnalysis {
+  hasConflict: boolean;
+  localUpdatedAt: string;
+  incomingUpdatedAt: string;
+  incomingDevice: string;
+  incomingPlatform?: PlatformKind;
+  items: SyncConflictItem[];
+}
+
+function extractSectionValue(
+  payload: Partial<PortableSettingsPayload> | null | undefined,
+  id: SyncConflictSectionId,
+): unknown {
+  const s = payload?.settings ?? {};
+  switch (id) {
+    case 'appearance':
+      return {
+        theme: s.theme,
+        wallpaper: s.wallpaper,
+        wallpaperSeed: s.wallpaperSeed,
+        accentColor: s.accentColor,
+        accentIntensity: s.accentIntensity,
+        wallpaperIntensity: s.wallpaperIntensity,
+        bubbleSurfaceMode: s.bubbleSurfaceMode,
+        bubbleOpacity: s.bubbleOpacity,
+        gradientEnabled: s.gradientEnabled,
+        uiScaleLandscape: s.uiScaleLandscape,
+        uiScalePortrait: s.uiScalePortrait,
+      };
+    case 'agent':
+      return {
+        maxAgentSteps: s.maxAgentSteps,
+        unlimitedAgentSteps: s.unlimitedAgentSteps,
+        allowLocalShellTool: s.allowLocalShellTool,
+        autoSelfLearn: s.autoSelfLearn,
+        autoCompactThresholdPct: s.autoCompactThresholdPct,
+        generationParams: s.generationParams,
+        webSearchEnabled: s.webSearchEnabled,
+        syncPlansToKnowledgeFolder: s.syncPlansToKnowledgeFolder,
+        watchDigestTemplate: s.watchDigestTemplate,
+      };
+    case 'git':
+      return {
+        gitAuthorName: s.gitAuthorName ?? '',
+        gitAuthorEmail: s.gitAuthorEmail ?? '',
+        gitService: s.gitService ?? 'github',
+        gitServiceUrl: s.gitServiceUrl ?? '',
+      };
+    case 'prompts':
+      return s.promptTemplates ?? null;
+    case 'telegram':
+      return s.telegramConfig
+        ? { ...s.telegramConfig, botToken: undefined }
+        : null;
+    case 'providers':
+      return stripSecretsFromProviders(payload?.providers ?? []);
+    case 'overrides':
+      return {
+        modelContextOverrides: s.modelContextOverrides ?? {},
+        modelReasoningOverrides: s.modelReasoningOverrides ?? {},
+      };
+    case 'mcp':
+      return stripSecretsFromMcp(payload?.mcpServers ?? []);
+    case 'commands':
+      return payload?.slashCommands ?? [];
+    case 'rules':
+      return payload?.selfLearningRules ?? [];
+    case 'projects':
+      return (payload?.projects ?? []).map((p) => ({
+        ...p,
+        // Ignore OS-specific paths when checking conflict so different OS aliases don't trigger false conflicts
+        platformPaths: undefined,
+      }));
+  }
+}
+
+function summarizeConflictSection(
+  payload: Partial<PortableSettingsPayload> | null | undefined,
+  id: SyncConflictSectionId,
+): string {
+  const s = payload?.settings ?? {};
+  switch (id) {
+    case 'appearance':
+      return `Тема: ${s.theme ?? '—'}, акцент ${s.accentColor ?? '—'}, обои: ${s.wallpaper ?? '—'}`;
+    case 'agent':
+      return `Шаги: ${s.unlimitedAgentSteps ? 'без лимита' : (s.maxAgentSteps ?? 40)}, поиск: ${s.webSearchEnabled ? 'вкл' : 'выкл'}, сжатие: ${s.autoCompactThresholdPct ?? 78}%`;
+    case 'git':
+      return `${s.gitAuthorName || 'без имени'} <${s.gitAuthorEmail || '—'}> · ${s.gitService ?? 'github'}`;
+    case 'prompts':
+      return `Агент: ${(s.promptTemplates?.agentBaseTemplate ?? '').length} симв., Чат: ${(s.promptTemplates?.chatBaseTemplate ?? '').length} симв.`;
+    case 'telegram':
+      return s.telegramConfig?.enabled
+        ? `Вкл (${s.telegramConfig.botUsername || s.telegramConfig.targetChatId || 'бот'})`
+        : 'Выкл';
+    case 'providers': {
+      const provs = payload?.providers ?? [];
+      const favCount = provs.reduce((sum, p) => sum + (p.favoriteModels?.length ?? 0), 0);
+      return `Провайдеров: ${provs.length}, избранных моделей: ${favCount}`;
+    }
+    case 'overrides': {
+      const ctxN = Object.keys(s.modelContextOverrides ?? {}).length;
+      const reasN = Object.keys(s.modelReasoningOverrides ?? {}).length;
+      return `Лимитов n_ctx: ${ctxN}, рассуждений: ${reasN}`;
+    }
+    case 'mcp':
+      return `MCP-серверов: ${(payload?.mcpServers ?? []).length}`;
+    case 'commands':
+      return `Команд: ${(payload?.slashCommands ?? []).length}`;
+    case 'rules':
+      return `Правил памяти: ${(payload?.selfLearningRules ?? []).length}`;
+    case 'projects':
+      return `Проектов: ${(payload?.projects ?? []).length}`;
+  }
+}
+
+const CONFLICT_SECTION_TITLES: Record<SyncConflictSectionId, string> = {
+  appearance: 'Оформление, тема и обои',
+  agent: 'Параметры агента и генерации',
+  git: 'Профиль Git и хостинг',
+  prompts: 'Системные инструкции (Агент / Чат)',
+  telegram: 'Настройки и триггеры Telegram',
+  providers: 'Провайдеры, модели и избранное',
+  overrides: 'Лимиты контекста и уровни размышления',
+  mcp: 'MCP-серверы',
+  commands: 'Пользовательские /-команды',
+  rules: 'Правила самообучения',
+  projects: 'Список проектов и политики',
+};
+
+/**
+ * 3-way sync divergence check:
+ * Compares agreed `basePayload` (e.g. 11:43) against current device `localPayload` (e.g. 11:45)
+ * and `incomingPayload` (e.g. 11:55 from another device).
+ * Returns conflict items only when BOTH sides have diverged and differ from each other,
+ * pre-selecting the newer timestamp by default.
+ */
+export function analyzeSyncConflict(input: {
+  basePayload: PortableSettingsPayload | null;
+  localPayload: PortableSettingsPayload;
+  incomingPayload: PortableSettingsPayload;
+  localUpdatedAt?: string | null;
+}): SyncConflictAnalysis {
+  const incomingUpdatedAt = input.incomingPayload.exportedAt || new Date().toISOString();
+  const localUpdatedAt = input.localUpdatedAt || input.localPayload.exportedAt || '';
+  const incomingDevice =
+    input.incomingPayload.exportedByDevice ||
+    (input.incomingPayload.sourcePlatform
+      ? `${input.incomingPayload.sourcePlatform.toUpperCase()} устройство`
+      : 'Другое устройство');
+
+  const sectionIds: SyncConflictSectionId[] = [
+    'appearance',
+    'agent',
+    'git',
+    'prompts',
+    'telegram',
+    'providers',
+    'overrides',
+    'mcp',
+    'commands',
+    'rules',
+    'projects',
+  ];
+
+  // If no base snapshot exists, treat as conflict ONLY when local has recorded user edits after setup
+  const hasBase = Boolean(input.basePayload && input.basePayload.settings);
+  const localHasLocalModifications = hasBase
+    ? sectionIds.some(
+        (id) =>
+          stableJson(extractSectionValue(input.basePayload, id)) !==
+          stableJson(extractSectionValue(input.localPayload, id)),
+      )
+    : Boolean(input.localUpdatedAt);
+
+  const incomingHasChangesSinceBase = hasBase
+    ? sectionIds.some(
+        (id) =>
+          stableJson(extractSectionValue(input.basePayload, id)) !==
+          stableJson(extractSectionValue(input.incomingPayload, id)),
+      ) || input.basePayload?.exportedAt !== input.incomingPayload.exportedAt
+    : true;
+
+  if (!localHasLocalModifications || !incomingHasChangesSinceBase) {
+    return {
+      hasConflict: false,
+      localUpdatedAt,
+      incomingUpdatedAt,
+      incomingDevice,
+      incomingPlatform: input.incomingPayload.sourcePlatform,
+      items: [],
+    };
+  }
+
+  const localMs = localUpdatedAt ? Date.parse(localUpdatedAt) : 0;
+  const incomingMs = Date.parse(incomingUpdatedAt) || 0;
+  const defaultNewerChoice: 'local' | 'incoming' = incomingMs >= localMs ? 'incoming' : 'local';
+
+  const items: SyncConflictItem[] = [];
+  for (const id of sectionIds) {
+    const localVal = extractSectionValue(input.localPayload, id);
+    const incomingVal = extractSectionValue(input.incomingPayload, id);
+    if (stableJson(localVal) === stableJson(incomingVal)) continue;
+
+    // If base exists and ONLY one side changed this specific section relative to base,
+    // wait: include any section where both changed OR local modified while incoming differs,
+    // so the user can quickly review any real divergence between 11:45 local and 11:55 incoming!
+    if (hasBase) {
+      const baseVal = extractSectionValue(input.basePayload, id);
+      const localChanged = stableJson(baseVal) !== stableJson(localVal);
+      const incomingChanged = stableJson(baseVal) !== stableJson(incomingVal);
+      if (!localChanged && !incomingChanged) continue;
+      // If only incoming changed and local stayed untouched for this section, auto-pick incoming cleanly
+      // ONLY if we only want true conflicts, OR surface it with defaultChoice='incoming' when local diverged.
+      // Showing only sections where local changed OR both diverged keeps the merge list minimal & laser-focused;
+      // if only incoming changed for a non-conflicting section, it auto-merges silently!
+      if (!localChanged) continue;
+    }
+
+    items.push({
+      id,
+      title: CONFLICT_SECTION_TITLES[id],
+      localSummary: summarizeConflictSection(input.localPayload, id),
+      incomingSummary: summarizeConflictSection(input.incomingPayload, id),
+      defaultChoice: defaultNewerChoice,
+    });
+  }
+
+  return {
+    hasConflict: items.length > 0,
+    localUpdatedAt,
+    incomingUpdatedAt,
+    incomingDevice,
+    incomingPlatform: input.incomingPayload.sourcePlatform,
+    items,
+  };
+}
+
+/**
+ * Merges `localPayload` and `incomingPayload` according to user's per-section conflict choices
+ * (sections not in `choices` automatically take the incoming update since local didn't diverge on them).
+ * Always preserves union of per-OS `platformPaths` and merges change history chronologically.
+ */
+export function resolveSyncConflictSelections(input: {
+  localPayload: PortableSettingsPayload;
+  incomingPayload: PortableSettingsPayload;
+  choices: Partial<Record<SyncConflictSectionId, 'local' | 'incoming'>>;
+  targetPlatform: PlatformKind;
+}): PortableSettingsPayload {
+  const pick = (id: SyncConflictSectionId): 'local' | 'incoming' =>
+    input.choices[id] ?? 'incoming';
+
+  const ls = input.localPayload.settings ?? {};
+  const is = input.incomingPayload.settings ?? {};
+  const mergedSettings: Partial<SettingsState> = { ...is };
+
+  if (pick('appearance') === 'local') {
+    Object.assign(mergedSettings, {
+      theme: ls.theme,
+      wallpaper: ls.wallpaper,
+      wallpaperSeed: ls.wallpaperSeed,
+      accentColor: ls.accentColor,
+      accentIntensity: ls.accentIntensity,
+      wallpaperIntensity: ls.wallpaperIntensity,
+      bubbleSurfaceMode: ls.bubbleSurfaceMode,
+      bubbleOpacity: ls.bubbleOpacity,
+      gradientEnabled: ls.gradientEnabled,
+      uiScaleLandscape: ls.uiScaleLandscape,
+      uiScalePortrait: ls.uiScalePortrait,
+    });
+  }
+  if (pick('agent') === 'local') {
+    Object.assign(mergedSettings, {
+      maxAgentSteps: ls.maxAgentSteps,
+      unlimitedAgentSteps: ls.unlimitedAgentSteps,
+      allowLocalShellTool: ls.allowLocalShellTool,
+      autoSelfLearn: ls.autoSelfLearn,
+      autoCompactThresholdPct: ls.autoCompactThresholdPct,
+      generationParams: ls.generationParams,
+      webSearchEnabled: ls.webSearchEnabled,
+      syncPlansToKnowledgeFolder: ls.syncPlansToKnowledgeFolder,
+      watchDigestTemplate: ls.watchDigestTemplate,
+    });
+  }
+  if (pick('git') === 'local') {
+    Object.assign(mergedSettings, {
+      gitAuthorName: ls.gitAuthorName,
+      gitAuthorEmail: ls.gitAuthorEmail,
+      gitService: ls.gitService,
+      gitServiceUrl: ls.gitServiceUrl,
+    });
+  }
+  if (pick('prompts') === 'local') {
+    mergedSettings.promptTemplates = ls.promptTemplates;
+  }
+  if (pick('telegram') === 'local') {
+    mergedSettings.telegramConfig = ls.telegramConfig;
+  }
+  if (pick('overrides') === 'local') {
+    mergedSettings.modelContextOverrides = ls.modelContextOverrides;
+    mergedSettings.modelReasoningOverrides = ls.modelReasoningOverrides;
+  }
+
+  // Merge platformPaths without dropping any OS
+  const mergedPlatformPaths: Partial<Record<PlatformKind, PlatformPathsConfig>> = {
+    ...(input.incomingPayload.platformPaths ?? {}),
+    ...(input.localPayload.platformPaths ?? {}),
+  };
+  if (input.incomingPayload.platformPaths?.[input.targetPlatform] && !mergedPlatformPaths[input.targetPlatform]) {
+    mergedPlatformPaths[input.targetPlatform] = input.incomingPayload.platformPaths[input.targetPlatform];
+  }
+  mergedSettings.platformPaths = mergedPlatformPaths;
+
+  // Merge projects keeping per-OS platformPaths union from both sides
+  const chooseLocalProjects = pick('projects') === 'local';
+  const baseProjList = chooseLocalProjects
+    ? (input.localPayload.projects ?? input.incomingPayload.projects)
+    : (input.incomingPayload.projects ?? input.localPayload.projects);
+  const otherProjList = chooseLocalProjects
+    ? (input.incomingPayload.projects ?? [])
+    : (input.localPayload.projects ?? []);
+  const otherById = new Map(otherProjList.map((p) => [p.id, p]));
+  const mergedProjects = baseProjList?.map((p) => {
+    const other = otherById.get(p.id);
+    if (!other) return p;
+    return {
+      ...p,
+      platformPaths: {
+        ...(other.platformPaths ?? {}),
+        ...(p.platformPaths ?? {}),
+      },
+    };
+  });
+
+  // Merge changeHistory chronologically (deduped by id)
+  const historyMap = new Map<string, SettingsSyncHistoryEntry>();
+  for (const h of [
+    ...(input.localPayload.changeHistory ?? []),
+    ...(input.incomingPayload.changeHistory ?? []),
+  ]) {
+    if (h?.id && !historyMap.has(h.id)) historyMap.set(h.id, h);
+  }
+  const mergedHistory = Array.from(historyMap.values())
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+    .slice(0, MAX_SETTINGS_SYNC_HISTORY);
+
+  return {
+    format: 'mwai-settings-v2',
+    exportedAt: input.incomingPayload.exportedAt || new Date().toISOString(),
+    appVersion: input.incomingPayload.appVersion || input.localPayload.appVersion,
+    sourcePlatform: input.incomingPayload.sourcePlatform,
+    exportedByDevice: input.incomingPayload.exportedByDevice,
+    platformPaths: mergedPlatformPaths,
+    changeHistory: mergedHistory,
+    settings: mergedSettings,
+    providers: pick('providers') === 'local' ? input.localPayload.providers : input.incomingPayload.providers,
+    mcpServers: pick('mcp') === 'local' ? input.localPayload.mcpServers : input.incomingPayload.mcpServers,
+    slashCommands:
+      pick('commands') === 'local' ? input.localPayload.slashCommands : input.incomingPayload.slashCommands,
+    selfLearningRules:
+      pick('rules') === 'local'
+        ? input.localPayload.selfLearningRules
+        : input.incomingPayload.selfLearningRules,
+    ...(mergedProjects ? { projects: mergedProjects } : {}),
   };
 }

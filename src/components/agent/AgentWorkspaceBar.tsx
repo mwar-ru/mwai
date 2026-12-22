@@ -1,12 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   AtSign,
   Check,
   CheckSquare,
   ChevronDown,
   ChevronRight,
   Code2,
+  Columns2,
   Copy,
   ExternalLink,
   Eye,
@@ -27,6 +32,7 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Rows2,
   Search,
   Settings,
   ShieldAlert,
@@ -70,6 +76,8 @@ import {
   type AgentDesktopPanels,
   type AgentPanelKey,
   type AgentSidePanelTab,
+  type FilesPanelLayoutMode,
+  type GridRowCount,
 } from '../../core/uiLayout';
 export type { AgentSidePanelTab };
 
@@ -90,6 +98,8 @@ interface AgentWorkspaceBarProps {
   showGrid2x2Control?: boolean;
   isGrid2x2Active?: boolean;
   isGrid2x2Forced?: boolean;
+  gridRowCount?: GridRowCount;
+  onChangeGridRowCount?: (rows: GridRowCount) => void;
   onToggleGrid2x2?: () => void;
   onChangePolicy: (policy: AgentPolicy) => void;
   onChangeSideTab: (tab: AgentSidePanelTab) => void;
@@ -119,6 +129,8 @@ export function AgentWorkspaceBar({
   showGrid2x2Control = false,
   isGrid2x2Active = false,
   isGrid2x2Forced = false,
+  gridRowCount = 1,
+  onChangeGridRowCount,
   onToggleGrid2x2,
   onChangePolicy,
   onChangeSideTab,
@@ -230,7 +242,7 @@ export function AgentWorkspaceBar({
 
   return (
     <div className="mwai-chrome shrink-0 border-b">
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 sm:px-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1 sm:px-3">
         <div className="flex flex-wrap items-center gap-2 min-w-0 text-xs">
           <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[180px]">
             {project.name}
@@ -388,29 +400,78 @@ export function AgentWorkspaceBar({
             );
           })}
 
-          {showGrid2x2Control && onToggleGrid2x2 && (
-            <button
-              type="button"
-              data-testid="agent-toggle-grid2x2"
-              onClick={onToggleGrid2x2}
-              disabled={isGrid2x2Forced}
-              aria-pressed={isGrid2x2Active}
-              title={
-                isGrid2x2Forced
-                  ? 'Сетка 2×2 включена принудительно для комфортной ширины колонок на текущем размере окна'
-                  : isGrid2x2Active
-                    ? 'Переключить панели обратно в отдельные столбцы'
-                    : 'Переключить открытые панели в компактную сетку 2×2'
-              }
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                isGrid2x2Active
-                  ? 'mwai-accent-soft'
-                  : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
-              } ${isGrid2x2Forced ? 'opacity-80 cursor-default' : ''}`}
-            >
-              <LayoutGrid className="h-3.5 w-3.5" />
-              <span>2×2</span>
-            </button>
+          {showGrid2x2Control && (
+            onChangeGridRowCount ? (
+              <div
+                role="group"
+                aria-label="Количество строк панелей"
+                data-testid="agent-grid-rows-group"
+                title={
+                  isGrid2x2Forced
+                    ? 'Для текущего размера окна используется сетка из 2–3 строк'
+                    : 'Количество строк для открытых правых панелей'
+                }
+                className="inline-flex items-center gap-0.5 rounded-md border border-slate-300/80 bg-slate-200/70 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900"
+              >
+                <span className="hidden xl:inline-flex items-center gap-1 pl-1.5 pr-1 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                  <LayoutGrid className="h-3 w-3" />
+                  Строк:
+                </span>
+                {([1, 2, 3] as GridRowCount[]).map((cnt) => {
+                  const effectiveRows = isGrid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount;
+                  const active = effectiveRows === cnt;
+                  const disabled = isGrid2x2Forced && cnt === 1;
+                  return (
+                    <button
+                      key={cnt}
+                      type="button"
+                      disabled={disabled}
+                      data-testid={cnt === 2 ? 'agent-toggle-grid2x2' : `agent-grid-rows-${cnt}`}
+                      data-rows-btn={cnt}
+                      aria-pressed={active}
+                      onClick={() => onChangeGridRowCount(cnt)}
+                      title={
+                        disabled
+                          ? '1 строка недоступна: колонки не поместятся по ширине'
+                          : cnt === 1
+                            ? '1 строка (в ряд по колонкам)'
+                            : `Разместить открытые панели в ${cnt} строки`
+                      }
+                      className={`rounded px-1.5 py-0.5 font-mono text-[0.6875rem] font-semibold transition-colors ${
+                        active
+                          ? 'mwai-accent-soft shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                      } ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                    >
+                      {cnt}
+                    </button>
+                  );
+                })}
+              </div>
+            ) : onToggleGrid2x2 ? (
+              <button
+                type="button"
+                data-testid="agent-toggle-grid2x2"
+                onClick={onToggleGrid2x2}
+                disabled={isGrid2x2Forced}
+                aria-pressed={isGrid2x2Active}
+                title={
+                  isGrid2x2Forced
+                    ? 'Сетка 2×2 включена принудительно для комфортной ширины колонок на текущем размере окна'
+                    : isGrid2x2Active
+                      ? 'Переключить панели обратно в отдельные столбцы'
+                      : 'Переключить открытые панели в компактную сетку 2×2'
+                }
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                  isGrid2x2Active
+                    ? 'mwai-accent-soft'
+                    : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
+                } ${isGrid2x2Forced ? 'opacity-80 cursor-default' : ''}`}
+              >
+                <LayoutGrid className="h-3.5 w-3.5" />
+                <span>2×2</span>
+              </button>
+            ) : null
           )}
 
           {filesActive && (
@@ -695,6 +756,14 @@ interface AgentSidePanelProps {
   gridExpanded?: boolean;
   gridExpandDirection?: 'vertical' | 'horizontal';
   onToggleGridExpand?: () => void;
+  onMovePanelOrder?: (dir: 'prev' | 'next') => void;
+  canMovePrev?: boolean;
+  canMoveNext?: boolean;
+  onMovePanelRow?: (dir: 'up' | 'down') => void;
+  canMoveRowUp?: boolean;
+  canMoveRowDown?: boolean;
+  filesLayoutMode?: FilesPanelLayoutMode;
+  onChangeFilesLayoutMode?: (mode: FilesPanelLayoutMode) => void;
   widthPx?: number;
   platform: SettingsState['platform'];
   isTauri: boolean;
@@ -936,6 +1005,14 @@ export function AgentSidePanel({
   gridExpanded = false,
   gridExpandDirection,
   onToggleGridExpand,
+  onMovePanelOrder,
+  canMovePrev = false,
+  canMoveNext = false,
+  onMovePanelRow,
+  canMoveRowUp = false,
+  canMoveRowDown = false,
+  filesLayoutMode = 'auto',
+  onChangeFilesLayoutMode,
   widthPx,
   platform,
   isTauri,
@@ -977,6 +1054,18 @@ export function AgentSidePanel({
   const [svgImgError, setSvgImgError] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
+  const [localFilesLayoutMode, setLocalFilesLayoutMode] = useState<FilesPanelLayoutMode>(filesLayoutMode);
+  const activeFilesLayoutMode = onChangeFilesLayoutMode ? filesLayoutMode : localFilesLayoutMode;
+  const handleSetFilesLayoutMode = (m: FilesPanelLayoutMode) => {
+    if (onChangeFilesLayoutMode) onChangeFilesLayoutMode(m);
+    else setLocalFilesLayoutMode(m);
+  };
+  const filesContainerRef = useRef<HTMLDivElement | null>(null);
+  const [filesContainerSize, setFilesContainerSize] = useState<{ w: number; h: number }>({
+    w: 420,
+    h: 600,
+  });
+  const [tightPaneStage, setTightPaneStage] = useState<'tree' | 'preview'>('tree');
 
   useEffect(() => {
     if (!isTauri || !project.previewRunning || !project.previewUrl || !liveReload || tab !== 'preview') {
@@ -1074,6 +1163,19 @@ export function AgentSidePanel({
   const desktop = isDesktopPlatform(platform);
 
   useEffect(() => {
+    const el = filesContainerRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect) {
+        setFilesContainerSize({ w: Math.round(rect.width), h: Math.round(rect.height) });
+      }
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [tab]);
+
+  useEffect(() => {
     if (tab === 'terminal') {
       terminalEndRef.current?.scrollIntoView({ block: 'end' });
     }
@@ -1081,6 +1183,7 @@ export function AgentSidePanel({
 
   const handleSelectFile = async (node: ProjectFileNode) => {
     setSelectedFile(node);
+    setTightPaneStage('preview');
     setFileError(null);
     setImageDims(null);
     setSvgImgError(false);
@@ -1166,17 +1269,17 @@ export function AgentSidePanel({
             : `mwai-sidebar flex h-full shrink-0 flex-col border-l ${widthPx ? '' : 'w-[390px]'}`
       }
     >
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-300/70 px-3.5 py-2.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
+      <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-300/70 px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
         <span className="truncate">
           {activeTab === 'plan'
             ? 'План задачи и комментарии'
             : activeTab === 'files'
-              ? 'Дерево файлов проекта'
+              ? 'Файлы проекта'
               : activeTab === 'terminal'
-                ? 'Интерактивный терминал (PTY)'
+                ? 'Терминал (PTY)'
                 : 'HTML-демо (.mwai_preview/)'}
         </span>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-0.5">
           {activeTab === 'files' && onRefreshProjectFiles && (
             <button
               type="button"
@@ -1187,6 +1290,58 @@ export function AgentSidePanel({
             >
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
+          )}
+          {onMovePanelOrder && (
+            <>
+              <button
+                type="button"
+                disabled={!canMovePrev}
+                data-testid={`panel-move-prev-${activeTab}`}
+                onClick={() => onMovePanelOrder('prev')}
+                title="Переместить панель левее / выше по порядку"
+                aria-label={`Переместить панель ${activeTab} левее`}
+                className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-30 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              >
+                <ArrowLeft className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={!canMoveNext}
+                data-testid={`panel-move-next-${activeTab}`}
+                onClick={() => onMovePanelOrder('next')}
+                title="Переместить панель правее / ниже по порядку"
+                aria-label={`Переместить панель ${activeTab} правее`}
+                className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-30 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              >
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            </>
+          )}
+          {onMovePanelRow && (
+            <>
+              <button
+                type="button"
+                disabled={!canMoveRowUp}
+                data-testid={`panel-move-up-${activeTab}`}
+                onClick={() => onMovePanelRow('up')}
+                title="Переместить в строку выше"
+                aria-label={`Переместить панель ${activeTab} в строку выше`}
+                className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-30 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              >
+                <ArrowUp className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                disabled={!canMoveRowDown}
+                data-testid={`panel-move-down-${activeTab}`}
+                onClick={() => onMovePanelRow('down')}
+                title="Переместить в строку ниже"
+                aria-label={`Переместить панель ${activeTab} в строку ниже`}
+                className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-30 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              >
+                <ArrowDown className="h-3 w-3" />
+              </button>
+            </>
           )}
           {gridExpandable && onToggleGridExpand && (
             <button
@@ -1237,219 +1392,355 @@ export function AgentSidePanel({
         />
       )}
 
-      {activeTab === 'files' && (
-        <div className="flex flex-1 flex-col min-h-0">
-          <div className="max-h-56 overflow-y-auto border-b border-slate-300/70 p-2 dark:border-slate-800">
-            {project.files.length === 0 ? (
-              <p className="px-2 py-1 text-xs text-slate-500 dark:text-slate-400">
-                Файлы пока не загружены или папка пуста.
-              </p>
-            ) : (
-              project.files.map((node) => (
-                <FileTreeItem
-                  key={node.path}
-                  node={node}
-                  depth={0}
-                  selectedPath={selectedFile?.path || null}
-                  projectRootPath={project.rootPath}
-                  desktop={desktop}
-                  bindContextMenu={bindContextMenu}
-                  onSelect={(n) => {
-                    void handleSelectFile(n);
-                  }}
-                  onOpenInSystem={onOpenProjectPathInSystem}
-                  onRevealInExplorer={onRevealProjectPathInExplorer}
-                  onMentionPath={onMentionProjectPath}
-                  onRefreshTree={onRefreshProjectFiles}
-                />
-              ))
-            )}
-          </div>
-          <div className="flex-1 overflow-auto p-3">
-            {selectedFile ? (
-              <div>
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                    <span className="font-mono text-[0.6875rem] text-slate-600 dark:text-slate-300 truncate">
-                      {selectedFile.path}
-                    </span>
-                    {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes) && (
-                      <span className="font-mono text-[0.65625rem] text-slate-400 dark:text-slate-500">
-                        · {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes)}
-                      </span>
-                    )}
-                    {imageDims &&
-                      (loadedPreview?.kind === 'image' ||
-                        (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) && (
-                        <span className="font-mono text-[0.65625rem] text-slate-400 dark:text-slate-500">
-                          · {imageDims.w}×{imageDims.h}px
-                        </span>
-                      )}
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {loadedPreview?.kind === 'svg' && (
-                      <div
-                        role="group"
-                        aria-label="Режим просмотра SVG"
-                        className="inline-flex items-center rounded-md border border-slate-300/80 bg-slate-100 p-0.5 text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
-                      >
-                        <button
-                          type="button"
-                          data-testid="asset-svg-mode-visual"
-                          aria-pressed={svgViewMode === 'visual'}
-                          onClick={() => setSvgViewMode('visual')}
-                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
-                            svgViewMode === 'visual'
-                              ? 'mwai-accent-soft'
-                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                          }`}
-                        >
-                          <Eye className="h-3 w-3" />
-                          Визуально
-                        </button>
-                        <button
-                          type="button"
-                          data-testid="asset-svg-mode-code"
-                          aria-pressed={svgViewMode === 'code'}
-                          onClick={() => setSvgViewMode('code')}
-                          className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
-                            svgViewMode === 'code'
-                              ? 'mwai-accent-soft'
-                              : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                          }`}
-                        >
-                          <Code2 className="h-3 w-3" />
-                          Код
-                        </button>
-                      </div>
-                    )}
-                    {desktop && onOpenProjectPathInSystem && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenProjectPathInSystem(selectedFile.path)}
-                        title="Открыть в системной программе"
-                        aria-label="Открыть в системной программе"
-                        className="rounded border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                      </button>
-                    )}
-                    {desktop && onRevealProjectPathInExplorer && (
-                      <button
-                        type="button"
-                        onClick={() => onRevealProjectPathInExplorer(selectedFile.path)}
-                        title="Показать в проводнике"
-                        aria-label="Показать в проводнике"
-                        className="rounded border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                      >
-                        <FolderOpen className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
-                </div>
+      {activeTab === 'files' && (() => {
+        const isTightSpace =
+          filesContainerSize.h > 0 &&
+          (filesContainerSize.h < 390 || filesContainerSize.w < 270);
+        const resolvedFilesLayout: 'horizontal' | 'vertical' | 'tree' | 'preview' =
+          activeFilesLayoutMode === 'auto'
+            ? isTightSpace
+              ? tightPaneStage === 'preview' && selectedFile
+                ? 'preview'
+                : 'tree'
+              : filesContainerSize.w >= 430
+                ? 'horizontal'
+                : 'vertical'
+            : activeFilesLayoutMode;
 
-                {loadingFile ? (
-                  <p className="text-xs text-slate-500 dark:text-slate-400">Чтение файла…</p>
-                ) : fileError ? (
-                  <p className="text-xs text-rose-600 dark:text-rose-400">{fileError}</p>
-                ) : (loadedPreview?.kind === 'image' ||
-                    (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) &&
-                  effectiveVisualDataUrl ? (
-                  loadedPreview.kind === 'svg' && svgImgError ? (
-                    <div
-                      data-testid="asset-svg-decode-error"
-                      className="flex flex-col items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
-                    >
-                      <div className="flex items-center gap-1.5 font-medium">
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                        <span>Не удалось отобразить SVG как изображение (возможно, повреждённая разметка).</span>
+        const showTreePane = resolvedFilesLayout !== 'preview';
+        const showPreviewPane = resolvedFilesLayout !== 'tree';
+        const isHorizontalFiles = resolvedFilesLayout === 'horizontal';
+
+        return (
+          <div
+            ref={filesContainerRef}
+            data-testid="files-panel-body"
+            data-files-layout={resolvedFilesLayout}
+            className="flex flex-1 flex-col min-h-0"
+          >
+            {/* Compact layout switcher bar */}
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b border-slate-300/60 bg-slate-100/60 px-2 py-1 text-[0.65625rem] dark:border-slate-800/80 dark:bg-slate-900/50">
+              <div
+                role="group"
+                aria-label="Расположение дерева файлов и предпросмотра"
+                className="inline-flex flex-wrap items-center gap-0.5 rounded bg-slate-200/75 p-0.5 dark:bg-slate-950/75"
+              >
+                {(
+                  [
+                    { id: 'auto', label: 'Авто', title: 'Автоматически по размеру блока' },
+                    { id: 'horizontal', label: 'Слева', title: 'Дерево слева (на всю высоту), просмотр справа', icon: <Columns2 className="h-2.5 w-2.5" /> },
+                    { id: 'vertical', label: 'Сверху', title: 'Дерево сверху, просмотр снизу', icon: <Rows2 className="h-2.5 w-2.5" /> },
+                    { id: 'tree', label: 'Дерево', title: 'Только дерево файлов' },
+                    { id: 'preview', label: 'Просмотр', title: 'Только просмотр файла' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    data-testid={`files-layout-${opt.id}`}
+                    aria-pressed={activeFilesLayoutMode === opt.id}
+                    onClick={() => {
+                      handleSetFilesLayoutMode(opt.id);
+                      if (opt.id === 'tree') setTightPaneStage('tree');
+                      if (opt.id === 'preview') setTightPaneStage('preview');
+                    }}
+                    title={opt.title}
+                    className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                      activeFilesLayoutMode === opt.id
+                        ? 'mwai-accent-soft shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    {'icon' in opt ? opt.icon : null}
+                    <span>{opt.label}</span>
+                  </button>
+                ))}
+              </div>
+              {isTightSpace && activeFilesLayoutMode === 'auto' && selectedFile && resolvedFilesLayout === 'tree' && (
+                <button
+                  type="button"
+                  data-testid="files-tight-open-preview"
+                  onClick={() => setTightPaneStage('preview')}
+                  className="rounded px-1.5 py-0.5 font-medium mwai-accent-text hover:bg-slate-200/70 dark:hover:bg-slate-800"
+                >
+                  Просмотр →
+                </button>
+              )}
+            </div>
+
+            <div
+              className={`flex flex-1 min-h-0 min-w-0 ${
+                isHorizontalFiles ? 'flex-row' : 'flex-col'
+              }`}
+            >
+              {showTreePane && (
+                <div
+                  data-testid="files-tree-pane"
+                  className={
+                    isHorizontalFiles
+                      ? 'w-[42%] min-w-[140px] max-w-[300px] h-full overflow-y-auto border-r border-slate-300/70 p-1.5 dark:border-slate-800'
+                      : resolvedFilesLayout === 'tree'
+                        ? 'flex-1 h-full overflow-y-auto p-1.5'
+                        : 'max-h-[44%] min-h-[110px] shrink-0 overflow-y-auto border-b border-slate-300/70 p-1.5 dark:border-slate-800'
+                  }
+                >
+                  {project.files.length === 0 ? (
+                    <p className="px-2 py-1 text-xs text-slate-500 dark:text-slate-400">
+                      Файлы пока не загружены или папка пуста.
+                    </p>
+                  ) : (
+                    project.files.map((node) => (
+                      <FileTreeItem
+                        key={node.path}
+                        node={node}
+                        depth={0}
+                        selectedPath={selectedFile?.path || null}
+                        projectRootPath={project.rootPath}
+                        desktop={desktop}
+                        bindContextMenu={bindContextMenu}
+                        onSelect={(n) => {
+                          void handleSelectFile(n);
+                        }}
+                        onOpenInSystem={onOpenProjectPathInSystem}
+                        onRevealInExplorer={onRevealProjectPathInExplorer}
+                        onMentionPath={onMentionProjectPath}
+                        onRefreshTree={onRefreshProjectFiles}
+                      />
+                    ))
+                  )}
+                </div>
+              )}
+
+              {showPreviewPane && (
+                <div
+                  data-testid="files-preview-pane"
+                  className="flex flex-1 flex-col min-h-0 min-w-0 overflow-hidden p-2.5"
+                >
+                  {selectedFile ? (
+                    <div className="flex flex-1 flex-col min-h-0">
+                      <div className="mb-1.5 flex shrink-0 flex-wrap items-center justify-between gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1 min-w-0">
+                          {resolvedFilesLayout === 'preview' && (
+                            <button
+                              type="button"
+                              data-testid="files-back-to-tree"
+                              onClick={() => {
+                                if (activeFilesLayoutMode === 'preview') {
+                                  handleSetFilesLayoutMode('tree');
+                                } else {
+                                  setTightPaneStage('tree');
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                            >
+                              <ArrowLeft className="h-3 w-3" />
+                              Дерево
+                            </button>
+                          )}
+                          <span className="font-mono text-[0.6875rem] text-slate-600 dark:text-slate-300 truncate">
+                            {selectedFile.path}
+                          </span>
+                          {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes) && (
+                            <span className="font-mono text-[0.65625rem] text-slate-400 dark:text-slate-500">
+                              · {formatBytesCompact(loadedPreview?.sizeBytes ?? selectedFile.sizeBytes)}
+                            </span>
+                          )}
+                          {imageDims &&
+                            (loadedPreview?.kind === 'image' ||
+                              (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) && (
+                              <span className="font-mono text-[0.65625rem] text-slate-400 dark:text-slate-500">
+                                · {imageDims.w}×{imageDims.h}px
+                              </span>
+                            )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {loadedPreview?.kind === 'svg' && (
+                            <div
+                              role="group"
+                              aria-label="Режим просмотра SVG"
+                              className="inline-flex items-center rounded-md border border-slate-300/80 bg-slate-100 p-0.5 text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
+                            >
+                              <button
+                                type="button"
+                                data-testid="asset-svg-mode-visual"
+                                aria-pressed={svgViewMode === 'visual'}
+                                onClick={() => setSvgViewMode('visual')}
+                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                                  svgViewMode === 'visual'
+                                    ? 'mwai-accent-soft'
+                                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                                }`}
+                              >
+                                <Eye className="h-3 w-3" />
+                                Визуально
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="asset-svg-mode-code"
+                                aria-pressed={svgViewMode === 'code'}
+                                onClick={() => setSvgViewMode('code')}
+                                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-medium transition-colors ${
+                                  svgViewMode === 'code'
+                                    ? 'mwai-accent-soft'
+                                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                                }`}
+                              >
+                                <Code2 className="h-3 w-3" />
+                                Код
+                              </button>
+                            </div>
+                          )}
+                          {desktop && onOpenProjectPathInSystem && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenProjectPathInSystem(selectedFile.path)}
+                              title="Открыть в системной программе"
+                              aria-label="Открыть в системной программе"
+                              className="rounded border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                            >
+                              <ExternalLink className="h-3 w-3" />
+                            </button>
+                          )}
+                          {desktop && onRevealProjectPathInExplorer && (
+                            <button
+                              type="button"
+                              onClick={() => onRevealProjectPathInExplorer(selectedFile.path)}
+                              title="Показать в проводнике"
+                              aria-label="Показать в проводнике"
+                              className="rounded border border-slate-300/80 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                            >
+                              <FolderOpen className="h-3 w-3" />
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => setSvgViewMode('code')}
-                        className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[0.6875rem] font-medium hover:bg-amber-500/25"
-                      >
-                        <Code2 className="h-3 w-3" />
-                        Открыть код SVG
-                      </button>
+
+                      {loadingFile ? (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">Чтение файла…</p>
+                      ) : fileError ? (
+                        <p className="text-xs text-rose-600 dark:text-rose-400">{fileError}</p>
+                      ) : (loadedPreview?.kind === 'image' ||
+                          (loadedPreview?.kind === 'svg' && svgViewMode === 'visual')) &&
+                        effectiveVisualDataUrl ? (
+                        loadedPreview.kind === 'svg' && svgImgError ? (
+                          <div
+                            data-testid="asset-svg-decode-error"
+                            className="flex flex-col items-start gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-800 dark:text-amber-200"
+                          >
+                            <div className="flex items-center gap-1.5 font-medium">
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                              <span>Не удалось отобразить SVG как изображение (возможно, повреждённая разметка).</span>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setSvgViewMode('code')}
+                              className="inline-flex items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-2 py-1 text-[0.6875rem] font-medium hover:bg-amber-500/25"
+                            >
+                              <Code2 className="h-3 w-3" />
+                              Открыть код SVG
+                            </button>
+                          </div>
+                        ) : (
+                          <AssetImageViewport
+                            src={effectiveVisualDataUrl}
+                            alt={selectedFile.name}
+                            testId={
+                              loadedPreview.kind === 'svg'
+                                ? 'asset-svg-visual-preview'
+                                : 'asset-image-preview'
+                            }
+                            onNaturalDimensions={(dims) => {
+                              setSvgImgError(false);
+                              setImageDims(dims);
+                            }}
+                            onImageError={() => {
+                              if (loadedPreview.kind === 'svg') {
+                                setSvgImgError(true);
+                              }
+                            }}
+                          />
+                        )
+                      ) : loadedPreview?.kind === 'audio' && loadedPreview.dataUrl ? (
+                        <div className="space-y-3 rounded-xl border border-slate-300/80 bg-slate-100/80 p-4 dark:border-slate-800 dark:bg-slate-900/70">
+                          <div className="flex items-center gap-2.5 text-xs">
+                            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-600 dark:text-violet-300">
+                              <Volume2 className="h-4 w-4" />
+                            </div>
+                            <div className="min-w-0">
+                              <div className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                {selectedFile.name}
+                              </div>
+                              <div className="font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                                {loadedPreview.mimeType}
+                                {formatBytesCompact(loadedPreview.sizeBytes)
+                                  ? ` · ${formatBytesCompact(loadedPreview.sizeBytes)}`
+                                  : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <audio
+                            controls
+                            preload="metadata"
+                            src={loadedPreview.dataUrl}
+                            data-testid="asset-audio-preview"
+                            className="w-full"
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex-1 min-h-0 overflow-auto">
+                          <pre
+                            data-testid="asset-code-preview"
+                            className="rounded-lg border border-slate-300/80 bg-[#edf2f7] py-2 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto"
+                          >
+                            {highlightedFileLines.map((rowTokens, idx) => (
+                              <div key={idx} className="flex px-3">
+                                <span className="mr-3 w-7 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
+                                  {idx + 1}
+                                </span>
+                                <span className="whitespace-pre-wrap break-words flex-1 min-w-0">
+                                  <HighlightedTokenList tokens={rowTokens} />
+                                </span>
+                              </div>
+                            ))}
+                          </pre>
+                        </div>
+                      )}
                     </div>
                   ) : (
-                    <AssetImageViewport
-                      src={effectiveVisualDataUrl}
-                      alt={selectedFile.name}
-                      testId={
-                        loadedPreview.kind === 'svg'
-                          ? 'asset-svg-visual-preview'
-                          : 'asset-image-preview'
-                      }
-                      onNaturalDimensions={(dims) => {
-                        setSvgImgError(false);
-                        setImageDims(dims);
-                      }}
-                      onImageError={() => {
-                        if (loadedPreview.kind === 'svg') {
-                          setSvgImgError(true);
-                        }
-                      }}
-                    />
-                  )
-                ) : loadedPreview?.kind === 'audio' && loadedPreview.dataUrl ? (
-                  <div className="space-y-3 rounded-xl border border-slate-300/80 bg-slate-100/80 p-4 dark:border-slate-800 dark:bg-slate-900/70">
-                    <div className="flex items-center gap-2.5 text-xs">
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-violet-500/15 text-violet-600 dark:text-violet-300">
-                        <Volume2 className="h-4 w-4" />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="truncate font-semibold text-slate-800 dark:text-slate-100">
-                          {selectedFile.name}
-                        </div>
-                        <div className="font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                          {loadedPreview.mimeType}
-                          {formatBytesCompact(loadedPreview.sizeBytes)
-                            ? ` · ${formatBytesCompact(loadedPreview.sizeBytes)}`
-                            : ''}
-                        </div>
-                      </div>
+                    <div className="space-y-2">
+                      {resolvedFilesLayout === 'preview' && (
+                        <button
+                          type="button"
+                          data-testid="files-back-to-tree"
+                          onClick={() => {
+                            if (activeFilesLayoutMode === 'preview') {
+                              handleSetFilesLayoutMode('tree');
+                            } else {
+                              setTightPaneStage('tree');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 rounded border border-slate-300/80 px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <ArrowLeft className="h-3 w-3" />
+                          Вернуться к дереву
+                        </button>
+                      )}
+                      <p className="text-xs text-slate-500 dark:text-slate-400">
+                        Выберите файл или ассет (PNG, ICO, SVG, WAV/MP3, код) в дереве для просмотра.
+                      </p>
                     </div>
-                    <audio
-                      controls
-                      preload="metadata"
-                      src={loadedPreview.dataUrl}
-                      data-testid="asset-audio-preview"
-                      className="w-full"
-                    />
-                  </div>
-                ) : (
-                  <pre
-                    data-testid="asset-code-preview"
-                    className="rounded-lg border border-slate-300/80 bg-[#edf2f7] py-2 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto"
-                  >
-                    {highlightedFileLines.map((rowTokens, idx) => (
-                      <div key={idx} className="flex px-3">
-                        <span className="mr-3 w-7 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
-                          {idx + 1}
-                        </span>
-                        <span className="whitespace-pre-wrap break-words flex-1 min-w-0">
-                          <HighlightedTokenList tokens={rowTokens} />
-                        </span>
-                      </div>
-                    ))}
-                  </pre>
-                )}
-              </div>
-            ) : (
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Выберите файл или ассет (PNG, ICO, SVG, WAV/MP3, код) в дереве выше для просмотра.
-              </p>
-            )}
+                  )}
+                </div>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {activeTab === 'terminal' && (
         <div className="flex flex-1 flex-col min-h-0 bg-slate-950 font-mono text-xs text-slate-200">
           {/* PTY controls toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2 font-sans text-[0.6875rem]">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-2.5 py-1.5 font-sans text-[0.6875rem]">
             <div className="flex items-center gap-1.5 min-w-0">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
@@ -1853,7 +2144,7 @@ export function AgentSidePanel({
               }
               return { title: 'HTML-демо', items };
             })}
-            className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 px-3 py-2 text-[0.6875rem] dark:border-slate-800"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 px-2.5 py-1.5 text-[0.6875rem] dark:border-slate-800"
           >
             <div className="flex min-w-0 items-center gap-1.5 font-mono text-slate-600 dark:text-slate-400">
               <span

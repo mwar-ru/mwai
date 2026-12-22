@@ -81,7 +81,7 @@ export function TopBar({
         </div>
       )}
 
-      <header className="relative z-40 flex h-10 items-center justify-between gap-2 border-b mwai-chrome px-2.5 sm:px-4">
+      <header className="relative z-40 flex h-9 items-center justify-between gap-2 border-b mwai-chrome px-2 sm:px-3">
         {/* Zone 1: Menu + single wordmark + mode switcher grouped cleanly on desktop */}
         <div className="flex items-center gap-2 sm:gap-3 min-w-0">
           <div className="flex items-center gap-1.5 shrink-0">

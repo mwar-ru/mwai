@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ArrowDownToLine,
   Copy,
   ExternalLink,
   Eye,
@@ -7,11 +8,13 @@ import {
   FolderOpen,
   GitBranch,
   Globe,
+  RefreshCw,
   Save,
   ShieldCheck,
   X,
 } from 'lucide-react';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
+import type { RustGitSyncStatus } from '../../core/persistence';
 import type { AgentPolicy, ProjectSession, ProjectWatchConfig } from '../../types/mwai';
 import { PathPickerInput } from '../ui/PathPickerInput';
 
@@ -33,6 +36,18 @@ interface ProjectSettingsModalProps {
   ) => Promise<void> | void;
   onOpenFolderInExplorer?: (project: ProjectSession) => void;
   onOpenExternalUrl?: (url: string) => void;
+  onInspectGitSync?: (params: {
+    projectId: string;
+    rootPath: string;
+    gitDirOverride?: string;
+    fetchRemote?: boolean;
+  }) => Promise<RustGitSyncStatus | null>;
+  onSyncGitPull?: (params: {
+    projectId: string;
+    rootPath: string;
+    gitDirOverride?: string;
+    mode?: 'ff_only' | 'rebase_autostash';
+  }) => Promise<RustGitSyncStatus | null>;
 }
 
 function buildRemoteRepoUrl(raw?: string): string | null {
@@ -51,6 +66,8 @@ export function ProjectSettingsModal({
   onSave,
   onOpenFolderInExplorer,
   onOpenExternalUrl,
+  onInspectGitSync,
+  onSyncGitPull,
 }: ProjectSettingsModalProps) {
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
@@ -67,6 +84,9 @@ export function ProjectSettingsModal({
   const [watchCustomFocus, setWatchCustomFocus] = useState('');
   const [saving, setSaving] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [gitSyncStatus, setGitSyncStatus] = useState<RustGitSyncStatus | null>(null);
+  const [gitSyncBusy, setGitSyncBusy] = useState(false);
+  const [gitSyncError, setGitSyncError] = useState<string | null>(null);
   const backdropClose = useSafeBackdropClose(onClose);
 
   useEffect(() => {
@@ -85,7 +105,27 @@ export function ProjectSettingsModal({
     setWatchAutoDigest(project.watchConfig?.autoUpdateDigest ?? true);
     setWatchCustomFocus(project.watchConfig?.customFocus ?? '');
     setCopiedKey(null);
-  }, [project]);
+    setGitSyncStatus(null);
+    setGitSyncError(null);
+
+    if (onInspectGitSync && project.rootPath.trim()) {
+      let cancelled = false;
+      void onInspectGitSync({
+        projectId: project.id,
+        rootPath: project.rootPath.trim(),
+        gitDirOverride: project.gitDirOverride?.trim() || undefined,
+        fetchRemote: false,
+      })
+        .then((res) => {
+          if (!cancelled && res) setGitSyncStatus(res);
+        })
+        .catch(() => {});
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, [project, onInspectGitSync]);
 
   if (!project) return null;
 
@@ -98,11 +138,56 @@ export function ProjectSettingsModal({
     window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1400);
   };
 
+  const handleInspectGit = async (fetchRemote: boolean) => {
+    if (!onInspectGitSync || !rootPath.trim()) return;
+    setGitSyncBusy(true);
+    setGitSyncError(null);
+    try {
+      const res = await onInspectGitSync({
+        projectId: project.id,
+        rootPath: rootPath.trim(),
+        gitDirOverride: gitDirOverride.trim() || undefined,
+        fetchRemote,
+      });
+      if (res) setGitSyncStatus(res);
+    } catch (err) {
+      setGitSyncError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGitSyncBusy(false);
+    }
+  };
+
+  const handlePullGit = async (mode: 'ff_only' | 'rebase_autostash' = 'ff_only') => {
+    if (!onSyncGitPull || !rootPath.trim()) return;
+    setGitSyncBusy(true);
+    setGitSyncError(null);
+    try {
+      const res = await onSyncGitPull({
+        projectId: project.id,
+        rootPath: rootPath.trim(),
+        gitDirOverride: gitDirOverride.trim() || undefined,
+        mode,
+      });
+      if (res) setGitSyncStatus(res);
+    } catch (err) {
+      setGitSyncError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setGitSyncBusy(false);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
     setSaving(true);
     try {
+      const switchedToWatch = project.policy !== 'watch' && policy === 'watch';
+      const watchEnabled =
+        policy === 'watch'
+          ? switchedToWatch
+            ? true
+            : (project.watchConfig?.enabled ?? true)
+          : Boolean(project.watchConfig?.enabled);
       await onSave(project.id, {
         name: name.trim(),
         description: description.trim() || undefined,
@@ -112,7 +197,7 @@ export function ProjectSettingsModal({
         policy,
         trustedAutoRelease,
         watchConfig: {
-          enabled: project.watchConfig?.enabled ?? policy === 'watch',
+          enabled: watchEnabled,
           intervalSec: Math.max(15, Math.min(3600, Number(watchIntervalSec) || 60)),
           watchCi,
           watchGit,
@@ -140,7 +225,7 @@ export function ProjectSettingsModal({
         onSubmit={(e) => void handleSubmit(e)}
         className="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 mwai-anim-modal-in"
       >
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-2 dark:border-slate-800">
           <div className="flex min-w-0 items-center gap-2">
             <FolderGit2 className="h-4 w-4 shrink-0 mwai-accent-text" />
             <div className="min-w-0">
@@ -148,7 +233,7 @@ export function ProjectSettingsModal({
                 Настройки проекта «{project.name}»
               </h3>
               <p className="truncate font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                {project.gitBranch} · {project.hasAgentsMd ? 'AGENTS.md найден' : 'без AGENTS.md'}
+                {gitSyncStatus?.has_git ? gitSyncStatus.branch : project.gitBranch} · {project.hasAgentsMd ? 'AGENTS.md найден' : 'без AGENTS.md'}
               </p>
             </div>
           </div>
@@ -307,6 +392,101 @@ export function ProjectSettingsModal({
                 )}
               </div>
             </div>
+
+            {rootPath.trim() && (onInspectGitSync || onSyncGitPull) && (
+              <div
+                data-testid="project-git-sync-box"
+                className="space-y-2 rounded-lg border border-slate-200 bg-white/80 p-2.5 dark:border-slate-800 dark:bg-slate-950/60"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 text-[0.6875rem]">
+                    <div className="font-semibold text-slate-800 dark:text-slate-100">
+                      Состояние локального Git
+                    </div>
+                    <div className="mt-0.5 text-slate-600 dark:text-slate-300">
+                      {gitSyncStatus ? (
+                        <>
+                          <span>{gitSyncStatus.message}</span>
+                          {gitSyncStatus.has_git && (
+                            <span className="mt-0.5 block font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                              {gitSyncStatus.branch}
+                              {gitSyncStatus.upstream ? ` → ${gitSyncStatus.upstream}` : ''}
+                              {` · отстаёт: ${gitSyncStatus.behind} · впереди: ${gitSyncStatus.ahead}`}
+                              {!gitSyncStatus.clean ? ` · изм. файлов: ${gitSyncStatus.dirty_count}` : ' · дерево чистое'}
+                            </span>
+                          )}
+                          {gitSyncStatus.last_commit && (
+                            <span className="mt-0.5 block truncate font-mono text-[0.625rem] text-slate-400 dark:text-slate-500">
+                              {gitSyncStatus.last_commit}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="text-slate-500 dark:text-slate-400">
+                          Нажмите «Проверить (fetch)», чтобы сверить локальную ветку с удалённой.
+                        </span>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    {onInspectGitSync && (
+                      <button
+                        type="button"
+                        data-testid="project-git-fetch-btn"
+                        disabled={gitSyncBusy}
+                        onClick={() => void handleInspectGit(true)}
+                        className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${gitSyncBusy ? 'animate-spin' : ''}`} />
+                        Проверить (fetch)
+                      </button>
+                    )}
+                    {onSyncGitPull && (
+                      <button
+                        type="button"
+                        data-testid="project-git-pull-btn"
+                        disabled={gitSyncBusy}
+                        onClick={() => void handlePullGit('ff_only')}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[0.6875rem] font-semibold disabled:opacity-50 whitespace-nowrap ${
+                          (gitSyncStatus?.behind ?? 0) > 0
+                            ? 'mwai-accent-btn'
+                            : 'border border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <ArrowDownToLine className="h-3 w-3" />
+                        {(gitSyncStatus?.behind ?? 0) > 0
+                          ? `Актуализировать (-${gitSyncStatus?.behind})`
+                          : 'Актуализировать (pull)'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {gitSyncStatus?.output && (
+                  <pre className="max-h-20 overflow-auto rounded bg-slate-100 px-2 py-1 font-mono text-[0.625rem] text-slate-700 dark:bg-slate-900 dark:text-slate-300">
+                    {gitSyncStatus.output}
+                  </pre>
+                )}
+
+                {gitSyncError && (
+                  <div className="space-y-1.5 rounded-md border border-amber-500/35 bg-amber-500/10 px-2.5 py-1.5 text-[0.6875rem] text-amber-800 dark:text-amber-200">
+                    <div>{gitSyncError}</div>
+                    {onSyncGitPull && (
+                      <button
+                        type="button"
+                        data-testid="project-git-rebase-btn"
+                        disabled={gitSyncBusy}
+                        onClick={() => void handlePullGit('rebase_autostash')}
+                        className="inline-flex items-center gap-1 rounded border border-amber-500/45 bg-white/80 px-2 py-0.5 text-[0.65625rem] font-medium text-amber-900 hover:bg-white dark:bg-slate-900 dark:text-amber-200 dark:hover:bg-slate-800"
+                      >
+                        Повторить с rebase --autostash
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Policy & safety */}

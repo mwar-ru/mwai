@@ -184,7 +184,7 @@ export function AgentPlanPanel({
   return (
     <div className="flex flex-1 flex-col min-h-0 text-xs" data-testid="agent-plan-panel-body">
       {/* Plan header + progress bar */}
-      <div className="shrink-0 space-y-2 border-b border-slate-300/70 px-3.5 py-3 dark:border-slate-800">
+      <div className="shrink-0 space-y-1.5 border-b border-slate-300/70 px-2.5 py-1.5 dark:border-slate-800">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
             <div className="text-[0.8125rem] font-semibold leading-snug text-slate-900 dark:text-slate-100">

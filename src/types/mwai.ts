@@ -244,6 +244,22 @@ export interface ProjectWatchState {
   lastGitFingerprint?: string;
 }
 
+export interface ProjectPlatformPathsConfig {
+  rootPath?: string;
+  gitDirOverride?: string;
+}
+
+export interface PortableProjectSyncEntry {
+  id: string;
+  name: string;
+  description?: string;
+  remoteRepo?: string;
+  policy: AgentPolicy;
+  trustedAutoRelease?: boolean;
+  watchConfig?: ProjectWatchConfig;
+  platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
+}
+
 export interface ProjectSession {
   id: string;
   name: string;
@@ -252,6 +268,7 @@ export interface ProjectSession {
   remoteRepo?: string;
   gitBranch: string;
   gitDirOverride?: string;
+  platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
   policy: AgentPolicy;
   trustedAutoRelease?: boolean;
   hasAgentsMd: boolean;

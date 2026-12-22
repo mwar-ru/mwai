@@ -422,7 +422,7 @@ export function Sidebar({
       }`}
     >
       {/* Header action */}
-      <div className="flex items-center justify-between gap-2 border-b border-slate-400/20 px-2.5 py-2 dark:border-slate-700/50">
+      <div className="flex items-center justify-between gap-1.5 border-b border-slate-400/20 px-2 py-1.5 dark:border-slate-700/50">
         {mode === 'chat' ? (
           <button
             type="button"
@@ -454,7 +454,7 @@ export function Sidebar({
 
       {/* Sub-caption showing fixed chats folder */}
       {mode === 'chat' && (
-        <div className="border-b border-slate-400/15 px-3 py-1.5 text-[0.65625rem] text-slate-500 dark:border-slate-700/40 dark:text-slate-400">
+        <div className="border-b border-slate-400/15 px-2.5 py-1 text-[0.65625rem] text-slate-500 dark:border-slate-700/40 dark:text-slate-400">
           <div className="truncate font-mono" title={chatsFolder}>
             Папка: {chatsFolder}
           </div>

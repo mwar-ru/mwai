@@ -6,11 +6,14 @@ import {
   MIN_HEALTHY_FEED_WIDTH_PX,
   clampDesktopColumnWidths,
   clampGrid2x2Ratio,
+  clampGridRowRatios,
   getActiveDesktopPanelTabs,
   getViewportLayoutTier,
   getWidthsForTier,
   isVerticalLayoutViewport,
   isWideMultiColumnViewport,
+  moveAgentPanelDirection,
+  movePanelBetweenGridRows,
   parsePersistedColumnWidthProfiles,
   parsePersistedDesktopColumnWidths,
   parsePersistedUiNavState,
@@ -19,6 +22,7 @@ import {
   resolveGrid2x2Geometry,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
+  resolveMultiRowGridRows,
   sanitizeAgentPanelOrder,
 } from './uiLayout';
 
@@ -268,5 +272,52 @@ test('resolveGrid2x2Geometry fills freed space for 2 and 3 panels and exposes ad
   assert.equal(g4.showCenterHandle, true);
   assert.equal(g4.cells.every((c) => !c.canExpand), true);
 });
+
+test('multi-row grid distributes panels across 1, 2, or 3 rows and moves panels cleanly', () => {
+  const all4 = ['plan', 'files', 'terminal', 'preview'] as const;
+  assert.deepEqual(resolveMultiRowGridRows([...all4], 1), [
+    { rowIndex: 0, panels: ['plan', 'files', 'terminal', 'preview'] },
+  ]);
+  assert.deepEqual(resolveMultiRowGridRows([...all4], 2), [
+    { rowIndex: 0, panels: ['plan', 'files'] },
+    { rowIndex: 1, panels: ['terminal', 'preview'] },
+  ]);
+  assert.deepEqual(resolveMultiRowGridRows([...all4], 3), [
+    { rowIndex: 0, panels: ['plan', 'files'] },
+    { rowIndex: 1, panels: ['terminal'] },
+    { rowIndex: 2, panels: ['preview'] },
+  ]);
+
+  // Moving `files` down from row 0 to row 1 in 3-row mode places it cleanly in row 1
+  const nextRows = movePanelBetweenGridRows(undefined, [...all4], 3, 'files', 'down');
+  assert.deepEqual(resolveMultiRowGridRows([...all4], 3, nextRows), [
+    { rowIndex: 0, panels: ['plan'] },
+    { rowIndex: 1, panels: ['files', 'terminal'] },
+    { rowIndex: 2, panels: ['preview'] },
+  ]);
+
+  // Reordering panel left/right in visible list
+  const swapped = moveAgentPanelDirection([...all4], [...all4], 'files', 'prev');
+  assert.deepEqual(swapped, ['files', 'plan', 'terminal', 'preview']);
+
+  assert.deepEqual(clampGridRowRatios([0.5, 0.25, 0.25], 3), [0.5, 0.25, 0.25]);
+  assert.equal(clampGridRowRatios(undefined, 3).length, 3);
+
+  assert.deepEqual(
+    parsePersistedUiNavState(
+      JSON.stringify({
+        gridRowCount: 3,
+        gridPanelRows: { files: 1, invalid: 2, preview: 2 },
+        filesPanelLayoutMode: 'horizontal',
+      }),
+    ),
+    {
+      gridRowCount: 3,
+      gridPanelRows: { files: 1, preview: 2 },
+      filesPanelLayoutMode: 'horizontal',
+    },
+  );
+});
+
 
 

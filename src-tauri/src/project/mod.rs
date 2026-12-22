@@ -26,6 +26,20 @@ pub struct GitStatusSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitSyncStatus {
+    pub branch: String,
+    pub upstream: Option<String>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub dirty_count: usize,
+    pub clean: bool,
+    pub last_commit: Option<String>,
+    pub has_git: bool,
+    pub message: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectSearchHit {
     pub path: String,
     pub line: usize,
@@ -658,6 +672,175 @@ pub fn run_git_args(
     } else {
         Ok(stdout)
     }
+}
+
+pub fn inspect_git_sync_status(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    fetch_remote: bool,
+) -> Result<GitSyncStatus, String> {
+    let trimmed_root = root_path.trim();
+    if trimmed_root.is_empty() {
+        return Err("Локальная папка проекта не указана".to_string());
+    }
+    if !Path::new(trimmed_root).is_dir() {
+        return Err(format!("Папка проекта не найдена: {trimmed_root}"));
+    }
+
+    if run_git_args(trimmed_root, git_dir_override, &["rev-parse", "--is-inside-work-tree"]).is_err()
+    {
+        return Ok(GitSyncStatus {
+            branch: "—".to_string(),
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            dirty_count: 0,
+            clean: true,
+            last_commit: None,
+            has_git: false,
+            message: "В этой папке не найден локальный Git-репозиторий".to_string(),
+            output: String::new(),
+        });
+    }
+
+    let mut log_lines: Vec<String> = Vec::new();
+    let mut fetch_error: Option<String> = None;
+    if fetch_remote {
+        match run_git_args(trimmed_root, git_dir_override, &["fetch", "--all", "--prune"]) {
+            Ok(out) => {
+                if !out.trim().is_empty() {
+                    log_lines.push(out);
+                }
+            }
+            Err(err) => {
+                fetch_error = Some(err.clone());
+                log_lines.push(format!("fetch warning: {err}"));
+            }
+        }
+    }
+
+    let branch = run_git_args(
+        trimmed_root,
+        git_dir_override,
+        &["rev-parse", "--abbrev-ref", "HEAD"],
+    )
+    .unwrap_or_else(|_| "unknown".to_string());
+
+    let upstream = run_git_args(
+        trimmed_root,
+        git_dir_override,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty());
+
+    let (ahead, behind) = if upstream.is_some() {
+        match run_git_args(
+            trimmed_root,
+            git_dir_override,
+            &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
+        ) {
+            Ok(counts) => {
+                let mut parts = counts.split_whitespace();
+                let a = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                let b = parts.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+                (a, b)
+            }
+            Err(_) => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+
+    let status_out = run_git_args(trimmed_root, git_dir_override, &["status", "--porcelain"])
+        .unwrap_or_default();
+    let dirty_count = status_out
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with("git "))
+        .count();
+    let clean = dirty_count == 0;
+
+    let last_commit = run_git_args(
+        trimmed_root,
+        git_dir_override,
+        &["log", "-1", "--oneline"],
+    )
+    .ok()
+    .filter(|s| !s.trim().is_empty());
+
+    let message = if let Some(err) = fetch_error {
+        format!("Не удалось проверить remote: {err}")
+    } else if upstream.is_none() {
+        format!("Ветка {branch} не привязана к удалённой upstream-ветке")
+    } else if behind > 0 && ahead > 0 {
+        format!(
+            "Ветка {branch} разошлась с {up}: отстаёт на {behind}, впереди на {ahead}",
+            up = upstream.as_deref().unwrap_or("remote")
+        )
+    } else if behind > 0 {
+        format!(
+            "Локальный Git отстаёт от {up} на {behind} коммит(ов)",
+            up = upstream.as_deref().unwrap_or("remote")
+        )
+    } else if ahead > 0 {
+        format!(
+            "Локальная ветка {branch} впереди {up} на {ahead} коммит(ов)",
+            up = upstream.as_deref().unwrap_or("remote")
+        )
+    } else {
+        format!(
+            "Локальный Git актуален ({branch} == {up})",
+            up = upstream.as_deref().unwrap_or("remote")
+        )
+    };
+
+    Ok(GitSyncStatus {
+        branch,
+        upstream,
+        ahead,
+        behind,
+        dirty_count,
+        clean,
+        last_commit,
+        has_git: true,
+        message,
+        output: log_lines.join("\n"),
+    })
+}
+
+pub fn sync_git_pull(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    mode: &str,
+) -> Result<GitSyncStatus, String> {
+    let trimmed_root = root_path.trim();
+    if trimmed_root.is_empty() {
+        return Err("Локальная папка проекта не указана".to_string());
+    }
+    if !Path::new(trimmed_root).is_dir() {
+        return Err(format!("Папка проекта не найдена: {trimmed_root}"));
+    }
+
+    let fetch_out = run_git_args(trimmed_root, git_dir_override, &["fetch", "--all", "--prune"])?;
+    let pull_args: Vec<&str> = match mode {
+        "rebase_autostash" => vec!["pull", "--rebase", "--autostash"],
+        _ => vec!["pull", "--ff-only"],
+    };
+    let pull_out = run_git_args(trimmed_root, git_dir_override, &pull_args)?;
+    let mut refreshed = inspect_git_sync_status(trimmed_root, git_dir_override, false)?;
+    refreshed.output = [fetch_out, pull_out]
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if refreshed.behind == 0 {
+        refreshed.message = format!(
+            "Локальный Git актуализирован ({})",
+            refreshed.upstream.as_deref().unwrap_or(&refreshed.branch)
+        );
+    }
+    Ok(refreshed)
 }
 
 #[cfg(test)]

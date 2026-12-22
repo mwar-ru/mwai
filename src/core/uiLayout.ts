@@ -36,6 +36,10 @@ export type AgentPanelKey = Exclude<AgentSidePanelTab, 'none'>;
 
 export const DEFAULT_AGENT_PANEL_ORDER: AgentPanelKey[] = ['plan', 'files', 'terminal', 'preview'];
 
+export type GridRowCount = 1 | 2 | 3;
+
+export type FilesPanelLayoutMode = 'auto' | 'horizontal' | 'vertical' | 'tree' | 'preview';
+
 export interface PersistedUiNavState {
   mode: 'chat' | 'agent';
   activeChatId?: string;
@@ -44,9 +48,13 @@ export interface PersistedUiNavState {
   agentDesktopPanels?: AgentDesktopPanels;
   agentPanelOrder?: AgentPanelKey[];
   preferGrid2x2?: boolean;
+  gridRowCount?: GridRowCount;
+  gridPanelRows?: Partial<Record<AgentPanelKey, number>>;
+  gridRowRatios?: number[];
   grid2x2ColRatio?: number;
   grid2x2RowRatio?: number;
   grid2x2ExpandedPanel?: AgentPanelKey | null;
+  filesPanelLayoutMode?: FilesPanelLayoutMode;
 }
 
 export const DEFAULT_GRID2X2_RATIO = 0.5;
@@ -255,6 +263,111 @@ export function reorderAgentPanelOrder(
   next.splice(fromIdx, 1);
   next.splice(toIdx, 0, dragged);
   return next;
+}
+
+export function moveAgentPanelDirection(
+  order: AgentPanelKey[],
+  visibleTabs: AgentPanelKey[],
+  panel: AgentPanelKey,
+  direction: 'prev' | 'next',
+): AgentPanelKey[] {
+  const idx = visibleTabs.indexOf(panel);
+  if (idx === -1) return sanitizeAgentPanelOrder(order);
+  const neighborIdx = direction === 'prev' ? idx - 1 : idx + 1;
+  if (neighborIdx < 0 || neighborIdx >= visibleTabs.length) {
+    return sanitizeAgentPanelOrder(order);
+  }
+  return reorderAgentPanelOrder(order, panel, visibleTabs[neighborIdx]);
+}
+
+export interface MultiRowGridRow {
+  rowIndex: number;
+  panels: AgentPanelKey[];
+}
+
+export function sanitizeGridRowCount(raw: unknown, fallback: GridRowCount = 1): GridRowCount {
+  if (raw === 1 || raw === 2 || raw === 3) return raw;
+  const n = Number(raw);
+  if (n === 1 || n === 2 || n === 3) return n;
+  return fallback;
+}
+
+export function getDefaultRowForPanelIndex(
+  index: number,
+  total: number,
+  rowCount: GridRowCount,
+): number {
+  if (rowCount <= 1 || total <= 1) return 0;
+  return Math.max(0, Math.min(rowCount - 1, Math.floor((index * rowCount) / total)));
+}
+
+export function resolveMultiRowGridRows(
+  visibleTabs: AgentPanelKey[],
+  rowCount: GridRowCount,
+  panelRows?: Partial<Record<AgentPanelKey, number>>,
+): MultiRowGridRow[] {
+  const safeRowCount = sanitizeGridRowCount(rowCount, 2);
+  const tabs = visibleTabs.slice(0, 4);
+  if (tabs.length === 0) return [];
+  if (safeRowCount === 1) {
+    return [{ rowIndex: 0, panels: tabs }];
+  }
+  const buckets = new Map<number, AgentPanelKey[]>();
+  tabs.forEach((panel, idx) => {
+    const rawAssigned = panelRows?.[panel];
+    const rowIdx =
+      typeof rawAssigned === 'number' && Number.isInteger(rawAssigned) && rawAssigned >= 0
+        ? Math.min(safeRowCount - 1, rawAssigned)
+        : getDefaultRowForPanelIndex(idx, tabs.length, safeRowCount);
+    const list = buckets.get(rowIdx) ?? [];
+    list.push(panel);
+    buckets.set(rowIdx, list);
+  });
+  return Array.from(buckets.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([rowIndex, panels]) => ({ rowIndex, panels }));
+}
+
+export function movePanelBetweenGridRows(
+  panelRows: Partial<Record<AgentPanelKey, number>> | undefined,
+  visibleTabs: AgentPanelKey[],
+  rowCount: GridRowCount,
+  panel: AgentPanelKey,
+  direction: 'up' | 'down',
+): Partial<Record<AgentPanelKey, number>> {
+  const safeRowCount = sanitizeGridRowCount(rowCount, 2);
+  const materialized: Partial<Record<AgentPanelKey, number>> = { ...(panelRows ?? {}) };
+  const tabs = visibleTabs.slice(0, 4);
+  tabs.forEach((p, idx) => {
+    const cur = materialized[p];
+    materialized[p] =
+      typeof cur === 'number' && Number.isInteger(cur) && cur >= 0
+        ? Math.min(safeRowCount - 1, cur)
+        : getDefaultRowForPanelIndex(idx, tabs.length, safeRowCount);
+  });
+  const currentRow = materialized[panel] ?? 0;
+  const targetRow =
+    direction === 'up'
+      ? Math.max(0, currentRow - 1)
+      : Math.min(safeRowCount - 1, currentRow + 1);
+  materialized[panel] = targetRow;
+  return materialized;
+}
+
+export function clampGridRowRatios(raw: unknown, rowCount: number): number[] {
+  const n = Math.max(1, Math.min(3, Math.round(rowCount)));
+  if (n === 1) return [1];
+  const arr = Array.isArray(raw)
+    ? raw.map((v) => Number(v)).filter((v) => Number.isFinite(v) && v > 0)
+    : [];
+  if (arr.length === n) {
+    const sum = arr.reduce((a, b) => a + b, 0);
+    if (sum > 0) {
+      return arr.map((v) => Math.max(0.16, Math.round((v / sum) * 1000) / 1000));
+    }
+  }
+  const eq = Math.round((1 / n) * 1000) / 1000;
+  return Array.from({ length: n }, () => eq);
 }
 
 /**
@@ -711,6 +824,38 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
     }
     if (typeof parsed.preferGrid2x2 === 'boolean') {
       out.preferGrid2x2 = parsed.preferGrid2x2;
+    }
+    if (parsed.gridRowCount === 1 || parsed.gridRowCount === 2 || parsed.gridRowCount === 3) {
+      out.gridRowCount = parsed.gridRowCount;
+    }
+    if (parsed.gridPanelRows && typeof parsed.gridPanelRows === 'object') {
+      const cleaned: Partial<Record<AgentPanelKey, number>> = {};
+      for (const k of ['plan', 'files', 'terminal', 'preview'] as const) {
+        const val = (parsed.gridPanelRows as Record<string, unknown>)[k];
+        if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 2) {
+          cleaned[k] = val;
+        }
+      }
+      if (Object.keys(cleaned).length > 0) {
+        out.gridPanelRows = cleaned;
+      }
+    }
+    if (Array.isArray(parsed.gridRowRatios)) {
+      const nums = parsed.gridRowRatios
+        .map((v) => Number(v))
+        .filter((v) => Number.isFinite(v) && v >= 0.15 && v <= 0.85);
+      if (nums.length >= 1 && nums.length <= 3) {
+        out.gridRowRatios = nums;
+      }
+    }
+    if (
+      parsed.filesPanelLayoutMode === 'auto' ||
+      parsed.filesPanelLayoutMode === 'horizontal' ||
+      parsed.filesPanelLayoutMode === 'vertical' ||
+      parsed.filesPanelLayoutMode === 'tree' ||
+      parsed.filesPanelLayoutMode === 'preview'
+    ) {
+      out.filesPanelLayoutMode = parsed.filesPanelLayoutMode;
     }
     if (typeof parsed.grid2x2ColRatio === 'number' && Number.isFinite(parsed.grid2x2ColRatio)) {
       out.grid2x2ColRatio = clampGrid2x2Ratio(parsed.grid2x2ColRatio);

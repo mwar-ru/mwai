@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   POLLINATIONS_DEFAULT_MODEL,
   POLLINATIONS_PROVIDER_ID,
+  analyzeSyncConflict,
   buildPortableSettingsJson,
   ensurePollinationsProvider,
+  findMissingOsPathAliases,
   parseAndMergePortableSettings,
+  resolveSyncConflictSelections,
 } from './settingsSync';
-import { SEED_SETTINGS } from '../data/seedData';
+import { SEED_PROJECTS, SEED_SETTINGS } from '../data/seedData';
 import type { McpServerConfig, ProviderConfig, SelfLearningRule, SlashCommandConfig } from '../types/mwai';
 
 test('ensurePollinationsProvider adds Pollinations AI on empty or existing list and favorites openai-fast', () => {
@@ -355,5 +358,168 @@ test('sanitizeSeedProjectsForPlatform strips Windows C:\\ paths on Linux, macOS,
   assert.equal(winProjects[0].rootPath, 'C:\\Projects\\mwai');
   assert.equal(winProjects[0].gitDirOverride, 'C:\\GitRepos\\mwai.git');
 });
+
+test('portable sync preserves per-OS project platformPaths without leaking incompatible OS paths', () => {
+  const winProject = {
+    ...SEED_PROJECTS[0],
+    id: 'proj-cross',
+    name: 'mwai',
+    rootPath: 'C:\\Users\\mwarr\\Dev\\mwai',
+    gitDirOverride: 'C:\\GitRepos\\mwai.git',
+    remoteRepo: 'mwarrc/mwai',
+    platformPaths: {
+      windows: {
+        rootPath: 'C:\\Users\\mwarr\\Dev\\mwai',
+        gitDirOverride: 'C:\\GitRepos\\mwai.git',
+      },
+      android: {
+        rootPath: '/storage/emulated/0/Documents/mwai',
+      },
+    },
+  };
+
+  const winExport = buildPortableSettingsJson({
+    appVersion: '0.3.5',
+    deviceName: 'Windows PC',
+    settings: {
+      ...SEED_SETTINGS,
+      platform: 'windows',
+      chatsFolder: 'C:\\Users\\mwarr\\OneDrive\\mwai\\chats',
+      watchKnowledgeFolder: 'C:\\Users\\mwarr\\OneDrive\\mwai\\knowledge',
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [winProject],
+  });
+
+  // Import on Linux (no linux alias mapped yet)
+  const linuxMerged = parseAndMergePortableSettings(winExport, {
+    settings: {
+      ...SEED_SETTINGS,
+      platform: 'linux',
+      chatsFolder: '/home/alice/mwai/chats',
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [],
+  });
+
+  assert.equal(linuxMerged.projects?.length, 1);
+  assert.equal(linuxMerged.projects?.[0].rootPath, '');
+  assert.equal(linuxMerged.projects?.[0].gitDirOverride, undefined);
+  assert.equal(linuxMerged.projects?.[0].platformPaths?.windows?.rootPath, 'C:\\Users\\mwarr\\Dev\\mwai');
+  assert.equal(linuxMerged.projects?.[0].platformPaths?.android?.rootPath, '/storage/emulated/0/Documents/mwai');
+
+  // Missing OS alias detection flags Linux gaps cleanly
+  const missing = findMissingOsPathAliases({
+    settings: {
+      platform: 'linux',
+      chatsFolder: '/home/alice/mwai/chats',
+      projectsContextFolder: '<AppData>/mwai/projects_context',
+      watchKnowledgeFolder: '<AppData>/mwai/knowledge',
+      platformPaths: linuxMerged.settings.platformPaths,
+    },
+    projects: linuxMerged.projects ?? [],
+    incomingPayload: linuxMerged.rawPayload,
+  });
+
+  assert.ok(missing.corePaths.some((c) => c.field === 'watchKnowledgeFolder'));
+  assert.equal(missing.corePaths.some((c) => c.field === 'chatsFolder'), false);
+  assert.equal(missing.projectPaths.length, 1);
+  assert.equal(missing.projectPaths[0].projectName, 'mwai');
+  assert.equal(missing.projectPaths[0].otherOsExamples[0].rootPath, 'C:\\Users\\mwarr\\Dev\\mwai');
+});
+
+test('analyzeSyncConflict detects 11:43 base / 11:45 local / 11:55 remote divergence and resolves per-section choices', () => {
+  const baseJson = buildPortableSettingsJson({
+    appVersion: '0.3.5',
+    deviceName: 'PC-1',
+    settings: {
+      ...SEED_SETTINGS,
+      platform: 'windows',
+      theme: 'dark',
+      maxAgentSteps: 20,
+      gitAuthorName: 'Alice',
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+  const basePayload = JSON.parse(baseJson);
+  basePayload.exportedAt = '2026-12-22T11:43:00.000Z';
+
+  // Device 1 offline edit at 11:45 (changed theme + maxAgentSteps)
+  const localPayload = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.3.5',
+      deviceName: 'PC-1',
+      settings: {
+        ...SEED_SETTINGS,
+        platform: 'windows',
+        theme: 'light',
+        maxAgentSteps: 40,
+        gitAuthorName: 'Alice',
+      },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+    }),
+  );
+  localPayload.exportedAt = '2026-12-22T11:45:00.000Z';
+
+  // Device 2 synced edit at 11:55 (changed theme to system + gitAuthorName to Bob, kept maxAgentSteps 20)
+  const incomingPayload = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.3.5',
+      deviceName: 'Android',
+      settings: {
+        ...SEED_SETTINGS,
+        platform: 'android',
+        theme: 'system',
+        maxAgentSteps: 20,
+        gitAuthorName: 'Bob',
+      },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+    }),
+  );
+  incomingPayload.exportedAt = '2026-12-22T11:55:00.000Z';
+
+  const analysis = analyzeSyncConflict({
+    basePayload,
+    localPayload,
+    incomingPayload,
+    localUpdatedAt: '2026-12-22T11:45:00.000Z',
+  });
+
+  assert.equal(analysis.hasConflict, true);
+  assert.ok(analysis.items.some((item) => item.id === 'appearance' && item.defaultChoice === 'incoming'));
+  assert.ok(analysis.items.some((item) => item.id === 'agent' && item.defaultChoice === 'incoming'));
+  // gitAuthorName wasn't changed locally -> auto-accepts incoming cleanly without cluttering conflict list
+  assert.equal(analysis.items.some((item) => item.id === 'git'), false);
+
+  const resolved = resolveSyncConflictSelections({
+    localPayload,
+    incomingPayload,
+    choices: {
+      appearance: 'incoming', // newer system theme
+      agent: 'local', // keep 40 steps
+    },
+    targetPlatform: 'windows',
+  });
+
+  assert.equal(resolved.settings.theme, 'system');
+  assert.equal(resolved.settings.maxAgentSteps, 40);
+  assert.equal(resolved.settings.gitAuthorName, 'Bob');
+});
+
 
 

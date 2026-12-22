@@ -20,11 +20,14 @@ import {
   UI_NAV_STATE_STORAGE_KEY,
   clampDesktopColumnWidths,
   clampGrid2x2Ratio,
+  clampGridRowRatios,
   getActiveDesktopPanelTabs,
   getViewportLayoutTier,
   getWidthsForTier,
   isVerticalLayoutViewport,
   isWideMultiColumnViewport,
+  moveAgentPanelDirection,
+  movePanelBetweenGridRows,
   parsePersistedColumnWidthProfiles,
   parsePersistedUiNavState,
   reorderAgentPanelOrder,
@@ -32,12 +35,16 @@ import {
   resolveGrid2x2Geometry,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
+  resolveMultiRowGridRows,
   sanitizeAgentPanelOrder,
+  sanitizeGridRowCount,
   type AgentDesktopPanels,
   type AgentPanelKey,
   type ColumnWidthProfiles,
   type DesktopColumnWidths,
   type DesktopLayoutTier,
+  type FilesPanelLayoutMode,
+  type GridRowCount,
 } from './core/uiLayout';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
@@ -165,10 +172,17 @@ import {
 import {
   POLLINATIONS_DEFAULT_MODEL,
   POLLINATIONS_PROVIDER_ID,
+  analyzeSyncConflict,
   buildPortableSettingsJson,
   ensurePollinationsProvider,
+  findMissingOsPathAliases,
+  isPathCompatibleWithPlatform,
   parseAndMergePortableSettings,
+  resolveSyncConflictSelections,
+  type MissingOsPathAliasesResult,
   type PortableSettingsPayload,
+  type SyncConflictAnalysis,
+  type SyncConflictSectionId,
 } from './core/settingsSync';
 import {
   listSyncSettingsBackups,
@@ -211,6 +225,7 @@ import {
   mergeProjectsOnHydration,
   type RustChatSession,
   type RustGitStatusSummary,
+  type RustGitSyncStatus,
   type RustProjectEntry,
   type RustProjectFileEntry,
 } from './core/persistence';
@@ -241,6 +256,7 @@ import {
 } from './core/platformCopy';
 import { ChatMetaModal } from './components/modals/ChatMetaModal';
 import { MigrationModal } from './components/modals/MigrationModal';
+import { OsPathSetupModal } from './components/modals/OsPathSetupModal';
 import {
   SettingsDrawer,
   type RemoteHostStatusUi,
@@ -250,6 +266,7 @@ import {
 import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
 import { ProjectSettingsModal } from './components/modals/ProjectSettingsModal';
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
+import { SyncConflictModal } from './components/modals/SyncConflictModal';
 import { WatchDigestModal } from './components/modals/WatchDigestModal';
 import { buildFeedScopeKey } from './core/feedScrollMemory';
 import {
@@ -371,6 +388,37 @@ const STORAGE_KEY = 'mwai_workspace_v1';
 const LAST_SEEN_VERSION_KEY = 'mwai_last_seen_version';
 const PREVIEW_SYNC_FILE_KEY = 'mwai_preview_sync_file_v1';
 const PREVIEW_SYNC_BACKUPS_KEY = 'mwai_preview_sync_backups_v1';
+const SYNC_BASE_STORAGE_KEY = 'mwai_sync_base_v1';
+
+interface SyncBaseSnapshot {
+  syncedAt: string;
+  localModifiedAt: string;
+  payload: PortableSettingsPayload;
+}
+
+function loadSyncBaseSnapshot(): SyncBaseSnapshot | null {
+  try {
+    const raw = localStorage.getItem(SYNC_BASE_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SyncBaseSnapshot>;
+    if (!parsed?.payload || typeof parsed.syncedAt !== 'string') return null;
+    return {
+      syncedAt: parsed.syncedAt,
+      localModifiedAt: parsed.localModifiedAt || parsed.syncedAt,
+      payload: parsed.payload,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveSyncBaseSnapshot(snap: SyncBaseSnapshot): void {
+  try {
+    localStorage.setItem(SYNC_BASE_STORAGE_KEY, JSON.stringify(snap));
+  } catch {
+    // Ignore storage quota failure
+  }
+}
 
 interface PersistedWorkspace {
   mode: AppMode;
@@ -382,6 +430,10 @@ interface PersistedWorkspace {
   agentDesktopPanels?: AgentDesktopPanels;
   agentPanelOrder?: AgentPanelKey[];
   preferGrid2x2?: boolean;
+  gridRowCount?: GridRowCount;
+  gridPanelRows?: Partial<Record<AgentPanelKey, number>>;
+  gridRowRatios?: number[];
+  filesPanelLayoutMode?: FilesPanelLayoutMode;
   grid2x2ColRatio?: number;
   grid2x2RowRatio?: number;
   grid2x2ExpandedPanel?: AgentPanelKey | null;
@@ -479,6 +531,12 @@ function loadWorkspace(): PersistedWorkspace {
             nav.agentPanelOrder ?? parsed.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER,
           ),
           preferGrid2x2: nav.preferGrid2x2 ?? Boolean(parsed.preferGrid2x2),
+          gridRowCount: sanitizeGridRowCount(
+            nav.gridRowCount ?? parsed.gridRowCount ?? ((nav.preferGrid2x2 ?? parsed.preferGrid2x2) ? 2 : 1),
+          ),
+          gridPanelRows: nav.gridPanelRows ?? parsed.gridPanelRows ?? {},
+          gridRowRatios: nav.gridRowRatios ?? parsed.gridRowRatios,
+          filesPanelLayoutMode: nav.filesPanelLayoutMode ?? parsed.filesPanelLayoutMode ?? 'auto',
           grid2x2ColRatio: clampGrid2x2Ratio(nav.grid2x2ColRatio ?? parsed.grid2x2ColRatio),
           grid2x2RowRatio: clampGrid2x2Ratio(nav.grid2x2RowRatio ?? parsed.grid2x2RowRatio),
           grid2x2ExpandedPanel:
@@ -530,6 +588,10 @@ function loadWorkspace(): PersistedWorkspace {
       nav.agentDesktopPanels ?? resolveInitialDesktopPanels(undefined, nav.agentSideTabDesktop),
     agentPanelOrder: sanitizeAgentPanelOrder(nav.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER),
     preferGrid2x2: Boolean(nav.preferGrid2x2),
+    gridRowCount: sanitizeGridRowCount(nav.gridRowCount ?? (nav.preferGrid2x2 ? 2 : 1)),
+    gridPanelRows: nav.gridPanelRows ?? {},
+    gridRowRatios: nav.gridRowRatios,
+    filesPanelLayoutMode: nav.filesPanelLayoutMode ?? 'auto',
     grid2x2ColRatio: clampGrid2x2Ratio(nav.grid2x2ColRatio),
     grid2x2RowRatio: clampGrid2x2Ratio(nav.grid2x2RowRatio),
     grid2x2ExpandedPanel: nav.grid2x2ExpandedPanel ?? null,
@@ -685,7 +747,24 @@ export default function App() {
   const [agentPanelOrder, setAgentPanelOrder] = useState<AgentPanelKey[]>(() =>
     sanitizeAgentPanelOrder(initial.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER),
   );
-  const [preferGrid2x2, setPreferGrid2x2] = useState<boolean>(() => Boolean(initial.preferGrid2x2));
+  const [gridRowCount, setGridRowCount] = useState<GridRowCount>(() =>
+    sanitizeGridRowCount(initial.gridRowCount ?? (initial.preferGrid2x2 ? 2 : 1)),
+  );
+  const [gridPanelRows, setGridPanelRows] = useState<Partial<Record<AgentPanelKey, number>>>(
+    () => initial.gridPanelRows ?? {},
+  );
+  const [gridRowRatios, setGridRowRatios] = useState<number[]>(() =>
+    clampGridRowRatios(
+      initial.gridRowRatios,
+      sanitizeGridRowCount(initial.gridRowCount ?? (initial.preferGrid2x2 ? 2 : 1)),
+    ),
+  );
+  const [filesPanelLayoutMode, setFilesPanelLayoutMode] = useState<FilesPanelLayoutMode>(
+    () => initial.filesPanelLayoutMode ?? 'auto',
+  );
+  const [preferGrid2x2, setPreferGrid2x2] = useState<boolean>(
+    () => sanitizeGridRowCount(initial.gridRowCount ?? (initial.preferGrid2x2 ? 2 : 1)) > 1,
+  );
   const [grid2x2ColRatio, setGrid2x2ColRatio] = useState<number>(() =>
     clampGrid2x2Ratio(initial.grid2x2ColRatio),
   );
@@ -696,6 +775,11 @@ export default function App() {
     () => initial.grid2x2ExpandedPanel ?? null,
   );
   const grid2x2ContainerRef = useRef<HTMLDivElement | null>(null);
+  const handleChangeGridRowCount = (nextRows: GridRowCount) => {
+    setGridRowCount(nextRows);
+    setPreferGrid2x2(nextRows > 1);
+    setGridRowRatios((prev) => clampGridRowRatios(prev, nextRows));
+  };
   const [agentSideTab, setAgentSideTab] = useState<AgentSidePanelTab>(() =>
     resolveInitialAgentSideTab(initial.agentSideTabDesktop, initialVertical),
   );
@@ -761,6 +845,26 @@ export default function App() {
   chatLinkedProjectIdRef.current = chatLinkedProjectId;
   const [syncBackups, setSyncBackups] = useState<SyncBackupMeta[]>([]);
   const lastSyncPayloadRef = useRef<PortableSettingsPayload | null>(null);
+  const initialSyncBase = useMemo(() => loadSyncBaseSnapshot(), []);
+  const syncBaseSnapshotRef = useRef<SyncBaseSnapshot | null>(initialSyncBase);
+  const localPortableModifiedAtRef = useRef<string>(
+    initialSyncBase?.localModifiedAt || initialSyncBase?.syncedAt || '',
+  );
+  const [syncConflictState, setSyncConflictState] = useState<{
+    analysis: SyncConflictAnalysis;
+    localPayload: PortableSettingsPayload;
+    incomingPayload: PortableSettingsPayload;
+    filePath: string;
+    source: 'sync' | 'import';
+  } | null>(null);
+  const [osPathSetupState, setOsPathSetupState] = useState<{
+    mode: 'batch' | 'single_project';
+    missing: MissingOsPathAliasesResult;
+  } | null>(null);
+  const dismissedProjectPromptIdsRef = useRef<Set<string>>(new Set());
+  const [desktopUnreadCount, setDesktopUnreadCount] = useState(0);
+  const [desktopUnreadError, setDesktopUnreadError] = useState(false);
+  const desktopAttentionFlashRef = useRef<'result' | 'error' | null>(null);
   const [migrationOpen, setMigrationOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
@@ -979,6 +1083,10 @@ export default function App() {
         agentDesktopPanels,
         agentPanelOrder,
         preferGrid2x2,
+        gridRowCount,
+        gridPanelRows,
+        gridRowRatios,
+        filesPanelLayoutMode,
         grid2x2ColRatio,
         grid2x2RowRatio,
         grid2x2ExpandedPanel,
@@ -996,6 +1104,10 @@ export default function App() {
     agentDesktopPanels,
     agentPanelOrder,
     preferGrid2x2,
+    gridRowCount,
+    gridPanelRows,
+    gridRowRatios,
+    filesPanelLayoutMode,
     grid2x2ColRatio,
     grid2x2RowRatio,
     grid2x2ExpandedPanel,
@@ -1016,6 +1128,10 @@ export default function App() {
         agentDesktopPanels,
         agentPanelOrder,
         preferGrid2x2,
+        gridRowCount,
+        gridPanelRows,
+        gridRowRatios,
+        filesPanelLayoutMode,
         grid2x2ColRatio,
         grid2x2RowRatio,
         grid2x2ExpandedPanel,
@@ -1043,6 +1159,10 @@ export default function App() {
     agentDesktopPanels,
     agentPanelOrder,
     preferGrid2x2,
+    gridRowCount,
+    gridPanelRows,
+    gridRowRatios,
+    filesPanelLayoutMode,
     grid2x2ColRatio,
     grid2x2RowRatio,
     grid2x2ExpandedPanel,
@@ -1240,7 +1360,10 @@ export default function App() {
     });
   };
 
-  const hydrateProjectDetails = async (projectId: string) => {
+  const hydrateProjectDetails = async (
+    projectId: string,
+    opts?: { clearFilesOnError?: boolean; notifyOnError?: boolean },
+  ) => {
     if (!isTauriRuntime()) return;
     const remoteHost = settingsRef.current.remoteConnectedHost?.trim();
     if (remoteHost) {
@@ -1260,23 +1383,77 @@ export default function App() {
       }
       return;
     }
+
+    const loadFilesWithAutoUpsert = async (): Promise<{
+      entries: RustProjectFileEntry[] | null;
+      errorMsg: string | null;
+    }> => {
+      try {
+        const entries = await invokeBackend<RustProjectFileEntry[]>('list_project_files', {
+          projectId,
+        });
+        return { entries, errorMsg: null };
+      } catch (err) {
+        const firstErr = formatError(err, 'Не удалось прочитать файлы проекта');
+        if (/Project not found/i.test(firstErr)) {
+          const curProj = projectsRef.current.find((p) => p.id === projectId);
+          if (curProj) {
+            try {
+              await invokeBackend('update_project', {
+                projectId: curProj.id,
+                name: curProj.name,
+                description: curProj.description ?? null,
+                rootPath: curProj.rootPath,
+                gitDirOverride: curProj.gitDirOverride ?? null,
+                remoteRepo: curProj.remoteRepo ?? null,
+                policy: curProj.policy,
+              });
+              const retried = await invokeBackend<RustProjectFileEntry[]>('list_project_files', {
+                projectId,
+              });
+              return { entries: retried, errorMsg: null };
+            } catch (retryErr) {
+              return {
+                entries: null,
+                errorMsg: formatError(retryErr, 'Не удалось прочитать файлы проекта'),
+              };
+            }
+          }
+        }
+        return { entries: null, errorMsg: firstErr };
+      }
+    };
+
     try {
-      const [entries, gitSummary, agentsMd, previewStatus] = await Promise.all([
-        invokeBackend<RustProjectFileEntry[]>('list_project_files', { projectId }).catch(() => null),
+      const [filesOutcome, gitSummary, agentsMd, previewStatus] = await Promise.all([
+        loadFilesWithAutoUpsert(),
         invokeBackend<RustGitStatusSummary>('get_project_git_status', { projectId }).catch(() => null),
         invokeBackend<string>('get_project_agents_md', { projectId }).catch(() => null),
         invokeBackend<PreviewServerStatus>('get_project_preview_status', { projectId }).catch(
           () => null,
         ),
       ]);
+
+      if (filesOutcome.errorMsg) {
+        appendLog('warn', 'project::fs', filesOutcome.errorMsg);
+        if (opts?.notifyOnError) {
+          showToast(filesOutcome.errorMsg);
+        }
+      }
+
       setProjects((prev) =>
         prev.map((p) => {
           if (p.id !== projectId) return p;
           const nextAgentsContent =
             typeof agentsMd === 'string' && agentsMd.trim() ? agentsMd : p.agentsMdContent;
+          const nextFiles = filesOutcome.entries
+            ? buildProjectFileTree(filesOutcome.entries)
+            : opts?.clearFilesOnError
+              ? []
+              : p.files;
           return {
             ...p,
-            files: entries ? buildProjectFileTree(entries) : p.files,
+            files: nextFiles,
             gitBranch: gitSummary?.branch || p.gitBranch,
             agentsMdContent: nextAgentsContent,
             hasAgentsMd: Boolean(nextAgentsContent) || p.hasAgentsMd,
@@ -1533,6 +1710,164 @@ export default function App() {
     }
   };
 
+  const applyMergedProjects = (mergedProjects: ProjectSession[]) => {
+    setProjects(mergedProjects);
+    projectsRef.current = mergedProjects;
+    if (!isTauriRuntime() || isRemoteClientConnected()) return;
+    const currentOs = settingsRef.current.platform;
+    for (const proj of mergedProjects) {
+      void invokeBackend('update_project', {
+        projectId: proj.id,
+        name: proj.name,
+        description: proj.description ?? null,
+        rootPath: proj.rootPath,
+        gitDirOverride: proj.gitDirOverride ?? null,
+        remoteRepo: proj.remoteRepo ?? null,
+        policy: proj.policy,
+      })
+        .then(() => {
+          if (proj.rootPath.trim() && isPathCompatibleWithPlatform(proj.rootPath, currentOs)) {
+            void hydrateProjectDetails(proj.id, { clearFilesOnError: false });
+          }
+        })
+        .catch(() => {});
+    }
+  };
+
+  const applyPortablePayload = (
+    rawJson: string,
+    opts?: { skipPathAliasPrompt?: boolean; markAsBaseSync?: boolean },
+  ): { ok: boolean; summary: string; settings?: SettingsState; projects?: ProjectSession[] } => {
+    const merged = parseAndMergePortableSettings(rawJson, {
+      settings: settingsRef.current,
+      providers: providersRef.current,
+      mcpServers: mcpServersRef.current,
+      slashCommands: slashCommandsRef.current,
+      selfLearningRules: selfLearningRulesRef.current,
+      projects: projectsRef.current,
+    });
+    const prevChatsFolder = settingsRef.current.chatsFolder;
+    lastSyncPayloadRef.current = merged.rawPayload;
+    setSettings(merged.settings);
+    settingsRef.current = merged.settings;
+    setProviders(merged.providers);
+    providersRef.current = merged.providers;
+    if (
+      isTauriRuntime() &&
+      !isRemoteClientConnected() &&
+      merged.settings.chatsFolder.trim() &&
+      merged.settings.chatsFolder.trim() !== prevChatsFolder.trim()
+    ) {
+      void handleApplyChatsFolder(merged.settings.chatsFolder);
+    }
+    setMcpServers(merged.mcpServers);
+    mcpServersRef.current = merged.mcpServers;
+    setSlashCommands(merged.slashCommands);
+    slashCommandsRef.current = merged.slashCommands;
+    setSelfLearningRules(merged.selfLearningRules);
+    selfLearningRulesRef.current = merged.selfLearningRules;
+    if (merged.projects) {
+      applyMergedProjects(merged.projects);
+    }
+
+    const importedFavs = new Set<string>(favoriteModelKeys);
+    for (const prov of merged.providers) {
+      for (const m of prov.favoriteModels ?? []) {
+        importedFavs.add(`${prov.id}::${m}`);
+      }
+    }
+    const nextFavs = Array.from(importedFavs);
+    setFavoriteModelKeys(nextFavs);
+    saveFavoriteModelKeys(nextFavs);
+
+    const syncedAt = merged.rawPayload.exportedAt || new Date().toISOString();
+    if (opts?.markAsBaseSync !== false) {
+      const nextBase: SyncBaseSnapshot = {
+        syncedAt,
+        localModifiedAt: syncedAt,
+        payload: merged.rawPayload,
+      };
+      syncBaseSnapshotRef.current = nextBase;
+      localPortableModifiedAtRef.current = syncedAt;
+      saveSyncBaseSnapshot(nextBase);
+    }
+
+    if (!opts?.skipPathAliasPrompt) {
+      const missing = findMissingOsPathAliases({
+        settings: merged.settings,
+        projects: merged.projects ?? projectsRef.current,
+      });
+      if (missing.corePaths.length > 0 || missing.projectPaths.length > 0) {
+        setOsPathSetupState({ mode: 'batch', missing });
+      }
+    }
+
+    appendLog('info', 'settings::import', merged.summary);
+    showToast(merged.summary);
+    return {
+      ok: true,
+      summary: merged.summary,
+      settings: merged.settings,
+      projects: merged.projects,
+    };
+  };
+
+  const buildCurrentPortablePayload = (): PortableSettingsPayload => {
+    const json = buildPortableSettingsJson({
+      appVersion: currentVersion,
+      settings: settingsRef.current,
+      providers: providersRef.current,
+      mcpServers: mcpServersRef.current,
+      slashCommands: slashCommandsRef.current,
+      selfLearningRules: selfLearningRulesRef.current,
+      projects: projectsRef.current,
+      deviceName: getClientDeviceLabel(),
+      previousPayload: lastSyncPayloadRef.current,
+    });
+    const parsed = JSON.parse(json) as PortableSettingsPayload;
+    if (localPortableModifiedAtRef.current) {
+      parsed.exportedAt = localPortableModifiedAtRef.current;
+    }
+    return parsed;
+  };
+
+  const importOrCheckConflict = (
+    rawJson: string,
+    opts: { filePath: string; source: 'sync' | 'import' },
+  ): { ok: boolean; summary: string } => {
+    try {
+      const incomingParsed = JSON.parse(rawJson) as PortableSettingsPayload;
+      if (!incomingParsed || typeof incomingParsed !== 'object') {
+        return { ok: false, summary: 'Некорректный JSON-файл настроек.' };
+      }
+      const baseSnap = syncBaseSnapshotRef.current;
+      const localPayload = buildCurrentPortablePayload();
+      const conflict = analyzeSyncConflict({
+        basePayload: baseSnap?.payload ?? null,
+        localPayload,
+        incomingPayload: incomingParsed,
+        localUpdatedAt: localPortableModifiedAtRef.current,
+      });
+      if (conflict.hasConflict) {
+        setSyncConflictState({
+          analysis: conflict,
+          localPayload,
+          incomingPayload: incomingParsed,
+          filePath: opts.filePath,
+          source: opts.source,
+        });
+        const msg = `Обнаружены расходящиеся изменения (${conflict.items.length}) — выберите нужные настройки в окне сверки.`;
+        showToast(msg);
+        return { ok: true, summary: msg };
+      }
+      return applyPortablePayload(rawJson);
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось импортировать настройки JSON');
+      appendLog('error', 'settings::import', msg);
+      return { ok: false, summary: msg };
+    }
+  };
+
   const handleExportPortableSettings = () => {
     const json = buildPortableSettingsJson({
       appVersion: currentVersion,
@@ -1541,6 +1876,7 @@ export default function App() {
       mcpServers,
       slashCommands,
       selfLearningRules,
+      projects,
       deviceName: getClientDeviceLabel(),
       previousPayload: lastSyncPayloadRef.current,
     });
@@ -1550,49 +1886,11 @@ export default function App() {
     showToast(`Настройки экспортированы (без токенов): ${filename}`);
   };
 
-  const handleImportPortableSettings = (rawJson: string): { ok: boolean; summary: string } => {
-    try {
-      const merged = parseAndMergePortableSettings(rawJson, {
-        settings: settingsRef.current,
-        providers: providersRef.current,
-        mcpServers: mcpServersRef.current,
-        slashCommands: slashCommandsRef.current,
-        selfLearningRules: selfLearningRulesRef.current,
-      });
-      const prevChatsFolder = settingsRef.current.chatsFolder;
-      lastSyncPayloadRef.current = merged.rawPayload;
-      setSettings(merged.settings);
-      setProviders(merged.providers);
-      if (
-        isTauriRuntime() &&
-        !isRemoteClientConnected() &&
-        merged.settings.chatsFolder.trim() &&
-        merged.settings.chatsFolder.trim() !== prevChatsFolder.trim()
-      ) {
-        void handleApplyChatsFolder(merged.settings.chatsFolder);
-      }
-      setMcpServers(merged.mcpServers);
-      setSlashCommands(merged.slashCommands);
-      setSelfLearningRules(merged.selfLearningRules);
-      // Also merge favorite models imported from providers
-      const importedFavs = new Set<string>(favoriteModelKeys);
-      for (const prov of merged.providers) {
-        for (const m of prov.favoriteModels ?? []) {
-          importedFavs.add(`${prov.id}::${m}`);
-        }
-      }
-      const nextFavs = Array.from(importedFavs);
-      setFavoriteModelKeys(nextFavs);
-      saveFavoriteModelKeys(nextFavs);
-      appendLog('info', 'settings::import', merged.summary);
-      showToast(merged.summary);
-      return { ok: true, summary: merged.summary };
-    } catch (err) {
-      const msg = formatError(err, 'Не удалось импортировать настройки JSON');
-      appendLog('error', 'settings::import', msg);
-      return { ok: false, summary: msg };
-    }
-  };
+  const handleImportPortableSettings = (rawJson: string): { ok: boolean; summary: string } =>
+    importOrCheckConflict(rawJson, {
+      filePath: settingsRef.current.settingsSyncFilePath || '',
+      source: 'import',
+    });
 
   const loadPreviewSyncBackups = (): Array<{ meta: SyncBackupMeta; content: string }> => {
     try {
@@ -1626,6 +1924,7 @@ export default function App() {
   const handleSyncSettingsWrite = async (
     filePath: string,
     changeSummaryOverride?: string[],
+    opts?: { forceOverwrite?: boolean },
   ): Promise<{ ok: boolean; summary: string }> => {
     const target = filePath.trim();
     if (!target) {
@@ -1634,17 +1933,52 @@ export default function App() {
     const deviceName = getClientDeviceLabel();
     const curSettings = settingsRef.current;
 
+    let existingDiskRaw: string | null = null;
     let previousPayload: PortableSettingsPayload | null = lastSyncPayloadRef.current;
-    if (!previousPayload) {
+    try {
+      existingDiskRaw = isTauriRuntime()
+        ? await readAbsTextFile(target)
+        : localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
+      if (existingDiskRaw && !previousPayload) {
+        previousPayload = JSON.parse(existingDiskRaw) as PortableSettingsPayload;
+      }
+    } catch {
+      existingDiskRaw = null;
+    }
+
+    if (!opts?.forceOverwrite && existingDiskRaw) {
       try {
-        const existingRaw = isTauriRuntime()
-          ? await readAbsTextFile(target)
-          : localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
-        if (existingRaw) {
-          previousPayload = JSON.parse(existingRaw) as PortableSettingsPayload;
+        const diskPayload = JSON.parse(existingDiskRaw) as PortableSettingsPayload;
+        const baseSnap = syncBaseSnapshotRef.current;
+        const baseMs = baseSnap?.syncedAt ? Date.parse(baseSnap.syncedAt) : 0;
+        const diskMs = diskPayload?.exportedAt ? Date.parse(diskPayload.exportedAt) : 0;
+        if (
+          Number.isFinite(diskMs) &&
+          (!Number.isFinite(baseMs) || baseMs === 0 || diskMs > baseMs + 1000) &&
+          diskPayload.exportedByDevice !== deviceName
+        ) {
+          const localPayload = buildCurrentPortablePayload();
+          const conflict = analyzeSyncConflict({
+            basePayload: baseSnap?.payload ?? null,
+            localPayload,
+            incomingPayload: diskPayload,
+            localUpdatedAt: localPortableModifiedAtRef.current,
+          });
+          if (conflict.hasConflict) {
+            setSyncConflictState({
+              analysis: conflict,
+              localPayload,
+              incomingPayload: diskPayload,
+              filePath: target,
+              source: 'sync',
+            });
+            const msg = 'Файл синхронизации обновлён другим устройством — выберите нужные настройки в окне сверки.';
+            showToast(msg);
+            return { ok: false, summary: msg };
+          }
         }
       } catch {
-        previousPayload = null;
+        // Ignore unparseable existing file and continue writing
       }
     }
 
@@ -1655,6 +1989,7 @@ export default function App() {
       mcpServers: mcpServersRef.current,
       slashCommands: slashCommandsRef.current,
       selfLearningRules: selfLearningRulesRef.current,
+      projects: projectsRef.current,
       deviceName,
       previousPayload,
       changeSummaryOverride,
@@ -1693,6 +2028,14 @@ export default function App() {
         }
         localStorage.setItem(PREVIEW_SYNC_FILE_KEY, json);
         const syncedAt = parsedWritten.exportedAt || new Date().toISOString();
+        const nextBase: SyncBaseSnapshot = {
+          syncedAt,
+          localModifiedAt: syncedAt,
+          payload: parsedWritten,
+        };
+        syncBaseSnapshotRef.current = nextBase;
+        localPortableModifiedAtRef.current = syncedAt;
+        saveSyncBaseSnapshot(nextBase);
         setSettings((prev) => ({
           ...prev,
           settingsSyncLastSyncedAt: syncedAt,
@@ -1719,6 +2062,14 @@ export default function App() {
       }
       setSyncBackups(backups);
       const syncedAt = parsedWritten.exportedAt || new Date().toISOString();
+      const nextBase: SyncBaseSnapshot = {
+        syncedAt,
+        localModifiedAt: syncedAt,
+        payload: parsedWritten,
+      };
+      syncBaseSnapshotRef.current = nextBase;
+      localPortableModifiedAtRef.current = syncedAt;
+      saveSyncBaseSnapshot(nextBase);
       setSettings((prev) => ({
         ...prev,
         settingsSyncLastSyncedAt: syncedAt,
@@ -1749,7 +2100,7 @@ export default function App() {
         };
       }
       await handleRefreshSyncBackups(target);
-      return handleImportPortableSettings(content);
+      return importOrCheckConflict(content, { filePath: target, source: 'sync' });
     }
     try {
       const content = await readAbsTextFile(target);
@@ -1757,7 +2108,7 @@ export default function App() {
         return { ok: false, summary: 'Не удалось прочитать файл синхронизации.' };
       }
       void handleRefreshSyncBackups(target);
-      return handleImportPortableSettings(content);
+      return importOrCheckConflict(content, { filePath: target, source: 'sync' });
     } catch (err) {
       return { ok: false, summary: formatError(err, 'Не удалось прочитать файл синхронизации.') };
     }
@@ -1781,12 +2132,11 @@ export default function App() {
       if (!raw) {
         return { ok: false, summary: 'Не удалось прочитать выбранную резервную копию.' };
       }
-      const imported = handleImportPortableSettings(raw);
+      const imported = applyPortablePayload(raw, { skipPathAliasPrompt: true });
       if (!imported.ok) return imported;
       if (target) {
-        // Persist restored snapshot back to the active sync file after React refs update
         window.setTimeout(() => {
-          void handleSyncSettingsWrite(target, ['Откат из резервной копии']);
+          void handleSyncSettingsWrite(target, ['Откат из резервной копии'], { forceOverwrite: true });
         }, 120);
       }
       return {
@@ -1848,10 +2198,72 @@ export default function App() {
     }
   };
 
-  // Auto-write secret-free settings to the configured local sync file (with versioned backups & OS-safe paths)
+  const portableProjectsSyncSig = useMemo(
+    () =>
+      JSON.stringify(
+        projects.map((p) => ({
+          id: p.id,
+          name: p.name,
+          rootPath: p.rootPath,
+          gitDirOverride: p.gitDirOverride || '',
+          remoteRepo: p.remoteRepo || '',
+          description: p.description || '',
+          policy: p.policy,
+          trustedAutoRelease: Boolean(p.trustedAutoRelease),
+          watchConfig: p.watchConfig,
+          platformPaths: p.platformPaths,
+        })),
+      ),
+    [projects],
+  );
+
+  // Track local modification timestamp for smart 3-way cloud sync conflict checks
+  useEffect(() => {
+    if (isTauriRuntime() && !hydratedFromDiskRef.current) return;
+    if (settingsRef.current.remoteConnectedHost?.trim()) return;
+    localPortableModifiedAtRef.current = new Date().toISOString();
+  }, [
+    mcpServers,
+    providers,
+    selfLearningRules,
+    portableProjectsSyncSig,
+    settings.accentColor,
+    settings.accentIntensity,
+    settings.autoCompactThresholdPct,
+    settings.allowLocalShellTool,
+    settings.bubbleOpacity,
+    settings.bubbleSurfaceMode,
+    settings.chatsFolder,
+    settings.generationParams,
+    settings.gitAuthorEmail,
+    settings.gitAuthorName,
+    settings.gitService,
+    settings.gitServiceUrl,
+    settings.gradientEnabled,
+    settings.maxAgentSteps,
+    settings.modelContextOverrides,
+    settings.modelReasoningOverrides,
+    settings.projectsContextFolder,
+    settings.promptTemplates,
+    settings.soundsEnabled,
+    settings.telegramConfig,
+    settings.theme,
+    settings.uiScaleLandscape,
+    settings.uiScalePortrait,
+    settings.unlimitedAgentSteps,
+    settings.wallpaper,
+    settings.wallpaperIntensity,
+    settings.wallpaperSeed,
+    settings.watchKnowledgeFolder,
+    settings.webSearchEnabled,
+    slashCommands,
+  ]);
+
+  // Auto-write secret-free settings to the configured local sync file (with conflict guard & OS-safe paths)
   useEffect(() => {
     if (!isTauriRuntime() || !hydratedFromDiskRef.current) return;
     if (settings.remoteConnectedHost?.trim()) return;
+    if (syncConflictState) return;
     const syncPath = (settings.settingsSyncFilePath ?? '').trim();
     if (!settings.settingsSyncEnabled || !syncPath) return;
     const timer = window.setTimeout(() => {
@@ -1864,6 +2276,8 @@ export default function App() {
     mcpServers,
     providers,
     selfLearningRules,
+    portableProjectsSyncSig,
+    syncConflictState,
     settings.accentColor,
     settings.accentIntensity,
     settings.autoCompactThresholdPct,
@@ -2579,6 +2993,84 @@ export default function App() {
     () => getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder),
     [agentDesktopPanels, agentPanelOrder],
   );
+  const isWindowFocusedNow = () =>
+    typeof document === 'undefined'
+      ? true
+      : document.visibilityState === 'visible' && document.hasFocus();
+
+  const notifyModelOutcome = (kind: 'result' | 'error') => {
+    if (isWindowFocusedNow()) return;
+    desktopAttentionFlashRef.current = kind;
+    if (kind === 'error') {
+      setDesktopUnreadError(true);
+    } else {
+      setDesktopUnreadCount((c) => c + 1);
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const clearUnreadAttention = () => {
+      if (document.visibilityState === 'hidden') return;
+      desktopAttentionFlashRef.current = null;
+      setDesktopUnreadCount(0);
+      setDesktopUnreadError(false);
+    };
+    window.addEventListener('focus', clearUnreadAttention);
+    document.addEventListener('visibilitychange', clearUnreadAttention);
+    let unlistenFocus: (() => void) | null = null;
+    if (isTauriRuntime()) {
+      void listenBackendEvent<boolean>('mwai://window-focused', () => {
+        desktopAttentionFlashRef.current = null;
+        setDesktopUnreadCount(0);
+        setDesktopUnreadError(false);
+      }).then((fn) => {
+        unlistenFocus = fn;
+      });
+    }
+    return () => {
+      window.removeEventListener('focus', clearUnreadAttention);
+      document.removeEventListener('visibilitychange', clearUnreadAttention);
+      if (unlistenFocus) unlistenFocus();
+    };
+  }, []);
+
+  const activeScopeRunsCount = Object.keys(activeScopeRuns).length;
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !isDesktopPlatform(settings.platform)) return;
+    const activeWorkingCount = Math.max(activeSlots.length, activeScopeRunsCount);
+    const status: 'idle' | 'working' | 'unread' | 'error' =
+      activeWorkingCount > 0
+        ? 'working'
+        : desktopUnreadError
+          ? 'error'
+          : desktopUnreadCount > 0
+            ? 'unread'
+            : 'idle';
+    const tooltip =
+      status === 'working'
+        ? `mwai — модель работает (${activeWorkingCount})`
+        : status === 'error'
+          ? 'mwai — есть ошибка (требует внимания)'
+          : status === 'unread'
+            ? `mwai — есть непрочитанный ответ (${desktopUnreadCount})`
+            : 'mwai';
+    const flashKind = desktopAttentionFlashRef.current;
+    desktopAttentionFlashRef.current = null;
+    void invokeBackend('set_desktop_attention_state', {
+      status,
+      tooltip,
+      flashKind,
+    }).catch(() => {});
+  }, [
+    activeSlots.length,
+    activeScopeRunsCount,
+    desktopUnreadCount,
+    desktopUnreadError,
+    settings.platform,
+  ]);
+
   const desktopAgentLayout = useMemo(
     () =>
       resolveAgentPanelLayout({
@@ -2586,15 +3078,59 @@ export default function App() {
         viewportHeight: viewportSize.height,
         openTabs: desktopOpenAgentTabs,
         widths: columnWidths,
-        preferGrid2x2,
+        preferGrid2x2: gridRowCount > 1 || preferGrid2x2,
       }),
-    [viewportSize.width, viewportSize.height, desktopOpenAgentTabs, columnWidths, preferGrid2x2],
+    [
+      viewportSize.width,
+      viewportSize.height,
+      desktopOpenAgentTabs,
+      columnWidths,
+      gridRowCount,
+      preferGrid2x2,
+    ],
   );
   const keepAwakeActive = shouldKeepAwake(
     settings.keepAwakeDesktop,
     settings.platform,
     activeSlots,
   );
+
+  // Prompt once per project on first open when a project was configured on another OS and has no local path here
+  useEffect(() => {
+    if (isTauriRuntime() && !hydratedFromDiskRef.current) return;
+    if (settings.remoteConnectedHost?.trim()) return;
+    if (osPathSetupState || syncConflictState || settingsOpen || editingProject) return;
+    const targetProjId =
+      mode === 'agent'
+        ? activeProjectId
+        : chatProjectContextEnabled && chatLinkedProjectId
+          ? chatLinkedProjectId
+          : '';
+    if (!targetProjId || dismissedProjectPromptIdsRef.current.has(targetProjId)) return;
+    const targetProj = projects.find((p) => p.id === targetProjId);
+    if (!targetProj) return;
+    const missing = findMissingOsPathAliases({
+      settings,
+      projects: [targetProj],
+    });
+    if (missing.projectPaths.length > 0) {
+      setOsPathSetupState({
+        mode: 'single_project',
+        missing: { corePaths: [], projectPaths: missing.projectPaths },
+      });
+    }
+  }, [
+    mode,
+    activeProjectId,
+    chatProjectContextEnabled,
+    chatLinkedProjectId,
+    projects,
+    settings,
+    osPathSetupState,
+    syncConflictState,
+    settingsOpen,
+    editingProject,
+  ]);
 
   // Sync active project task plan to Rust disk storage and mirror to Knowledge Folder (PLAN.json + PLAN.md)
   useEffect(() => {
@@ -5212,6 +5748,7 @@ export default function App() {
           );
           appendLog('error', 'agent::loop', msg);
           playUiSound('error', settingsRef.current.soundsEnabled);
+          notifyModelOutcome('error');
           showToast(msg);
           hadFatalError = true;
           break;
@@ -5248,6 +5785,7 @@ export default function App() {
       if (snap.status === 'error') {
         appendLog('error', 'agent::loop', snap.error || 'Ошибка LLM');
         playUiSound('error', settingsRef.current.soundsEnabled);
+        notifyModelOutcome('error');
         hadFatalError = true;
         break;
       }
@@ -5439,6 +5977,7 @@ export default function App() {
         completedCleanly = true;
         lastVisibleAnswer = cleanVisible;
         playUiSound('response_done', settingsRef.current.soundsEnabled);
+        notifyModelOutcome('result');
         dispatchDesktopNotification(
           `mwai · ${freshProj.name}`,
           'Агент завершил задачу',
@@ -6259,6 +6798,7 @@ export default function App() {
         isSuccess ? 'response_done' : 'approval_needed',
         settingsRef.current.soundsEnabled,
       );
+      notifyModelOutcome(isSuccess ? 'result' : 'error');
       dispatchDesktopNotification(
         isSuccess ? `mwai · CI зелёный (${targetProject.name})` : `mwai · CI упал (${targetProject.name})`,
         res.summary,
@@ -6684,6 +7224,7 @@ export default function App() {
       appendLog('info', 'agent::watch', `Watch [${proj.name}]: ${summaryLine}`);
 
       if (hasAlert) {
+        notifyModelOutcome('error');
         const prevAlertKey = watchLastAlertKeyRef.current.get(proj.id);
         if (manual || !ciAlertKey || prevAlertKey !== ciAlertKey) {
           if (ciAlertKey) watchLastAlertKeyRef.current.set(proj.id, ciAlertKey);
@@ -8326,6 +8867,7 @@ export default function App() {
               if (finalSnap.status === 'error' && finalSnap.error) {
                 appendLog('error', 'llm::stream', finalSnap.error);
                 playUiSound('error', settingsRef.current.soundsEnabled);
+                notifyModelOutcome('error');
                 showToast(`Ошибка LLM: ${finalSnap.error}`);
               }
               break;
@@ -8369,6 +8911,7 @@ export default function App() {
                 return prev;
               });
               playUiSound('response_done', settingsRef.current.soundsEnabled);
+              notifyModelOutcome('result');
               dispatchDesktopNotification(
                 `mwai · ${scopeTitle}`,
                 'Ответ модели готов',
@@ -8513,6 +9056,7 @@ export default function App() {
           );
           appendLog('error', 'llm::stream', msg);
           playUiSound('error', settingsRef.current.soundsEnabled);
+          notifyModelOutcome('error');
           showToast(msg);
         }
       })();
@@ -8618,6 +9162,7 @@ export default function App() {
           }),
         );
         playUiSound('response_done', settings.soundsEnabled);
+        notifyModelOutcome('result');
       }
     }, 36);
 
@@ -8817,6 +9362,9 @@ export default function App() {
               if (snap.status !== 'streaming') {
                 if (snap.status === 'done') {
                   playUiSound('response_done', settingsRef.current.soundsEnabled);
+                  notifyModelOutcome('result');
+                } else if (snap.status === 'error') {
+                  notifyModelOutcome('error');
                 }
                 settleResolve();
               }
@@ -8930,6 +9478,7 @@ export default function App() {
         streamTimersRef.current.delete(reqId);
         setActiveSlots((prev) => prev.filter((s) => s.requestId !== reqId));
         playUiSound('response_done', settings.soundsEnabled);
+        notifyModelOutcome('result');
         showToast('Ответ догенерирован с места обрыва');
       }
     }, 34);
@@ -9815,7 +10364,7 @@ export default function App() {
 
         <main className="flex flex-1 flex-col min-w-0 min-h-0">
           {mode === 'chat' ? (
-            <div className="mwai-chrome flex items-center justify-between gap-2 border-b px-3 py-1 text-xs sm:px-4">
+            <div className="mwai-chrome flex items-center justify-between gap-2 border-b px-2.5 py-1 text-xs sm:px-3">
               <div className="flex items-center gap-1.5 min-w-0">
                 <h1 className="truncate text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
                   {activeChat.title}
@@ -9878,17 +10427,38 @@ export default function App() {
               }
               isGrid2x2Active={desktopAgentLayout.mode === 'grid2x2'}
               isGrid2x2Forced={desktopAgentLayout.grid2x2Forced}
+              gridRowCount={
+                desktopAgentLayout.grid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount
+              }
+              onChangeGridRowCount={(nextRows) => {
+                if (desktopAgentLayout.grid2x2Forced && nextRows === 1) return;
+                handleChangeGridRowCount(nextRows);
+              }}
               onToggleGrid2x2={() => {
                 if (!desktopAgentLayout.grid2x2Forced) {
-                  setPreferGrid2x2((v) => !v);
+                  handleChangeGridRowCount(gridRowCount === 1 ? 2 : 1);
                 }
               }}
               onChangePolicy={(pol) => {
                 setProjects((prev) =>
-                  prev.map((p) => (p.id === activeProject.id ? { ...p, policy: pol } : p)),
+                  prev.map((p) => {
+                    if (p.id !== activeProject.id) return p;
+                    if (pol === 'watch') {
+                      return {
+                        ...p,
+                        policy: pol,
+                        watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
+                        watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
+                      };
+                    }
+                    return { ...p, policy: pol };
+                  }),
                 );
                 persistProjectPolicyToDisk(activeProject.id, pol);
                 showToast(`Режим проекта «${activeProject.name}»: ${pol}`);
+                if (pol === 'watch') {
+                  void runWatchCheckForProject(activeProject.id, true);
+                }
               }}
               onChangeSideTab={handleChangeAgentSideTab}
               onToggleDesktopPanel={handleToggleDesktopPanel}
@@ -10058,6 +10628,8 @@ export default function App() {
                 ptyRunning={Boolean(activePtyState?.running)}
                 ptyShellName={activePtyState?.shellName || ''}
                 slashCommands={slashCommands}
+                filesLayoutMode={filesPanelLayoutMode}
+                onChangeFilesLayoutMode={setFilesPanelLayoutMode}
                 onAddSlashCommand={handleAddSlashCommand}
                 onDeleteSlashCommand={handleDeleteSlashCommand}
                 onClose={() => handleChangeAgentSideTab('none')}
@@ -10078,7 +10650,7 @@ export default function App() {
                 }
                 onMentionProjectPath={handleMentionProjectPath}
                 onRefreshProjectFiles={() => {
-                  void hydrateProjectDetails(activeProject.id);
+                  void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
                   showToast('Дерево файлов обновлено');
                 }}
                 onAddPlanComment={handleAddPlanComment}
@@ -10101,11 +10673,14 @@ export default function App() {
 
                 if (layout.visibleTabs.length === 0) return null;
 
-                if (layout.mode === 'grid2x2') {
+                const effectiveRows: GridRowCount =
+                  desktopAgentLayout.grid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount;
+
+                if (effectiveRows > 1 || layout.mode === 'grid2x2') {
                   const maxGrid = Math.max(
                     MIN_GRID_TOTAL_WIDTH_PX,
                     Math.min(
-                      Math.round(viewportSize.width * 0.6),
+                      Math.round(viewportSize.width * 0.65),
                       viewportSize.width - layout.sidebarWidthPx - MIN_HEALTHY_FEED_WIDTH_PX,
                     ),
                   );
@@ -10157,12 +10732,264 @@ export default function App() {
                     window.addEventListener('blur', cleanup);
                   };
 
-                  const gridGeom = resolveGrid2x2Geometry(layout.visibleTabs, grid2x2ExpandedPanel);
-                  const colPct = Math.round(clampGrid2x2Ratio(grid2x2ColRatio) * 1000) / 10;
-                  const rowPct = Math.round(clampGrid2x2Ratio(grid2x2RowRatio) * 1000) / 10;
+                  const multiRows = resolveMultiRowGridRows(
+                    layout.visibleTabs,
+                    effectiveRows,
+                    gridPanelRows,
+                  );
+                  const hasCustomRowAssignment = Object.keys(gridPanelRows).length > 0;
+                  const useLegacy2x2CssGrid =
+                    effectiveRows === 2 && !hasCustomRowAssignment && layout.visibleTabs.length <= 4;
 
-                  const startInnerGridSplitDrag = (
-                    axis: 'col' | 'row' | 'both',
+                  if (useLegacy2x2CssGrid) {
+                    const gridGeom = resolveGrid2x2Geometry(layout.visibleTabs, grid2x2ExpandedPanel);
+                    const colPct = Math.round(clampGrid2x2Ratio(grid2x2ColRatio) * 1000) / 10;
+                    const rowPct = Math.round(clampGrid2x2Ratio(grid2x2RowRatio) * 1000) / 10;
+
+                    const startInnerGridSplitDrag = (
+                      axis: 'col' | 'row' | 'both',
+                      e: React.PointerEvent<HTMLDivElement>,
+                    ) => {
+                      if (e.button !== 0) return;
+                      const container = grid2x2ContainerRef.current;
+                      if (!container) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      const rect = container.getBoundingClientRect();
+                      if (rect.width <= 0 || rect.height <= 0) return;
+                      setIsResizingColumn(true);
+                      document.body.style.cursor =
+                        axis === 'col' ? 'col-resize' : axis === 'row' ? 'row-resize' : 'move';
+                      document.body.style.userSelect = 'none';
+                      let done = false;
+                      const cleanup = () => {
+                        if (done) return;
+                        done = true;
+                        setIsResizingColumn(false);
+                        document.body.style.cursor = '';
+                        document.body.style.userSelect = '';
+                        window.removeEventListener('pointermove', onMove);
+                        window.removeEventListener('pointerup', cleanup);
+                        window.removeEventListener('pointercancel', cleanup);
+                        window.removeEventListener('mouseup', cleanup);
+                        window.removeEventListener('blur', cleanup);
+                      };
+                      const onMove = (me: PointerEvent) => {
+                        if (me.pointerType === 'mouse' && me.buttons === 0) {
+                          cleanup();
+                          return;
+                        }
+                        if (axis === 'col' || axis === 'both') {
+                          const nextCol = clampGrid2x2Ratio((me.clientX - rect.left) / rect.width);
+                          setGrid2x2ColRatio(nextCol);
+                        }
+                        if (axis === 'row' || axis === 'both') {
+                          const nextRow = clampGrid2x2Ratio((me.clientY - rect.top) / rect.height);
+                          setGrid2x2RowRatio(nextRow);
+                        }
+                      };
+                      window.addEventListener('pointermove', onMove);
+                      window.addEventListener('pointerup', cleanup);
+                      window.addEventListener('pointercancel', cleanup);
+                      window.addEventListener('mouseup', cleanup);
+                      window.addEventListener('blur', cleanup);
+                    };
+
+                    return (
+                      <React.Fragment key={`${activeProject.id}-grid2x2`}>
+                        <div
+                          role="separator"
+                          aria-orientation="vertical"
+                          aria-label="Изменить ширину сетки панелей"
+                          data-testid="resize-handle-agent-grid"
+                          onPointerDown={startGridResize}
+                          onDoubleClick={() =>
+                            setGridWidthByTier((prev) => {
+                              const next = { ...prev };
+                              delete next[activeDesktopTier];
+                              return next;
+                            })
+                          }
+                          title="Потяните для изменения ширины сетки (двойной клик — сброс)"
+                          className="group relative z-20 hidden xl:flex w-2.5 -mx-0.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-transparent transition-colors hover:bg-sky-500/20 active:bg-sky-500/35"
+                        >
+                          <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
+                        </div>
+                        <div
+                          ref={grid2x2ContainerRef}
+                          data-testid="agent-panel-grid-2x2"
+                          data-col-ratio={grid2x2ColRatio.toFixed(3)}
+                          data-row-ratio={grid2x2RowRatio.toFixed(3)}
+                          data-expanded-panel={gridGeom.activeExpandedPanel ?? ''}
+                          style={{
+                            width: `${gridWidthPx}px`,
+                            gridTemplateColumns: gridGeom.showColSplitter
+                              ? `minmax(0, ${colPct}%) 6px minmax(0, 1fr)`
+                              : 'minmax(0, 1fr) 0px 0px',
+                            gridTemplateRows: gridGeom.showRowSplitter
+                              ? `minmax(0, ${rowPct}%) 6px minmax(0, 1fr)`
+                              : 'minmax(0, 1fr) 0px 0px',
+                          }}
+                          className="grid h-full shrink-0 min-h-0 overflow-hidden bg-slate-300/30 dark:bg-slate-900/50"
+                        >
+                          {gridGeom.cells.map((cell) => {
+                            const rowObj = multiRows.find((r) => r.panels.includes(cell.panel));
+                            const rowIdx = rowObj ? rowObj.rowIndex : 0;
+                            const rowPanels = rowObj?.panels ?? layout.visibleTabs;
+                            const idxInRow = rowPanels.indexOf(cell.panel);
+                            return (
+                              <AgentSidePanel
+                                key={`${activeProject.id}-grid-${cell.panel}`}
+                                project={activeProject}
+                                tab={cell.panel}
+                                isOverlay={false}
+                                fillContainer
+                                gridCellStyle={{
+                                  gridColumn: cell.gridColumn,
+                                  gridRow: cell.gridRow,
+                                }}
+                                gridExpandable={cell.canExpand}
+                                gridExpanded={cell.isExpanded}
+                                gridExpandDirection={cell.expandDirection}
+                                onToggleGridExpand={
+                                  cell.canExpand
+                                    ? () => {
+                                        const otherNeighbor = gridGeom.cells.find(
+                                          (c) => c.canExpand && c.panel !== cell.panel,
+                                        );
+                                        if (cell.isExpanded && otherNeighbor) {
+                                          setGrid2x2ExpandedPanel(otherNeighbor.panel);
+                                        } else {
+                                          setGrid2x2ExpandedPanel(cell.panel);
+                                        }
+                                      }
+                                    : undefined
+                                }
+                                onMovePanelOrder={(dir) =>
+                                  setAgentPanelOrder((prev) =>
+                                    moveAgentPanelDirection(prev, rowPanels, cell.panel, dir),
+                                  )
+                                }
+                                canMovePrev={idxInRow > 0}
+                                canMoveNext={idxInRow >= 0 && idxInRow < rowPanels.length - 1}
+                                onMovePanelRow={(dir) =>
+                                  setGridPanelRows((prev) =>
+                                    movePanelBetweenGridRows(
+                                      prev,
+                                      layout.visibleTabs,
+                                      effectiveRows,
+                                      cell.panel,
+                                      dir,
+                                    ),
+                                  )
+                                }
+                                canMoveRowUp={rowIdx > 0}
+                                canMoveRowDown={rowIdx < effectiveRows - 1}
+                                filesLayoutMode={filesPanelLayoutMode}
+                                onChangeFilesLayoutMode={setFilesPanelLayoutMode}
+                                platform={settings.platform}
+                                isTauri={isTauriRuntime()}
+                                isAgentRunning={isCurrentScopeBusy}
+                                ptyRunning={Boolean(activePtyState?.running)}
+                                ptyShellName={activePtyState?.shellName || ''}
+                                slashCommands={slashCommands}
+                                onAddSlashCommand={handleAddSlashCommand}
+                                onDeleteSlashCommand={handleDeleteSlashCommand}
+                                onClose={() => handleToggleDesktopPanel(cell.panel)}
+                                onRunPtyCommand={handleRunPtyCommand}
+                                onStartPty={handleStartPtySession}
+                                onStopPty={handleStopPtySession}
+                                onSendCtrlC={handleSendPtyCtrlC}
+                                onClearPty={handleClearPty}
+                                onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                                onReadProjectFilePreview={
+                                  isTauriRuntime() ? handleReadProjectFilePreview : undefined
+                                }
+                                onOpenProjectPathInSystem={(rel) =>
+                                  handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
+                                }
+                                onRevealProjectPathInExplorer={(rel) =>
+                                  handleRevealPathInFileManager(
+                                    joinProjectPath(activeProject.rootPath, rel),
+                                  )
+                                }
+                                onMentionProjectPath={handleMentionProjectPath}
+                                onRefreshProjectFiles={() => {
+                                  void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
+                                  showToast('Дерево файлов обновлено');
+                                }}
+                                onAddPlanComment={handleAddPlanComment}
+                                onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                                onCreateManualPlan={handleCreateManualPlan}
+                                onClearPlan={handleClearPlan}
+                                onTogglePreviewServer={(start) => {
+                                  void handleTogglePreviewServer(start);
+                                }}
+                                onOpenExternalUrl={(url) => {
+                                  void handleOpenExternalUrl(url);
+                                }}
+                              />
+                            );
+                          })}
+
+                          {gridGeom.showColSplitter && (
+                            <div
+                              role="separator"
+                              aria-orientation="vertical"
+                              aria-label="Переместить вертикальный разделитель сетки 2×2"
+                              data-testid="grid2x2-col-splitter"
+                              style={{ gridColumn: '2 / 3', gridRow: gridGeom.colSplitterRow }}
+                              onPointerDown={(e) => startInnerGridSplitDrag('col', e)}
+                              onDoubleClick={() => setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO)}
+                              title="Потяните по горизонтали для изменения ширины ячеек 2×2 (двойной клик — 50/50)"
+                              className="group relative z-20 flex h-full w-full cursor-col-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
+                            >
+                              <span className="h-8 w-0.5 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
+                            </div>
+                          )}
+
+                          {gridGeom.showRowSplitter && (
+                            <div
+                              role="separator"
+                              aria-orientation="horizontal"
+                              aria-label="Переместить горизонтальный разделитель сетки 2×2"
+                              data-testid="grid2x2-row-splitter"
+                              style={{ gridColumn: gridGeom.rowSplitterCol, gridRow: '2 / 3' }}
+                              onPointerDown={(e) => startInnerGridSplitDrag('row', e)}
+                              onDoubleClick={() => setGrid2x2RowRatio(DEFAULT_GRID2X2_RATIO)}
+                              title="Потяните по вертикали для изменения высоты ячеек 2×2 (двойной клик — 50/50)"
+                              className="group relative z-20 flex h-full w-full cursor-row-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
+                            >
+                              <span className="h-0.5 w-8 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
+                            </div>
+                          )}
+
+                          {gridGeom.showCenterHandle && (
+                            <div
+                              role="separator"
+                              aria-label="Переместить центр сетки 2×2"
+                              data-testid="grid2x2-center-splitter"
+                              style={{ gridColumn: '2 / 3', gridRow: '2 / 3' }}
+                              onPointerDown={(e) => startInnerGridSplitDrag('both', e)}
+                              onDoubleClick={() => {
+                                setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO);
+                                setGrid2x2RowRatio(DEFAULT_GRID2X2_RATIO);
+                              }}
+                              title="Потяните перекрестие для одновременного изменения ширины и высоты ячеек 2×2 (двойной клик — 50/50)"
+                              className="z-30 h-full w-full cursor-move touch-none select-none bg-sky-500/35 transition-colors hover:bg-sky-500/75"
+                            />
+                          )}
+                        </div>
+                      </React.Fragment>
+                    );
+                  }
+
+                  // Flexible multi-row grid (supports 1 / 2 / 3 rows + manual row assignment via panel header controls)
+                  const normalizedRowRatios = clampGridRowRatios(gridRowRatios, multiRows.length);
+                  const colPct = Math.round(clampGrid2x2Ratio(grid2x2ColRatio) * 1000) / 10;
+
+                  const startMultiRowRatioDrag = (
+                    betweenIdx: number,
                     e: React.PointerEvent<HTMLDivElement>,
                   ) => {
                     if (e.button !== 0) return;
@@ -10171,10 +10998,11 @@ export default function App() {
                     e.preventDefault();
                     e.stopPropagation();
                     const rect = container.getBoundingClientRect();
-                    if (rect.width <= 0 || rect.height <= 0) return;
+                    if (rect.height <= 0) return;
+                    const startY = e.clientY;
+                    const startRatios = [...normalizedRowRatios];
                     setIsResizingColumn(true);
-                    document.body.style.cursor =
-                      axis === 'col' ? 'col-resize' : axis === 'row' ? 'row-resize' : 'move';
+                    document.body.style.cursor = 'row-resize';
                     document.body.style.userSelect = 'none';
                     let done = false;
                     const cleanup = () => {
@@ -10194,14 +11022,52 @@ export default function App() {
                         cleanup();
                         return;
                       }
-                      if (axis === 'col' || axis === 'both') {
-                        const nextCol = clampGrid2x2Ratio((me.clientX - rect.left) / rect.width);
-                        setGrid2x2ColRatio(nextCol);
+                      const deltaRatio = (me.clientY - startY) / rect.height;
+                      const pairSum = startRatios[betweenIdx] + startRatios[betweenIdx + 1];
+                      const nextFirst = Math.max(0.16, Math.min(pairSum - 0.16, startRatios[betweenIdx] + deltaRatio));
+                      const nextSecond = Math.max(0.16, pairSum - nextFirst);
+                      const updated = [...startRatios];
+                      updated[betweenIdx] = nextFirst;
+                      updated[betweenIdx + 1] = nextSecond;
+                      setGridRowRatios(clampGridRowRatios(updated, multiRows.length));
+                    };
+                    window.addEventListener('pointermove', onMove);
+                    window.addEventListener('pointerup', cleanup);
+                    window.addEventListener('pointercancel', cleanup);
+                    window.addEventListener('mouseup', cleanup);
+                    window.addEventListener('blur', cleanup);
+                  };
+
+                  const startMultiRowColSplitDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+                    if (e.button !== 0) return;
+                    const container = grid2x2ContainerRef.current;
+                    if (!container) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const rect = container.getBoundingClientRect();
+                    if (rect.width <= 0) return;
+                    setIsResizingColumn(true);
+                    document.body.style.cursor = 'col-resize';
+                    document.body.style.userSelect = 'none';
+                    let done = false;
+                    const cleanup = () => {
+                      if (done) return;
+                      done = true;
+                      setIsResizingColumn(false);
+                      document.body.style.cursor = '';
+                      document.body.style.userSelect = '';
+                      window.removeEventListener('pointermove', onMove);
+                      window.removeEventListener('pointerup', cleanup);
+                      window.removeEventListener('pointercancel', cleanup);
+                      window.removeEventListener('mouseup', cleanup);
+                      window.removeEventListener('blur', cleanup);
+                    };
+                    const onMove = (me: PointerEvent) => {
+                      if (me.pointerType === 'mouse' && me.buttons === 0) {
+                        cleanup();
+                        return;
                       }
-                      if (axis === 'row' || axis === 'both') {
-                        const nextRow = clampGrid2x2Ratio((me.clientY - rect.top) / rect.height);
-                        setGrid2x2RowRatio(nextRow);
-                      }
+                      setGrid2x2ColRatio(clampGrid2x2Ratio((me.clientX - rect.left) / rect.width));
                     };
                     window.addEventListener('pointermove', onMove);
                     window.addEventListener('pointerup', cleanup);
@@ -10211,7 +11077,7 @@ export default function App() {
                   };
 
                   return (
-                    <React.Fragment key={`${activeProject.id}-grid2x2`}>
+                    <React.Fragment key={`${activeProject.id}-multirow`}>
                       <div
                         role="separator"
                         aria-orientation="vertical"
@@ -10225,7 +11091,7 @@ export default function App() {
                             return next;
                           })
                         }
-                        title="Потяните для изменения ширины сетки 2×2 (двойной клик — сброс)"
+                        title="Потяните для изменения ширины сетки (двойной клик — сброс)"
                         className="group relative z-20 hidden xl:flex w-2.5 -mx-0.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-transparent transition-colors hover:bg-sky-500/20 active:bg-sky-500/35"
                       >
                         <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
@@ -10233,145 +11099,148 @@ export default function App() {
                       <div
                         ref={grid2x2ContainerRef}
                         data-testid="agent-panel-grid-2x2"
-                        data-col-ratio={grid2x2ColRatio.toFixed(3)}
-                        data-row-ratio={grid2x2RowRatio.toFixed(3)}
-                        data-expanded-panel={gridGeom.activeExpandedPanel ?? ''}
-                        style={{
-                          width: `${gridWidthPx}px`,
-                          gridTemplateColumns: gridGeom.showColSplitter
-                            ? `minmax(0, ${colPct}%) 6px minmax(0, 1fr)`
-                            : 'minmax(0, 1fr) 0px 0px',
-                          gridTemplateRows: gridGeom.showRowSplitter
-                            ? `minmax(0, ${rowPct}%) 6px minmax(0, 1fr)`
-                            : 'minmax(0, 1fr) 0px 0px',
-                        }}
-                        className="grid h-full shrink-0 min-h-0 overflow-hidden bg-slate-300/30 dark:bg-slate-900/50"
+                        data-grid-rows={multiRows.length}
+                        style={{ width: `${gridWidthPx}px` }}
+                        className="flex flex-col h-full shrink-0 min-h-0 overflow-hidden bg-slate-300/30 dark:bg-slate-900/50"
                       >
-                        {gridGeom.cells.map((cell) => (
-                          <AgentSidePanel
-                            key={`${activeProject.id}-grid-${cell.panel}`}
-                            project={activeProject}
-                            tab={cell.panel}
-                            isOverlay={false}
-                            fillContainer
-                            gridCellStyle={{
-                              gridColumn: cell.gridColumn,
-                              gridRow: cell.gridRow,
-                            }}
-                            gridExpandable={cell.canExpand}
-                            gridExpanded={cell.isExpanded}
-                            gridExpandDirection={cell.expandDirection}
-                            onToggleGridExpand={
-                              cell.canExpand
-                                ? () => {
-                                    const otherNeighbor = gridGeom.cells.find(
-                                      (c) => c.canExpand && c.panel !== cell.panel,
-                                    );
-                                    if (cell.isExpanded && otherNeighbor) {
-                                      setGrid2x2ExpandedPanel(otherNeighbor.panel);
-                                    } else {
-                                      setGrid2x2ExpandedPanel(cell.panel);
-                                    }
+                        {multiRows.map((rowObj, rPos) => {
+                          const rowFlex = normalizedRowRatios[rPos] ?? 1 / Math.max(1, multiRows.length);
+                          const isTwoCols = rowObj.panels.length === 2;
+                          return (
+                            <React.Fragment key={`grid-row-${rowObj.rowIndex}`}>
+                              <div
+                                style={{ flex: `${rowFlex} 1 0%` }}
+                                className="flex flex-row min-h-0 min-w-0 w-full overflow-hidden"
+                              >
+                                {rowObj.panels.map((panelTab, pPos) => (
+                                  <React.Fragment key={`${activeProject.id}-mrow-${panelTab}`}>
+                                    {pPos > 0 && isTwoCols && (
+                                      <div
+                                        role="separator"
+                                        aria-orientation="vertical"
+                                        aria-label="Изменить ширину ячеек строки"
+                                        data-testid="grid2x2-col-splitter"
+                                        onPointerDown={startMultiRowColSplitDrag}
+                                        onDoubleClick={() => setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO)}
+                                        className="group relative z-20 flex w-1.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
+                                      >
+                                        <span className="h-8 w-0.5 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
+                                      </div>
+                                    )}
+                                    {pPos > 0 && !isTwoCols && (
+                                      <div className="w-px shrink-0 bg-slate-300/70 dark:bg-slate-800" />
+                                    )}
+                                    <div
+                                      style={
+                                        isTwoCols
+                                          ? { flex: pPos === 0 ? `0 0 ${colPct}%` : '1 1 0%' }
+                                          : { flex: '1 1 0%' }
+                                      }
+                                      className="flex min-h-0 min-w-0 h-full overflow-hidden"
+                                    >
+                                      <AgentSidePanel
+                                        project={activeProject}
+                                        tab={panelTab}
+                                        isOverlay={false}
+                                        fillContainer
+                                        onMovePanelOrder={(dir) =>
+                                          setAgentPanelOrder((prev) =>
+                                            moveAgentPanelDirection(prev, rowObj.panels, panelTab, dir),
+                                          )
+                                        }
+                                        canMovePrev={pPos > 0}
+                                        canMoveNext={pPos < rowObj.panels.length - 1}
+                                        onMovePanelRow={(dir) =>
+                                          setGridPanelRows((prev) =>
+                                            movePanelBetweenGridRows(
+                                              prev,
+                                              layout.visibleTabs,
+                                              effectiveRows,
+                                              panelTab,
+                                              dir,
+                                            ),
+                                          )
+                                        }
+                                        canMoveRowUp={rowObj.rowIndex > 0}
+                                        canMoveRowDown={rowObj.rowIndex < effectiveRows - 1}
+                                        filesLayoutMode={filesPanelLayoutMode}
+                                        onChangeFilesLayoutMode={setFilesPanelLayoutMode}
+                                        platform={settings.platform}
+                                        isTauri={isTauriRuntime()}
+                                        isAgentRunning={isCurrentScopeBusy}
+                                        ptyRunning={Boolean(activePtyState?.running)}
+                                        ptyShellName={activePtyState?.shellName || ''}
+                                        slashCommands={slashCommands}
+                                        onAddSlashCommand={handleAddSlashCommand}
+                                        onDeleteSlashCommand={handleDeleteSlashCommand}
+                                        onClose={() => handleToggleDesktopPanel(panelTab)}
+                                        onRunPtyCommand={handleRunPtyCommand}
+                                        onStartPty={handleStartPtySession}
+                                        onStopPty={handleStopPtySession}
+                                        onSendCtrlC={handleSendPtyCtrlC}
+                                        onClearPty={handleClearPty}
+                                        onReadProjectFile={
+                                          isTauriRuntime() ? handleReadProjectFile : undefined
+                                        }
+                                        onReadProjectFilePreview={
+                                          isTauriRuntime() ? handleReadProjectFilePreview : undefined
+                                        }
+                                        onOpenProjectPathInSystem={(rel) =>
+                                          handleOpenPathInSystem(
+                                            joinProjectPath(activeProject.rootPath, rel),
+                                          )
+                                        }
+                                        onRevealProjectPathInExplorer={(rel) =>
+                                          handleRevealPathInFileManager(
+                                            joinProjectPath(activeProject.rootPath, rel),
+                                          )
+                                        }
+                                        onMentionProjectPath={handleMentionProjectPath}
+                                        onRefreshProjectFiles={() => {
+                                          void hydrateProjectDetails(activeProject.id, {
+                                            notifyOnError: true,
+                                          });
+                                          showToast('Дерево файлов обновлено');
+                                        }}
+                                        onAddPlanComment={handleAddPlanComment}
+                                        onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                                        onCreateManualPlan={handleCreateManualPlan}
+                                        onClearPlan={handleClearPlan}
+                                        onTogglePreviewServer={(start) => {
+                                          void handleTogglePreviewServer(start);
+                                        }}
+                                        onOpenExternalUrl={(url) => {
+                                          void handleOpenExternalUrl(url);
+                                        }}
+                                      />
+                                    </div>
+                                  </React.Fragment>
+                                ))}
+                              </div>
+                              {rPos < multiRows.length - 1 && (
+                                <div
+                                  role="separator"
+                                  aria-orientation="horizontal"
+                                  aria-label="Изменить высоту строк сетки"
+                                  data-testid={rPos === 0 ? 'grid2x2-row-splitter' : `grid-row-splitter-${rPos}`}
+                                  onPointerDown={(e) => startMultiRowRatioDrag(rPos, e)}
+                                  onDoubleClick={() =>
+                                    setGridRowRatios(clampGridRowRatios([], multiRows.length))
                                   }
-                                : undefined
-                            }
-                            platform={settings.platform}
-                            isTauri={isTauriRuntime()}
-                            isAgentRunning={isCurrentScopeBusy}
-                            ptyRunning={Boolean(activePtyState?.running)}
-                            ptyShellName={activePtyState?.shellName || ''}
-                            slashCommands={slashCommands}
-                            onAddSlashCommand={handleAddSlashCommand}
-                            onDeleteSlashCommand={handleDeleteSlashCommand}
-                            onClose={() => handleToggleDesktopPanel(cell.panel)}
-                            onRunPtyCommand={handleRunPtyCommand}
-                            onStartPty={handleStartPtySession}
-                            onStopPty={handleStopPtySession}
-                            onSendCtrlC={handleSendPtyCtrlC}
-                            onClearPty={handleClearPty}
-                            onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
-                            onReadProjectFilePreview={
-                              isTauriRuntime() ? handleReadProjectFilePreview : undefined
-                            }
-                            onOpenProjectPathInSystem={(rel) =>
-                              handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
-                            }
-                            onRevealProjectPathInExplorer={(rel) =>
-                              handleRevealPathInFileManager(
-                                joinProjectPath(activeProject.rootPath, rel),
-                              )
-                            }
-                            onMentionProjectPath={handleMentionProjectPath}
-                            onRefreshProjectFiles={() => {
-                              void hydrateProjectDetails(activeProject.id);
-                              showToast('Дерево файлов обновлено');
-                            }}
-                            onAddPlanComment={handleAddPlanComment}
-                            onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
-                            onCreateManualPlan={handleCreateManualPlan}
-                            onClearPlan={handleClearPlan}
-                            onTogglePreviewServer={(start) => {
-                              void handleTogglePreviewServer(start);
-                            }}
-                            onOpenExternalUrl={(url) => {
-                              void handleOpenExternalUrl(url);
-                            }}
-                          />
-                        ))}
-
-                        {gridGeom.showColSplitter && (
-                          <div
-                            role="separator"
-                            aria-orientation="vertical"
-                            aria-label="Переместить вертикальный разделитель сетки 2×2"
-                            data-testid="grid2x2-col-splitter"
-                            style={{ gridColumn: '2 / 3', gridRow: gridGeom.colSplitterRow }}
-                            onPointerDown={(e) => startInnerGridSplitDrag('col', e)}
-                            onDoubleClick={() => setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO)}
-                            title="Потяните по горизонтали для изменения ширины ячеек 2×2 (двойной клик — 50/50)"
-                            className="group relative z-20 flex h-full w-full cursor-col-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
-                          >
-                            <span className="h-8 w-0.5 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
-                          </div>
-                        )}
-
-                        {gridGeom.showRowSplitter && (
-                          <div
-                            role="separator"
-                            aria-orientation="horizontal"
-                            aria-label="Переместить горизонтальный разделитель сетки 2×2"
-                            data-testid="grid2x2-row-splitter"
-                            style={{ gridColumn: gridGeom.rowSplitterCol, gridRow: '2 / 3' }}
-                            onPointerDown={(e) => startInnerGridSplitDrag('row', e)}
-                            onDoubleClick={() => setGrid2x2RowRatio(DEFAULT_GRID2X2_RATIO)}
-                            title="Потяните по вертикали для изменения высоты ячеек 2×2 (двойной клик — 50/50)"
-                            className="group relative z-20 flex h-full w-full cursor-row-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
-                          >
-                            <span className="h-0.5 w-8 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
-                          </div>
-                        )}
-
-                        {gridGeom.showCenterHandle && (
-                          <div
-                            role="separator"
-                            aria-label="Переместить центр сетки 2×2"
-                            data-testid="grid2x2-center-splitter"
-                            style={{ gridColumn: '2 / 3', gridRow: '2 / 3' }}
-                            onPointerDown={(e) => startInnerGridSplitDrag('both', e)}
-                            onDoubleClick={() => {
-                              setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO);
-                              setGrid2x2RowRatio(DEFAULT_GRID2X2_RATIO);
-                            }}
-                            title="Потяните перекрестие для одновременного изменения ширины и высоты ячеек 2×2 (двойной клик — 50/50)"
-                            className="z-30 h-full w-full cursor-move touch-none select-none bg-sky-500/35 transition-colors hover:bg-sky-500/75"
-                          />
-                        )}
+                                  className="group relative z-20 flex h-1.5 w-full shrink-0 cursor-row-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
+                                >
+                                  <span className="h-0.5 w-8 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
+                                </div>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
                       </div>
                     </React.Fragment>
                   );
                 }
 
-                return layout.visibleTabs.map((panelTab) => {
+                return layout.visibleTabs.map((panelTab, colIdx) => {
                   const widthKey = panelTab;
                   const panelWidth = layout.panelWidths[widthKey] ?? columnWidths[widthKey];
                   return (
@@ -10405,6 +11274,33 @@ export default function App() {
                         tab={panelTab}
                         isOverlay={false}
                         widthPx={panelWidth}
+                        onMovePanelOrder={(dir) =>
+                          setAgentPanelOrder((prev) =>
+                            moveAgentPanelDirection(prev, layout.visibleTabs, panelTab, dir),
+                          )
+                        }
+                        canMovePrev={colIdx > 0}
+                        canMoveNext={colIdx < layout.visibleTabs.length - 1}
+                        onMovePanelRow={
+                          layout.visibleTabs.length >= 2
+                            ? (dir) => {
+                                handleChangeGridRowCount(2);
+                                setGridPanelRows((prev) =>
+                                  movePanelBetweenGridRows(
+                                    prev,
+                                    layout.visibleTabs,
+                                    2,
+                                    panelTab,
+                                    dir,
+                                  ),
+                                );
+                              }
+                            : undefined
+                        }
+                        canMoveRowUp={false}
+                        canMoveRowDown={layout.visibleTabs.length >= 2}
+                        filesLayoutMode={filesPanelLayoutMode}
+                        onChangeFilesLayoutMode={setFilesPanelLayoutMode}
                         platform={settings.platform}
                         isTauri={isTauriRuntime()}
                         isAgentRunning={isCurrentScopeBusy}
@@ -10433,7 +11329,7 @@ export default function App() {
                         }
                         onMentionProjectPath={handleMentionProjectPath}
                         onRefreshProjectFiles={() => {
-                          void hydrateProjectDetails(activeProject.id);
+                          void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
                           showToast('Дерево файлов обновлено');
                         }}
                         onAddPlanComment={handleAddPlanComment}
@@ -10482,29 +11378,98 @@ export default function App() {
         onOpenExternalUrl={(url) => {
           void handleOpenExternalUrl(url);
         }}
+        onInspectGitSync={async ({ projectId, rootPath, gitDirOverride, fetchRemote }) => {
+          if (!isTauriRuntime()) {
+            const p = projectsRef.current.find((x) => x.id === projectId);
+            return {
+              has_git: true,
+              branch: p?.gitBranch || 'main',
+              upstream: 'origin/main',
+              behind: 0,
+              ahead: 0,
+              dirty_count: 0,
+              clean: true,
+              last_commit: null,
+              message: 'Веб-превью: проверка отставания удалённого Git выполняется в десктопном Tauri.',
+              output: '',
+            };
+          }
+          const res = await invokeBackend<RustGitSyncStatus>('inspect_project_git_sync', {
+            projectId,
+            rootPath: rootPath || null,
+            gitDirOverride: gitDirOverride || null,
+            fetchRemote: Boolean(fetchRemote),
+          });
+          if (!res) throw new Error('Не удалось проверить состояние Git');
+          return res;
+        }}
+        onSyncGitPull={async ({ projectId, rootPath, gitDirOverride, mode: pullMode }) => {
+          if (!isTauriRuntime()) {
+            const p = projectsRef.current.find((x) => x.id === projectId);
+            return {
+              has_git: true,
+              branch: p?.gitBranch || 'main',
+              upstream: 'origin/main',
+              behind: 0,
+              ahead: 0,
+              dirty_count: 0,
+              clean: true,
+              last_commit: null,
+              message: 'Веб-превью: локальный git pull выполняется в десктопном приложении.',
+              output: '',
+            };
+          }
+          const res = await invokeBackend<RustGitSyncStatus>('sync_project_git_pull', {
+            projectId,
+            rootPath: rootPath || null,
+            gitDirOverride: gitDirOverride || null,
+            mode: pullMode,
+          });
+          if (!res) throw new Error('Не удалось обновить локальный Git');
+          void hydrateProjectDetails(projectId, { notifyOnError: true });
+          showToast(res.message);
+          return res;
+        }}
         onSave={async (projectId, patch) => {
           const prevProject = projectsRef.current.find((p) => p.id === projectId);
           const pathChanged =
             Boolean(prevProject) &&
             (prevProject!.rootPath !== patch.rootPath ||
               (prevProject!.gitDirOverride ?? '') !== (patch.gitDirOverride ?? ''));
+          const switchedToWatch = patch.policy === 'watch' && prevProject?.policy !== 'watch';
 
           setProjects((prev) =>
-            prev.map((p) =>
-              p.id === projectId
-                ? {
-                    ...p,
-                    name: patch.name,
-                    description: patch.description,
-                    rootPath: patch.rootPath,
-                    gitDirOverride: patch.gitDirOverride,
-                    remoteRepo: patch.remoteRepo,
-                    policy: patch.policy,
-                    trustedAutoRelease: patch.trustedAutoRelease,
-                    watchConfig: patch.watchConfig,
-                  }
-                : p,
-            ),
+            prev.map((p) => {
+              if (p.id !== projectId) return p;
+              const nextPlatformPaths = {
+                ...(p.platformPaths ?? {}),
+                [settingsRef.current.platform]: {
+                  rootPath: patch.rootPath,
+                  gitDirOverride: patch.gitDirOverride || undefined,
+                },
+              };
+              const nextWatchConfig =
+                patch.policy === 'watch'
+                  ? { ...(patch.watchConfig ?? p.watchConfig ?? createDefaultWatchConfig()), enabled: true }
+                  : patch.watchConfig;
+              const nextWatchState =
+                patch.policy === 'watch'
+                  ? { ...(p.watchState ?? createDefaultWatchState()), running: true }
+                  : p.watchState;
+              return {
+                ...p,
+                name: patch.name,
+                description: patch.description,
+                rootPath: patch.rootPath,
+                gitDirOverride: patch.gitDirOverride,
+                remoteRepo: patch.remoteRepo,
+                policy: patch.policy,
+                trustedAutoRelease: patch.trustedAutoRelease,
+                watchConfig: nextWatchConfig,
+                watchState: nextWatchState,
+                platformPaths: nextPlatformPaths,
+              };
+            }),
           );
 
           if (isTauriRuntime() && !isRemoteClientConnected()) {
@@ -10529,8 +11494,12 @@ export default function App() {
             persistProjectPolicyToDisk(projectId, patch.policy);
           }
 
-          if (pathChanged) {
-            void hydrateProjectDetails(projectId);
+          void hydrateProjectDetails(projectId, {
+            clearFilesOnError: pathChanged,
+            notifyOnError: pathChanged,
+          });
+          if (patch.policy === 'watch' && (switchedToWatch || pathChanged)) {
+            void runWatchCheckForProject(projectId, true);
           }
           showToast(`Настройки проекта «${patch.name}» сохранены`);
         }}
@@ -10576,6 +11545,58 @@ export default function App() {
         onToggleFavoriteModel={handleToggleFavoriteModel}
         onRefreshSyncBackups={handleRefreshSyncBackups}
         onRestoreSyncBackup={handleRestoreSyncBackup}
+        missingPathAliasCount={(() => {
+          const m = findMissingOsPathAliases({ settings, projects });
+          return m.corePaths.length + m.projectPaths.length;
+        })()}
+        onOpenPathAliasSetup={() => {
+          const missing = findMissingOsPathAliases({ settings, projects });
+          if (missing.corePaths.length > 0 || missing.projectPaths.length > 0) {
+            setOsPathSetupState({ mode: 'batch', missing });
+            return;
+          }
+          const curPlat = settings.platform;
+          setOsPathSetupState({
+            mode: 'batch',
+            missing: {
+              corePaths: [
+                {
+                  field: 'chatsFolder',
+                  label: 'Фиксированная папка чатов',
+                  description: 'Путь хранения отдельных чатов на этой ОС (или папка синхронизации).',
+                  currentPath: settings.chatsFolder,
+                  otherOsExamples: [{ platform: curPlat, path: settings.chatsFolder }],
+                },
+                {
+                  field: 'projectsContextFolder',
+                  label: 'Общая папка контекстов проектов',
+                  description: 'Локальный алиас общих файлов контекста проектов.',
+                  currentPath: settings.projectsContextFolder,
+                  otherOsExamples: [{ platform: curPlat, path: settings.projectsContextFolder }],
+                },
+                {
+                  field: 'watchKnowledgeFolder',
+                  label: 'Папка базы знаний Watch',
+                  description: 'Папка для сохранения сводок наблюдения (.md) и отчётов CI.',
+                  currentPath: settings.watchKnowledgeFolder ?? '',
+                  otherOsExamples: [{ platform: curPlat, path: settings.watchKnowledgeFolder ?? '' }],
+                },
+              ],
+              projectPaths: projects.map((p) => ({
+                projectId: p.id,
+                projectName: p.name,
+                remoteRepo: p.remoteRepo,
+                otherOsExamples: [
+                  {
+                    platform: curPlat,
+                    rootPath: p.rootPath,
+                    gitDirOverride: p.gitDirOverride,
+                  },
+                ],
+              })),
+            },
+          });
+        }}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={handleUpdateSettings}
         onQuitApp={handleQuitApp}
@@ -10643,6 +11664,119 @@ export default function App() {
         onSyncSettingsRead={handleSyncSettingsRead}
         onApplyGitIdentity={handleApplyGitIdentity}
         onTestTelegramTrigger={handleTestTelegramTrigger}
+      />
+
+      <OsPathSetupModal
+        open={Boolean(osPathSetupState)}
+        mode={osPathSetupState?.mode ?? 'batch'}
+        platform={settings.platform}
+        missing={osPathSetupState?.missing ?? { corePaths: [], projectPaths: [] }}
+        onClose={() => setOsPathSetupState(null)}
+        onSkipProject={(pid) => {
+          dismissedProjectPromptIdsRef.current.add(pid);
+        }}
+        onApply={async ({ corePaths, projectPaths }) => {
+          const plat = settingsRef.current.platform;
+          if (Object.keys(corePaths).length > 0) {
+            const nextSettingsPatch: Partial<SettingsState> = {
+              platformPaths: {
+                ...(settingsRef.current.platformPaths ?? {}),
+                [plat]: {
+                  ...(settingsRef.current.platformPaths?.[plat] ?? {}),
+                  ...corePaths,
+                },
+              },
+            };
+            if (corePaths.chatsFolder) nextSettingsPatch.chatsFolder = corePaths.chatsFolder;
+            if (corePaths.projectsContextFolder) {
+              nextSettingsPatch.projectsContextFolder = corePaths.projectsContextFolder;
+            }
+            if (corePaths.watchKnowledgeFolder) {
+              nextSettingsPatch.watchKnowledgeFolder = corePaths.watchKnowledgeFolder;
+            }
+            setSettings((prev) => ({ ...prev, ...nextSettingsPatch }));
+            if (
+              corePaths.chatsFolder &&
+              isTauriRuntime() &&
+              !isRemoteClientConnected()
+            ) {
+              await handleApplyChatsFolder(corePaths.chatsFolder);
+            }
+          }
+          const projEntries = Object.entries(projectPaths);
+          if (projEntries.length > 0) {
+            const updatedProjIds: string[] = [];
+            setProjects((prev) =>
+              prev.map((p) => {
+                const match = projectPaths[p.id];
+                if (!match || !match.rootPath.trim()) return p;
+                updatedProjIds.push(p.id);
+                return {
+                  ...p,
+                  rootPath: match.rootPath.trim(),
+                  gitDirOverride: match.gitDirOverride?.trim() || p.gitDirOverride,
+                  platformPaths: {
+                    ...(p.platformPaths ?? {}),
+                    [plat]: {
+                      rootPath: match.rootPath.trim(),
+                      gitDirOverride: match.gitDirOverride?.trim() || undefined,
+                    },
+                  },
+                };
+              }),
+            );
+            if (isTauriRuntime() && !isRemoteClientConnected()) {
+              for (const [pid, paths] of projEntries) {
+                const cur = projectsRef.current.find((x) => x.id === pid);
+                if (!cur || !paths.rootPath.trim()) continue;
+                try {
+                  await invokeBackend('update_project', {
+                    projectId: pid,
+                    name: cur.name,
+                    description: cur.description ?? null,
+                    rootPath: paths.rootPath.trim(),
+                    gitDirOverride: paths.gitDirOverride?.trim() || null,
+                    remoteRepo: cur.remoteRepo ?? null,
+                    policy: cur.policy,
+                  });
+                  void hydrateProjectDetails(pid, {
+                    clearFilesOnError: true,
+                    notifyOnError: true,
+                  });
+                } catch {
+                  // Ignore non-fatal per-project upsert errors
+                }
+              }
+            }
+          }
+          setOsPathSetupState(null);
+          showToast('Пути текущей ОС сохранены и применены');
+        }}
+      />
+
+      <SyncConflictModal
+        conflict={syncConflictState?.analysis ?? null}
+        onClose={() => setSyncConflictState(null)}
+        onResolve={async (choices: Partial<Record<SyncConflictSectionId, 'local' | 'incoming'>>) => {
+          const cur = syncConflictState;
+          if (!cur) return;
+          const resolvedPayload = resolveSyncConflictSelections({
+            localPayload: cur.localPayload,
+            incomingPayload: cur.incomingPayload,
+            choices,
+            targetPlatform: settingsRef.current.platform,
+          });
+          const resolvedJson = JSON.stringify(resolvedPayload);
+          const applied = applyPortablePayload(resolvedJson, { markAsBaseSync: true });
+          setSyncConflictState(null);
+          if (applied.ok && cur.source === 'sync' && cur.filePath) {
+            window.setTimeout(() => {
+              void handleSyncSettingsWrite(cur.filePath, ['Слияние конфликтующих изменений'], {
+                forceOverwrite: true,
+              });
+            }, 140);
+          }
+        }}
       />
 
       <WatchDigestModal

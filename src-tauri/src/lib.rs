@@ -45,6 +45,195 @@ pub type SharedRemoteHost = Arc<RemoteHostManager>;
 pub type SharedPreview = Arc<PreviewServerManager>;
 pub type SharedMinimizeToTray = Arc<AtomicBool>;
 
+#[cfg(not(target_os = "android"))]
+pub struct DesktopTrayState {
+    base_rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    last_status: std::sync::Mutex<String>,
+    last_tooltip: std::sync::Mutex<String>,
+}
+
+#[cfg(not(target_os = "android"))]
+pub type SharedDesktopTray = Arc<DesktopTrayState>;
+
+#[cfg(not(target_os = "android"))]
+fn render_tray_icon_with_badge(
+    base_rgba: &[u8],
+    width: u32,
+    height: u32,
+    status: &str,
+) -> tauri::image::Image<'static> {
+    if status == "idle" || width == 0 || height == 0 || base_rgba.len() != (width * height * 4) as usize {
+        return tauri::image::Image::new_owned(base_rgba.to_vec(), width, height);
+    }
+
+    let (dot_r, dot_g, dot_b): (f32, f32, f32) = match status {
+        "working" => (14.0, 165.0, 233.0), // sky blue (#0EA5E9)
+        "unread" => (16.0, 185.0, 129.0),  // emerald green (#10B981)
+        "error" => (239.0, 68.0, 68.0),    // red (#EF4444)
+        _ => return tauri::image::Image::new_owned(base_rgba.to_vec(), width, height),
+    };
+
+    let mut rgba = base_rgba.to_vec();
+    let min_dim = width.min(height) as f32;
+    let cx = width as f32 * 0.74;
+    let cy = height as f32 * 0.74;
+    let r_outer = (min_dim * 0.225).max(3.5);
+    let r_inner = (min_dim * 0.16).max(2.4);
+    let (border_r, border_g, border_b) = (15.0_f32, 23.0_f32, 42.0_f32);
+
+    let min_x = ((cx - r_outer - 1.5).floor().max(0.0)) as u32;
+    let max_x = ((cx + r_outer + 1.5).ceil().min((width - 1) as f32)) as u32;
+    let min_y = ((cy - r_outer - 1.5).floor().max(0.0)) as u32;
+    let max_y = ((cy + r_outer + 1.5).ceil().min((height - 1) as f32)) as u32;
+
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dx = (x as f32 + 0.5) - cx;
+            let dy = (y as f32 + 0.5) - cy;
+            let dist = dx.hypot(dy);
+            if dist > r_outer + 1.0 {
+                continue;
+            }
+            let idx = ((y * width + x) * 4) as usize;
+            let orig_r = rgba[idx] as f32;
+            let orig_g = rgba[idx + 1] as f32;
+            let orig_b = rgba[idx + 2] as f32;
+            let orig_a = rgba[idx + 3] as f32;
+
+            if dist <= r_inner {
+                rgba[idx] = dot_r.round() as u8;
+                rgba[idx + 1] = dot_g.round() as u8;
+                rgba[idx + 2] = dot_b.round() as u8;
+                rgba[idx + 3] = 255;
+            } else if dist < r_inner + 1.0 {
+                let t = (1.0 - (dist - r_inner)).clamp(0.0, 1.0);
+                rgba[idx] = (dot_r * t + border_r * (1.0 - t)).round() as u8;
+                rgba[idx + 1] = (dot_g * t + border_g * (1.0 - t)).round() as u8;
+                rgba[idx + 2] = (dot_b * t + border_b * (1.0 - t)).round() as u8;
+                rgba[idx + 3] = 255;
+            } else if dist <= r_outer {
+                rgba[idx] = border_r as u8;
+                rgba[idx + 1] = border_g as u8;
+                rgba[idx + 2] = border_b as u8;
+                rgba[idx + 3] = 255;
+            } else {
+                let alpha = (1.0 - (dist - r_outer)).clamp(0.0, 1.0);
+                rgba[idx] = (border_r * alpha + orig_r * (1.0 - alpha)).round() as u8;
+                rgba[idx + 1] = (border_g * alpha + orig_g * (1.0 - alpha)).round() as u8;
+                rgba[idx + 2] = (border_b * alpha + orig_b * (1.0 - alpha)).round() as u8;
+                rgba[idx + 3] = orig_a.max(alpha * 255.0).round() as u8;
+            }
+        }
+    }
+
+    tauri::image::Image::new_owned(rgba, width, height)
+}
+
+#[tauri::command]
+fn set_desktop_attention_state(
+    app: AppHandle,
+    status: String,
+    tooltip: Option<String>,
+    flash_kind: Option<String>,
+) -> Result<(), String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri::Manager;
+        let norm_status = match status.trim() {
+            "working" => "working",
+            "unread" => "unread",
+            "error" => "error",
+            _ => "idle",
+        };
+        let next_tooltip = tooltip
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| match norm_status {
+                "working" => "mwai — модель работает…".to_string(),
+                "unread" => "mwai — есть непрочитанный ответ".to_string(),
+                "error" => "mwai — ошибка выполнения".to_string(),
+                _ => "mwai".to_string(),
+            });
+
+        if let (Some(tray), Some(tray_status)) = (
+            app.tray_by_id("mwai-tray"),
+            app.try_state::<SharedDesktopTray>(),
+        ) {
+            let status_changed = if let Ok(mut guard) = tray_status.last_status.lock() {
+                if *guard != norm_status {
+                    *guard = norm_status.to_string();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if status_changed
+                && tray_status.width > 0
+                && tray_status.height > 0
+                && !tray_status.base_rgba.is_empty()
+            {
+                let img = render_tray_icon_with_badge(
+                    &tray_status.base_rgba,
+                    tray_status.width,
+                    tray_status.height,
+                    norm_status,
+                );
+                let _ = tray.set_icon(Some(img));
+            }
+
+            let tooltip_changed = if let Ok(mut guard) = tray_status.last_tooltip.lock() {
+                if *guard != next_tooltip {
+                    *guard = next_tooltip.clone();
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if tooltip_changed {
+                let _ = tray.set_tooltip(Some(next_tooltip));
+            }
+        }
+
+        if let Some(window) = app.get_webview_window("main") {
+            let is_focused = window.is_focused().unwrap_or(false);
+            let is_visible = window.is_visible().unwrap_or(true);
+            if norm_status == "idle" {
+                let _ = window.request_user_attention(None);
+            } else if !is_focused || !is_visible {
+                match flash_kind.as_deref() {
+                    Some("error") => {
+                        let _ = window
+                            .request_user_attention(Some(tauri::UserAttentionType::Critical));
+                    }
+                    Some("result") => {
+                        // On Windows, Critical keeps the native orange taskbar highlight active
+                        // until focus returns; macOS/Linux use Informational for gentle attention.
+                        #[cfg(target_os = "windows")]
+                        let kind = tauri::UserAttentionType::Critical;
+                        #[cfg(not(target_os = "windows"))]
+                        let kind = tauri::UserAttentionType::Informational;
+                        let _ = window.request_user_attention(Some(kind));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, status, tooltip, flash_kind);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StartStreamResponse {
     pub request_id: String,
@@ -541,6 +730,74 @@ async fn get_project_git_status(
             .ok_or_else(|| format!("Project not found: {project_id}"))?
     };
     project::get_git_status_summary(&root_path, git_dir_override.as_deref())
+}
+
+#[tauri::command]
+async fn inspect_project_git_sync(
+    state: State<'_, SharedState>,
+    project_id: Option<String>,
+    root_path: Option<String>,
+    git_dir_override: Option<String>,
+    fetch_remote: Option<bool>,
+) -> Result<project::GitSyncStatus, String> {
+    let (saved_root, saved_git_dir) = if let Some(pid) = project_id.as_deref() {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| (Some(p.root_path.clone()), p.git_dir_override.clone()))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let eff_root = root_path
+        .filter(|s| !s.trim().is_empty())
+        .or(saved_root)
+        .unwrap_or_default();
+    let eff_git_dir = git_dir_override
+        .filter(|s| !s.trim().is_empty())
+        .or(saved_git_dir);
+    let do_fetch = fetch_remote.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        project::inspect_git_sync_status(&eff_root, eff_git_dir.as_deref(), do_fetch)
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки Git: {e}"))?
+}
+
+#[tauri::command]
+async fn sync_project_git_pull(
+    state: State<'_, SharedState>,
+    project_id: Option<String>,
+    root_path: Option<String>,
+    git_dir_override: Option<String>,
+    mode: Option<String>,
+) -> Result<project::GitSyncStatus, String> {
+    let (saved_root, saved_git_dir) = if let Some(pid) = project_id.as_deref() {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| (Some(p.root_path.clone()), p.git_dir_override.clone()))
+            .unwrap_or((None, None))
+    } else {
+        (None, None)
+    };
+    let eff_root = root_path
+        .filter(|s| !s.trim().is_empty())
+        .or(saved_root)
+        .unwrap_or_default();
+    let eff_git_dir = git_dir_override
+        .filter(|s| !s.trim().is_empty())
+        .or(saved_git_dir);
+    let pull_mode = mode.unwrap_or_else(|| "ff_only".to_string());
+    tokio::task::spawn_blocking(move || {
+        project::sync_git_pull(&eff_root, eff_git_dir.as_deref(), &pull_mode)
+    })
+    .await
+    .map_err(|e| format!("Ошибка обновления Git: {e}"))?
 }
 
 #[tauri::command]
@@ -2589,6 +2846,7 @@ pub fn run() {
                                 let _ = window.unminimize();
                                 let _ = window.show();
                                 let _ = window.set_focus();
+                                let _ = window.request_user_attention(None);
                             }
                         }
                         "quit" => {
@@ -2613,14 +2871,25 @@ pub fn run() {
                                     let _ = window.unminimize();
                                     let _ = window.show();
                                     let _ = window.set_focus();
+                                    let _ = window.request_user_attention(None);
                                 }
                             }
                         }
                     });
 
-                if let Some(icon) = app.default_window_icon() {
+                let (base_rgba, icon_w, icon_h) = if let Some(icon) = app.default_window_icon() {
                     tray_builder = tray_builder.icon(icon.clone());
-                }
+                    (icon.rgba().to_vec(), icon.width(), icon.height())
+                } else {
+                    (Vec::new(), 0, 0)
+                };
+                app.manage(Arc::new(DesktopTrayState {
+                    base_rgba,
+                    width: icon_w,
+                    height: icon_h,
+                    last_status: std::sync::Mutex::new("idle".to_string()),
+                    last_tooltip: std::sync::Mutex::new("mwai".to_string()),
+                }));
                 let _ = tray_builder.build(app)?;
             }
             Ok(())
@@ -2657,6 +2926,8 @@ pub fn run() {
             run_project_shell_command,
             open_external_terminal,
             get_project_git_status,
+            inspect_project_git_sync,
+            sync_project_git_pull,
             upsert_mcp_server,
             delete_mcp_server,
             probe_mcp_server,
@@ -2688,6 +2959,7 @@ pub fn run() {
             stop_llm_request,
             set_keep_awake_enabled,
             set_minimize_to_tray,
+            set_desktop_attention_state,
             set_autostart_enabled,
             set_chats_dir,
             quit_app,
@@ -2731,14 +3003,21 @@ pub fn run() {
 
     #[cfg(not(target_os = "android"))]
     let builder = builder.on_window_event(|window, event| {
-        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-            use tauri::Manager;
-            if let Some(flag) = window.try_state::<SharedMinimizeToTray>() {
-                if flag.load(Ordering::Relaxed) {
-                    api.prevent_close();
-                    let _ = window.hide();
+        use tauri::Manager;
+        match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                if let Some(flag) = window.try_state::<SharedMinimizeToTray>() {
+                    if flag.load(Ordering::Relaxed) {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
                 }
             }
+            tauri::WindowEvent::Focused(true) => {
+                let _ = window.request_user_attention(None);
+                let _ = window.app_handle().emit("mwai://window-focused", true);
+            }
+            _ => {}
         }
     });
 
