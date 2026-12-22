@@ -57,6 +57,7 @@ export interface RustProjectEntry {
   root_path: string;
   git_dir_override: string | null;
   remote_repo?: string | null;
+  description?: string | null;
   policy: AgentPolicy;
   has_agents_md: boolean;
   preview_running: boolean;
@@ -217,6 +218,7 @@ export function mapRustProjectToUi(rust: RustProjectEntry): ProjectSession {
   return {
     id: rust.id,
     name: rust.name,
+    description: rust.description ?? undefined,
     rootPath: rust.root_path,
     remoteRepo: rust.remote_repo ?? undefined,
     gitBranch: 'main',
@@ -253,6 +255,7 @@ export function mergeProjectsOnHydration(
     if (!localMatch) return remote;
     return {
       ...remote,
+      description: remote.description ?? localMatch.description,
       remoteRepo: remote.remoteRepo ?? localMatch.remoteRepo,
       watchConfig: localMatch.watchConfig,
       watchState: localMatch.watchState,

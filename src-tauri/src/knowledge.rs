@@ -30,23 +30,38 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
-fn resolve_base_knowledge_dir(base_folder: Option<&str>) -> PathBuf {
-    let default_base = dirs::data_local_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("mwai")
-        .join("projects-knowledge");
+fn resolve_base_knowledge_dir(app_data_dir: &Path, base_folder: Option<&str>) -> PathBuf {
+    let default_base = app_data_dir.join("projects-knowledge");
 
     let Some(raw) = base_folder.map(str::trim).filter(|s| !s.is_empty()) else {
         return default_base;
     };
 
     if let Some(rest) = raw
+        .strip_prefix("<AppData>/mwai/")
+        .or_else(|| raw.strip_prefix("<AppData>\\mwai\\"))
+    {
+        return app_data_dir.join(rest);
+    }
+
+    if let Some(rest) = raw
         .strip_prefix("<AppData>/")
         .or_else(|| raw.strip_prefix("<AppData>\\"))
     {
-        return dirs::data_local_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
+        return app_data_dir
+            .parent()
+            .unwrap_or(app_data_dir)
             .join(rest);
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        let bytes = raw.as_bytes();
+        let looks_windows = (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || raw.starts_with("\\\\");
+        if looks_windows {
+            return default_base;
+        }
     }
 
     PathBuf::from(raw)
@@ -75,12 +90,13 @@ fn resolve_safe_relative_path(base_dir: &Path, relative_file: &str) -> Result<Pa
 }
 
 pub fn save_project_knowledge_doc(
+    app_data_dir: &Path,
     base_folder: Option<&str>,
     project_slug: &str,
     relative_file: &str,
     content: &str,
 ) -> Result<String, String> {
-    let root = resolve_base_knowledge_dir(base_folder).join(sanitize_slug(project_slug));
+    let root = resolve_base_knowledge_dir(app_data_dir, base_folder).join(sanitize_slug(project_slug));
     let target = resolve_safe_relative_path(&root, relative_file)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)
@@ -92,11 +108,12 @@ pub fn save_project_knowledge_doc(
 }
 
 pub fn read_project_knowledge_doc(
+    app_data_dir: &Path,
     base_folder: Option<&str>,
     project_slug: &str,
     relative_file: &str,
 ) -> Result<Option<String>, String> {
-    let root = resolve_base_knowledge_dir(base_folder).join(sanitize_slug(project_slug));
+    let root = resolve_base_knowledge_dir(app_data_dir, base_folder).join(sanitize_slug(project_slug));
     let target = resolve_safe_relative_path(&root, relative_file)?;
     if !target.exists() {
         return Ok(None);
@@ -107,10 +124,11 @@ pub fn read_project_knowledge_doc(
 }
 
 pub fn list_project_knowledge_files(
+    app_data_dir: &Path,
     base_folder: Option<&str>,
     project_slug: &str,
 ) -> Result<Vec<KnowledgeFileInfo>, String> {
-    let root = resolve_base_knowledge_dir(base_folder).join(sanitize_slug(project_slug));
+    let root = resolve_base_knowledge_dir(app_data_dir, base_folder).join(sanitize_slug(project_slug));
     if !root.exists() {
         return Ok(Vec::new());
     }
@@ -143,12 +161,20 @@ pub fn list_project_knowledge_files(
 }
 
 pub fn save_project_plan_files(
+    app_data_dir: &Path,
     base_folder: Option<&str>,
     project_slug: &str,
     plan_json: &str,
     plan_markdown: &str,
 ) -> Result<String, String> {
-    let json_path = save_project_knowledge_doc(base_folder, project_slug, "PLAN.json", plan_json)?;
-    let _ = save_project_knowledge_doc(base_folder, project_slug, "PLAN.md", plan_markdown)?;
+    let json_path =
+        save_project_knowledge_doc(app_data_dir, base_folder, project_slug, "PLAN.json", plan_json)?;
+    let _ = save_project_knowledge_doc(
+        app_data_dir,
+        base_folder,
+        project_slug,
+        "PLAN.md",
+        plan_markdown,
+    )?;
     Ok(json_path)
 }

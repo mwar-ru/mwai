@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Brain,
+  FolderGit2,
   Globe,
   Paperclip,
   Send,
@@ -20,9 +21,11 @@ import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect'
 import { ModelProviderPicker } from './ModelProviderPicker';
 import type {
   ActiveRequestSlot,
+  AppMode,
   AttachmentItem,
   ModelCapabilityRecord,
   PlatformKind,
+  ProjectSession,
   ProviderConfig,
   ReasoningEffort,
   RecentModelEntry,
@@ -30,6 +33,7 @@ import type {
 } from '../../types/mwai';
 
 interface ComposerProps {
+  mode?: AppMode;
   modeLabel: string;
   providers: ProviderConfig[];
   selectedProviderId: string;
@@ -41,6 +45,11 @@ interface ComposerProps {
   interruptNotice?: string;
   queuedCount: number;
   webSearchEnabled: boolean;
+  chatProjectContextEnabled?: boolean;
+  chatLinkedProjectId?: string;
+  projects?: ProjectSession[];
+  onToggleChatProjectContext?: () => void;
+  onSelectChatLinkedProject?: (projectId: string) => void;
   slashCommands: SlashCommandConfig[];
   capabilityCache?: Record<string, ModelCapabilityRecord>;
   favoriteModelKeys?: string[];
@@ -63,6 +72,7 @@ interface ComposerProps {
 }
 
 export function Composer({
+  mode = 'chat',
   modeLabel,
   providers,
   selectedProviderId,
@@ -74,6 +84,11 @@ export function Composer({
   interruptNotice,
   queuedCount,
   webSearchEnabled,
+  chatProjectContextEnabled = false,
+  chatLinkedProjectId,
+  projects = [],
+  onToggleChatProjectContext,
+  onSelectChatLinkedProject,
   slashCommands,
   capabilityCache = {},
   favoriteModelKeys = [],
@@ -154,13 +169,34 @@ export function Composer({
   const thinkingUnsupported = activeCapability?.supportsThinking === false;
 
   const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const slashPopupRef = useRef<HTMLDivElement>(null);
+  const slashItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
   const slashPrefix = text.startsWith('/') ? text.split(/\s/)[0].toLowerCase() : '';
-  const matchingSlash =
-    !slashDismissed && slashPrefix && !text.includes(' ')
-      ? slashCommands.filter((c) => c.command.toLowerCase().startsWith(slashPrefix))
-      : [];
+  const matchingSlash = useMemo(
+    () =>
+      !slashDismissed && slashPrefix && !text.includes(' ')
+        ? slashCommands.filter((c) => c.command.toLowerCase().startsWith(slashPrefix))
+        : [],
+    [slashCommands, slashDismissed, slashPrefix, text],
+  );
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [slashPrefix, matchingSlash.length]);
+
+  useEffect(() => {
+    if (matchingSlash.length === 0) return;
+    const clampedIdx = Math.max(0, Math.min(slashActiveIndex, matchingSlash.length - 1));
+    slashItemRefs.current[clampedIdx]?.scrollIntoView({ block: 'nearest' });
+  }, [slashActiveIndex, matchingSlash.length]);
+
+  const applySlashCommand = (cmd: SlashCommandConfig) => {
+    setText(`${cmd.command} `);
+    setSlashDismissed(false);
+    textareaRef.current?.focus();
+  };
 
   useEffect(() => {
     if (matchingSlash.length === 0) return;
@@ -259,24 +295,47 @@ export function Composer({
         {matchingSlash.length > 0 && (
           <div
             ref={slashPopupRef}
+            role="listbox"
+            aria-label="Доступные команды"
             data-testid="composer-slash-popup"
-            className="mb-2 max-h-48 overflow-y-auto rounded-xl border border-slate-300/80 bg-white/95 shadow-lg backdrop-blur-xl dark:border-slate-700/80 dark:bg-[#0d1424]/95 mwai-anim-pop-up-in"
+            className="mb-2 max-h-52 overflow-y-auto rounded-xl border border-slate-300/80 bg-white/95 shadow-lg backdrop-blur-xl dark:border-slate-700/80 dark:bg-[#0d1424]/95 mwai-anim-pop-up-in"
           >
-            {matchingSlash.map((cmd) => (
-              <button
-                key={cmd.command}
-                type="button"
-                onClick={() => setText(`${cmd.command} `)}
-                className="flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs hover:bg-slate-100 dark:hover:bg-slate-800/80 transition-colors"
-              >
-                <span className="font-mono font-semibold mwai-accent-text">
-                  {cmd.command}
-                </span>
-                <span className="truncate text-slate-500 dark:text-slate-400">
-                  {cmd.description}
-                </span>
-              </button>
-            ))}
+            {matchingSlash.map((cmd, idx) => {
+              const isSelected = idx === Math.min(slashActiveIndex, matchingSlash.length - 1);
+              return (
+                <button
+                  key={cmd.command}
+                  ref={(el) => {
+                    slashItemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  role="option"
+                  aria-selected={isSelected}
+                  data-testid={`composer-slash-item-${cmd.command.slice(1)}`}
+                  data-active={isSelected ? 'true' : 'false'}
+                  onMouseEnter={() => setSlashActiveIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    applySlashCommand(cmd);
+                  }}
+                  className={`flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs transition-colors ${
+                    isSelected
+                      ? 'mwai-accent-soft font-medium'
+                      : 'hover:bg-slate-100 dark:hover:bg-slate-800/80'
+                  }`}
+                >
+                  <span className="font-mono font-semibold mwai-accent-text shrink-0">
+                    {cmd.command}
+                  </span>
+                  <span className="truncate text-slate-500 dark:text-slate-400">
+                    {cmd.description}
+                  </span>
+                </button>
+              );
+            })}
+            <div className="border-t border-slate-200/70 px-3 py-1 text-[0.625rem] text-slate-400 dark:border-slate-800/80 dark:text-slate-500">
+              ↑/↓ выбор · Tab / Enter вставить · Esc закрыть
+            </div>
           </div>
         )}
 
@@ -332,6 +391,48 @@ export function Composer({
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
+            {mode === 'chat' && onToggleChatProjectContext && projects.length > 0 && (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="composer-chat-project-toggle"
+                  onClick={onToggleChatProjectContext}
+                  aria-pressed={chatProjectContextEnabled}
+                  title={
+                    chatProjectContextEnabled
+                      ? 'Чат сейчас работает с контекстом выбранного проекта (нажмите, чтобы отключить)'
+                      : 'Подключить контекст проекта как инструмент для этого чата (по умолчанию выключено)'
+                  }
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+                    chatProjectContextEnabled
+                      ? 'mwai-accent-soft font-medium'
+                      : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
+                  }`}
+                >
+                  <FolderGit2 className="h-3.5 w-3.5" />
+                  Контекст проекта
+                </button>
+                {chatProjectContextEnabled && onSelectChatLinkedProject && (
+                  <select
+                    data-testid="composer-chat-project-select"
+                    value={chatLinkedProjectId || projects[0]?.id || ''}
+                    onChange={(e) => onSelectChatLinkedProject(e.target.value)}
+                    aria-label="Проект для контекста чата"
+                    className="max-w-[140px] truncate rounded-md border border-sky-500/40 bg-sky-500/10 px-1.5 py-1 text-xs font-medium text-sky-900 dark:text-sky-200"
+                  >
+                    {projects.map((p) => (
+                      <option
+                        key={p.id}
+                        value={p.id}
+                        className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
+                      >
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            )}
             <button
               type="button"
               onClick={onToggleWebSearch}
@@ -462,6 +563,42 @@ export function Composer({
             }}
             onPaste={handlePaste}
             onKeyDown={(e) => {
+              if (matchingSlash.length > 0) {
+                const safeIdx = Math.max(
+                  0,
+                  Math.min(slashActiveIndex, matchingSlash.length - 1),
+                );
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setSlashActiveIndex((prev) => (prev + 1) % matchingSlash.length);
+                  return;
+                }
+                if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setSlashActiveIndex(
+                    (prev) => (prev - 1 + matchingSlash.length) % matchingSlash.length,
+                  );
+                  return;
+                }
+                if (e.key === 'Tab') {
+                  e.preventDefault();
+                  applySlashCommand(matchingSlash[safeIdx]);
+                  return;
+                }
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setSlashDismissed(true);
+                  return;
+                }
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  const chosen = matchingSlash[safeIdx];
+                  if (chosen && text.trim().toLowerCase() !== chosen.command.toLowerCase()) {
+                    e.preventDefault();
+                    applySlashCommand(chosen);
+                    return;
+                  }
+                }
+              }
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 handleSubmit(isCurrentScopeStreaming);

@@ -24,10 +24,12 @@ import {
   Plus,
   Power,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   Shuffle,
   Smartphone,
+  Star,
   Sun,
   Trash2,
   Upload,
@@ -44,7 +46,8 @@ import {
 } from '../../core/mcpSlash';
 import { clampAgentMaxSteps } from '../../core/agentLoop';
 import { formatError } from '../../api/transport';
-import { pickSystemSaveFile } from '../../api/dialogs';
+import { isAndroidDevice, pickSystemSaveFile, type SyncBackupMeta } from '../../api/dialogs';
+import { DirectoryBrowserModal } from '../ui/DirectoryBrowserModal';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import {
   getPlatformDisplayLabel,
@@ -98,6 +101,7 @@ import type {
   PlatformKind,
   ProjectSession,
   ProviderConfig,
+  ReasoningEffort,
   SelfLearningCategory,
   SelfLearningRule,
   SelfLearningScope,
@@ -175,14 +179,23 @@ interface SettingsDrawerProps {
   remoteSyncState?: RemoteSyncState | null;
   savedRemoteHosts?: SavedRemoteHostEntry[];
   modelContextOverrides?: Record<string, number>;
+  modelReasoningOverrides?: Record<string, ReasoningEffort>;
+  favoriteModelKeys?: string[];
+  syncBackups?: SyncBackupMeta[];
   systemLogFocusSeq?: number;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
+  onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
   onUpdateModelContextOverride?: (
     providerId: string,
     modelId: string,
     limit: number | null,
+  ) => void;
+  onUpdateModelReasoningOverride?: (
+    providerId: string,
+    modelId: string,
+    effort: ReasoningEffort | null,
   ) => void;
   onAddCustomProvider: (provider: ProviderConfig, apiKey?: string) => void;
   onSaveProviderApiKey: (providerId: string, apiKey: string) => Promise<void>;
@@ -240,6 +253,8 @@ interface SettingsDrawerProps {
   onImportPortableSettings: (rawJson: string) => { ok: boolean; summary: string };
   onSyncSettingsWrite: (filePath: string) => Promise<{ ok: boolean; summary: string }>;
   onSyncSettingsRead: (filePath: string) => Promise<{ ok: boolean; summary: string }>;
+  onRefreshSyncBackups?: () => Promise<void> | void;
+  onRestoreSyncBackup?: (backupPath: string) => Promise<{ ok: boolean; summary: string }>;
   onApplyGitIdentity: (
     authorName: string,
     authorEmail: string,
@@ -278,11 +293,16 @@ export function SettingsDrawer({
   remoteSyncState,
   savedRemoteHosts = [],
   modelContextOverrides,
+  modelReasoningOverrides,
+  favoriteModelKeys = [],
+  syncBackups = [],
   systemLogFocusSeq = 0,
   onClose,
   onUpdateSettings,
   onUpdateProvider,
+  onToggleFavoriteModel,
   onUpdateModelContextOverride,
+  onUpdateModelReasoningOverride,
   onAddCustomProvider,
   onSaveProviderApiKey,
   onRefreshProviderModels,
@@ -324,6 +344,8 @@ export function SettingsDrawer({
   onImportPortableSettings,
   onSyncSettingsWrite,
   onSyncSettingsRead,
+  onRefreshSyncBackups,
+  onRestoreSyncBackup,
   onApplyGitIdentity,
 }: SettingsDrawerProps) {
   const [internalSection, setInternalSection] = useState<SettingsSection>(initialSection);
@@ -450,10 +472,14 @@ export function SettingsDrawer({
   const [provCtxDrafts, setProvCtxDrafts] = useState<Record<string, string>>({});
   const [ctxOverrideModelByProv, setCtxOverrideModelByProv] = useState<Record<string, string>>({});
   const [ctxOverrideDraftByKey, setCtxOverrideDraftByKey] = useState<Record<string, string>>({});
+  const [provModelSearch, setProvModelSearch] = useState<Record<string, string>>({});
+  const [provModelFavOnly, setProvModelFavOnly] = useState<Record<string, boolean>>({});
   const [backupNotice, setBackupNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [portableNotice, setPortableNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncNotice, setSyncNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  const [syncSaveBrowserOpen, setSyncSaveBrowserOpen] = useState(false);
+  const [restoringBackupPath, setRestoringBackupPath] = useState<string | null>(null);
   const [showGitToken, setShowGitToken] = useState(false);
   const [gitIdentityBusy, setGitIdentityBusy] = useState(false);
   const [gitIdentityNotice, setGitIdentityNotice] = useState<{ ok: boolean; text: string } | null>(
@@ -1062,6 +1088,163 @@ export function SettingsDrawer({
                           );
                         })()}
                       </div>
+
+                      {/* Provider models catalog: search, favorites star, forced reasoning effort */}
+                      {prov.models.length > 0 && (() => {
+                        const query = (provModelSearch[prov.id] ?? '').trim().toLowerCase();
+                        const favOnly = Boolean(provModelFavOnly[prov.id]);
+                        const favSet = new Set(favoriteModelKeys);
+                        const isModelFav = (m: string) =>
+                          favSet.has(`${prov.id}::${m}`) || prov.favoriteModels.includes(m);
+                        const filteredModels = prov.models
+                          .filter((m) => {
+                            if (favOnly && !isModelFav(m)) return false;
+                            if (query && !m.toLowerCase().includes(query)) return false;
+                            return true;
+                          })
+                          .sort((a, b) => {
+                            const fa = isModelFav(a) ? 0 : 1;
+                            const fb = isModelFav(b) ? 0 : 1;
+                            if (fa !== fb) return fa - fb;
+                            return a.localeCompare(b);
+                          });
+
+                        return (
+                          <div
+                            data-testid={`provider-models-panel-${prov.id}`}
+                            className="space-y-2 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-950/40"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-1.5">
+                              <span className="font-medium text-slate-700 dark:text-slate-300">
+                                Модели ({filteredModels.length}/{prov.models.length})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setProvModelFavOnly((prev) => ({
+                                    ...prev,
+                                    [prov.id]: !prev[prov.id],
+                                  }))
+                                }
+                                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors ${
+                                  favOnly
+                                    ? 'border-amber-400/70 bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                    : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                <Star className={`h-3 w-3 ${favOnly ? 'fill-amber-400 text-amber-400' : ''}`} />
+                                Избранные
+                              </button>
+                            </div>
+
+                            <div className="relative">
+                              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                              <input
+                                type="text"
+                                value={provModelSearch[prov.id] ?? ''}
+                                onChange={(e) =>
+                                  setProvModelSearch((prev) => ({
+                                    ...prev,
+                                    [prov.id]: e.target.value,
+                                  }))
+                                }
+                                data-testid={`provider-model-search-${prov.id}`}
+                                placeholder="Поиск модели по названию…"
+                                aria-label={`Поиск моделей провайдера ${prov.name}`}
+                                className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-7 pr-2 font-mono text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                              />
+                            </div>
+
+                            <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
+                              {filteredModels.length === 0 ? (
+                                <div className="py-3 text-center text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                                  Подходящих моделей не найдено.
+                                </div>
+                              ) : (
+                                filteredModels.map((modelId) => {
+                                  const key = `${prov.id}::${modelId}`;
+                                  const fav = isModelFav(modelId);
+                                  const forcedEffort = modelReasoningOverrides?.[key] ?? '';
+                                  const ctxOvr = modelContextOverrides?.[key];
+                                  return (
+                                    <div
+                                      key={modelId}
+                                      data-testid={`provider-model-row-${prov.id}-${modelId}`}
+                                      className="flex items-center justify-between gap-1.5 rounded-md border border-slate-200/70 bg-white/85 px-2 py-1 dark:border-slate-800/80 dark:bg-slate-900/70"
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => onToggleFavoriteModel?.(prov.id, modelId)}
+                                        data-testid={`provider-model-fav-${prov.id}-${modelId}`}
+                                        aria-label={
+                                          fav
+                                            ? `Убрать ${modelId} из избранного`
+                                            : `Добавить ${modelId} в избранное`
+                                        }
+                                        title={fav ? 'Убрать из избранного' : 'Добавить в избранное'}
+                                        className="shrink-0 rounded p-0.5 text-slate-400 hover:text-amber-500"
+                                      >
+                                        <Star
+                                          className={`h-3.5 w-3.5 ${
+                                            fav ? 'fill-amber-400 text-amber-400' : ''
+                                          }`}
+                                        />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setCtxOverrideModelByProv((prev) => ({
+                                            ...prev,
+                                            [prov.id]: modelId,
+                                          }))
+                                        }
+                                        title={`${modelId} (нажмите чтобы настроить лимит контекста)`}
+                                        className="min-w-0 flex-1 truncate text-left font-mono text-[0.65625rem] text-slate-800 hover:underline dark:text-slate-200"
+                                      >
+                                        {modelId}
+                                      </button>
+                                      {typeof ctxOvr === 'number' && (
+                                        <span className="shrink-0 rounded bg-sky-500/15 px-1 py-0.5 font-mono text-[0.59375rem] text-sky-700 dark:text-sky-300">
+                                          {Math.round(ctxOvr / 1000)}k
+                                        </span>
+                                      )}
+                                      {onUpdateModelReasoningOverride && (
+                                        <select
+                                          value={forcedEffort}
+                                          onChange={(e) => {
+                                            const val = e.target.value as ReasoningEffort | '';
+                                            onUpdateModelReasoningOverride(
+                                              prov.id,
+                                              modelId,
+                                              val ? val : null,
+                                            );
+                                          }}
+                                          data-testid={`provider-model-reasoning-${prov.id}-${modelId}`}
+                                          aria-label={`Форсированный уровень рассуждения для ${modelId}`}
+                                          title="Форсированный уровень рассуждения (reasoning_effort) для этой модели"
+                                          className={`shrink-0 rounded border px-1.5 py-0.5 text-[0.625rem] outline-none ${
+                                            forcedEffort
+                                              ? 'border-sky-500/60 bg-sky-500/10 font-medium text-sky-800 dark:text-sky-200'
+                                              : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                                          }`}
+                                        >
+                                          <option value="">Рассужд.: авто</option>
+                                          <option value="none">Выкл (none)</option>
+                                          <option value="minimal">Мин (minimal)</option>
+                                          <option value="low">Низкий (low)</option>
+                                          <option value="medium">Средний (med)</option>
+                                          <option value="high">Высокий (high)</option>
+                                          <option value="xhigh">Макс (xhigh)</option>
+                                        </select>
+                                      )}
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800/80">
                         <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
@@ -2929,8 +3112,12 @@ export function SettingsDrawer({
                       if (!isTauri) {
                         setSyncNotice({
                           ok: false,
-                          text: 'В веб-превью системный диалог сохранения недоступен — в десктопной версии он создаёт файл в OneDrive/Dropbox/Syncthing.',
+                          text: 'В веб-превью системный диалог сохранения недоступен — в приложении mwai (ПК/Android) он создаёт файл в выбранной папке.',
                         });
+                        return;
+                      }
+                      if (isAndroidDevice()) {
+                        setSyncSaveBrowserOpen(true);
                         return;
                       }
                       try {
@@ -2949,11 +3136,8 @@ export function SettingsDrawer({
                           const written = await onSyncSettingsWrite(picked);
                           setSyncNotice({ ok: written.ok, text: written.summary });
                         }
-                      } catch (err) {
-                        setSyncNotice({
-                          ok: false,
-                          text: formatError(err, 'Не удалось создать файл синхронизации.'),
-                        });
+                      } catch {
+                        setSyncSaveBrowserOpen(true);
                       }
                     }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -2962,6 +3146,24 @@ export function SettingsDrawer({
                     Создать новый файл…
                   </button>
                 </div>
+
+                <DirectoryBrowserModal
+                  open={syncSaveBrowserOpen}
+                  mode="save_file"
+                  title="Создать файл синхронизации настроек mwai"
+                  initialPath={settings.settingsSyncFilePath || undefined}
+                  defaultFileName="mwai-settings.json"
+                  extensions={['json']}
+                  onClose={() => setSyncSaveBrowserOpen(false)}
+                  onSelect={async (picked) => {
+                    onUpdateSettings({
+                      settingsSyncFilePath: picked,
+                      settingsSyncEnabled: true,
+                    });
+                    const written = await onSyncSettingsWrite(picked);
+                    setSyncNotice({ ok: written.ok, text: written.summary });
+                  }}
+                />
 
                 <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-white/60 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
                   <input
@@ -3037,6 +3239,129 @@ export function SettingsDrawer({
                     {syncNotice.text}
                   </div>
                 )}
+
+                {/* Change history (last 20) */}
+                <div
+                  data-testid="settings-sync-history"
+                  className="space-y-1.5 rounded-lg border border-slate-200/80 bg-white/60 p-2.5 dark:border-slate-800 dark:bg-slate-950/40"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
+                      <History className="h-3.5 w-3.5 mwai-accent-text" />
+                      История изменений конфига (последние 20)
+                    </div>
+                    <span className="font-mono text-[0.625rem] text-slate-500">
+                      {(settings.settingsSyncHistory ?? []).length}/20
+                    </span>
+                  </div>
+                  {(settings.settingsSyncHistory ?? []).length === 0 ? (
+                    <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      После первой записи или загрузки файла синхронизации здесь появится журнал изменений с именем устройства и временем.
+                    </div>
+                  ) : (
+                    <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                      {(settings.settingsSyncHistory ?? []).slice(0, 20).map((entry) => (
+                        <div
+                          key={entry.id}
+                          className="rounded-md border border-slate-200/70 bg-white/80 px-2 py-1.5 text-[0.65625rem] dark:border-slate-800/80 dark:bg-slate-900/70"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <span className="font-medium text-slate-800 dark:text-slate-100">
+                              {entry.deviceName}{' '}
+                              <span className="rounded bg-slate-200/80 px-1 py-0.5 font-mono text-[0.59375rem] uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                {entry.platform}
+                              </span>
+                            </span>
+                            <span className="font-mono text-[0.625rem] text-slate-500 dark:text-slate-400">
+                              {new Date(entry.timestamp).toLocaleString('ru-RU')}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 text-slate-600 dark:text-slate-300">
+                            {entry.changes.join(' · ')}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Auto-versioned backups folder & 1-click rollback */}
+                <div
+                  data-testid="settings-sync-backups"
+                  className="space-y-1.5 rounded-lg border border-slate-200/80 bg-white/60 p-2.5 dark:border-slate-800 dark:bg-slate-950/40"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
+                      <RotateCcw className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                      Резервные версии (.backups) для отката
+                    </div>
+                    {onRefreshSyncBackups && (
+                      <button
+                        type="button"
+                        onClick={() => void onRefreshSyncBackups()}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-[0.625rem] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
+                      >
+                        <RefreshCw className="h-2.5 w-2.5" />
+                        Обновить
+                      </button>
+                    )}
+                  </div>
+                  <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                    При каждом изменении предыдущая версия сохраняется в соседнюю папку <code className="font-mono">.backups</code>. Всегда сохраняется минимум 1 копия с каждого уникального устройства.
+                  </div>
+                  {syncBackups.length === 0 ? (
+                    <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      Резервных версий пока нет — они создаются автоматически при записи файла синхронизации.
+                    </div>
+                  ) : (
+                    <div className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                      {syncBackups.map((bk) => (
+                        <div
+                          key={bk.path}
+                          className="flex items-center justify-between gap-2 rounded-md border border-slate-200/70 bg-white/80 px-2 py-1.5 text-[0.65625rem] dark:border-slate-800/80 dark:bg-slate-900/70"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-slate-800 dark:text-slate-100">
+                                {bk.device_name}
+                              </span>
+                              <span className="rounded bg-slate-200/80 px-1 py-0.5 font-mono text-[0.59375rem] uppercase text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                                {bk.platform}
+                              </span>
+                              <span className="font-mono text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                {bk.saved_at ? new Date(bk.saved_at).toLocaleString('ru-RU') : bk.file_name}
+                              </span>
+                            </div>
+                            <div className="truncate text-slate-600 dark:text-slate-300" title={bk.summary}>
+                              {bk.summary}
+                            </div>
+                          </div>
+                          {onRestoreSyncBackup && (
+                            <button
+                              type="button"
+                              disabled={restoringBackupPath === bk.path}
+                              data-testid={`btn-restore-sync-backup-${bk.file_name}`}
+                              onClick={async () => {
+                                setRestoringBackupPath(bk.path);
+                                setSyncNotice(null);
+                                try {
+                                  const res = await onRestoreSyncBackup(bk.path);
+                                  setSyncNotice({ ok: res.ok, text: res.summary });
+                                } finally {
+                                  setRestoringBackupPath(null);
+                                }
+                              }}
+                              className="inline-flex shrink-0 items-center gap-1 rounded border border-teal-500/40 bg-teal-500/10 px-2 py-1 text-[0.625rem] font-semibold text-teal-800 hover:bg-teal-500/20 disabled:opacity-50 dark:text-teal-200"
+                            >
+                              <RotateCcw className="h-3 w-3" />
+                              {restoringBackupPath === bk.path ? '…' : 'Откатить'}
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           )}

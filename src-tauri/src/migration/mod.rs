@@ -196,6 +196,7 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                 name,
                 root_path: path_str.to_string(),
                 remote_repo: None,
+                description: None,
                 git_dir_override: item
                     .get("git_dir")
                     .and_then(|v| v.as_str())

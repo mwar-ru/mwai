@@ -385,6 +385,30 @@ async fn add_project(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn update_project(
+    state: State<'_, SharedState>,
+    project_id: String,
+    name: Option<String>,
+    root_path: Option<String>,
+    git_dir_override: Option<String>,
+    remote_repo: Option<String>,
+    description: Option<String>,
+    policy: Option<AgentPolicy>,
+) -> Result<ProjectEntry, String> {
+    let mut guard = state.write().await;
+    guard.update_project(
+        &project_id,
+        name,
+        root_path,
+        git_dir_override,
+        remote_repo,
+        description,
+        policy,
+    )
+}
+
+#[tauri::command]
 async fn remove_project(state: State<'_, SharedState>, project_id: String) -> Result<(), String> {
     let mut guard = state.write().await;
     guard.remove_project(&project_id)
@@ -697,9 +721,15 @@ async fn run_project_shell_command(
         guard
             .projects
             .iter()
-            .find(|p| p.id == project_id)
+            .find(|p| !project_id.trim().is_empty() && p.id == project_id)
             .map(|p| p.root_path.clone())
-            .ok_or_else(|| format!("Project not found: {project_id}"))?
+            .filter(|p| !p.trim().is_empty() && std::path::Path::new(p).exists())
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .or_else(|| std::env::current_dir().ok())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ".".to_string())
+            })
     };
     project::pty::run_oneshot_shell_command(&root_path, &command, timeout_secs.unwrap_or(60)).await
 }
@@ -715,9 +745,15 @@ async fn open_external_terminal(
         guard
             .projects
             .iter()
-            .find(|p| p.id == project_id)
+            .find(|p| !project_id.trim().is_empty() && p.id == project_id)
             .map(|p| p.root_path.clone())
-            .ok_or_else(|| format!("Project not found: {project_id}"))?
+            .filter(|p| !p.trim().is_empty() && std::path::Path::new(p).exists())
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .or_else(|| std::env::current_dir().ok())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ".".to_string())
+            })
     };
     project::pty::open_external_terminal(&root_path, &command)
 }
@@ -1321,6 +1357,496 @@ async fn write_text_file_abs(path: String, content: String) -> Result<(), String
     .map_err(|e| format!("Ошибка записи файла: {e}"))?
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageRootInfo {
+    pub label: String,
+    pub path: String,
+    pub writable: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FsBrowseEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FsBrowseResult {
+    pub current_path: String,
+    pub parent_path: Option<String>,
+    pub entries: Vec<FsBrowseEntry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SyncBackupMeta {
+    pub path: String,
+    pub file_name: String,
+    pub saved_at: String,
+    pub device_name: String,
+    pub platform: String,
+    pub size_bytes: u64,
+    pub summary: String,
+}
+
+fn sanitize_filename_token(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed.chars().take(32).collect()
+    }
+}
+
+fn sync_backups_dir_for(sync_file_path: &std::path::Path) -> std::path::PathBuf {
+    let parent = sync_file_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let stem = sync_file_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "mwai-settings".to_string());
+    parent.join(format!("{stem}.backups"))
+}
+
+fn parse_sync_backup_meta(path: &std::path::Path) -> Option<SyncBackupMeta> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let raw = std::fs::read_to_string(path).unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+
+    let saved_at = parsed
+        .get("exportedAt")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| {
+            meta.modified().ok().map(|m| {
+                let dt: chrono::DateTime<chrono::Utc> = m.into();
+                dt.to_rfc3339()
+            })
+        })
+        .unwrap_or_default();
+
+    let device_name = parsed
+        .get("exportedByDevice")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Устройство".to_string());
+
+    let platform = parsed
+        .get("sourcePlatform")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let summary = parsed
+        .get("changeHistory")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|entry| entry.get("changes"))
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|x| x.as_str())
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Снимок настроек".to_string());
+
+    Some(SyncBackupMeta {
+        path: path.to_string_lossy().into_owned(),
+        file_name,
+        saved_at,
+        device_name,
+        platform,
+        size_bytes: meta.len(),
+        summary,
+    })
+}
+
+fn collect_sorted_sync_backups(backup_dir: &std::path::Path) -> Vec<SyncBackupMeta> {
+    if !backup_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(backup_dir) {
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let is_json = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("json"))
+                .unwrap_or(false);
+            if !is_json {
+                continue;
+            }
+            if let Some(item) = parse_sync_backup_meta(&path) {
+                items.push(item);
+            }
+        }
+    }
+    items.sort_by(|a, b| {
+        b.saved_at
+            .cmp(&a.saved_at)
+            .then_with(|| b.file_name.cmp(&a.file_name))
+    });
+    items
+}
+
+fn prune_sync_backups(backup_dir: &std::path::Path, max_total: usize) -> Vec<SyncBackupMeta> {
+    let items = collect_sorted_sync_backups(backup_dir);
+    if items.len() <= max_total {
+        return items;
+    }
+    let mut kept_paths: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_devices: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Always keep at least 1 newest backup per unique device + platform.
+    for item in &items {
+        let device_key = format!(
+            "{}::{}",
+            item.device_name.to_lowercase(),
+            item.platform.to_lowercase()
+        );
+        if seen_devices.insert(device_key) {
+            kept_paths.insert(item.path.clone());
+        }
+    }
+
+    // Fill remaining slots with the newest snapshots overall.
+    for item in &items {
+        if kept_paths.len() >= max_total {
+            break;
+        }
+        kept_paths.insert(item.path.clone());
+    }
+
+    for item in &items {
+        if !kept_paths.contains(&item.path) {
+            let _ = std::fs::remove_file(&item.path);
+        }
+    }
+
+    items
+        .into_iter()
+        .filter(|item| kept_paths.contains(&item.path))
+        .collect()
+}
+
+#[tauri::command]
+async fn get_platform_storage_roots(
+    state: State<'_, SharedState>,
+) -> Result<Vec<StorageRootInfo>, String> {
+    let app_data_dir = state.read().await.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut roots: Vec<StorageRootInfo> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let mut push_root = |label: &str, path: std::path::PathBuf, require_exists: bool| {
+            let path_str = path.to_string_lossy().into_owned();
+            if path_str.is_empty() || !seen.insert(path_str.clone()) {
+                return;
+            }
+            if require_exists && !path.exists() {
+                return;
+            }
+            let writable = std::fs::metadata(&path)
+                .map(|m| !m.permissions().readonly())
+                .unwrap_or(false);
+            roots.push(StorageRootInfo {
+                label: label.to_string(),
+                path: path_str,
+                writable,
+            });
+        };
+
+        let _ = std::fs::create_dir_all(&app_data_dir);
+        push_root("Данные mwai (приложение)", app_data_dir, false);
+
+        #[cfg(target_os = "android")]
+        {
+            push_root(
+                "Документы",
+                std::path::PathBuf::from("/storage/emulated/0/Documents"),
+                false,
+            );
+            push_root(
+                "Загрузки",
+                std::path::PathBuf::from("/storage/emulated/0/Download"),
+                false,
+            );
+            push_root(
+                "Внутренняя память",
+                std::path::PathBuf::from("/storage/emulated/0"),
+                false,
+            );
+        }
+
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(docs) = dirs::document_dir() {
+                push_root("Документы", docs, true);
+            }
+            if let Some(dl) = dirs::download_dir() {
+                push_root("Загрузки", dl, true);
+            }
+            if let Some(home) = dirs::home_dir() {
+                push_root("Домашняя папка", home, true);
+            }
+            #[cfg(target_os = "windows")]
+            {
+                for drive in ["C:\\", "D:\\", "E:\\"] {
+                    let p = std::path::PathBuf::from(drive);
+                    if p.exists() {
+                        push_root(&format!("Диск {drive}"), p, true);
+                    }
+                }
+            }
+        }
+
+        Ok(roots)
+    })
+    .await
+    .map_err(|e| format!("Ошибка получения доступных папок: {e}"))?
+}
+
+#[tauri::command]
+async fn list_filesystem_entries(
+    state: State<'_, SharedState>,
+    path: Option<String>,
+    include_files: Option<bool>,
+    extensions: Option<Vec<String>>,
+) -> Result<FsBrowseResult, String> {
+    let fallback_dir = state.read().await.data_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let target = path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| fallback_dir.clone());
+
+        let effective_dir = if target.is_dir() {
+            target
+        } else if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
+            parent.to_path_buf()
+        } else {
+            let _ = std::fs::create_dir_all(&fallback_dir);
+            fallback_dir
+        };
+
+        let show_files = include_files.unwrap_or(false);
+        let allowed_exts: Vec<String> = extensions
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+
+        let rd = std::fs::read_dir(&effective_dir).map_err(|e| {
+            format!(
+                "Нет доступа к папке «{}»: {e}. Выберите другую доступную папку (например, Данные mwai или Документы).",
+                effective_dir.display()
+            )
+        })?;
+
+        let mut entries: Vec<FsBrowseEntry> = Vec::new();
+        for item in rd.flatten() {
+            let entry_path = item.path();
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let is_dir = meta.is_dir();
+            if !is_dir && !show_files {
+                continue;
+            }
+            if !is_dir && !allowed_exts.is_empty() {
+                let ext = entry_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if !allowed_exts.iter().any(|allowed| allowed == &ext) {
+                    continue;
+                }
+            }
+            let name = item.file_name().to_string_lossy().into_owned();
+            entries.push(FsBrowseEntry {
+                name,
+                path: entry_path.to_string_lossy().into_owned(),
+                is_dir,
+                size_bytes: if is_dir { None } else { Some(meta.len()) },
+            });
+        }
+
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        entries.truncate(300);
+
+        let parent_path = effective_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned());
+
+        Ok(FsBrowseResult {
+            current_path: effective_dir.to_string_lossy().into_owned(),
+            parent_path,
+            entries,
+        })
+    })
+    .await
+    .map_err(|e| format!("Ошибка обзора файловой системы: {e}"))?
+}
+
+#[tauri::command]
+async fn create_directory_abs(path: String) -> Result<String, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Укажите путь к новой папке.".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        let p = std::path::PathBuf::from(&trimmed);
+        std::fs::create_dir_all(&p)
+            .map_err(|e| format!("Не удалось создать папку «{trimmed}»: {e}"))?;
+        Ok(p.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(|e| format!("Ошибка создания папки: {e}"))?
+}
+
+#[tauri::command]
+async fn write_sync_settings_with_backup(
+    path: String,
+    content: String,
+    device_name: Option<String>,
+    platform: Option<String>,
+) -> Result<Vec<SyncBackupMeta>, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Путь к файлу синхронизации не указан".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        let p = std::path::PathBuf::from(&trimmed);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку для файла синхронизации: {e}"))?;
+            }
+        }
+
+        let backup_dir = sync_backups_dir_for(&p);
+        let _ = std::fs::create_dir_all(&backup_dir);
+
+        let fallback_device = device_name
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("device");
+        let fallback_platform = platform
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+
+        // Archive previous file version before overwriting if content changed.
+        if p.is_file() {
+            if let Ok(prev_raw) = std::fs::read_to_string(&p) {
+                if prev_raw != content && !prev_raw.trim().is_empty() {
+                    let prev_json: serde_json::Value =
+                        serde_json::from_str(&prev_raw).unwrap_or_default();
+                    let prev_dev = prev_json
+                        .get("exportedByDevice")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(fallback_device);
+                    let prev_plat = prev_json
+                        .get("sourcePlatform")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(fallback_platform);
+                    let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S_%3f");
+                    let backup_name = format!(
+                        "{ts}_{}_{}.json",
+                        sanitize_filename_token(prev_dev, "device"),
+                        sanitize_filename_token(prev_plat, "os")
+                    );
+                    let _ = std::fs::write(backup_dir.join(backup_name), prev_raw.as_bytes());
+                }
+            }
+        } else {
+            // First write: also seed an initial backup snapshot so the backups folder is ready.
+            let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S_%3f");
+            let backup_name = format!(
+                "{ts}_{}_{}.json",
+                sanitize_filename_token(fallback_device, "device"),
+                sanitize_filename_token(fallback_platform, "os")
+            );
+            let _ = std::fs::write(backup_dir.join(backup_name), content.as_bytes());
+        }
+
+        std::fs::write(&p, content.as_bytes())
+            .map_err(|e| format!("Не удалось записать файл синхронизации «{trimmed}»: {e}"))?;
+
+        Ok(prune_sync_backups(&backup_dir, 12))
+    })
+    .await
+    .map_err(|e| format!("Ошибка сохранения файла синхронизации: {e}"))?
+}
+
+#[tauri::command]
+async fn list_sync_settings_backups(path: String) -> Result<Vec<SyncBackupMeta>, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || {
+        let p = std::path::PathBuf::from(&trimmed);
+        let backup_dir = sync_backups_dir_for(&p);
+        Ok(collect_sorted_sync_backups(&backup_dir))
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения резервных копий: {e}"))?
+}
+
+#[tauri::command]
+async fn restore_sync_settings_backup(backup_path: String) -> Result<String, String> {
+    let trimmed = backup_path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Путь к резервной копии не указан".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        std::fs::read_to_string(&trimmed)
+            .map_err(|e| format!("Не удалось прочитать резервную копию «{trimmed}»: {e}"))
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения резервной копии: {e}"))?
+}
+
 #[cfg(not(target_os = "android"))]
 fn hidden_git_cmd(repo: &str, git_dir: &str) -> std::process::Command {
     let mut cmd = std::process::Command::new("git");
@@ -1342,7 +1868,6 @@ fn hidden_git_cmd(repo: &str, git_dir: &str) -> std::process::Command {
     cmd
 }
 
-#[cfg(not(target_os = "android"))]
 fn parse_git_remote_host_slug(raw: &str) -> (Option<String>, String) {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed
@@ -1412,71 +1937,133 @@ async fn apply_git_identity(
         let name_c = name.clone();
         let email_c = email.clone();
 
-        let (applied, remote_url) = tokio::task::spawn_blocking(move || -> Result<(Vec<String>, String), String> {
-            let use_global = repo_c.is_empty() && git_dir_c.is_empty();
-            let mut applied_items: Vec<String> = Vec::new();
+        let (applied_global, applied_local, has_local_git, remote_url) =
+            tokio::task::spawn_blocking(
+                move || -> Result<(Vec<String>, Vec<String>, bool, String), String> {
+                    let mut global_items: Vec<String> = Vec::new();
+                    let mut local_items: Vec<String> = Vec::new();
 
-            for (key, value) in [("user.name", name_c.as_str()), ("user.email", email_c.as_str())] {
-                if value.is_empty() {
-                    continue;
-                }
-                let mut cmd = hidden_git_cmd(&repo_c, &git_dir_c);
-                cmd.arg("config");
-                if use_global {
-                    cmd.arg("--global");
-                }
-                cmd.arg(key).arg(value);
-                let out = cmd
-                    .output()
-                    .map_err(|e| format!("Не удалось запустить git: {e}"))?;
-                if !out.status.success() {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    return Err(format!(
-                        "git config {key} завершился с ошибкой: {}",
-                        stderr.trim()
-                    ));
-                }
+                    // 1. Always apply & verify globally (`git config --global`) so it works on any
+                    // device even when the active project folder has no local `.git` yet.
+                    for (key, value) in [
+                        ("user.name", name_c.as_str()),
+                        ("user.email", email_c.as_str()),
+                    ] {
+                        if value.is_empty() {
+                            continue;
+                        }
+                        let mut cmd = hidden_git_cmd("", "");
+                        cmd.args(["config", "--global", key, value]);
+                        let out = cmd
+                            .output()
+                            .map_err(|e| format!("Не удалось запустить git: {e}"))?;
+                        if !out.status.success() {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            return Err(format!(
+                                "git config --global {key} завершился с ошибкой: {}",
+                                stderr.trim()
+                            ));
+                        }
 
-                // Read back to confirm the value was actually applied.
-                let mut verify_cmd = hidden_git_cmd(&repo_c, &git_dir_c);
-                verify_cmd.arg("config");
-                if use_global {
-                    verify_cmd.arg("--global");
-                }
-                verify_cmd.args(["--get", key]);
-                let v_out = verify_cmd
-                    .output()
-                    .map_err(|e| format!("Не удалось проверить {key}: {e}"))?;
-                let actual = String::from_utf8_lossy(&v_out.stdout).trim().to_string();
-                if !v_out.status.success() || actual != value {
-                    return Err(format!(
-                        "Проверка {key} не прошла: ожидалось «{value}», прочитано «{actual}»."
-                    ));
-                }
-                applied_items.push(format!("{key}={actual}"));
-            }
+                        let mut verify_cmd = hidden_git_cmd("", "");
+                        verify_cmd.args(["config", "--global", "--get", key]);
+                        let v_out = verify_cmd
+                            .output()
+                            .map_err(|e| format!("Не удалось проверить глобальный {key}: {e}"))?;
+                        let actual = String::from_utf8_lossy(&v_out.stdout).trim().to_string();
+                        if !v_out.status.success() || actual != value {
+                            return Err(format!(
+                                "Проверка глобального {key} не прошла: ожидалось «{value}», прочитано «{actual}»."
+                            ));
+                        }
+                        global_items.push(format!("{key}={actual}"));
+                    }
 
-            let mut remote_cmd = hidden_git_cmd(&repo_c, &git_dir_c);
-            remote_cmd.args(["remote", "get-url", "origin"]);
-            let remote_out = remote_cmd.output().ok();
-            let origin_url = remote_out
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
+                    // 2. Check whether the active project path is actually an existing local Git repo.
+                    let effective_git_dir = if !git_dir_c.is_empty()
+                        && std::path::Path::new(&git_dir_c).exists()
+                    {
+                        git_dir_c.clone()
+                    } else {
+                        String::new()
+                    };
+                    let effective_repo =
+                        if !repo_c.is_empty() && std::path::Path::new(&repo_c).exists() {
+                            repo_c.clone()
+                        } else {
+                            String::new()
+                        };
 
-            Ok((applied_items, origin_url))
-        })
-        .await
-        .map_err(|e| format!("Ошибка настройки Git: {e}"))??;
+                    let local_repo_ready = if !effective_git_dir.is_empty() {
+                        hidden_git_cmd(&effective_repo, &effective_git_dir)
+                            .args(["rev-parse", "--git-dir"])
+                            .output()
+                            .map(|o| o.status.success())
+                            .unwrap_or(false)
+                    } else if !effective_repo.is_empty() {
+                        hidden_git_cmd(&effective_repo, "")
+                            .args(["rev-parse", "--is-inside-work-tree"])
+                            .output()
+                            .map(|o| {
+                                o.status.success()
+                                    && String::from_utf8_lossy(&o.stdout).trim() == "true"
+                            })
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
 
-        let scope = if repo.is_empty() && git_dir.is_empty() {
-            "глобально"
-        } else {
-            "для репозитория"
-        };
+                    let mut origin_url = String::new();
+                    if local_repo_ready {
+                        for (key, value) in [
+                            ("user.name", name_c.as_str()),
+                            ("user.email", email_c.as_str()),
+                        ] {
+                            if value.is_empty() {
+                                continue;
+                            }
+                            let mut cmd = hidden_git_cmd(&effective_repo, &effective_git_dir);
+                            cmd.args(["config", "--local", key, value]);
+                            if let Ok(out) = cmd.output() {
+                                if out.status.success() {
+                                    local_items.push(format!("{key}={value}"));
+                                }
+                            }
+                        }
+
+                        let mut remote_cmd = hidden_git_cmd(&effective_repo, &effective_git_dir);
+                        remote_cmd.args(["remote", "get-url", "origin"]);
+                        if let Ok(o) = remote_cmd.output() {
+                            if o.status.success() {
+                                origin_url = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                            }
+                        }
+                    }
+
+                    Ok((global_items, local_items, local_repo_ready, origin_url))
+                },
+            )
+            .await
+            .map_err(|e| format!("Ошибка настройки Git: {e}"))??;
+
         let mut summary_parts: Vec<String> = Vec::new();
-        if !applied.is_empty() {
-            summary_parts.push(format!("Применено и проверено {scope}: {}", applied.join(", ")));
+        if !applied_global.is_empty() {
+            if has_local_git && !applied_local.is_empty() {
+                summary_parts.push(format!(
+                    "Применено глобально и для репозитория: {}",
+                    applied_global.join(", ")
+                ));
+            } else if !repo.is_empty() || !git_dir.is_empty() {
+                summary_parts.push(format!(
+                    "Применено глобально: {} (в текущей папке локальный .git не найден — пропущено)",
+                    applied_global.join(", ")
+                ));
+            } else {
+                summary_parts.push(format!(
+                    "Применено и проверено глобально: {}",
+                    applied_global.join(", ")
+                ));
+            }
         }
 
         // Verify hosting API credentials (if token provided) and/or remote repository connectivity.
@@ -1627,28 +2214,148 @@ async fn apply_git_identity(
     }
     #[cfg(target_os = "android")]
     {
-        let _ = (
-            root_path,
-            git_dir_override,
-            author_name,
-            author_email,
-            git_service,
-            git_service_url,
-            git_service_token,
-        );
-        Err("Локальная команда git недоступна на Android.".to_string())
+        let _ = (root_path, git_dir_override);
+        let name = author_name.trim().to_string();
+        let email = author_email.trim().to_string();
+        let service = git_service
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let service_url = git_service_url
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        let token = git_service_token.unwrap_or_default().trim().to_string();
+
+        if token.is_empty() {
+            if name.is_empty() && email.is_empty() {
+                return Err(
+                    "Укажите имя/email автора или токен доступа Git-сервиса (GitHub/GitLab/Gitea)."
+                        .to_string(),
+                );
+            }
+            return Ok(
+                "Данные автора сохранены в настройках mwai. Для проверки доступа на Android укажите токен GitHub/GitLab/Gitea."
+                    .to_string(),
+            );
+        }
+
+        let effective_service = if !service.is_empty() && service != "custom" {
+            service
+        } else {
+            let low = service_url.to_ascii_lowercase();
+            if low.contains("gitlab") {
+                "gitlab".to_string()
+            } else if low.contains("gitea") || low.contains("forgejo") || low.contains("codeberg.org") {
+                "gitea".to_string()
+            } else if low.contains("bitbucket.org") {
+                "bitbucket".to_string()
+            } else {
+                "github".to_string()
+            }
+        };
+
+        let (parsed_base, _) = parse_git_remote_host_slug(&service_url);
+        let base_url = if !service_url.is_empty() {
+            service_url
+        } else if let Some(pb) = parsed_base {
+            pb
+        } else {
+            match effective_service.as_str() {
+                "gitlab" => "https://gitlab.com".to_string(),
+                "gitea" => "https://codeberg.org".to_string(),
+                "bitbucket" => "https://api.bitbucket.org".to_string(),
+                _ => "https://api.github.com".to_string(),
+            }
+        };
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(12))
+            .user_agent(concat!("mwai-android/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("Ошибка HTTP-клиента проверки Git-сервиса: {e}"))?;
+
+        let (api_url, req) = match effective_service.as_str() {
+            "gitlab" => {
+                let url = format!("{base_url}/api/v4/user");
+                (url.clone(), client.get(url).header("PRIVATE-TOKEN", &token))
+            }
+            "gitea" | "forgejo" => {
+                let url = format!("{base_url}/api/v1/user");
+                (
+                    url.clone(),
+                    client
+                        .get(url)
+                        .header("Authorization", format!("token {token}")),
+                )
+            }
+            "bitbucket" => {
+                let api_base = if base_url.contains("api.bitbucket.org") {
+                    base_url.clone()
+                } else {
+                    "https://api.bitbucket.org".to_string()
+                };
+                let url = format!("{api_base}/2.0/user");
+                (url.clone(), client.get(url).bearer_auth(&token))
+            }
+            _ => {
+                let api_base = if base_url == "https://github.com"
+                    || base_url == "http://github.com"
+                    || base_url.is_empty()
+                {
+                    "https://api.github.com".to_string()
+                } else if base_url.contains("api.github.com") {
+                    base_url.clone()
+                } else {
+                    format!("{base_url}/api/v3")
+                };
+                let url = format!("{api_base}/user");
+                (
+                    url.clone(),
+                    client
+                        .get(url)
+                        .header("Accept", "application/vnd.github+json")
+                        .bearer_auth(&token),
+                )
+            }
+        };
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Не удалось подключиться к {effective_service} ({api_url}): {e}"))?;
+        if !resp.status().is_success() {
+            let code = resp.status();
+            return Err(format!(
+                "Проверка токена {effective_service} завершилась ошибкой HTTP {code}. Проверьте токен и права доступа."
+            ));
+        }
+        let user_json: serde_json::Value = resp.json().await.unwrap_or_default();
+        let login = user_json
+            .get("login")
+            .or_else(|| user_json.get("username"))
+            .or_else(|| user_json.get("display_name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("аккаунт подтверждён");
+        Ok(format!(
+            "Подключение к {effective_service} подтверждено: {login} (Android HTTPS API)"
+        ))
     }
 }
 
 #[tauri::command]
 async fn save_project_knowledge_doc(
+    state: State<'_, SharedState>,
     base_folder: Option<String>,
     project_slug: String,
     relative_file: String,
     content: String,
 ) -> Result<String, String> {
+    let app_data_dir = state.read().await.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         knowledge::save_project_knowledge_doc(
+            &app_data_dir,
             base_folder.as_deref(),
             &project_slug,
             &relative_file,
@@ -1661,12 +2368,15 @@ async fn save_project_knowledge_doc(
 
 #[tauri::command]
 async fn read_project_knowledge_doc(
+    state: State<'_, SharedState>,
     base_folder: Option<String>,
     project_slug: String,
     relative_file: String,
 ) -> Result<Option<String>, String> {
+    let app_data_dir = state.read().await.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         knowledge::read_project_knowledge_doc(
+            &app_data_dir,
             base_folder.as_deref(),
             &project_slug,
             &relative_file,
@@ -1678,11 +2388,13 @@ async fn read_project_knowledge_doc(
 
 #[tauri::command]
 async fn list_project_knowledge_files(
+    state: State<'_, SharedState>,
     base_folder: Option<String>,
     project_slug: String,
 ) -> Result<Vec<knowledge::KnowledgeFileInfo>, String> {
+    let app_data_dir = state.read().await.data_dir.clone();
     tokio::task::spawn_blocking(move || {
-        knowledge::list_project_knowledge_files(base_folder.as_deref(), &project_slug)
+        knowledge::list_project_knowledge_files(&app_data_dir, base_folder.as_deref(), &project_slug)
     })
     .await
     .map_err(|e| format!("Ошибка чтения списка файлов знаний: {e}"))?
@@ -1690,13 +2402,16 @@ async fn list_project_knowledge_files(
 
 #[tauri::command]
 async fn save_project_plan_files(
+    state: State<'_, SharedState>,
     base_folder: Option<String>,
     project_slug: String,
     plan_json: String,
     plan_markdown: String,
 ) -> Result<String, String> {
+    let app_data_dir = state.read().await.data_dir.clone();
     tokio::task::spawn_blocking(move || {
         knowledge::save_project_plan_files(
+            &app_data_dir,
             base_folder.as_deref(),
             &project_slug,
             &plan_json,
@@ -1789,33 +2504,46 @@ async fn telegram_poll_updates(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     logging::init_tracing();
-    let initial_state = AppState::load_or_default();
-    let initial_tray = initial_state.minimize_to_tray;
-    let app_state = Arc::new(RwLock::new(initial_state));
     let updater_state: SharedUpdater = Arc::new(UpdateProgressTracker::default());
     let stream_state: SharedStreams = Arc::new(StreamRegistry::new());
     let pty_state: SharedPty = Arc::new(PtyRegistry::new());
     let remote_state: SharedRemoteHost = Arc::new(RemoteHostManager::new());
     let preview_state: SharedPreview = Arc::new(PreviewServerManager::new());
-    let tray_state: SharedMinimizeToTray = Arc::new(AtomicBool::new(initial_tray));
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .manage(app_state)
         .manage(updater_state)
         .manage(stream_state)
         .manage(pty_state)
         .manage(remote_state)
         .manage(preview_state)
-        .manage(tray_state)
         .setup(|app| {
+            use tauri::Manager;
+
+            #[cfg(target_os = "android")]
+            let data_dir = app
+                .path()
+                .app_local_data_dir()
+                .or_else(|_| app.path().app_data_dir())
+                .unwrap_or_else(|_| std::path::PathBuf::from(".").join("mwai"));
+            #[cfg(not(target_os = "android"))]
+            let data_dir = dirs::data_local_dir()
+                .unwrap_or_else(|| std::path::PathBuf::from("."))
+                .join("mwai");
+
+            let initial_state = AppState::load_with_base_dir(data_dir);
+            let initial_tray = initial_state.minimize_to_tray;
+            let app_state: SharedState = Arc::new(RwLock::new(initial_state));
+            let tray_state: SharedMinimizeToTray = Arc::new(AtomicBool::new(initial_tray));
+            app.manage(app_state);
+            app.manage(tray_state);
+
             #[cfg(not(target_os = "android"))]
             {
                 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
                 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-                use tauri::Manager;
 
                 let show_item =
                     MenuItem::with_id(app, "show", "Открыть mwai", true, None::<&str>)?;
@@ -1868,7 +2596,6 @@ pub fn run() {
                 }
                 let _ = tray_builder.build(app)?;
             }
-            let _ = app;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1879,6 +2606,7 @@ pub fn run() {
             delete_chat_session,
             save_chat_session,
             add_project,
+            update_project,
             remove_project,
             save_project_messages,
             set_project_policy,
@@ -1952,6 +2680,12 @@ pub fn run() {
             pick_save_file,
             read_text_file_abs,
             write_text_file_abs,
+            get_platform_storage_roots,
+            list_filesystem_entries,
+            create_directory_abs,
+            write_sync_settings_with_backup,
+            list_sync_settings_backups,
+            restore_sync_settings_backup,
             apply_git_identity,
             save_project_knowledge_doc,
             read_project_knowledge_doc,

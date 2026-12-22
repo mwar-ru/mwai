@@ -340,3 +340,91 @@ export function detectClientDeviceLabel(opts?: {
 
   return 'Веб-клиент';
 }
+
+export const LOCAL_WORKSPACE_BACKUP_BEFORE_REMOTE_KEY = 'mwai_local_workspace_before_remote_v1';
+
+export interface LocalWorkspaceBeforeRemoteSnapshot {
+  savedAt: string;
+  mode: 'chat' | 'agent';
+  chats: import('../types/mwai').ChatSession[];
+  projects: ProjectSession[];
+  providers: import('../types/mwai').ProviderConfig[];
+  mcpServers: import('../types/mwai').McpServerConfig[];
+  slashCommands: import('../types/mwai').SlashCommandConfig[];
+  selfLearningRules: SelfLearningRule[];
+  activeChatId: string;
+  activeProjectId: string;
+  selectedProviderId: string;
+  selectedModel: string;
+  selectedEffort: import('../types/mwai').ReasoningEffort;
+}
+
+export function serializeLocalWorkspaceBeforeRemote(
+  snapshot: LocalWorkspaceBeforeRemoteSnapshot,
+): string {
+  return JSON.stringify(snapshot);
+}
+
+export function parseLocalWorkspaceBeforeRemote(
+  rawJson?: string | null,
+): LocalWorkspaceBeforeRemoteSnapshot | null {
+  if (!rawJson) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<LocalWorkspaceBeforeRemoteSnapshot>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!Array.isArray(parsed.chats) || !Array.isArray(parsed.providers)) return null;
+    return {
+      savedAt: typeof parsed.savedAt === 'string' ? parsed.savedAt : new Date().toISOString(),
+      mode: parsed.mode === 'agent' ? 'agent' : 'chat',
+      chats: parsed.chats,
+      projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+      providers: parsed.providers,
+      mcpServers: Array.isArray(parsed.mcpServers) ? parsed.mcpServers : [],
+      slashCommands: Array.isArray(parsed.slashCommands) ? parsed.slashCommands : [],
+      selfLearningRules: Array.isArray(parsed.selfLearningRules) ? parsed.selfLearningRules : [],
+      activeChatId: typeof parsed.activeChatId === 'string' ? parsed.activeChatId : '',
+      activeProjectId: typeof parsed.activeProjectId === 'string' ? parsed.activeProjectId : '',
+      selectedProviderId:
+        typeof parsed.selectedProviderId === 'string' ? parsed.selectedProviderId : '',
+      selectedModel: typeof parsed.selectedModel === 'string' ? parsed.selectedModel : '',
+      selectedEffort: parsed.selectedEffort ?? 'medium',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveLocalWorkspaceBeforeRemote(
+  snapshot: LocalWorkspaceBeforeRemoteSnapshot,
+): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(
+      LOCAL_WORKSPACE_BACKUP_BEFORE_REMOTE_KEY,
+      serializeLocalWorkspaceBeforeRemote(snapshot),
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadLocalWorkspaceBeforeRemote(): LocalWorkspaceBeforeRemoteSnapshot | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    return parseLocalWorkspaceBeforeRemote(
+      localStorage.getItem(LOCAL_WORKSPACE_BACKUP_BEFORE_REMOTE_KEY),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function clearLocalWorkspaceBeforeRemote(): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.removeItem(LOCAL_WORKSPACE_BACKUP_BEFORE_REMOTE_KEY);
+  } catch {
+    // ignore
+  }
+}
+

@@ -14,11 +14,14 @@ import {
   Folder,
   FolderOpen,
   Globe,
+  GripVertical,
   Image as ImageIcon,
   LayoutGrid,
   ListChecks,
   Loader2,
   Maximize2,
+  MoveLeft,
+  MoveRight,
   Pin,
   Play,
   Plus,
@@ -133,6 +136,9 @@ export function AgentWorkspaceBar({
 }: AgentWorkspaceBarProps) {
   const [draggedTab, setDraggedTab] = useState<AgentPanelKey | null>(null);
   const [dragOverTab, setDragOverTab] = useState<AgentPanelKey | null>(null);
+  const dragBtnRefs = useRef<Partial<Record<AgentPanelKey, HTMLButtonElement | null>>>({});
+  const justDraggedRef = useRef(false);
+  const bindContextMenu = useContextMenuBinder();
   const pendingApprovals = project.approvals.filter((a) => a.status === 'pending');
   const planSummary = useMemo(() => summarizePlanProgress(project.plan), [project.plan]);
   const filesActive = isWideMultiColumn ? Boolean(desktopPanels?.files) : sideTab === 'files';
@@ -141,6 +147,82 @@ export function AgentWorkspaceBar({
     files: filesActive,
     terminal: isWideMultiColumn ? Boolean(desktopPanels?.terminal) : sideTab === 'terminal',
     preview: isWideMultiColumn ? Boolean(desktopPanels?.preview) : sideTab === 'preview',
+  };
+
+  const handlePanelPointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    panelKey: AgentPanelKey,
+  ) => {
+    if (!onReorderPanel || e.button !== 0) return;
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let dragging = false;
+    let currentOver: AgentPanelKey | null = null;
+
+    const findHoverTarget = (clientX: number, clientY: number): AgentPanelKey | null => {
+      for (const candidate of panelOrder) {
+        if (candidate === panelKey) continue;
+        const el = dragBtnRefs.current[candidate];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (
+          clientX >= rect.left - 6 &&
+          clientX <= rect.right + 6 &&
+          clientY >= rect.top - 14 &&
+          clientY <= rect.bottom + 14
+        ) {
+          return candidate;
+        }
+      }
+      return null;
+    };
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (!dragging && Math.hypot(dx, dy) >= 6) {
+        dragging = true;
+        setDraggedTab(panelKey);
+      }
+      if (!dragging) return;
+      ev.preventDefault();
+      const target = findHoverTarget(ev.clientX, ev.clientY);
+      if (target !== currentOver) {
+        currentOver = target;
+        setDragOverTab(target);
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+
+    const onUp = () => {
+      cleanup();
+      if (dragging) {
+        justDraggedRef.current = true;
+        window.setTimeout(() => {
+          justDraggedRef.current = false;
+        }, 80);
+        if (currentOver && currentOver !== panelKey) {
+          onReorderPanel(panelKey, currentOver);
+        }
+      }
+      setDraggedTab(null);
+      setDragOverTab(null);
+    };
+
+    const onCancel = () => {
+      cleanup();
+      setDraggedTab(null);
+      setDragOverTab(null);
+    };
+
+    window.addEventListener('pointermove', onMove, { passive: false });
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
   };
 
   return (
@@ -221,7 +303,7 @@ export function AgentWorkspaceBar({
             ))}
           </div>
 
-          {panelOrder.map((panelKey) => {
+          {panelOrder.map((panelKey, idx) => {
             const isActive = activeByKey[panelKey];
             const isDropTarget = draggedTab !== null && draggedTab !== panelKey && dragOverTab === panelKey;
             const meta =
@@ -232,54 +314,39 @@ export function AgentWorkspaceBar({
                   : panelKey === 'terminal'
                     ? { icon: <Terminal className="h-3.5 w-3.5" />, label: 'PTY' }
                     : { icon: <Globe className="h-3.5 w-3.5" />, label: 'Демо' };
+            const panelMenu = onReorderPanel
+              ? bindContextMenu(() => {
+                  const items: ContextMenuItem[] = [];
+                  if (idx > 0) {
+                    items.push({
+                      id: `panel-move-left-${panelKey}`,
+                      label: 'Сдвинуть столбец влево',
+                      icon: <MoveLeft className="h-3.5 w-3.5" />,
+                      onSelect: () => onReorderPanel(panelKey, panelOrder[idx - 1]),
+                    });
+                  }
+                  if (idx < panelOrder.length - 1) {
+                    items.push({
+                      id: `panel-move-right-${panelKey}`,
+                      label: 'Сдвинуть столбец вправо',
+                      icon: <MoveRight className="h-3.5 w-3.5" />,
+                      onSelect: () => onReorderPanel(panelKey, panelOrder[idx + 1]),
+                    });
+                  }
+                  return { title: `Столбец «${meta.label}»`, items };
+                })
+              : {};
             return (
               <button
                 key={panelKey}
+                ref={(el) => {
+                  dragBtnRefs.current[panelKey] = el;
+                }}
                 type="button"
-                draggable={Boolean(onReorderPanel)}
-                onDragStart={(e) => {
-                  setDraggedTab(panelKey);
-                  e.dataTransfer.effectAllowed = 'move';
-                  try {
-                    e.dataTransfer.setData('text/plain', panelKey);
-                  } catch {
-                    // ignore restricted dataTransfer
-                  }
-                }}
-                onDragOver={(e) => {
-                  if (!draggedTab && !onReorderPanel) return;
-                  e.preventDefault();
-                  e.dataTransfer.dropEffect = 'move';
-                  if (dragOverTab !== panelKey) setDragOverTab(panelKey);
-                }}
-                onDragLeave={() => {
-                  if (dragOverTab === panelKey) setDragOverTab(null);
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  let fromKey = draggedTab;
-                  if (!fromKey) {
-                    const raw = e.dataTransfer.getData('text/plain');
-                    if (
-                      raw === 'plan' ||
-                      raw === 'files' ||
-                      raw === 'terminal' ||
-                      raw === 'preview'
-                    ) {
-                      fromKey = raw;
-                    }
-                  }
-                  if (fromKey && fromKey !== panelKey && onReorderPanel) {
-                    onReorderPanel(fromKey, panelKey);
-                  }
-                  setDraggedTab(null);
-                  setDragOverTab(null);
-                }}
-                onDragEnd={() => {
-                  setDraggedTab(null);
-                  setDragOverTab(null);
-                }}
+                onPointerDown={(e) => handlePanelPointerDown(e, panelKey)}
+                {...panelMenu}
                 onClick={() => {
+                  if (justDraggedRef.current) return;
                   if (isWideMultiColumn && onToggleDesktopPanel) {
                     onToggleDesktopPanel(panelKey);
                   } else {
@@ -288,21 +355,25 @@ export function AgentWorkspaceBar({
                 }}
                 aria-pressed={isActive}
                 data-testid={`agent-toggle-${panelKey}`}
+                data-panel-index={idx}
                 title={
                   onReorderPanel
-                    ? `${meta.label}: нажмите чтобы открыть/скрыть, перетащите чтобы поменять порядок столбцов`
+                    ? `${meta.label}: нажмите чтобы открыть/скрыть, зажмите и потяните (или ПКМ) чтобы поменять порядок столбцов`
                     : meta.label
                 }
-                className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-medium transition-all whitespace-nowrap tabular-nums ${
+                className={`inline-flex select-none items-center gap-1 rounded-md border px-2 py-1 text-xs font-medium transition-all whitespace-nowrap tabular-nums ${
                   onReorderPanel ? 'cursor-grab active:cursor-grabbing' : ''
                 } ${
-                  isDropTarget ? 'ring-2 ring-sky-500/80 ring-offset-1 ring-offset-transparent scale-[1.03]' : ''
-                } ${draggedTab === panelKey ? 'opacity-50' : ''} ${
+                  isDropTarget ? 'ring-2 ring-sky-500/80 ring-offset-1 ring-offset-transparent scale-[1.04]' : ''
+                } ${draggedTab === panelKey ? 'opacity-50 scale-95' : ''} ${
                   isActive
                     ? 'mwai-accent-soft'
                     : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
                 }`}
               >
+                {onReorderPanel && (
+                  <GripVertical className="h-3 w-3 shrink-0 opacity-45" aria-hidden="true" />
+                )}
                 {meta.icon}
                 <span>{meta.label}</span>
                 {panelKey === 'plan' && planSummary.total > 0 && (

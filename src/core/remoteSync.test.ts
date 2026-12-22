@@ -186,4 +186,63 @@ test('detectClientDeviceLabel formats Android OS + device model (e.g. Android 12
   );
 });
 
+test('local workspace backup before Remote Host round-trips cleanly and rejects invalid payloads', async () => {
+  const {
+    serializeLocalWorkspaceBeforeRemote,
+    parseLocalWorkspaceBeforeRemote,
+  } = await import('./remoteSync.ts');
+
+  const raw = serializeLocalWorkspaceBeforeRemote({
+    savedAt: '2026-12-22T12:00:00.000Z',
+    mode: 'chat',
+    chats: [
+      {
+        id: 'local-chat-1',
+        title: 'Локальный чат на Android',
+        autoTitled: false,
+        systemPrompt: '',
+        storageFile: '/data/local.json',
+        updatedAt: '12:00',
+        messages: [],
+      },
+    ],
+    projects: [],
+    providers: [
+      {
+        id: 'gemini',
+        name: 'Google Gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        apiKeyMasked: 'AIza••••1234',
+        isOnline: true,
+        allowParallel: true,
+        maxConcurrent: 3,
+        models: ['gemini-2.5-pro'],
+        favoriteModels: ['gemini-2.5-pro'],
+        contextLength: 1048576,
+        reasoningEfforts: ['none', 'low', 'medium', 'high'],
+        status: 'ok',
+        timeoutSec: 180,
+      },
+    ],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    activeChatId: 'local-chat-1',
+    activeProjectId: '',
+    selectedProviderId: 'gemini',
+    selectedModel: 'gemini-2.5-pro',
+    selectedEffort: 'high',
+  });
+
+  const restored = parseLocalWorkspaceBeforeRemote(raw);
+  assert.ok(restored);
+  assert.equal(restored.chats[0].id, 'local-chat-1');
+  assert.equal(restored.providers[0].id, 'gemini');
+  assert.equal(restored.selectedModel, 'gemini-2.5-pro');
+  assert.equal(restored.selectedEffort, 'high');
+  assert.equal(parseLocalWorkspaceBeforeRemote('not-json'), null);
+  assert.equal(parseLocalWorkspaceBeforeRemote('{}'), null);
+});
+
+
 

@@ -156,3 +156,102 @@ test('portable settings export strips ALL secrets and import preserves device-lo
   assert.equal(merged.providers[0].apiKeyMasked, 'sk-••••LOCAL');
   assert.equal(merged.mcpServers[0].authToken, 'local-device-mcp-token');
 });
+
+test('OS-aware sync skips Windows desktop paths on Android and preserves both OS paths in platformPaths', () => {
+  const winSettings = {
+    ...SEED_SETTINGS,
+    platform: 'windows' as const,
+    chatsFolder: 'C:\\Users\\mwarr\\OneDrive\\mwai\\chats',
+    projectsContextFolder: 'C:\\Users\\mwarr\\OneDrive\\mwai\\context',
+    watchKnowledgeFolder: 'C:\\Users\\mwarr\\OneDrive\\mwai\\knowledge',
+    modelReasoningOverrides: { 'gemini::gemini-2.5-pro': 'high' as const },
+  };
+  const winExport = buildPortableSettingsJson({
+    appVersion: '0.3.3',
+    deviceName: 'Windows ПК',
+    settings: winSettings,
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+
+  const androidSettings = {
+    ...SEED_SETTINGS,
+    platform: 'android' as const,
+    chatsFolder: '/storage/emulated/0/Documents/mwai/chats',
+    projectsContextFolder: '/storage/emulated/0/Documents/mwai/context',
+    watchKnowledgeFolder: '/storage/emulated/0/Documents/mwai/knowledge',
+  };
+
+  const mergedOnAndroid = parseAndMergePortableSettings(winExport, {
+    settings: androidSettings,
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+
+  // Android MUST NOT inherit C:\... paths from Windows!
+  assert.equal(mergedOnAndroid.settings.chatsFolder, '/storage/emulated/0/Documents/mwai/chats');
+  assert.equal(mergedOnAndroid.settings.projectsContextFolder, '/storage/emulated/0/Documents/mwai/context');
+  assert.equal(mergedOnAndroid.settings.watchKnowledgeFolder, '/storage/emulated/0/Documents/mwai/knowledge');
+  assert.equal(mergedOnAndroid.skippedIncompatiblePaths.length, 3);
+  // Per-model forced reasoning effort is portable and MUST be merged
+  assert.equal(mergedOnAndroid.settings.modelReasoningOverrides?.['gemini::gemini-2.5-pro'], 'high');
+  // Windows paths stay preserved under platformPaths.windows
+  assert.equal(
+    mergedOnAndroid.settings.platformPaths?.windows?.chatsFolder,
+    'C:\\Users\\mwarr\\OneDrive\\mwai\\chats',
+  );
+
+  // Saving back from Android preserves Windows paths in platformPaths.windows AND records changeHistory!
+  const androidReExport = buildPortableSettingsJson({
+    appVersion: '0.3.3',
+    deviceName: 'Android 14 Pixel',
+    settings: { ...mergedOnAndroid.settings, theme: 'light' },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    previousPayload: mergedOnAndroid.rawPayload,
+  });
+  const parsedAgain = JSON.parse(androidReExport);
+  assert.equal(parsedAgain.platformPaths.windows.chatsFolder, 'C:\\Users\\mwarr\\OneDrive\\mwai\\chats');
+  assert.equal(parsedAgain.platformPaths.android.chatsFolder, '/storage/emulated/0/Documents/mwai/chats');
+  assert.ok(Array.isArray(parsedAgain.changeHistory));
+  assert.equal(parsedAgain.changeHistory[0].deviceName, 'Android 14 Pixel');
+  assert.ok(parsedAgain.changeHistory[0].changes.some((c: string) => c.includes('Тема')));
+});
+
+test('selectBackupsToKeep always retains at least 1 newest backup per unique device', async () => {
+  const { selectBackupsToKeep } = await import('./settingsSync');
+  const backups = [
+    // 14 recent backups from PC
+    ...Array.from({ length: 14 }, (_, i) => ({
+      path: `/b/pc-${i}.json`,
+      deviceName: 'Windows ПК',
+      platform: 'windows',
+      savedAt: `2026-12-22T10:${String(i).padStart(2, '0')}:00.000Z`,
+    })),
+    // 1 older backup from Android phone and 1 from Linux laptop
+    {
+      path: '/b/android-old.json',
+      deviceName: 'Android 14',
+      platform: 'android',
+      savedAt: '2026-12-20T08:00:00.000Z',
+    },
+    {
+      path: '/b/linux-old.json',
+      deviceName: 'Linux Laptop',
+      platform: 'linux',
+      savedAt: '2026-12-19T08:00:00.000Z',
+    },
+  ];
+  const kept = selectBackupsToKeep(backups, 12);
+  assert.equal(kept.length, 12);
+  assert.ok(kept.some((b) => b.path === '/b/android-old.json'));
+  assert.ok(kept.some((b) => b.path === '/b/linux-old.json'));
+  assert.ok(kept.some((b) => b.path === '/b/pc-13.json'));
+});
+

@@ -167,8 +167,15 @@ import {
   buildPortableSettingsJson,
   ensurePollinationsProvider,
   parseAndMergePortableSettings,
+  type PortableSettingsPayload,
 } from './core/settingsSync';
-import { readAbsTextFile, writeAbsTextFile } from './api/dialogs';
+import {
+  listSyncSettingsBackups,
+  readAbsTextFile,
+  restoreSyncSettingsBackup,
+  writeSyncSettingsWithBackup,
+  type SyncBackupMeta,
+} from './api/dialogs';
 import {
   buildOpenAiMessages,
   fetchProviderModelsWeb,
@@ -240,6 +247,7 @@ import {
   type SettingsSection,
 } from './components/modals/SettingsDrawer';
 import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
+import { ProjectSettingsModal } from './components/modals/ProjectSettingsModal';
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
 import { WatchDigestModal } from './components/modals/WatchDigestModal';
 import { buildFeedScopeKey } from './core/feedScrollMemory';
@@ -284,14 +292,17 @@ import {
 } from './core/shellGuard';
 import {
   buildRemoteWsUrl,
+  clearLocalWorkspaceBeforeRemote,
   detectClientDeviceLabel,
   extractRemoteWorkspaceCounts,
   findSavedRemoteHost,
   formatRemoteSyncSummary,
   generateStableRemoteHostToken,
+  loadLocalWorkspaceBeforeRemote,
   loadSavedRemoteHostsFromStorage,
   normalizeRemoteEndpoint,
   removeSavedRemoteHost,
+  saveLocalWorkspaceBeforeRemote,
   saveSavedRemoteHostsToStorage,
   upsertSavedRemoteHost,
   type RemoteSyncState,
@@ -357,6 +368,8 @@ interface RustShellCommandOutput {
 
 const STORAGE_KEY = 'mwai_workspace_v1';
 const LAST_SEEN_VERSION_KEY = 'mwai_last_seen_version';
+const PREVIEW_SYNC_FILE_KEY = 'mwai_preview_sync_file_v1';
+const PREVIEW_SYNC_BACKUPS_KEY = 'mwai_preview_sync_backups_v1';
 
 interface PersistedWorkspace {
   mode: AppMode;
@@ -391,42 +404,67 @@ function loadWorkspace(): PersistedWorkspace {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<PersistedWorkspace>;
-      if (Array.isArray(parsed.chats) && parsed.chats.length > 0 && Array.isArray(parsed.providers)) {
-        const chatsList = parsed.chats;
+      const remoteBackup = loadLocalWorkspaceBeforeRemote();
+      if (remoteBackup) {
+        clearLocalWorkspaceBeforeRemote();
+      }
+      const effectiveChats =
+        remoteBackup && remoteBackup.chats.length > 0 ? remoteBackup.chats : parsed.chats;
+      const effectiveProjects =
+        remoteBackup && remoteBackup.projects.length > 0 ? remoteBackup.projects : parsed.projects;
+      const effectiveProviders =
+        remoteBackup && remoteBackup.providers.length > 0
+          ? remoteBackup.providers
+          : parsed.providers;
+      if (
+        Array.isArray(effectiveChats) &&
+        effectiveChats.length > 0 &&
+        Array.isArray(effectiveProviders)
+      ) {
+        const chatsList = effectiveChats;
         const projectsList =
-          Array.isArray(parsed.projects) && parsed.projects.length > 0 ? parsed.projects : SEED_PROJECTS;
+          Array.isArray(effectiveProjects) && effectiveProjects.length > 0
+            ? effectiveProjects
+            : SEED_PROJECTS;
         const resolvedChatId =
-          nav.activeChatId && chatsList.some((c) => c.id === nav.activeChatId)
-            ? nav.activeChatId
-            : parsed.activeChatId && chatsList.some((c) => c.id === parsed.activeChatId)
-              ? parsed.activeChatId
-              : chatsList[0].id;
+          remoteBackup?.activeChatId && chatsList.some((c) => c.id === remoteBackup.activeChatId)
+            ? remoteBackup.activeChatId
+            : nav.activeChatId && chatsList.some((c) => c.id === nav.activeChatId)
+              ? nav.activeChatId
+              : parsed.activeChatId && chatsList.some((c) => c.id === parsed.activeChatId)
+                ? parsed.activeChatId
+                : chatsList[0].id;
         const resolvedProjectId =
-          nav.activeProjectId && projectsList.some((p) => p.id === nav.activeProjectId)
-            ? nav.activeProjectId
-            : parsed.activeProjectId && projectsList.some((p) => p.id === parsed.activeProjectId)
-              ? parsed.activeProjectId
-              : projectsList[0].id;
+          remoteBackup?.activeProjectId &&
+          projectsList.some((p) => p.id === remoteBackup.activeProjectId)
+            ? remoteBackup.activeProjectId
+            : nav.activeProjectId && projectsList.some((p) => p.id === nav.activeProjectId)
+              ? nav.activeProjectId
+              : parsed.activeProjectId && projectsList.some((p) => p.id === parsed.activeProjectId)
+                ? parsed.activeProjectId
+                : projectsList[0].id;
         const resolvedDesktopTab = nav.agentSideTabDesktop ?? parsed.agentSideTabDesktop;
-        const rawProviders =
-          parsed.providers.length > 0 ? parsed.providers : [];
+        const rawProviders = effectiveProviders.length > 0 ? effectiveProviders : [];
         const ensured = ensurePollinationsProvider(rawProviders);
         const finalProviders = ensured.providers;
+        const preferredProviderId = remoteBackup?.selectedProviderId ?? parsed.selectedProviderId;
+        const preferredModel = remoteBackup?.selectedModel ?? parsed.selectedModel;
         const nextSelectedProviderId =
           rawProviders.length === 0
             ? POLLINATIONS_PROVIDER_ID
-            : parsed.selectedProviderId && finalProviders.some((p) => p.id === parsed.selectedProviderId)
-              ? parsed.selectedProviderId
+            : preferredProviderId && finalProviders.some((p) => p.id === preferredProviderId)
+              ? preferredProviderId
               : finalProviders[0].id;
-        const selectedOwner = finalProviders.find((p) => p.id === nextSelectedProviderId) || finalProviders[0];
+        const selectedOwner =
+          finalProviders.find((p) => p.id === nextSelectedProviderId) || finalProviders[0];
         const nextSelectedModel =
           rawProviders.length === 0
             ? POLLINATIONS_DEFAULT_MODEL
-            : parsed.selectedModel && selectedOwner.models.includes(parsed.selectedModel)
-              ? parsed.selectedModel
+            : preferredModel && selectedOwner.models.includes(preferredModel)
+              ? preferredModel
               : selectedOwner.models[0];
         return {
-          mode: nav.mode ?? (parsed.mode === 'agent' ? 'agent' : 'chat'),
+          mode: remoteBackup?.mode ?? nav.mode ?? (parsed.mode === 'agent' ? 'agent' : 'chat'),
           chats: chatsList,
           activeChatId: resolvedChatId,
           projects: projectsList,
@@ -449,10 +487,24 @@ function loadWorkspace(): PersistedWorkspace {
           providers: finalProviders,
           selectedProviderId: nextSelectedProviderId,
           selectedModel: nextSelectedModel,
-          reasoningEffort: parsed.reasoningEffort || 'medium',
-          mcpServers: Array.isArray(parsed.mcpServers) ? parsed.mcpServers : SEED_MCP_SERVERS,
-          slashCommands: Array.isArray(parsed.slashCommands) ? parsed.slashCommands : SEED_SLASH_COMMANDS,
-          settings: { ...SEED_SETTINGS, ...(parsed.settings || {}) },
+          reasoningEffort: remoteBackup?.selectedEffort || parsed.reasoningEffort || 'medium',
+          mcpServers:
+            remoteBackup && Array.isArray(remoteBackup.mcpServers)
+              ? remoteBackup.mcpServers
+              : Array.isArray(parsed.mcpServers)
+                ? parsed.mcpServers
+                : SEED_MCP_SERVERS,
+          slashCommands:
+            remoteBackup && Array.isArray(remoteBackup.slashCommands)
+              ? remoteBackup.slashCommands
+              : Array.isArray(parsed.slashCommands)
+                ? parsed.slashCommands
+                : SEED_SLASH_COMMANDS,
+          settings: {
+            ...SEED_SETTINGS,
+            ...(parsed.settings || {}),
+            remoteConnectedHost: null,
+          },
         };
       }
     }
@@ -569,6 +621,7 @@ export default function App() {
   const hydratedFromDiskRef = useRef(false);
 
   useEffect(() => {
+    if (settingsRef.current.remoteConnectedHost?.trim()) return;
     try {
       localStorage.setItem('mwai_self_learning_v1', JSON.stringify(selfLearningRules));
     } catch {
@@ -576,6 +629,7 @@ export default function App() {
     }
     if (!isTauriRuntime() || !hydratedFromDiskRef.current) return;
     const timer = window.setTimeout(() => {
+      if (settingsRef.current.remoteConnectedHost?.trim()) return;
       void invokeBackend('save_self_learning_rules', { rules: selfLearningRules }).catch(() => {});
     }, 450);
     return () => window.clearTimeout(timer);
@@ -697,6 +751,15 @@ export default function App() {
   >({});
   const [pinnedFiles, setPinnedFiles] = useState(true);
   const [editingChat, setEditingChat] = useState<ChatSession | null>(null);
+  const [editingProject, setEditingProject] = useState<ProjectSession | null>(null);
+  const [chatProjectContextEnabled, setChatProjectContextEnabled] = useState<boolean>(false);
+  const [chatLinkedProjectId, setChatLinkedProjectId] = useState<string>('');
+  const chatProjectContextEnabledRef = useRef<boolean>(chatProjectContextEnabled);
+  chatProjectContextEnabledRef.current = chatProjectContextEnabled;
+  const chatLinkedProjectIdRef = useRef<string>(chatLinkedProjectId);
+  chatLinkedProjectIdRef.current = chatLinkedProjectId;
+  const [syncBackups, setSyncBackups] = useState<SyncBackupMeta[]>([]);
+  const lastSyncPayloadRef = useRef<PortableSettingsPayload | null>(null);
   const [migrationOpen, setMigrationOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
@@ -902,6 +965,7 @@ export default function App() {
 
   // Persist compact UI navigation state in its own key so mode/chat/project always restore cleanly
   useEffect(() => {
+    if (settingsRef.current.remoteConnectedHost?.trim()) return;
     try {
       const uiNavJson = JSON.stringify({
         mode,
@@ -935,6 +999,8 @@ export default function App() {
 
   // Persist full workspace to localStorage (+ synchronous pagehide flush)
   useEffect(() => {
+    // Do NOT overwrite local device workspace while viewing a Remote Host workspace!
+    if (settings.remoteConnectedHost?.trim()) return;
     try {
       const payload: PersistedWorkspace = {
         mode,
@@ -987,6 +1053,7 @@ export default function App() {
 
   useEffect(() => {
     const flushWorkspace = () => {
+      if (settingsRef.current.remoteConnectedHost?.trim()) return;
       try {
         if (latestUiNavJsonRef.current) {
           localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, latestUiNavJsonRef.current);
@@ -1394,6 +1461,8 @@ export default function App() {
       mcpServers,
       slashCommands,
       selfLearningRules,
+      deviceName: getClientDeviceLabel(),
+      previousPayload: lastSyncPayloadRef.current,
     });
     const stamp = new Date().toISOString().slice(0, 10);
     const filename = `mwai-settings-${stamp}.json`;
@@ -1404,17 +1473,28 @@ export default function App() {
   const handleImportPortableSettings = (rawJson: string): { ok: boolean; summary: string } => {
     try {
       const merged = parseAndMergePortableSettings(rawJson, {
-        settings,
-        providers,
-        mcpServers,
-        slashCommands,
-        selfLearningRules,
+        settings: settingsRef.current,
+        providers: providersRef.current,
+        mcpServers: mcpServersRef.current,
+        slashCommands: slashCommandsRef.current,
+        selfLearningRules: selfLearningRulesRef.current,
       });
+      lastSyncPayloadRef.current = merged.rawPayload;
       setSettings(merged.settings);
       setProviders(merged.providers);
       setMcpServers(merged.mcpServers);
       setSlashCommands(merged.slashCommands);
       setSelfLearningRules(merged.selfLearningRules);
+      // Also merge favorite models imported from providers
+      const importedFavs = new Set<string>(favoriteModelKeys);
+      for (const prov of merged.providers) {
+        for (const m of prov.favoriteModels ?? []) {
+          importedFavs.add(`${prov.id}::${m}`);
+        }
+      }
+      const nextFavs = Array.from(importedFavs);
+      setFavoriteModelKeys(nextFavs);
+      saveFavoriteModelKeys(nextFavs);
       appendLog('info', 'settings::import', merged.summary);
       showToast(merged.summary);
       return { ok: true, summary: merged.summary };
@@ -1425,36 +1505,138 @@ export default function App() {
     }
   };
 
+  const loadPreviewSyncBackups = (): Array<{ meta: SyncBackupMeta; content: string }> => {
+    try {
+      const raw = localStorage.getItem(PREVIEW_SYNC_BACKUPS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  };
+
+  const handleRefreshSyncBackups = async (pathOverride?: string) => {
+    const target = (pathOverride ?? settingsRef.current.settingsSyncFilePath ?? '').trim();
+    if (!target) {
+      setSyncBackups([]);
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setSyncBackups(loadPreviewSyncBackups().map((item) => item.meta));
+      return;
+    }
+    try {
+      const list = await listSyncSettingsBackups(target);
+      setSyncBackups(list);
+    } catch {
+      // Ignore listing failure if backup dir doesn't exist yet
+    }
+  };
+
   const handleSyncSettingsWrite = async (
     filePath: string,
+    changeSummaryOverride?: string[],
   ): Promise<{ ok: boolean; summary: string }> => {
     const target = filePath.trim();
     if (!target) {
       return { ok: false, summary: 'Укажите путь к файлу синхронизации.' };
     }
-    if (!isTauriRuntime()) {
-      return {
-        ok: false,
-        summary:
-          'Запись в локальный файл работает в десктопном приложении Tauri. В веб-превью используйте «Экспорт настроек».',
-      };
+    const deviceName = getClientDeviceLabel();
+    const curSettings = settingsRef.current;
+
+    let previousPayload: PortableSettingsPayload | null = lastSyncPayloadRef.current;
+    if (!previousPayload) {
+      try {
+        const existingRaw = isTauriRuntime()
+          ? await readAbsTextFile(target)
+          : localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
+        if (existingRaw) {
+          previousPayload = JSON.parse(existingRaw) as PortableSettingsPayload;
+        }
+      } catch {
+        previousPayload = null;
+      }
     }
+
     const json = buildPortableSettingsJson({
       appVersion: currentVersion,
-      settings,
-      providers,
-      mcpServers,
-      slashCommands,
-      selfLearningRules,
+      settings: curSettings,
+      providers: providersRef.current,
+      mcpServers: mcpServersRef.current,
+      slashCommands: slashCommandsRef.current,
+      selfLearningRules: selfLearningRulesRef.current,
+      deviceName,
+      previousPayload,
+      changeSummaryOverride,
     });
+    const parsedWritten = JSON.parse(json) as PortableSettingsPayload;
+    lastSyncPayloadRef.current = parsedWritten;
+
+    if (!isTauriRuntime()) {
+      try {
+        const prevContent = localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
+        if (prevContent) {
+          const prevParsed = JSON.parse(prevContent) as Partial<PortableSettingsPayload>;
+          const prevDevice = prevParsed.exportedByDevice || deviceName;
+          const prevPlatform = prevParsed.sourcePlatform || curSettings.platform;
+          const stamp = new Date().toISOString();
+          const id = `preview-bak-${Date.now()}`;
+          const existing = loadPreviewSyncBackups();
+          const prevLatestChange = prevParsed.changeHistory?.[0]?.changes?.join(', ') || '';
+          const nextEntries = [
+            {
+              meta: {
+                file_name: `${stamp.slice(0, 19).replace(/[:T]/g, '-')}_${prevPlatform}_${prevDevice.slice(0, 18)}.json`,
+                path: id,
+                saved_at: prevParsed.exportedAt || stamp,
+                device_name: prevDevice,
+                platform: prevPlatform,
+                size_bytes: prevContent.length,
+                summary: prevLatestChange || 'Снимок настроек',
+              },
+              content: prevContent,
+            },
+            ...existing,
+          ].slice(0, 12);
+          localStorage.setItem(PREVIEW_SYNC_BACKUPS_KEY, JSON.stringify(nextEntries));
+          setSyncBackups(nextEntries.map((e) => e.meta));
+        }
+        localStorage.setItem(PREVIEW_SYNC_FILE_KEY, json);
+        const syncedAt = parsedWritten.exportedAt || new Date().toISOString();
+        setSettings((prev) => ({
+          ...prev,
+          settingsSyncLastSyncedAt: syncedAt,
+          settingsSyncHistory: parsedWritten.changeHistory ?? prev.settingsSyncHistory,
+          platformPaths: parsedWritten.platformPaths ?? prev.platformPaths,
+        }));
+        const summary = `Синхронизировано без секретов (превью-зеркало ${target})`;
+        appendLog('info', 'settings::sync', summary);
+        return { ok: true, summary };
+      } catch (err) {
+        return { ok: false, summary: formatError(err, 'Не удалось сохранить превью-конфиг.') };
+      }
+    }
+
     try {
-      const ok = await writeAbsTextFile(target, json);
-      if (!ok) {
+      const backups = await writeSyncSettingsWithBackup({
+        path: target,
+        content: json,
+        deviceName,
+        platform: curSettings.platform,
+      });
+      if (!backups) {
         return { ok: false, summary: 'Не удалось записать файл синхронизации.' };
       }
-      const syncedAt = new Date().toISOString();
-      setSettings((prev) => ({ ...prev, settingsSyncLastSyncedAt: syncedAt }));
-      const summary = `Синхронизировано без секретов в ${target}`;
+      setSyncBackups(backups);
+      const syncedAt = parsedWritten.exportedAt || new Date().toISOString();
+      setSettings((prev) => ({
+        ...prev,
+        settingsSyncLastSyncedAt: syncedAt,
+        settingsSyncHistory: parsedWritten.changeHistory ?? prev.settingsSyncHistory,
+        platformPaths: parsedWritten.platformPaths ?? prev.platformPaths,
+      }));
+      const summary = `Синхронизировано без секретов в ${target} (резервных копий: ${backups.length})`;
       appendLog('info', 'settings::sync', summary);
       return { ok: true, summary };
     } catch (err) {
@@ -1470,22 +1652,74 @@ export default function App() {
       return { ok: false, summary: 'Укажите путь к файлу синхронизации.' };
     }
     if (!isTauriRuntime()) {
-      return {
-        ok: false,
-        summary:
-          'Чтение локального файла работает в десктопном приложении Tauri. В веб-превью используйте «Импорт настроек».',
-      };
+      const content = localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
+      if (!content) {
+        return {
+          ok: false,
+          summary: 'Превью-файл синхронизации ещё не записан. Нажмите «Записать сейчас».',
+        };
+      }
+      await handleRefreshSyncBackups(target);
+      return handleImportPortableSettings(content);
     }
     try {
       const content = await readAbsTextFile(target);
       if (content === null) {
         return { ok: false, summary: 'Не удалось прочитать файл синхронизации.' };
       }
+      void handleRefreshSyncBackups(target);
       return handleImportPortableSettings(content);
     } catch (err) {
       return { ok: false, summary: formatError(err, 'Не удалось прочитать файл синхронизации.') };
     }
   };
+
+  const handleRestoreSyncBackup = async (
+    backupPath: string,
+  ): Promise<{ ok: boolean; summary: string }> => {
+    const target = (settingsRef.current.settingsSyncFilePath ?? '').trim();
+    if (!backupPath.trim()) {
+      return { ok: false, summary: 'Не указан путь к резервной копии.' };
+    }
+    try {
+      let raw: string | null = null;
+      if (!isTauriRuntime()) {
+        const entry = loadPreviewSyncBackups().find((item) => item.meta.path === backupPath);
+        raw = entry?.content ?? null;
+      } else {
+        raw = await restoreSyncSettingsBackup(backupPath);
+      }
+      if (!raw) {
+        return { ok: false, summary: 'Не удалось прочитать выбранную резервную копию.' };
+      }
+      const imported = handleImportPortableSettings(raw);
+      if (!imported.ok) return imported;
+      if (target) {
+        // Persist restored snapshot back to the active sync file after React refs update
+        window.setTimeout(() => {
+          void handleSyncSettingsWrite(target, ['Откат из резервной копии']);
+        }, 120);
+      }
+      return {
+        ok: true,
+        summary: `Откат выполнен: ${imported.summary}`,
+      };
+    } catch (err) {
+      return { ok: false, summary: formatError(err, 'Не удалось откатить настройки из копии.') };
+    }
+  };
+
+  // Refresh available backup versions when sync file path changes or Settings opens
+  useEffect(() => {
+    const syncPath = (settings.settingsSyncFilePath ?? '').trim();
+    if (!syncPath) {
+      setSyncBackups([]);
+      return;
+    }
+    if (settingsOpen && settingsSection === 'data_sync') {
+      void handleRefreshSyncBackups(syncPath);
+    }
+  }, [settings.settingsSyncFilePath, settingsOpen, settingsSection]);
 
   const handleApplyGitIdentity = async (
     authorName: string,
@@ -1525,32 +1759,16 @@ export default function App() {
     }
   };
 
-  // Auto-write secret-free settings to the configured local sync file when enabled on desktop
+  // Auto-write secret-free settings to the configured local sync file (with versioned backups & OS-safe paths)
   useEffect(() => {
     if (!isTauriRuntime() || !hydratedFromDiskRef.current) return;
+    if (settings.remoteConnectedHost?.trim()) return;
     const syncPath = (settings.settingsSyncFilePath ?? '').trim();
     if (!settings.settingsSyncEnabled || !syncPath) return;
     const timer = window.setTimeout(() => {
-      const json = buildPortableSettingsJson({
-        appVersion: currentVersion,
-        settings,
-        providers,
-        mcpServers,
-        slashCommands,
-        selfLearningRules,
-      });
-      void writeAbsTextFile(syncPath, json)
-        .then((ok) => {
-          if (ok) {
-            setSettings((prev) =>
-              (prev.settingsSyncFilePath ?? '').trim() === syncPath
-                ? { ...prev, settingsSyncLastSyncedAt: new Date().toISOString() }
-                : prev,
-            );
-          }
-        })
-        .catch(() => {});
-    }, 900);
+      if (settingsRef.current.remoteConnectedHost?.trim()) return;
+      void handleSyncSettingsWrite(syncPath);
+    }, 1100);
     return () => window.clearTimeout(timer);
   }, [
     currentVersion,
@@ -1571,11 +1789,15 @@ export default function App() {
     settings.gitServiceUrl,
     settings.gradientEnabled,
     settings.maxAgentSteps,
+    settings.modelContextOverrides,
+    settings.modelReasoningOverrides,
     settings.projectsContextFolder,
     settings.promptTemplates,
+    settings.remoteConnectedHost,
     settings.settingsSyncEnabled,
     settings.settingsSyncFilePath,
     settings.soundsEnabled,
+    settings.telegramConfig,
     settings.theme,
     settings.uiScaleLandscape,
     settings.uiScalePortrait,
@@ -1583,6 +1805,7 @@ export default function App() {
     settings.wallpaper,
     settings.wallpaperIntensity,
     settings.wallpaperSeed,
+    settings.watchKnowledgeFolder,
     settings.webSearchEnabled,
     slashCommands,
   ]);
@@ -2201,6 +2424,29 @@ export default function App() {
       return { ...prev, modelContextOverrides: next };
     });
   };
+  const handleUpdateModelReasoningOverride = (
+    providerId: string,
+    modelId: string,
+    effort: ReasoningEffort | null,
+  ) => {
+    const key = `${providerId}::${modelId}`;
+    setSettings((prev) => {
+      const next = { ...(prev.modelReasoningOverrides ?? {}) };
+      if (effort === null) {
+        delete next[key];
+      } else {
+        next[key] = effort;
+      }
+      return { ...prev, modelReasoningOverrides: next };
+    });
+    if (
+      effort !== null &&
+      selectedProviderIdRef.current === providerId &&
+      selectedModelRef.current === modelId
+    ) {
+      setReasoningEffort(effort);
+    }
+  };
   const activeScopeMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
   const currentScopeContextUsage = useMemo(
     () =>
@@ -2650,6 +2896,11 @@ export default function App() {
     setSelectedProviderId(providerId);
     setSelectedModel(modelId);
     setRecentModels((prev) => recordRecentModel(prev, providerId, modelId));
+    const forcedEffort = settingsRef.current.modelReasoningOverrides?.[`${providerId}::${modelId}`];
+    if (forcedEffort) {
+      setReasoningEffort(forcedEffort);
+      return;
+    }
     const prov = providers.find((p) => p.id === providerId);
     if (prov && modelId) {
       const cap = resolveModelCapability(capabilityCache, prov, modelId);
@@ -2658,7 +2909,23 @@ export default function App() {
   };
 
   const handleToggleFavoriteModel = (providerId: string, modelId: string) => {
-    setFavoriteModelKeys((prev) => toggleFavoriteModelKey(prev, providerId, modelId));
+    setFavoriteModelKeys((prev) => {
+      const next = toggleFavoriteModelKey(prev, providerId, modelId);
+      const isNowFav = next.includes(`${providerId}::${modelId}`);
+      setProviders((prevProvs) =>
+        prevProvs.map((p) => {
+          if (p.id !== providerId) return p;
+          const existing = new Set(p.favoriteModels ?? []);
+          if (isNowFav) {
+            existing.add(modelId);
+          } else {
+            existing.delete(modelId);
+          }
+          return { ...p, favoriteModels: Array.from(existing) };
+        }),
+      );
+      return next;
+    });
   };
 
   const handleDeleteProvider = (providerId: string) => {
@@ -3477,14 +3744,150 @@ export default function App() {
     }
   };
 
+  const snapshotLocalWorkspaceBeforeRemote = () => {
+    if (settingsRef.current.remoteConnectedHost?.trim()) return;
+    saveLocalWorkspaceBeforeRemote({
+      savedAt: new Date().toISOString(),
+      mode: modeRef.current,
+      chats: chatsRef.current,
+      activeChatId: activeChatIdRef.current,
+      projects: projectsRef.current,
+      activeProjectId: activeProjectIdRef.current,
+      providers: providersRef.current,
+      selectedProviderId: selectedProviderIdRef.current,
+      selectedModel: selectedModelRef.current,
+      selectedEffort: reasoningEffortRef.current,
+      mcpServers: mcpServersRef.current,
+      slashCommands: slashCommandsRef.current,
+      selfLearningRules: selfLearningRulesRef.current,
+    });
+  };
+
+  const rehydrateLocalTauriWorkspace = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const snap = await invokeBackend<{
+        providers?: RustProviderConfig[];
+        chats?: RustChatSession[];
+        projects?: RustProjectEntry[];
+        mcp_servers?: RustMcpServerConfig[];
+        slash_commands?: RustSlashCommandDef[];
+        project_plans?: Record<string, ProjectSession['plan']>;
+        self_learning_rules?: SelfLearningRule[];
+      }>('get_workspace_snapshot');
+      if (!snap) return;
+      if (Array.isArray(snap.providers)) {
+        const mapped = ensurePollinationsProvider(snap.providers.map(mapRustProviderToUi)).providers;
+        setProviders(mapped);
+        setSelectedProviderId((prev) => (mapped.some((p) => p.id === prev) ? prev : mapped[0].id));
+        setSelectedModel((prev) => {
+          const owner = mapped.find((p) => p.models.includes(prev));
+          return owner ? prev : mapped[0]?.models[0] || prev;
+        });
+      }
+      if (Array.isArray(snap.chats) && snap.chats.length > 0) {
+        const mappedChats = snap.chats.map(mapRustChatToUi);
+        setChats(mappedChats);
+        setActiveChatId((prev) => (mappedChats.some((c) => c.id === prev) ? prev : mappedChats[0].id));
+      }
+      if (Array.isArray(snap.projects) && snap.projects.length > 0) {
+        const diskPlans =
+          snap.project_plans && typeof snap.project_plans === 'object' ? snap.project_plans : {};
+        const mappedProjects = snap.projects.map((rp) => {
+          const uiProj = mapRustProjectToUi(rp);
+          const savedPlan = diskPlans[rp.id];
+          return savedPlan !== undefined ? { ...uiProj, plan: savedPlan } : uiProj;
+        });
+        setProjects((prev) => mergeProjectsOnHydration(mappedProjects, prev));
+        setActiveProjectId((prev) =>
+          mappedProjects.some((p) => p.id === prev) ? prev : mappedProjects[0].id,
+        );
+      }
+      if (Array.isArray(snap.self_learning_rules) && snap.self_learning_rules.length > 0) {
+        setSelfLearningRules(snap.self_learning_rules);
+      }
+      if (Array.isArray(snap.mcp_servers) && snap.mcp_servers.length > 0) {
+        const loadedMcp = snap.mcp_servers.map((m) => ({
+          id: m.id,
+          name: m.name,
+          transport: m.transport,
+          target: m.target,
+          enabled: m.enabled,
+          learnedNotes: m.learned_notes || undefined,
+          authToken: m.auth_token || undefined,
+        }));
+        setMcpServers(loadedMcp);
+        mcpServersRef.current = loadedMcp;
+      }
+      if (Array.isArray(snap.slash_commands) && snap.slash_commands.length > 0) {
+        setSlashCommands(
+          snap.slash_commands.map((c) => ({
+            command: c.command,
+            description: c.description,
+            category: c.category,
+            runOnStartup: c.run_on_startup,
+            agentAvailable: Boolean(c.agent_available),
+            executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
+            script: c.script || undefined,
+          })),
+        );
+      }
+    } catch (err) {
+      appendLog(
+        'warn',
+        'remote::client',
+        `Не удалось повторно загрузить локальный снимок после отключения: ${formatError(err, 'error')}`,
+      );
+    }
+  };
+
   const handleDisconnectRemoteHost = () => {
     closeRemoteWebSocket();
     remoteTokenRef.current = null;
     setRemoteProbeStatus(null);
     setRemoteSyncState(null);
+    settingsRef.current = { ...settingsRef.current, remoteConnectedHost: null };
     setSettings((prev) => ({ ...prev, remoteConnectedHost: null }));
-    appendLog('info', 'remote::client', 'Отключено от удалённого хоста');
-    showToast('Отключено от удалённого хоста');
+
+    const localBackup = loadLocalWorkspaceBeforeRemote();
+    if (localBackup) {
+      setMode(localBackup.mode);
+      if (localBackup.chats.length > 0) {
+        setChats(localBackup.chats);
+        setActiveChatId(
+          localBackup.chats.some((c) => c.id === localBackup.activeChatId)
+            ? localBackup.activeChatId
+            : localBackup.chats[0].id,
+        );
+      }
+      if (localBackup.projects.length > 0) {
+        setProjects(localBackup.projects);
+        setActiveProjectId(
+          localBackup.projects.some((p) => p.id === localBackup.activeProjectId)
+            ? localBackup.activeProjectId
+            : localBackup.projects[0].id,
+        );
+      }
+      if (localBackup.providers.length > 0) {
+        setProviders(localBackup.providers);
+        setSelectedProviderId(localBackup.selectedProviderId);
+        setSelectedModel(localBackup.selectedModel);
+      }
+      setReasoningEffort(localBackup.selectedEffort);
+      setMcpServers(localBackup.mcpServers);
+      setSlashCommands(localBackup.slashCommands);
+      if (Array.isArray(localBackup.selfLearningRules)) {
+        setSelfLearningRules(localBackup.selfLearningRules);
+      }
+      clearLocalWorkspaceBeforeRemote();
+    }
+
+    if (isTauriRuntime()) {
+      void rehydrateLocalTauriWorkspace();
+    }
+
+    appendLog('info', 'remote::client', 'Отключено от удалённого хоста — восстановлено локальное окружение устройства');
+    showToast('Отключено от удалённого хоста — локальное окружение восстановлено');
   };
 
   const handleSyncRemoteWorkspace = async (
@@ -3591,7 +3994,9 @@ export default function App() {
           }
 
           if (res.ok) {
+            snapshotLocalWorkspaceBeforeRemote();
             remoteTokenRef.current = normalizedToken;
+            settingsRef.current = { ...settingsRef.current, remoteConnectedHost: res.endpoint };
             setSettings((prev) => ({ ...prev, remoteConnectedHost: res.endpoint }));
             persistSavedRemoteHostsList(
               upsertSavedRemoteHost(savedRemoteHosts, {
@@ -3703,6 +4108,8 @@ export default function App() {
       wsConnected: false,
       error: null,
     });
+    snapshotLocalWorkspaceBeforeRemote();
+    settingsRef.current = { ...settingsRef.current, remoteConnectedHost: endpoint };
     setSettings((prev) => ({ ...prev, remoteConnectedHost: endpoint }));
     const summary = formatRemoteSyncSummary(counts);
     appendLog('info', 'remote::client', `Подключено к хосту ${endpoint} (превью) · ${summary}`);
@@ -3931,12 +4338,11 @@ export default function App() {
       const action = resolveCustomSlashCommand(cmd.command, slashCommands);
       if (action?.kind === 'shell') {
         appendLog('info', 'slash::startup', `Автозапуск ${cmd.command} → ${action.script}`);
-        if (activeProject) {
-          if (action.executionMode === 'terminal') {
-            void runShellCommandInTerminal(activeProject.id, action.script);
-          } else {
-            executeShellCommandForProject(activeProject.id, action.script);
-          }
+        const startupProjectId = modeRef.current === 'agent' && activeProject ? activeProject.id : '';
+        if (action.executionMode === 'terminal') {
+          void runShellCommandInTerminal(startupProjectId, action.script);
+        } else {
+          executeShellCommandForProject(startupProjectId, action.script);
         }
       } else if (action?.kind === 'prompt') {
         appendLog('info', 'slash::startup', `Готова стартовая команда ${cmd.command}`);
@@ -4195,24 +4601,35 @@ export default function App() {
     if (customAction) {
       if (customAction.kind === 'shell') {
         const execInTerminal = customAction.executionMode === 'terminal';
+        const boundProject =
+          mode === 'agent'
+            ? activeProject
+            : chatProjectContextEnabled
+              ? projects.find((p) => p.id === (chatLinkedProjectId || activeProject.id)) ||
+                activeProject
+              : null;
+        const shellProjectId = boundProject ? boundProject.id : '';
         if (execInTerminal) {
-          void runShellCommandInTerminal(activeProject.id, customAction.script);
+          void runShellCommandInTerminal(shellProjectId, customAction.script);
           postSystemAssistantMessage(
-            `Запущена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` в отдельном окне терминала и панели PTY (проект **${activeProject.name}**).`,
+            boundProject
+              ? `Запущена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` в отдельном окне терминала и панели PTY (проект **${boundProject.name}**).`
+              : `Запущена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` в отдельном окне терминала.`,
           );
         } else {
           const targetMode = mode;
           const targetScopeId = currentScopeId;
-          const projName = activeProject.name;
           const msgId = postSystemAssistantMessage(
-            `Выполнена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` (проект **${projName}**, в фоне — вывод также в PTY).`,
+            boundProject
+              ? `Выполнена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` (проект **${boundProject.name}**, в фоне — вывод также в PTY).`
+              : `Выполнена пользовательская команда \`${customAction.command}\` → \`${customAction.script}\` (в фоне).`,
             {
               command: customAction.script,
               output: '',
               status: 'running',
             },
           );
-          executeShellCommandForProject(activeProject.id, customAction.script, {
+          executeShellCommandForProject(shellProjectId, customAction.script, {
             onComplete: (res) => {
               patchSystemMessage(targetMode, targetScopeId, msgId, {
                 shellResult: {
@@ -4309,6 +4726,15 @@ export default function App() {
       toolsByServer,
       activeProjectName: proj.name,
     });
+    const combinedAgentsMd =
+      [
+        proj.description?.trim()
+          ? `## Описание и инструкции проекта\n${proj.description.trim()}`
+          : '',
+        proj.agentsMdContent?.trim() || '',
+      ]
+        .filter(Boolean)
+        .join('\n\n') || undefined;
     return buildAgentSystemPrompt({
       projectName: proj.name,
       rootPath: proj.rootPath,
@@ -4319,7 +4745,7 @@ export default function App() {
       mcpPromptSection: buildMcpPromptSection(mcpServersRef.current, toolsByServer),
       customCommandsPromptSection: buildCustomCommandsPromptSection(slashCommands),
       baseTemplate: curSettings.promptTemplates?.agentBaseTemplate,
-      agentsMdContent: proj.agentsMdContent,
+      agentsMdContent: combinedAgentsMd,
       plan: proj.plan,
       selfLearningRules: selfLearningRulesRef.current,
       projectId: proj.id,
@@ -7144,7 +7570,10 @@ export default function App() {
     const provider =
       providersRef.current.find((p) => p.id === providerIdToUse) || providersRef.current[0] || providers[0];
     const effectiveModel = payload.overrideModel || selectedModelRef.current;
-    const effectiveEffort = payload.overrideReasoningEffort || reasoningEffortRef.current;
+    const forcedModelEffort =
+      settingsRef.current.modelReasoningOverrides?.[`${provider.id}::${effectiveModel}`];
+    const effectiveEffort =
+      payload.overrideReasoningEffort || forcedModelEffort || reasoningEffortRef.current;
 
     let effectiveText = payload.text;
     if (effectiveText.startsWith('/')) {
@@ -7483,6 +7912,35 @@ export default function App() {
             }
           }
 
+          const linkedChatProject = chatProjectContextEnabledRef.current
+            ? projectsRef.current.find(
+                (p) => p.id === (chatLinkedProjectIdRef.current || activeProjectIdRef.current),
+              ) || activeProject
+            : null;
+          const linkedProjectContextBlock = linkedChatProject
+            ? [
+                `\n\n[ПОДКЛЮЧЁННЫЙ КОНТЕКСТ ПРОЕКТА (активен по запросу пользователя в чате)]`,
+                `Проект: ${linkedChatProject.name}`,
+                linkedChatProject.rootPath ? `Путь: ${linkedChatProject.rootPath}` : '',
+                linkedChatProject.remoteRepo ? `Репозиторий: ${linkedChatProject.remoteRepo}` : '',
+                linkedChatProject.gitBranch ? `Ветка Git: ${linkedChatProject.gitBranch}` : '',
+                linkedChatProject.description?.trim()
+                  ? `Описание и заметки проекта:\n${linkedChatProject.description.trim()}`
+                  : '',
+                linkedChatProject.agentsMdContent?.trim()
+                  ? `AGENTS.md (фрагмент):\n${linkedChatProject.agentsMdContent.trim().slice(0, 3500)}`
+                  : '',
+                linkedChatProject.files.length > 0
+                  ? `Файлы верхнего уровня: ${linkedChatProject.files
+                      .slice(0, 40)
+                      .map((f) => f.path || f.name)
+                      .join(', ')}`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join('\n')
+            : '';
+
           const runtimeCtx = buildRuntimeContextSummary({
             platform: curSettings.platform,
             isTauri: isTauriRuntime(),
@@ -7494,9 +7952,10 @@ export default function App() {
             allowLocalShellTool: curSettings.allowLocalShellTool,
             mcpServers: mcpServersRef.current,
             toolsByServer,
+            ...(linkedChatProject ? { activeProjectName: linkedChatProject.name } : {}),
           });
 
-          const chatSystemPrompt = buildChatSystemPromptFromTemplate({
+          const chatSystemPrompt = `${buildChatSystemPromptFromTemplate({
             baseTemplate: curSettings.promptTemplates?.chatBaseTemplate,
             chatSystemPrompt: targetChat.systemPrompt,
             chatToolsSpec,
@@ -7504,7 +7963,7 @@ export default function App() {
             currentDateTime: runtimeCtx.currentDateTime,
             deviceInfo: runtimeCtx.deviceInfo,
             envCapabilities: runtimeCtx.envCapabilities,
-          });
+          })}${linkedProjectContextBlock}`;
 
           const chatEffectiveCtxLength = resolveEffectiveContextLength({
             modelOverride: curSettings.modelContextOverrides?.[`${provider.id}::${effectiveModel}`],
@@ -8382,16 +8841,20 @@ export default function App() {
     const trimmed = command.trim();
     if (!trimmed) return;
 
+    const hasProjectBinding = Boolean(projectId.trim());
+
     if (trimmed.toLowerCase() === 'clear' || trimmed.toLowerCase() === 'cls') {
-      setProjects((prev) =>
-        prev.map((p) => (p.id === projectId ? { ...p, ptyLines: [] } : p)),
-      );
+      if (hasProjectBinding) {
+        setProjects((prev) =>
+          prev.map((p) => (p.id === projectId ? { ...p, ptyLines: [] } : p)),
+        );
+      }
       options?.onComplete?.({ output: 'Терминал очищен.', status: 'ok', exitCode: 0 });
       return;
     }
 
     if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
-      const ptyLive = Boolean(ptySessions[projectId]?.running);
+      const ptyLive = hasProjectBinding && Boolean(ptySessions[projectId]?.running);
       if (ptyLive && !options?.onComplete) {
         void invokeBackend('pty_write_input', {
           projectId,
@@ -8411,13 +8874,15 @@ export default function App() {
       }
 
       const cmdStamp = formatFullTime();
-      setProjects((prev) =>
-        prev.map((p) =>
-          p.id === projectId
-            ? { ...p, ptyLines: [...p.ptyLines, stampPtyLine(`$ ${trimmed}`, cmdStamp)] }
-            : p,
-        ),
-      );
+      if (hasProjectBinding) {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId
+              ? { ...p, ptyLines: [...p.ptyLines, stampPtyLine(`$ ${trimmed}`, cmdStamp)] }
+              : p,
+          ),
+        );
+      }
       void (async () => {
         try {
           const out = await invokeBackend<RustShellCommandOutput>('run_project_shell_command', {
@@ -8429,20 +8894,24 @@ export default function App() {
             (out?.combined || [out?.stdout || '', out?.stderr || ''].filter(Boolean).join('\n')).trim(),
           );
           const exitCode = typeof out?.exit_code === 'number' ? out.exit_code : 0;
-          const outStamp = formatFullTime();
-          const lines = stampPtyLines(
-            rawOutput ? rawOutput.split('\n').slice(0, 120) : [`✓ Команда завершена (код ${exitCode})`],
-            outStamp,
-          );
-          setProjects((prev) =>
-            prev.map((p) =>
-              p.id === projectId
-                ? { ...p, ptyLines: [...p.ptyLines, ...lines].slice(-400) }
-                : p,
-            ),
-          );
-          if (trimmed.startsWith('git ')) {
-            void hydrateProjectDetails(projectId);
+          if (hasProjectBinding) {
+            const outStamp = formatFullTime();
+            const lines = stampPtyLines(
+              rawOutput
+                ? rawOutput.split('\n').slice(0, 120)
+                : [`✓ Команда завершена (код ${exitCode})`],
+              outStamp,
+            );
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === projectId
+                  ? { ...p, ptyLines: [...p.ptyLines, ...lines].slice(-400) }
+                  : p,
+              ),
+            );
+            if (trimmed.startsWith('git ')) {
+              void hydrateProjectDetails(projectId);
+            }
           }
           options?.onComplete?.({
             output: rawOutput,
@@ -8451,14 +8920,16 @@ export default function App() {
           });
         } catch (err) {
           const msg = formatError(err, 'Ошибка выполнения команды');
-          const errStamp = formatFullTime();
-          setProjects((prev) =>
-            prev.map((p) =>
-              p.id === projectId
-                ? { ...p, ptyLines: [...p.ptyLines, stampPtyLine(`Ошибка: ${msg}`, errStamp)] }
-                : p,
-            ),
-          );
+          if (hasProjectBinding) {
+            const errStamp = formatFullTime();
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === projectId
+                  ? { ...p, ptyLines: [...p.ptyLines, stampPtyLine(`Ошибка: ${msg}`, errStamp)] }
+                  : p,
+              ),
+            );
+          }
           options?.onComplete?.({ output: msg, status: 'error' });
         }
       })();
@@ -8466,27 +8937,35 @@ export default function App() {
     }
 
     // Web preview interactive shell simulation
-    const targetProject = projectsRef.current.find((p) => p.id === projectId);
+    const targetProject = hasProjectBinding
+      ? projectsRef.current.find((p) => p.id === projectId)
+      : undefined;
     const simPreview = targetProject ? simulatePreviewShellCommand(trimmed, targetProject) : null;
-    const simStamp = formatFullTime();
-    setProjects((prev) =>
-      prev.map((p) => {
-        if (p.id !== projectId) return p;
-        const sim = simPreview ?? simulatePreviewShellCommand(trimmed, p);
-        if (sim.clear) return { ...p, ptyLines: [] };
-        return {
-          ...p,
-          ptyLines: [
-            ...p.ptyLines,
-            stampPtyLine(`$ ${trimmed}`, simStamp),
-            ...stampPtyLines(sim.lines, simStamp),
-          ].slice(-400),
-        };
-      }),
-    );
+    if (hasProjectBinding) {
+      const simStamp = formatFullTime();
+      setProjects((prev) =>
+        prev.map((p) => {
+          if (p.id !== projectId) return p;
+          const sim = simPreview ?? simulatePreviewShellCommand(trimmed, p);
+          if (sim.clear) return { ...p, ptyLines: [] };
+          return {
+            ...p,
+            ptyLines: [
+              ...p.ptyLines,
+              stampPtyLine(`$ ${trimmed}`, simStamp),
+              ...stampPtyLines(sim.lines, simStamp),
+            ].slice(-400),
+          };
+        }),
+      );
+    }
     if (options?.onComplete) {
       options.onComplete({
-        output: simPreview?.clear ? 'Терминал очищен.' : (simPreview?.lines || []).join('\n'),
+        output: simPreview
+          ? simPreview.clear
+            ? 'Терминал очищен.'
+            : simPreview.lines.join('\n')
+          : `Выполнено (превью): ${trimmed}`,
         status: 'ok',
         exitCode: 0,
       });
@@ -8496,12 +8975,15 @@ export default function App() {
   const runShellCommandInTerminal = async (projectId: string, command: string) => {
     const trimmed = command.trim();
     if (!trimmed) return;
+    const hasProjectBinding = Boolean(projectId.trim());
 
-    setMode('agent');
-    setAgentSideTab('terminal');
-    if (!isVerticalLayout) {
-      setAgentSideTabDesktop('terminal');
-      setAgentDesktopPanels((prev) => ({ ...prev, terminal: true }));
+    if (hasProjectBinding) {
+      setMode('agent');
+      setAgentSideTab('terminal');
+      if (!isVerticalLayout) {
+        setAgentSideTabDesktop('terminal');
+        setAgentDesktopPanels((prev) => ({ ...prev, terminal: true }));
+      }
     }
 
     if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
@@ -9180,18 +9662,22 @@ export default function App() {
           keepAwakeActive={keepAwakeActive}
           widthPx={isVerticalLayout ? undefined : columnWidths.sidebar}
           onCloseMobile={() => setSidebarMobileOpen(false)}
-          onSelectChat={setActiveChatId}
+          onSelectChat={(chatId) => {
+            setActiveChatId(chatId);
+            setMode('chat');
+          }}
           onCreateChat={handleCreateChat}
           onEditChat={setEditingChat}
           onDeleteChat={handleDeleteChat}
           onExportChatMarkdown={handleExportChatMarkdownById}
-          onSelectProject={setActiveProjectId}
+          onSelectProject={(projectId) => {
+            setActiveProjectId(projectId);
+            setMode('agent');
+          }}
           onCreateProject={() => setProjectPickerOpen(true)}
           onOpenProjectFolderInExplorer={(proj) => handleOpenPathInSystem(proj.rootPath)}
           onConfigureProject={(proj) => {
-            setActiveProjectId(proj.id);
-            setMode('agent');
-            setProjectPickerOpen(true);
+            setEditingProject(proj);
           }}
           onRefreshProject={(projectId) => {
             const target = projects.find((p) => p.id === projectId);
@@ -9383,6 +9869,7 @@ export default function App() {
               />
 
               <Composer
+                mode={mode}
                 modeLabel={mode === 'chat' ? 'Чат' : 'Агент'}
                 platform={settings.platform}
                 providers={providers}
@@ -9395,6 +9882,33 @@ export default function App() {
                 interruptNotice={currentScopeInterruptNotice}
                 queuedCount={0}
                 webSearchEnabled={settings.webSearchEnabled}
+                chatProjectContextEnabled={chatProjectContextEnabled}
+                chatLinkedProjectId={chatLinkedProjectId || activeProject.id}
+                projects={projects}
+                onToggleChatProjectContext={() => {
+                  setChatProjectContextEnabled((prev) => {
+                    const next = !prev;
+                    if (next && !chatLinkedProjectId) {
+                      setChatLinkedProjectId(activeProject.id);
+                    }
+                    showToast(
+                      next
+                        ? `Контекст проекта «${
+                            projects.find((p) => p.id === (chatLinkedProjectId || activeProject.id))
+                              ?.name || activeProject.name
+                          }» подключён к чату`
+                        : 'Контекст проекта отключён — чат работает автономно',
+                    );
+                    return next;
+                  });
+                }}
+                onSelectChatLinkedProject={(pid) => {
+                  setChatLinkedProjectId(pid);
+                  const target = projects.find((p) => p.id === pid);
+                  if (target) {
+                    showToast(`К чату подключён проект «${target.name}»`);
+                  }
+                }}
                 slashCommands={slashCommands}
                 capabilityCache={capabilityCache}
                 favoriteModelKeys={favoriteModelKeys}
@@ -9851,6 +10365,67 @@ export default function App() {
         onCreateProject={handleCreateProject}
       />
 
+      <ProjectSettingsModal
+        project={editingProject}
+        onClose={() => setEditingProject(null)}
+        onOpenFolderInExplorer={(proj) => handleOpenPathInSystem(proj.rootPath)}
+        onOpenExternalUrl={(url) => {
+          void handleOpenExternalUrl(url);
+        }}
+        onSave={async (projectId, patch) => {
+          const prevProject = projectsRef.current.find((p) => p.id === projectId);
+          const pathChanged =
+            Boolean(prevProject) &&
+            (prevProject!.rootPath !== patch.rootPath ||
+              (prevProject!.gitDirOverride ?? '') !== (patch.gitDirOverride ?? ''));
+
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projectId
+                ? {
+                    ...p,
+                    name: patch.name,
+                    description: patch.description,
+                    rootPath: patch.rootPath,
+                    gitDirOverride: patch.gitDirOverride,
+                    remoteRepo: patch.remoteRepo,
+                    policy: patch.policy,
+                    trustedAutoRelease: patch.trustedAutoRelease,
+                    watchConfig: patch.watchConfig,
+                  }
+                : p,
+            ),
+          );
+
+          if (isTauriRuntime() && !isRemoteClientConnected()) {
+            try {
+              await invokeBackend('update_project', {
+                projectId,
+                name: patch.name,
+                description: patch.description ?? null,
+                rootPath: patch.rootPath,
+                gitDirOverride: patch.gitDirOverride ?? null,
+                remoteRepo: patch.remoteRepo ?? null,
+                policy: patch.policy,
+              });
+            } catch (err) {
+              appendLog(
+                'warn',
+                'project::update',
+                `Не удалось сохранить проект на диск: ${formatError(err, 'error')}`,
+              );
+            }
+          } else if (prevProject && prevProject.policy !== patch.policy) {
+            persistProjectPolicyToDisk(projectId, patch.policy);
+          }
+
+          if (pathChanged) {
+            void hydrateProjectDetails(projectId);
+          }
+          showToast(`Настройки проекта «${patch.name}» сохранены`);
+        }}
+      />
+
       <SettingsDrawer
         open={settingsOpen}
         initialSection={settingsSection}
@@ -9882,7 +10457,14 @@ export default function App() {
         onForgetSavedRemoteHost={handleForgetSavedRemoteHost}
         onSyncTelegramCommands={handleSyncTelegramCommands}
         modelContextOverrides={settings.modelContextOverrides}
+        modelReasoningOverrides={settings.modelReasoningOverrides}
+        favoriteModelKeys={favoriteModelKeys}
+        syncBackups={syncBackups}
         onUpdateModelContextOverride={handleUpdateModelContextOverride}
+        onUpdateModelReasoningOverride={handleUpdateModelReasoningOverride}
+        onToggleFavoriteModel={handleToggleFavoriteModel}
+        onRefreshSyncBackups={handleRefreshSyncBackups}
+        onRestoreSyncBackup={handleRestoreSyncBackup}
         onClose={() => setSettingsOpen(false)}
         onUpdateSettings={handleUpdateSettings}
         onQuitApp={handleQuitApp}

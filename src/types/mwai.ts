@@ -247,6 +247,7 @@ export interface ProjectWatchState {
 export interface ProjectSession {
   id: string;
   name: string;
+  description?: string;
   rootPath: string;
   remoteRepo?: string;
   gitBranch: string;
@@ -337,6 +338,20 @@ export interface TelegramTriggerConfig {
   profile?: TelegramBotProfileDraft;
 }
 
+export interface PlatformPathsConfig {
+  chatsFolder?: string;
+  projectsContextFolder?: string;
+  watchKnowledgeFolder?: string;
+}
+
+export interface SettingsSyncHistoryEntry {
+  id: string;
+  timestamp: string;
+  deviceName: string;
+  platform: PlatformKind;
+  changes: string[];
+}
+
 export interface SettingsState {
   theme: ThemeMode;
   wallpaper: WallpaperStyle;
@@ -352,6 +367,7 @@ export interface SettingsState {
   chatsFolder: string;
   projectsContextFolder: string;
   watchKnowledgeFolder?: string;
+  platformPaths?: Partial<Record<PlatformKind, PlatformPathsConfig>>;
   watchDigestTemplate?: string;
   syncPlansToKnowledgeFolder?: boolean;
   telegramConfig?: TelegramTriggerConfig;
@@ -363,6 +379,7 @@ export interface SettingsState {
   settingsSyncEnabled?: boolean;
   settingsSyncFilePath?: string;
   settingsSyncLastSyncedAt?: string;
+  settingsSyncHistory?: SettingsSyncHistoryEntry[];
   keepAwakeDesktop: boolean;
   minimizeToTray: boolean;
   autostartEnabled: boolean;
@@ -372,6 +389,7 @@ export interface SettingsState {
   autoSelfLearn?: boolean;
   autoCompactThresholdPct?: number;
   modelContextOverrides?: Record<string, number>;
+  modelReasoningOverrides?: Record<string, ReasoningEffort>;
   generationParams?: GenerationParams;
   promptTemplates?: PromptTemplatesConfig;
   webSearchEnabled: boolean;

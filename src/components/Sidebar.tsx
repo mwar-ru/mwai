@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   FolderGit2,
   FolderOpen,
   FolderPlus,
+  MessageSquare,
   MessageSquarePlus,
   Pencil,
   RefreshCw,
@@ -73,6 +76,8 @@ export function Sidebar({
   widthPx,
 }: SidebarProps) {
   const [renderedMobile, setRenderedMobile] = useState(openMobile);
+  const [chatsExpanded, setChatsExpanded] = useState(true);
+  const [projectsExpanded, setProjectsExpanded] = useState(true);
   const bindContextMenu = useContextMenuBinder();
 
   useEffect(() => {
@@ -84,9 +89,332 @@ export function Sidebar({
     return () => window.clearTimeout(timer);
   }, [openMobile]);
 
+  const renderChatsSection = () => (
+    <section
+      key="chats-section"
+      data-testid="sidebar-chats-section"
+      className="flex flex-col"
+    >
+      <div className="mb-1 flex items-center justify-between gap-1 px-1">
+        <button
+          type="button"
+          onClick={() => setChatsExpanded((v) => !v)}
+          className="inline-flex items-center gap-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+        >
+          {chatsExpanded ? (
+            <ChevronDown className="h-3 w-3" />
+          ) : (
+            <ChevronRight className="h-3 w-3" />
+          )}
+          <MessageSquare className="h-3 w-3" />
+          <span>Чаты ({chats.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={onCreateChat}
+          title="Новый чат"
+          aria-label="Новый чат"
+          className="rounded p-1 text-slate-400 hover:bg-slate-200/80 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+        >
+          <MessageSquarePlus className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {chatsExpanded && (
+        <div className="space-y-1">
+          {chats.map((chat) => {
+            const isSelected = mode === 'chat' && chat.id === activeChatId;
+            const isLastActive = mode !== 'chat' && chat.id === activeChatId;
+            const isBusy = activeSlots.some(
+              (s) => s.scopeType === 'chat' && s.scopeId === chat.id,
+            );
+            return (
+              <div
+                key={chat.id}
+                data-testid={`sidebar-chat-${chat.id}`}
+                {...bindContextMenu(() => {
+                  const items: ContextMenuItem[] = [
+                    {
+                      id: 'chat-open',
+                      label: 'Открыть чат',
+                      icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        onSelectChat(chat.id);
+                        onCloseMobile();
+                      },
+                    },
+                    {
+                      id: 'chat-edit',
+                      label: 'Название и системный промпт',
+                      icon: <Pencil className="h-3.5 w-3.5" />,
+                      onSelect: () => onEditChat(chat),
+                    },
+                  ];
+                  if (onExportChatMarkdown) {
+                    items.push({
+                      id: 'chat-export-md',
+                      label: 'Экспорт в Markdown',
+                      icon: <Download className="h-3.5 w-3.5" />,
+                      onSelect: () => onExportChatMarkdown(chat.id),
+                    });
+                  }
+                  if (chats.length > 1) {
+                    items.push({
+                      id: 'chat-delete',
+                      label: 'Удалить чат',
+                      icon: <Trash2 className="h-3.5 w-3.5" />,
+                      danger: true,
+                      dividerBefore: true,
+                      onSelect: () => onDeleteChat(chat.id),
+                    });
+                  }
+                  return { title: chat.title, items };
+                })}
+                className={`group flex items-start justify-between gap-1 rounded-lg border px-2.5 py-1.5 transition-colors ${
+                  isSelected
+                    ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
+                    : isLastActive
+                      ? 'border-slate-400/25 bg-slate-200/35 text-slate-800 hover:bg-slate-300/40 dark:border-slate-700/60 dark:bg-slate-800/35 dark:text-slate-200 dark:hover:bg-slate-800/60'
+                      : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectChat(chat.id);
+                    onCloseMobile();
+                  }}
+                  className="flex-1 min-w-0 text-left"
+                >
+                  <div className="flex items-center gap-1.5">
+                    {isBusy && (
+                      <span
+                        className="h-2 w-2 rounded-full bg-sky-500 animate-pulse shrink-0"
+                        title="Идёт генерация ответа"
+                      />
+                    )}
+                    <span className="truncate text-[0.8125rem] font-medium">{chat.title}</span>
+                  </div>
+                  <div className="mt-0.5 flex items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                    <span>{chat.messages.length} сообщ.</span>
+                    <span aria-hidden="true">·</span>
+                    <span>{chat.updatedAt}</span>
+                    {chat.systemPrompt && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="mwai-accent-text font-medium">Промпт</span>
+                      </>
+                    )}
+                  </div>
+                </button>
+
+                <div className="flex items-center gap-0.5 shrink-0 opacity-80 group-hover:opacity-100">
+                  <button
+                    type="button"
+                    onClick={() => onEditChat(chat)}
+                    aria-label={`Настроить чат ${chat.title}`}
+                    title="Переименовать и задать системный промпт"
+                    className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-800 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                  {chats.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteChat(chat.id)}
+                      aria-label={`Удалить чат ${chat.title}`}
+                      title="Удалить чат"
+                      className="rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+
+  const renderProjectsSection = () => (
+    <section
+      key="projects-section"
+      data-testid="sidebar-projects-section"
+      className="flex flex-col"
+    >
+      <div className="mb-1 flex items-center justify-between gap-1 px-1">
+        <button
+          type="button"
+          onClick={() => setProjectsExpanded((v) => !v)}
+          className="inline-flex items-center gap-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+        >
+          {projectsExpanded ? (
+            <ChevronDown className="h-3 w-3" />
+          ) : (
+            <ChevronRight className="h-3 w-3" />
+          )}
+          <FolderGit2 className="h-3 w-3" />
+          <span>Проекты ({projects.length})</span>
+        </button>
+        <button
+          type="button"
+          onClick={onCreateProject}
+          title="Открыть проект"
+          aria-label="Открыть проект"
+          className="rounded p-1 text-slate-400 hover:bg-slate-200/80 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+        >
+          <FolderPlus className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {projectsExpanded && (
+        <div className="space-y-1">
+          {projects.map((proj) => {
+            const isSelected = mode === 'agent' && proj.id === activeProjectId;
+            const isLastActive = mode !== 'agent' && proj.id === activeProjectId;
+            const isBusy = activeSlots.some(
+              (s) => s.scopeType === 'agent' && s.scopeId === proj.id,
+            );
+            return (
+              <div
+                key={proj.id}
+                data-testid={`sidebar-project-${proj.id}`}
+                {...bindContextMenu(() => {
+                  const items: ContextMenuItem[] = [
+                    {
+                      id: 'proj-open',
+                      label: 'Открыть проект в Агенте',
+                      icon: <FolderGit2 className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        onSelectProject(proj.id);
+                        onCloseMobile();
+                      },
+                    },
+                  ];
+                  if (onConfigureProject) {
+                    items.push({
+                      id: 'proj-config',
+                      label: 'Настройки проекта…',
+                      icon: <Settings2 className="h-3.5 w-3.5" />,
+                      onSelect: () => onConfigureProject(proj),
+                    });
+                  }
+                  if (onOpenProjectFolderInExplorer && proj.rootPath) {
+                    items.push({
+                      id: 'proj-explorer',
+                      label: 'Открыть папку в проводнике',
+                      icon: <FolderOpen className="h-3.5 w-3.5" />,
+                      dividerBefore: true,
+                      onSelect: () => onOpenProjectFolderInExplorer(proj),
+                    });
+                  }
+                  if (proj.rootPath) {
+                    items.push({
+                      id: 'proj-copy-path',
+                      label: 'Скопировать путь папки',
+                      icon: <Copy className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        navigator.clipboard?.writeText(proj.rootPath).catch(() => {});
+                      },
+                    });
+                  }
+                  if (proj.remoteRepo) {
+                    items.push({
+                      id: 'proj-copy-remote',
+                      label: 'Скопировать удалённый репозиторий',
+                      icon: <Copy className="h-3.5 w-3.5" />,
+                      onSelect: () => {
+                        navigator.clipboard?.writeText(proj.remoteRepo || '').catch(() => {});
+                      },
+                    });
+                  }
+                  if (onRefreshProject) {
+                    items.push({
+                      id: 'proj-refresh',
+                      label: 'Обновить дерево файлов и Git',
+                      icon: <RefreshCw className="h-3.5 w-3.5" />,
+                      dividerBefore: true,
+                      onSelect: () => onRefreshProject(proj.id),
+                    });
+                  }
+                  if (onDeleteProject && projects.length > 1) {
+                    items.push({
+                      id: 'proj-delete',
+                      label: 'Убрать проект из списка',
+                      icon: <Trash2 className="h-3.5 w-3.5" />,
+                      danger: true,
+                      dividerBefore: true,
+                      onSelect: () => onDeleteProject(proj.id),
+                    });
+                  }
+                  return { title: proj.name, items };
+                })}
+                className={`group flex w-full items-start justify-between gap-1 rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
+                  isSelected
+                    ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
+                    : isLastActive
+                      ? 'border-slate-400/25 bg-slate-200/35 text-slate-800 hover:bg-slate-300/40 dark:border-slate-700/60 dark:bg-slate-800/35 dark:text-slate-200 dark:hover:bg-slate-800/60'
+                      : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSelectProject(proj.id);
+                    onCloseMobile();
+                  }}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="flex w-full items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      <span className="truncate text-[0.8125rem] font-medium">{proj.name}</span>
+                    </div>
+                    {isBusy && (
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full bg-sky-500 animate-pulse"
+                        title="Агент выполняет задачу"
+                      />
+                    )}
+                  </div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                    <span className="font-mono">{proj.gitBranch}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="capitalize">{proj.policy}</span>
+                    {proj.hasAgentsMd && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="text-emerald-600 dark:text-emerald-400">AGENTS.md</span>
+                      </>
+                    )}
+                  </div>
+                </button>
+                {onConfigureProject && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onConfigureProject(proj);
+                    }}
+                    data-testid={`sidebar-project-settings-${proj.id}`}
+                    aria-label={`Настройки проекта ${proj.name}`}
+                    title="Настройки проекта (пути, Git, GitHub, Watch)"
+                    className="shrink-0 rounded p-1 text-slate-400 opacity-75 hover:bg-slate-200 hover:text-slate-800 group-hover:opacity-100 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+                  >
+                    <Settings2 className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+
   const renderSidebarBody = (isDesktopColumn: boolean) => (
     <aside
-      aria-label={mode === 'chat' ? 'Список чатов' : 'Список проектов'}
+      aria-label="История чатов и проектов"
       data-testid={isDesktopColumn ? 'desktop-sidebar' : undefined}
       style={isDesktopColumn && widthPx ? { width: `${widthPx}px` } : undefined}
       className={`flex h-full shrink-0 flex-col border-r mwai-sidebar ${
@@ -133,220 +461,23 @@ export function Sidebar({
         </div>
       )}
 
-      {/* List */}
-      <div className="flex-1 overflow-y-auto p-2 space-y-1">
-        {mode === 'chat'
-          ? chats.map((chat) => {
-              const isSelected = chat.id === activeChatId;
-              const isBusy = activeSlots.some(
-                (s) => s.scopeType === 'chat' && s.scopeId === chat.id,
-              );
-              return (
-                <div
-                  key={chat.id}
-                  data-testid={`sidebar-chat-${chat.id}`}
-                  {...bindContextMenu(() => {
-                    const items: ContextMenuItem[] = [
-                      {
-                        id: 'chat-open',
-                        label: 'Открыть чат',
-                        icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
-                        onSelect: () => {
-                          onSelectChat(chat.id);
-                          onCloseMobile();
-                        },
-                      },
-                      {
-                        id: 'chat-edit',
-                        label: 'Название и системный промпт',
-                        icon: <Pencil className="h-3.5 w-3.5" />,
-                        onSelect: () => onEditChat(chat),
-                      },
-                    ];
-                    if (onExportChatMarkdown) {
-                      items.push({
-                        id: 'chat-export-md',
-                        label: 'Экспорт в Markdown',
-                        icon: <Download className="h-3.5 w-3.5" />,
-                        onSelect: () => onExportChatMarkdown(chat.id),
-                      });
-                    }
-                    if (chats.length > 1) {
-                      items.push({
-                        id: 'chat-delete',
-                        label: 'Удалить чат',
-                        icon: <Trash2 className="h-3.5 w-3.5" />,
-                        danger: true,
-                        dividerBefore: true,
-                        onSelect: () => onDeleteChat(chat.id),
-                      });
-                    }
-                    return { title: chat.title, items };
-                  })}
-                  className={`group flex items-start justify-between gap-1 rounded-lg border px-2.5 py-2 transition-colors ${
-                    isSelected
-                      ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
-                      : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onSelectChat(chat.id);
-                      onCloseMobile();
-                    }}
-                    className="flex-1 min-w-0 text-left"
-                  >
-                    <div className="flex items-center gap-1.5">
-                      {isBusy && (
-                        <span
-                          className="h-2 w-2 rounded-full bg-sky-500 animate-pulse shrink-0"
-                          title="Идёт генерация ответа"
-                        />
-                      )}
-                      <span className="truncate text-[0.8125rem] font-medium">{chat.title}</span>
-                    </div>
-                    <div className="mt-0.5 flex items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
-                      <span>{chat.messages.length} сообщ.</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{chat.updatedAt}</span>
-                      {chat.systemPrompt && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="mwai-accent-text font-medium">Промпт</span>
-                        </>
-                      )}
-                    </div>
-                  </button>
-
-                  <div className="flex items-center gap-0.5 shrink-0 opacity-80 group-hover:opacity-100">
-                    <button
-                      type="button"
-                      onClick={() => onEditChat(chat)}
-                      aria-label={`Настроить чат ${chat.title}`}
-                      title="Переименовать и задать системный промпт"
-                      className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-800 dark:hover:bg-slate-700 dark:hover:text-slate-100"
-                    >
-                      <Pencil className="h-3.5 w-3.5" />
-                    </button>
-                    {chats.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteChat(chat.id)}
-                        aria-label={`Удалить чат ${chat.title}`}
-                        title="Удалить чат"
-                        className="rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-                </div>
-              );
-            })
-          : projects.map((proj) => {
-              const isSelected = proj.id === activeProjectId;
-              const isBusy = activeSlots.some(
-                (s) => s.scopeType === 'agent' && s.scopeId === proj.id,
-              );
-              return (
-                <button
-                  key={proj.id}
-                  type="button"
-                  data-testid={`sidebar-project-${proj.id}`}
-                  onClick={() => {
-                    onSelectProject(proj.id);
-                    onCloseMobile();
-                  }}
-                  {...bindContextMenu(() => {
-                    const items: ContextMenuItem[] = [
-                      {
-                        id: 'proj-open',
-                        label: 'Открыть проект',
-                        icon: <FolderGit2 className="h-3.5 w-3.5" />,
-                        onSelect: () => {
-                          onSelectProject(proj.id);
-                          onCloseMobile();
-                        },
-                      },
-                    ];
-                    if (onOpenProjectFolderInExplorer) {
-                      items.push({
-                        id: 'proj-explorer',
-                        label: 'Открыть папку в проводнике',
-                        icon: <FolderOpen className="h-3.5 w-3.5" />,
-                        onSelect: () => onOpenProjectFolderInExplorer(proj),
-                      });
-                    }
-                    items.push({
-                      id: 'proj-copy-path',
-                      label: 'Скопировать путь папки',
-                      icon: <Copy className="h-3.5 w-3.5" />,
-                      onSelect: () => {
-                        navigator.clipboard?.writeText(proj.rootPath).catch(() => {});
-                      },
-                    });
-                    if (onRefreshProject) {
-                      items.push({
-                        id: 'proj-refresh',
-                        label: 'Обновить дерево файлов и Git',
-                        icon: <RefreshCw className="h-3.5 w-3.5" />,
-                        dividerBefore: true,
-                        onSelect: () => onRefreshProject(proj.id),
-                      });
-                    }
-                    if (onConfigureProject) {
-                      items.push({
-                        id: 'proj-config',
-                        label: 'Настроить папку и --git-dir',
-                        icon: <Settings2 className="h-3.5 w-3.5" />,
-                        onSelect: () => onConfigureProject(proj),
-                      });
-                    }
-                    if (onDeleteProject && projects.length > 1) {
-                      items.push({
-                        id: 'proj-delete',
-                        label: 'Убрать проект из списка',
-                        icon: <Trash2 className="h-3.5 w-3.5" />,
-                        danger: true,
-                        dividerBefore: true,
-                        onSelect: () => onDeleteProject(proj.id),
-                      });
-                    }
-                    return { title: proj.name, items };
-                  })}
-                  className={`flex w-full flex-col rounded-lg border px-2.5 py-2 text-left transition-colors ${
-                    isSelected
-                      ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
-                      : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2 w-full">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      <span className="truncate text-[0.8125rem] font-medium">{proj.name}</span>
-                    </div>
-                    {isBusy && (
-                      <span
-                        className="h-2 w-2 rounded-full bg-sky-500 animate-pulse shrink-0"
-                        title="Агент выполняет задачу"
-                      />
-                    )}
-                  </div>
-                  <div className="mt-0.5 flex items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                    <span className="font-mono">{proj.gitBranch}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="capitalize">{proj.policy}</span>
-                    {proj.hasAgentsMd && (
-                      <>
-                        <span aria-hidden="true">·</span>
-                        <span className="text-emerald-600 dark:text-emerald-400">AGENTS.md</span>
-                      </>
-                    )}
-                  </div>
-                </button>
-              );
-            })}
+      {/* Dual History List: active mode section first, other section right below */}
+      <div className="flex-1 overflow-y-auto p-2 space-y-3">
+        {mode === 'chat' ? (
+          <>
+            {renderChatsSection()}
+            <div className="border-t border-slate-400/20 pt-2.5 dark:border-slate-700/45">
+              {renderProjectsSection()}
+            </div>
+          </>
+        ) : (
+          <>
+            {renderProjectsSection()}
+            <div className="border-t border-slate-400/20 pt-2.5 dark:border-slate-700/45">
+              {renderChatsSection()}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Live parallel tasks footer (shown ONLY when requests are genuinely active) */}

@@ -114,6 +114,8 @@ pub struct ProjectEntry {
     pub root_path: String,
     #[serde(default)]
     pub remote_repo: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
     pub git_dir_override: Option<String>,
     pub policy: AgentPolicy,
     pub has_agents_md: bool,
@@ -184,6 +186,11 @@ impl AppState {
         let base_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("mwai");
+        Self::load_with_base_dir(base_dir)
+    }
+
+    pub fn load_with_base_dir(base_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&base_dir);
         let chats_dir = base_dir.join("chats");
         let _ = fs::create_dir_all(&chats_dir);
 
@@ -488,6 +495,7 @@ impl AppState {
             name: clean_name,
             root_path: trimmed_root,
             remote_repo: trimmed_remote,
+            description: None,
             git_dir_override: git_dir_override.filter(|s| !s.trim().is_empty()),
             policy,
             has_agents_md,
@@ -497,6 +505,67 @@ impl AppState {
         self.projects.insert(0, entry.clone());
         self.save_projects()?;
         Ok(entry)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_project(
+        &mut self,
+        project_id: &str,
+        name: Option<String>,
+        root_path: Option<String>,
+        git_dir_override: Option<String>,
+        remote_repo: Option<String>,
+        description: Option<String>,
+        policy: Option<AgentPolicy>,
+    ) -> Result<ProjectEntry, String> {
+        let proj = self
+            .projects
+            .iter_mut()
+            .find(|p| p.id == project_id)
+            .ok_or_else(|| format!("Project not found: {project_id}"))?;
+
+        if let Some(n) = name {
+            let trimmed = n.trim();
+            if !trimmed.is_empty() {
+                proj.name = trimmed.to_string();
+            }
+        }
+        if let Some(rp) = root_path {
+            let trimmed = rp.trim().to_string();
+            proj.has_agents_md = !trimmed.is_empty()
+                && std::path::Path::new(&trimmed).join("AGENTS.md").is_file();
+            proj.root_path = trimmed;
+        }
+        if let Some(gd) = git_dir_override {
+            let trimmed = gd.trim().to_string();
+            proj.git_dir_override = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(rr) = remote_repo {
+            let trimmed = rr.trim().to_string();
+            proj.remote_repo = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(desc) = description {
+            let trimmed = desc.trim().to_string();
+            proj.description = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(pol) = policy {
+            proj.policy = pol;
+        }
+        let cloned = proj.clone();
+        self.save_projects()?;
+        Ok(cloned)
     }
 
     fn project_chat_file(&self, project_id: &str) -> PathBuf {
@@ -619,17 +688,21 @@ impl AppState {
     }
 
     pub fn save_providers(&self) -> Result<(), String> {
-        let _ = fs::create_dir_all(&self.data_dir);
+        fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("Не удалось создать папку данных {}: {e}", self.data_dir.display()))?;
         let path = self.data_dir.join("providers.json");
         let serialized = serde_json::to_string_pretty(&self.providers).map_err(|e| e.to_string())?;
-        fs::write(&path, serialized).map_err(|e| e.to_string())
+        fs::write(&path, serialized)
+            .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))
     }
 
     fn save_secrets(&self) -> Result<(), String> {
-        let _ = fs::create_dir_all(&self.data_dir);
+        fs::create_dir_all(&self.data_dir)
+            .map_err(|e| format!("Не удалось создать папку данных {}: {e}", self.data_dir.display()))?;
         let path = self.data_dir.join("secrets.json");
         let serialized = serde_json::to_string_pretty(&self.secrets).map_err(|e| e.to_string())?;
-        fs::write(&path, serialized).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized)
+            .map_err(|e| format!("Не удалось сохранить {}: {e}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -796,7 +869,11 @@ impl AppState {
     }
 
     fn persist_chat(&self, chat: &ChatSession) -> Result<(), String> {
-        let _ = fs::create_dir_all(&self.chats_dir);
+        fs::create_dir_all(&self.chats_dir)
+            .map_err(|e| format!("Не удалось создать папку чатов {}: {e}", self.chats_dir.display()))?;
+        if let Some(parent) = std::path::Path::new(&chat.storage_file).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
         let serialized = serde_json::to_string_pretty(chat).map_err(|e| e.to_string())?;
         fs::write(&chat.storage_file, serialized).map_err(|e| e.to_string())
     }
