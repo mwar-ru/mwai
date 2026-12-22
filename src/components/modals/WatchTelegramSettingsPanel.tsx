@@ -56,7 +56,6 @@ import {
 } from '../../core/notificationChannels';
 import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
 import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
-import { PathPickerInput } from '../ui/PathPickerInput';
 
 interface WatchTelegramSettingsPanelProps {
   settings: SettingsState;
@@ -72,6 +71,7 @@ interface WatchTelegramSettingsPanelProps {
   onUpdateTelegramUserAlias?: (key: string, alias: string) => void;
   onForgetTelegramUser?: (key: string) => void;
   onTestNotificationChannel?: (channel: NotificationChannelConfig) => Promise<string>;
+  onOpenSystemSettings?: () => void;
 }
 
 const HOOK_FILTER_ORDER: Array<'all' | TelegramHookEventCategory> = [
@@ -129,6 +129,7 @@ export function WatchTelegramSettingsPanel({
   onUpdateTelegramUserAlias,
   onForgetTelegramUser,
   onTestNotificationChannel,
+  onOpenSystemSettings,
 }: WatchTelegramSettingsPanelProps) {
   const tg: TelegramTriggerConfig = {
     ...createDefaultTelegramTriggerConfig(),
@@ -431,50 +432,25 @@ export function WatchTelegramSettingsPanel({
           </div>
         </div>
 
-        <div>
-          <label
-            htmlFor="watch-knowledge-folder-input"
-            className="mb-1 block font-medium text-slate-700 dark:text-slate-300"
-          >
-            Папка базы знаний и планов проектов
-          </label>
-          <PathPickerInput
-            id="watch-knowledge-folder-input"
-            mode="directory"
-            value={settings.watchKnowledgeFolder ?? DEFAULT_WATCH_KNOWLEDGE_FOLDER}
-            onChange={(next) =>
-              onUpdateSettings({
-                watchKnowledgeFolder: next || DEFAULT_WATCH_KNOWLEDGE_FOLDER,
-              })
-            }
-            dialogTitle="Выберите папку для сводок Watch и локальных планов"
-            placeholder={DEFAULT_WATCH_KNOWLEDGE_FOLDER}
-            ariaLabel="Папка базы знаний и планов проектов"
-            testId="watch-knowledge-folder-input"
-          />
-          <p className="mt-1 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-            Структура: <code>{'<папка>/<проект>/OVERVIEW.md'}</code>, <code>EVENTS.md</code>,{' '}
-            <code>PLAN.json</code>, <code>PLAN.md</code>.
-          </p>
-        </div>
-
-        <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/50">
-          <div>
-            <div className="font-medium text-slate-800 dark:text-slate-100">
-              Дублировать планы проектов в папку знаний (PLAN.json + PLAN.md)
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-slate-50/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/50">
+          <div className="min-w-0 flex-1">
+            <div className="text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
+              Папка базы знаний и планов:
             </div>
-            <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
-              Каждый созданный или обновлённый план автоматически сохраняется в читаемом Markdown.
+            <div className="truncate font-mono text-[0.6875rem] text-slate-600 dark:text-slate-400">
+              {settings.watchKnowledgeFolder || DEFAULT_WATCH_KNOWLEDGE_FOLDER}
             </div>
           </div>
-          <input
-            type="checkbox"
-            data-testid="sync-plans-knowledge-toggle"
-            checked={settings.syncPlansToKnowledgeFolder ?? true}
-            onChange={(e) => onUpdateSettings({ syncPlansToKnowledgeFolder: e.target.checked })}
-            className="h-4 w-4 accent-teal-600 shrink-0"
-          />
-        </label>
+          {onOpenSystemSettings && (
+            <button
+              type="button"
+              onClick={onOpenSystemSettings}
+              className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              Изменить в «Система»
+            </button>
+          )}
+        </div>
 
         <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/50">
           <div>

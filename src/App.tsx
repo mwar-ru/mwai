@@ -191,14 +191,18 @@ import {
   POLLINATIONS_DEFAULT_MODEL,
   POLLINATIONS_PROVIDER_ID,
   analyzeSyncConflict,
+  analyzeSyncWriteGuard,
   buildPortableSettingsJson,
   ensurePollinationsProvider,
   findMissingOsPathAliases,
+  haveSamePortableContent,
   isPathCompatibleWithPlatform,
   parseAndMergePortableSettings,
   resolveSyncConflictSelections,
+  threeWayMergePortablePayloads,
   type MissingOsPathAliasesResult,
   type PortableSettingsPayload,
+  type SyncBaseSnapshot,
   type SyncConflictAnalysis,
   type SyncConflictSectionId,
 } from './core/settingsSync';
@@ -438,12 +442,8 @@ const LAST_SEEN_VERSION_KEY = 'mwai_last_seen_version';
 const PREVIEW_SYNC_FILE_KEY = 'mwai_preview_sync_file_v1';
 const PREVIEW_SYNC_BACKUPS_KEY = 'mwai_preview_sync_backups_v1';
 const SYNC_BASE_STORAGE_KEY = 'mwai_sync_base_v1';
-
-interface SyncBaseSnapshot {
-  syncedAt: string;
-  localModifiedAt: string;
-  payload: PortableSettingsPayload;
-}
+const SYNC_KNOWN_BASES_STORAGE_KEY = 'mwai_sync_known_bases_v1';
+const MAX_KNOWN_SYNC_BASES = 10;
 
 function loadSyncBaseSnapshot(): SyncBaseSnapshot | null {
   try {
@@ -464,6 +464,34 @@ function loadSyncBaseSnapshot(): SyncBaseSnapshot | null {
 function saveSyncBaseSnapshot(snap: SyncBaseSnapshot): void {
   try {
     localStorage.setItem(SYNC_BASE_STORAGE_KEY, JSON.stringify(snap));
+  } catch {
+    // Ignore storage quota failure
+  }
+}
+
+function loadKnownSyncBases(): SyncBaseSnapshot[] {
+  try {
+    const raw = localStorage.getItem(SYNC_KNOWN_BASES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is SyncBaseSnapshot =>
+          Boolean(item && typeof item === 'object' && item.payload && typeof item.syncedAt === 'string'),
+      )
+      .slice(0, MAX_KNOWN_SYNC_BASES);
+  } catch {
+    return [];
+  }
+}
+
+function saveKnownSyncBases(bases: SyncBaseSnapshot[]): void {
+  try {
+    localStorage.setItem(
+      SYNC_KNOWN_BASES_STORAGE_KEY,
+      JSON.stringify(bases.slice(0, MAX_KNOWN_SYNC_BASES)),
+    );
   } catch {
     // Ignore storage quota failure
   }
@@ -736,6 +764,7 @@ export default function App() {
   const settingsRef = useRef<SettingsState>(settings);
   settingsRef.current = settings;
   const hydratedFromDiskRef = useRef(false);
+  const [hydratedReady, setHydratedReady] = useState(false);
 
   useEffect(() => {
     if (settingsRef.current.remoteConnectedHost?.trim()) return;
@@ -903,7 +932,20 @@ export default function App() {
   const [syncBackups, setSyncBackups] = useState<SyncBackupMeta[]>([]);
   const lastSyncPayloadRef = useRef<PortableSettingsPayload | null>(null);
   const initialSyncBase = useMemo(() => loadSyncBaseSnapshot(), []);
+  const initialKnownSyncBases = useMemo(() => loadKnownSyncBases(), []);
   const syncBaseSnapshotRef = useRef<SyncBaseSnapshot | null>(initialSyncBase);
+  const knownSyncBasesRef = useRef<SyncBaseSnapshot[]>(
+    initialKnownSyncBases.length > 0
+      ? initialKnownSyncBases
+      : initialSyncBase
+        ? [initialSyncBase]
+        : [],
+  );
+  const hydrationBaselinePayloadRef = useRef<PortableSettingsPayload | null>(null);
+  const hydrationBaselinePathsSigRef = useRef<string>('');
+  const lastObservedDiskRawRef = useRef<string | null>(null);
+  const syncPullInFlightRef = useRef<boolean>(false);
+  const syncOpChainRef = useRef<Promise<unknown>>(Promise.resolve());
   const localPortableModifiedAtRef = useRef<string>(
     initialSyncBase?.localModifiedAt || initialSyncBase?.syncedAt || '',
   );
@@ -911,6 +953,7 @@ export default function App() {
     analysis: SyncConflictAnalysis;
     localPayload: PortableSettingsPayload;
     incomingPayload: PortableSettingsPayload;
+    preMergedPayload?: PortableSettingsPayload;
     filePath: string;
     source: 'sync' | 'import';
   } | null>(null);
@@ -1876,34 +1919,82 @@ export default function App() {
     }
   };
 
+  const recordKnownSyncBase = (snap: SyncBaseSnapshot) => {
+    const head = snap.payload.changeHistory?.[0]?.id ?? '';
+    const dedupeKey = `${head}::${snap.syncedAt}`;
+    const next = [
+      snap,
+      ...knownSyncBasesRef.current.filter((item) => {
+        const itemHead = item.payload.changeHistory?.[0]?.id ?? '';
+        return `${itemHead}::${item.syncedAt}` !== dedupeKey;
+      }),
+    ].slice(0, MAX_KNOWN_SYNC_BASES);
+    knownSyncBasesRef.current = next;
+    saveKnownSyncBases(next);
+  };
+
+  const enqueueSyncOperation = <T,>(task: () => Promise<T>): Promise<T> => {
+    const run = syncOpChainRef.current.then(task, task);
+    syncOpChainRef.current = run.catch(() => undefined);
+    return run;
+  };
+
   const applyMergedProjects = (mergedProjects: ProjectSession[]) => {
+    const prevProjects = projectsRef.current;
     setProjects(mergedProjects);
     projectsRef.current = mergedProjects;
+    if (
+      mergedProjects.length > 0 &&
+      !mergedProjects.some((p) => p.id === activeProjectIdRef.current)
+    ) {
+      activeProjectIdRef.current = mergedProjects[0].id;
+      setActiveProjectId(mergedProjects[0].id);
+    }
     if (!isTauriRuntime() || isRemoteClientConnected()) return;
     const currentOs = settingsRef.current.platform;
-    for (const proj of mergedProjects) {
-      void invokeBackend('update_project', {
-        projectId: proj.id,
-        name: proj.name,
-        description: proj.description ?? null,
-        rootPath: proj.rootPath,
-        gitDirOverride: proj.gitDirOverride ?? null,
-        remoteRepo: proj.remoteRepo ?? null,
-        policy: proj.policy,
-      })
-        .then(() => {
+    const nextIds = new Set(mergedProjects.map((p) => p.id));
+    void (async () => {
+      for (const prev of prevProjects) {
+        if (!nextIds.has(prev.id)) {
+          await invokeBackend('remove_project', { projectId: prev.id }).catch(() => {});
+        }
+      }
+      // Persist in reverse order sequentially so Rust `insert(0, entry)` preserves list order without concurrent file races
+      for (let i = mergedProjects.length - 1; i >= 0; i -= 1) {
+        const proj = mergedProjects[i];
+        try {
+          await invokeBackend('update_project', {
+            projectId: proj.id,
+            name: proj.name,
+            description: proj.description ?? null,
+            rootPath: proj.rootPath,
+            gitDirOverride: proj.gitDirOverride ?? null,
+            remoteRepo: proj.remoteRepo ?? null,
+            policy: proj.policy,
+          });
           if (proj.rootPath.trim() && isPathCompatibleWithPlatform(proj.rootPath, currentOs)) {
             void hydrateProjectDetails(proj.id, { clearFilesOnError: false });
           }
-        })
-        .catch(() => {});
-    }
+        } catch {
+          // Ignore backend error per project while keeping state intact
+        }
+      }
+    })();
   };
+
+  const getOwnPlatformPathsSig = (s: SettingsState = settingsRef.current): string =>
+    JSON.stringify({
+      platform: s.platform,
+      chatsFolder: (s.chatsFolder || '').trim(),
+      projectsContextFolder: (s.projectsContextFolder || '').trim(),
+      watchKnowledgeFolder: (s.watchKnowledgeFolder || '').trim(),
+    });
 
   const applyPortablePayload = (
     rawJson: string,
-    opts?: { skipPathAliasPrompt?: boolean; markAsBaseSync?: boolean },
+    opts?: { skipPathAliasPrompt?: boolean; markAsBaseSync?: boolean; suppressToast?: boolean },
   ): { ok: boolean; summary: string; settings?: SettingsState; projects?: ProjectSession[] } => {
+    const prevMcpServers = mcpServersRef.current;
     const merged = parseAndMergePortableSettings(rawJson, {
       settings: settingsRef.current,
       providers: providersRef.current,
@@ -1918,34 +2009,73 @@ export default function App() {
     settingsRef.current = merged.settings;
     setProviders(merged.providers);
     providersRef.current = merged.providers;
-    if (
-      isTauriRuntime() &&
-      !isRemoteClientConnected() &&
-      merged.settings.chatsFolder.trim() &&
-      merged.settings.chatsFolder.trim() !== prevChatsFolder.trim()
-    ) {
-      void handleApplyChatsFolder(merged.settings.chatsFolder);
-    }
     setMcpServers(merged.mcpServers);
     mcpServersRef.current = merged.mcpServers;
     setSlashCommands(merged.slashCommands);
     slashCommandsRef.current = merged.slashCommands;
     setSelfLearningRules(merged.selfLearningRules);
     selfLearningRulesRef.current = merged.selfLearningRules;
+
+    if (isTauriRuntime() && !isRemoteClientConnected()) {
+      if (
+        merged.settings.chatsFolder.trim() &&
+        merged.settings.chatsFolder.trim() !== prevChatsFolder.trim()
+      ) {
+        void handleApplyChatsFolder(merged.settings.chatsFolder);
+      }
+      persistSlashCommandsToRust(merged.slashCommands);
+      for (const prov of merged.providers) {
+        void invokeBackend('upsert_provider', { provider: mapUiProviderToRust(prov) }).catch(
+          () => {},
+        );
+      }
+      const nextMcpIds = new Set(merged.mcpServers.map((m) => m.id));
+      for (const oldMcp of prevMcpServers) {
+        if (!nextMcpIds.has(oldMcp.id)) {
+          void invokeBackend('delete_mcp_server', { mcpId: oldMcp.id }).catch(() => {});
+        }
+      }
+      for (const srv of merged.mcpServers) {
+        void invokeBackend('upsert_mcp_server', { server: mapUiMcpToRust(srv) }).catch(() => {});
+      }
+      void invokeBackend('save_self_learning_rules', {
+        rules: merged.selfLearningRules,
+      }).catch(() => {});
+    }
+
     if (merged.projects) {
       applyMergedProjects(merged.projects);
     }
 
+    const appliedLocalPayload = buildPortableSettingsJson({
+      appVersion: currentVersion,
+      settings: merged.settings,
+      providers: merged.providers,
+      mcpServers: merged.mcpServers,
+      slashCommands: merged.slashCommands,
+      selfLearningRules: merged.selfLearningRules,
+      projects: merged.projects ?? projectsRef.current,
+      deviceName: getClientDeviceLabel(),
+      previousPayload: merged.rawPayload,
+    });
+    try {
+      hydrationBaselinePayloadRef.current = JSON.parse(appliedLocalPayload) as PortableSettingsPayload;
+    } catch {
+      hydrationBaselinePayloadRef.current = merged.rawPayload;
+    }
+    hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig(merged.settings);
+
     const syncedAt = merged.rawPayload.exportedAt || new Date().toISOString();
+    const appliedBase: SyncBaseSnapshot = {
+      syncedAt,
+      localModifiedAt: syncedAt,
+      payload: merged.rawPayload,
+    };
+    recordKnownSyncBase(appliedBase);
     if (opts?.markAsBaseSync !== false) {
-      const nextBase: SyncBaseSnapshot = {
-        syncedAt,
-        localModifiedAt: syncedAt,
-        payload: merged.rawPayload,
-      };
-      syncBaseSnapshotRef.current = nextBase;
+      syncBaseSnapshotRef.current = appliedBase;
       localPortableModifiedAtRef.current = syncedAt;
-      saveSyncBaseSnapshot(nextBase);
+      saveSyncBaseSnapshot(appliedBase);
     }
 
     if (!opts?.skipPathAliasPrompt) {
@@ -1959,7 +2089,9 @@ export default function App() {
     }
 
     appendLog('info', 'settings::import', merged.summary);
-    showToast(merged.summary);
+    if (!opts?.suppressToast) {
+      showToast(merged.summary);
+    }
     return {
       ok: true,
       summary: merged.summary,
@@ -1989,7 +2121,7 @@ export default function App() {
 
   const importOrCheckConflict = (
     rawJson: string,
-    opts: { filePath: string; source: 'sync' | 'import' },
+    opts: { filePath: string; source: 'sync' | 'import'; silentIfUnchanged?: boolean },
   ): { ok: boolean; summary: string } => {
     try {
       const incomingParsed = JSON.parse(rawJson) as PortableSettingsPayload;
@@ -1998,24 +2130,86 @@ export default function App() {
       }
       const baseSnap = syncBaseSnapshotRef.current;
       const localPayload = buildCurrentPortablePayload();
-      const conflict = analyzeSyncConflict({
+      const mergeRes = threeWayMergePortablePayloads({
         basePayload: baseSnap?.payload ?? null,
+        knownBases: knownSyncBasesRef.current,
         localPayload,
         incomingPayload: incomingParsed,
         localUpdatedAt: localPortableModifiedAtRef.current,
+        targetPlatform: settingsRef.current.platform,
       });
-      if (conflict.hasConflict) {
+
+      if (mergeRes.status === 'identical') {
+        const syncedAt = incomingParsed.exportedAt || new Date().toISOString();
+        const nextBase: SyncBaseSnapshot = {
+          syncedAt,
+          localModifiedAt: syncedAt,
+          payload: incomingParsed,
+        };
+        lastSyncPayloadRef.current = incomingParsed;
+        syncBaseSnapshotRef.current = nextBase;
+        hydrationBaselinePayloadRef.current = localPayload;
+        hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig();
+        localPortableModifiedAtRef.current = syncedAt;
+        saveSyncBaseSnapshot(nextBase);
+        recordKnownSyncBase(nextBase);
+        return { ok: true, summary: 'Настройки уже актуальны.' };
+      }
+
+      if (mergeRes.status === 'stale_incoming' || mergeRes.status === 'keep_local') {
+        if (opts.source === 'sync' && opts.filePath) {
+          window.setTimeout(() => {
+            void handleSyncSettingsWrite(opts.filePath);
+          }, 120);
+        }
+        return {
+          ok: true,
+          summary: 'Локальная версия содержит более новые изменения — отправляем их в файл синхронизации.',
+        };
+      }
+
+      if (mergeRes.status === 'conflict') {
         setSyncConflictState({
-          analysis: conflict,
+          analysis: mergeRes.analysis,
           localPayload,
           incomingPayload: incomingParsed,
+          preMergedPayload: mergeRes.mergedPayload,
           filePath: opts.filePath,
           source: opts.source,
         });
-        const msg = `Обнаружены расходящиеся изменения (${conflict.items.length}) — выберите нужные настройки в окне сверки.`;
+        const msg = `Обнаружены расходящиеся изменения (${mergeRes.analysis.items.length}) — выберите нужные настройки в окне сверки.`;
         showToast(msg);
         return { ok: true, summary: msg };
       }
+
+      if (mergeRes.status === 'merged') {
+        const incomingAt = incomingParsed.exportedAt || new Date().toISOString();
+        const diskBase: SyncBaseSnapshot = {
+          syncedAt: incomingAt,
+          localModifiedAt: incomingAt,
+          payload: incomingParsed,
+        };
+        recordKnownSyncBase(diskBase);
+        if (mergeRes.needsWriteBackToDisk) {
+          // Record incoming disk state as the common base so subsequent write pushes the local union cleanly
+          syncBaseSnapshotRef.current = diskBase;
+          saveSyncBaseSnapshot(diskBase);
+          localPortableModifiedAtRef.current = new Date().toISOString();
+        }
+        const applied = applyPortablePayload(JSON.stringify(mergeRes.mergedPayload), {
+          markAsBaseSync: !mergeRes.needsWriteBackToDisk,
+          skipPathAliasPrompt: opts.silentIfUnchanged,
+          suppressToast: opts.silentIfUnchanged && !mergeRes.needsApplyLocally,
+        });
+        if (applied.ok && mergeRes.needsWriteBackToDisk && opts.source === 'sync' && opts.filePath) {
+          window.setTimeout(() => {
+            void handleSyncSettingsWrite(opts.filePath, ['3-стороннее объединение изменений']);
+          }, 150);
+        }
+        return applied;
+      }
+
+      // mergeRes.status === 'pull_incoming'
       return applyPortablePayload(rawJson);
     } catch (err) {
       const msg = formatError(err, 'Не удалось импортировать настройки JSON');
@@ -2081,108 +2275,203 @@ export default function App() {
     filePath: string,
     changeSummaryOverride?: string[],
     opts?: { forceOverwrite?: boolean },
-  ): Promise<{ ok: boolean; summary: string }> => {
-    const target = filePath.trim();
-    if (!target) {
-      return { ok: false, summary: 'Укажите путь к файлу синхронизации.' };
-    }
-    const deviceName = getClientDeviceLabel();
-    const curSettings = settingsRef.current;
-
-    let existingDiskRaw: string | null = null;
-    let previousPayload: PortableSettingsPayload | null = lastSyncPayloadRef.current;
-    try {
-      existingDiskRaw = isTauriRuntime()
-        ? await readAbsTextFile(target)
-        : localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
-      if (existingDiskRaw && !previousPayload) {
-        previousPayload = JSON.parse(existingDiskRaw) as PortableSettingsPayload;
+  ): Promise<{ ok: boolean; summary: string }> =>
+    enqueueSyncOperation(async () => {
+      const target = filePath.trim();
+      if (!target) {
+        return { ok: false, summary: 'Укажите путь к файлу синхронизации.' };
       }
-    } catch {
-      existingDiskRaw = null;
-    }
+      const deviceName = getClientDeviceLabel();
+      const curSettings = settingsRef.current;
 
-    if (!opts?.forceOverwrite && existingDiskRaw) {
+      let existingDiskRaw: string | null = null;
+      let previousPayload: PortableSettingsPayload | null = lastSyncPayloadRef.current;
+      let diskPayload: PortableSettingsPayload | null = null;
+      let diskReadError: string | null = null;
       try {
-        const diskPayload = JSON.parse(existingDiskRaw) as PortableSettingsPayload;
-        const baseSnap = syncBaseSnapshotRef.current;
-        const baseMs = baseSnap?.syncedAt ? Date.parse(baseSnap.syncedAt) : 0;
-        const diskMs = diskPayload?.exportedAt ? Date.parse(diskPayload.exportedAt) : 0;
-        if (
-          Number.isFinite(diskMs) &&
-          (!Number.isFinite(baseMs) || baseMs === 0 || diskMs > baseMs + 1000) &&
-          diskPayload.exportedByDevice !== deviceName
-        ) {
+        existingDiskRaw = isTauriRuntime()
+          ? await readAbsTextFile(target)
+          : localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
+        if (existingDiskRaw && existingDiskRaw.trim()) {
+          diskPayload = JSON.parse(existingDiskRaw) as PortableSettingsPayload;
+          if (!previousPayload) {
+            previousPayload = diskPayload;
+          }
+        }
+      } catch (err) {
+        const msg = formatError(err, 'Не удалось прочитать файл синхронизации');
+        // Distinguish "file truly does not exist yet" from transient OneDrive/Syncthing sharing locks or partial JSON writes
+        const isNotFound = /not found|no such file|os error 2\b|os error 3\b|не найден/i.test(msg);
+        if (!isNotFound && (lastObservedDiskRawRef.current || syncBaseSnapshotRef.current)) {
+          diskReadError = msg;
+        }
+        existingDiskRaw = null;
+        diskPayload = null;
+      }
+
+      if (diskReadError && !opts?.forceOverwrite) {
+        appendLog('warn', 'settings::sync', `Файл занят или обновляется облаком — запись отложена (${diskReadError})`);
+        return { ok: false, summary: 'Файл синхронизации временно занят облачным клиентом — повтор автоматически.' };
+      }
+
+      const ownPathsChanged =
+        hydrationBaselinePathsSigRef.current !== '' &&
+        getOwnPlatformPathsSig(curSettings) !== hydrationBaselinePathsSigRef.current;
+
+      if (!opts?.forceOverwrite && existingDiskRaw && diskPayload) {
+        try {
           const localPayload = buildCurrentPortablePayload();
-          const conflict = analyzeSyncConflict({
-            basePayload: baseSnap?.payload ?? null,
+          const guard = analyzeSyncWriteGuard({
+            basePayload: syncBaseSnapshotRef.current?.payload ?? null,
+            knownBases: knownSyncBasesRef.current,
             localPayload,
-            incomingPayload: diskPayload,
+            diskPayload,
             localUpdatedAt: localPortableModifiedAtRef.current,
+            currentDeviceName: deviceName,
+            targetPlatform: curSettings.platform,
           });
-          if (conflict.hasConflict) {
+
+          if (guard.action === 'noop' && !ownPathsChanged) {
+            lastObservedDiskRawRef.current = existingDiskRaw;
+            lastSyncPayloadRef.current = diskPayload;
+            hydrationBaselinePayloadRef.current = localPayload;
+            hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig(curSettings);
+            const syncedAt = diskPayload.exportedAt || new Date().toISOString();
+            const nextBase: SyncBaseSnapshot = {
+              syncedAt,
+              localModifiedAt: syncedAt,
+              payload: diskPayload,
+            };
+            syncBaseSnapshotRef.current = nextBase;
+            localPortableModifiedAtRef.current = syncedAt;
+            saveSyncBaseSnapshot(nextBase);
+            recordKnownSyncBase(nextBase);
+            return { ok: true, summary: guard.reason };
+          }
+
+          if (guard.action === 'conflict') {
             setSyncConflictState({
-              analysis: conflict,
+              analysis: guard.analysis,
               localPayload,
               incomingPayload: diskPayload,
               filePath: target,
               source: 'sync',
             });
-            const msg = 'Файл синхронизации обновлён другим устройством — выберите нужные настройки в окне сверки.';
-            showToast(msg);
-            return { ok: false, summary: msg };
+            showToast(guard.reason);
+            return { ok: false, summary: guard.reason };
           }
+
+          if (guard.action === 'pull_only') {
+            lastObservedDiskRawRef.current = existingDiskRaw;
+            const pulled = applyPortablePayload(existingDiskRaw);
+            appendLog('info', 'settings::sync', `${guard.reason} (${pulled.summary})`);
+            return { ok: pulled.ok, summary: guard.reason };
+          }
+
+          if (guard.action === 'merge_and_write') {
+            applyPortablePayload(guard.mergedJson, {
+              markAsBaseSync: false,
+              skipPathAliasPrompt: true,
+              suppressToast: true,
+            });
+            previousPayload = diskPayload;
+          }
+        } catch {
+          // Ignore unparseable existing file and continue writing
         }
-      } catch {
-        // Ignore unparseable existing file and continue writing
       }
-    }
 
-    const json = buildPortableSettingsJson({
-      appVersion: currentVersion,
-      settings: curSettings,
-      providers: providersRef.current,
-      mcpServers: mcpServersRef.current,
-      slashCommands: slashCommandsRef.current,
-      selfLearningRules: selfLearningRulesRef.current,
-      projects: projectsRef.current,
-      deviceName,
-      previousPayload,
-      changeSummaryOverride,
-    });
-    const parsedWritten = JSON.parse(json) as PortableSettingsPayload;
-    lastSyncPayloadRef.current = parsedWritten;
+      const latestSettings = settingsRef.current;
+      const json = buildPortableSettingsJson({
+        appVersion: currentVersion,
+        settings: latestSettings,
+        providers: providersRef.current,
+        mcpServers: mcpServersRef.current,
+        slashCommands: slashCommandsRef.current,
+        selfLearningRules: selfLearningRulesRef.current,
+        projects: projectsRef.current,
+        deviceName,
+        previousPayload,
+        changeSummaryOverride,
+      });
+      const parsedWritten = JSON.parse(json) as PortableSettingsPayload;
+      lastSyncPayloadRef.current = parsedWritten;
 
-    if (!isTauriRuntime()) {
-      try {
-        const prevContent = localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
-        if (prevContent) {
-          const prevParsed = JSON.parse(prevContent) as Partial<PortableSettingsPayload>;
-          const prevDevice = prevParsed.exportedByDevice || deviceName;
-          const prevPlatform = prevParsed.sourcePlatform || curSettings.platform;
-          const stamp = new Date().toISOString();
-          const id = `preview-bak-${Date.now()}`;
-          const existing = loadPreviewSyncBackups();
-          const prevLatestChange = prevParsed.changeHistory?.[0]?.changes?.join(', ') || '';
-          const nextEntries = [
-            {
-              meta: {
-                file_name: `${stamp.slice(0, 19).replace(/[:T]/g, '-')}_${prevPlatform}_${prevDevice.slice(0, 18)}.json`,
-                path: id,
-                saved_at: prevParsed.exportedAt || stamp,
-                device_name: prevDevice,
-                platform: prevPlatform,
-                size_bytes: prevContent.length,
-                summary: prevLatestChange || 'Снимок настроек',
+      if (!isTauriRuntime()) {
+        try {
+          const prevContent = localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
+          if (prevContent) {
+            const prevParsed = JSON.parse(prevContent) as Partial<PortableSettingsPayload>;
+            const prevDevice = prevParsed.exportedByDevice || deviceName;
+            const prevPlatform = prevParsed.sourcePlatform || latestSettings.platform;
+            const stamp = new Date().toISOString();
+            const id = `preview-bak-${Date.now()}`;
+            const existing = loadPreviewSyncBackups();
+            const prevLatestChange = prevParsed.changeHistory?.[0]?.changes?.join(', ') || '';
+            const nextEntries = [
+              {
+                meta: {
+                  file_name: `${stamp.slice(0, 19).replace(/[:T]/g, '-')}_${prevPlatform}_${prevDevice.slice(0, 18)}.json`,
+                  path: id,
+                  saved_at: prevParsed.exportedAt || stamp,
+                  device_name: prevDevice,
+                  platform: prevPlatform,
+                  size_bytes: prevContent.length,
+                  summary: prevLatestChange || 'Снимок настроек',
+                },
+                content: prevContent,
               },
-              content: prevContent,
-            },
-            ...existing,
-          ].slice(0, 12);
-          localStorage.setItem(PREVIEW_SYNC_BACKUPS_KEY, JSON.stringify(nextEntries));
-          setSyncBackups(nextEntries.map((e) => e.meta));
+              ...existing,
+            ].slice(0, 12);
+            localStorage.setItem(PREVIEW_SYNC_BACKUPS_KEY, JSON.stringify(nextEntries));
+            setSyncBackups(nextEntries.map((e) => e.meta));
+          }
+          localStorage.setItem(PREVIEW_SYNC_FILE_KEY, json);
+          lastObservedDiskRawRef.current = json;
+          hydrationBaselinePayloadRef.current = parsedWritten;
+          hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig(latestSettings);
+          const syncedAt = parsedWritten.exportedAt || new Date().toISOString();
+          const nextBase: SyncBaseSnapshot = {
+            syncedAt,
+            localModifiedAt: syncedAt,
+            payload: parsedWritten,
+          };
+          syncBaseSnapshotRef.current = nextBase;
+          localPortableModifiedAtRef.current = syncedAt;
+          saveSyncBaseSnapshot(nextBase);
+          recordKnownSyncBase(nextBase);
+          setSettings((prev) => {
+            const next = {
+              ...prev,
+              settingsSyncLastSyncedAt: syncedAt,
+              settingsSyncHistory: parsedWritten.changeHistory ?? prev.settingsSyncHistory,
+              platformPaths: parsedWritten.platformPaths ?? prev.platformPaths,
+            };
+            settingsRef.current = next;
+            return next;
+          });
+          const summary = `Синхронизировано без секретов (превью-зеркало ${target})`;
+          appendLog('info', 'settings::sync', summary);
+          return { ok: true, summary };
+        } catch (err) {
+          return { ok: false, summary: formatError(err, 'Не удалось сохранить превью-конфиг.') };
         }
-        localStorage.setItem(PREVIEW_SYNC_FILE_KEY, json);
+      }
+
+      try {
+        const backups = await writeSyncSettingsWithBackup({
+          path: target,
+          content: json,
+          deviceName,
+          platform: latestSettings.platform,
+        });
+        if (!backups) {
+          return { ok: false, summary: 'Не удалось записать файл синхронизации.' };
+        }
+        setSyncBackups(backups);
+        lastObservedDiskRawRef.current = json;
+        hydrationBaselinePayloadRef.current = parsedWritten;
+        hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig(latestSettings);
         const syncedAt = parsedWritten.exportedAt || new Date().toISOString();
         const nextBase: SyncBaseSnapshot = {
           syncedAt,
@@ -2192,83 +2481,75 @@ export default function App() {
         syncBaseSnapshotRef.current = nextBase;
         localPortableModifiedAtRef.current = syncedAt;
         saveSyncBaseSnapshot(nextBase);
-        setSettings((prev) => ({
-          ...prev,
-          settingsSyncLastSyncedAt: syncedAt,
-          settingsSyncHistory: parsedWritten.changeHistory ?? prev.settingsSyncHistory,
-          platformPaths: parsedWritten.platformPaths ?? prev.platformPaths,
-        }));
-        const summary = `Синхронизировано без секретов (превью-зеркало ${target})`;
+        recordKnownSyncBase(nextBase);
+        setSettings((prev) => {
+          const next = {
+            ...prev,
+            settingsSyncLastSyncedAt: syncedAt,
+            settingsSyncHistory: parsedWritten.changeHistory ?? prev.settingsSyncHistory,
+            platformPaths: parsedWritten.platformPaths ?? prev.platformPaths,
+          };
+          settingsRef.current = next;
+          return next;
+        });
+        const summary = `Синхронизировано без секретов в ${target} (резервных копий: ${backups.length})`;
         appendLog('info', 'settings::sync', summary);
         return { ok: true, summary };
       } catch (err) {
-        return { ok: false, summary: formatError(err, 'Не удалось сохранить превью-конфиг.') };
+        return { ok: false, summary: formatError(err, 'Не удалось записать файл синхронизации.') };
       }
-    }
-
-    try {
-      const backups = await writeSyncSettingsWithBackup({
-        path: target,
-        content: json,
-        deviceName,
-        platform: curSettings.platform,
-      });
-      if (!backups) {
-        return { ok: false, summary: 'Не удалось записать файл синхронизации.' };
-      }
-      setSyncBackups(backups);
-      const syncedAt = parsedWritten.exportedAt || new Date().toISOString();
-      const nextBase: SyncBaseSnapshot = {
-        syncedAt,
-        localModifiedAt: syncedAt,
-        payload: parsedWritten,
-      };
-      syncBaseSnapshotRef.current = nextBase;
-      localPortableModifiedAtRef.current = syncedAt;
-      saveSyncBaseSnapshot(nextBase);
-      setSettings((prev) => ({
-        ...prev,
-        settingsSyncLastSyncedAt: syncedAt,
-        settingsSyncHistory: parsedWritten.changeHistory ?? prev.settingsSyncHistory,
-        platformPaths: parsedWritten.platformPaths ?? prev.platformPaths,
-      }));
-      const summary = `Синхронизировано без секретов в ${target} (резервных копий: ${backups.length})`;
-      appendLog('info', 'settings::sync', summary);
-      return { ok: true, summary };
-    } catch (err) {
-      return { ok: false, summary: formatError(err, 'Не удалось записать файл синхронизации.') };
-    }
-  };
+    });
 
   const handleSyncSettingsRead = async (
     filePath: string,
-  ): Promise<{ ok: boolean; summary: string }> => {
-    const target = filePath.trim();
-    if (!target) {
-      return { ok: false, summary: 'Укажите путь к файлу синхронизации.' };
-    }
-    if (!isTauriRuntime()) {
-      const content = localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
-      if (!content) {
-        return {
-          ok: false,
-          summary: 'Превью-файл синхронизации ещё не записан. Нажмите «Записать сейчас».',
-        };
+    opts?: { silentIfUnchanged?: boolean; skipRawCache?: boolean },
+  ): Promise<{ ok: boolean; summary: string }> =>
+    enqueueSyncOperation(async () => {
+      const target = filePath.trim();
+      if (!target) {
+        return { ok: false, summary: 'Укажите путь к файлу синхронизации.' };
       }
-      await handleRefreshSyncBackups(target);
-      return importOrCheckConflict(content, { filePath: target, source: 'sync' });
-    }
-    try {
-      const content = await readAbsTextFile(target);
-      if (content === null) {
-        return { ok: false, summary: 'Не удалось прочитать файл синхронизации.' };
+      if (!isTauriRuntime()) {
+        const content = localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
+        if (!content) {
+          return {
+            ok: false,
+            summary: 'Превью-файл синхронизации ещё не записан. Нажмите «Записать сейчас».',
+          };
+        }
+        lastObservedDiskRawRef.current = content;
+        await handleRefreshSyncBackups(target);
+        return importOrCheckConflict(content, {
+          filePath: target,
+          source: 'sync',
+          silentIfUnchanged: opts?.silentIfUnchanged,
+        });
       }
-      void handleRefreshSyncBackups(target);
-      return importOrCheckConflict(content, { filePath: target, source: 'sync' });
-    } catch (err) {
-      return { ok: false, summary: formatError(err, 'Не удалось прочитать файл синхронизации.') };
-    }
-  };
+      try {
+        const content = await readAbsTextFile(target);
+        if (content === null || !content.trim()) {
+          return { ok: false, summary: 'Не удалось прочитать файл синхронизации.' };
+        }
+        if (!opts?.skipRawCache && opts?.silentIfUnchanged && content === lastObservedDiskRawRef.current) {
+          return { ok: true, summary: 'Файл синхронизации не изменился.' };
+        }
+        const prevRaw = lastObservedDiskRawRef.current;
+        const result = importOrCheckConflict(content, {
+          filePath: target,
+          source: 'sync',
+          silentIfUnchanged: opts?.silentIfUnchanged,
+        });
+        if (result.ok) {
+          lastObservedDiskRawRef.current = content;
+          void handleRefreshSyncBackups(target);
+        } else if (prevRaw) {
+          lastObservedDiskRawRef.current = prevRaw;
+        }
+        return result;
+      } catch (err) {
+        return { ok: false, summary: formatError(err, 'Не удалось прочитать файл синхронизации.') };
+      }
+    });
 
   const handleRestoreSyncBackup = async (
     backupPath: string,
@@ -2373,10 +2654,21 @@ export default function App() {
     [projects],
   );
 
+  const hasUnsyncedPortableChanges = (): boolean => {
+    const currentLocal = buildCurrentPortablePayload();
+    const baseline = hydrationBaselinePayloadRef.current ?? syncBaseSnapshotRef.current?.payload;
+    const contentChanged = baseline ? !haveSamePortableContent(currentLocal, baseline) : false;
+    const pathsChanged =
+      hydrationBaselinePathsSigRef.current !== '' &&
+      getOwnPlatformPathsSig() !== hydrationBaselinePathsSigRef.current;
+    return contentChanged || pathsChanged;
+  };
+
   // Track local modification timestamp for smart 3-way cloud sync conflict checks
   useEffect(() => {
     if (isTauriRuntime() && !hydratedFromDiskRef.current) return;
     if (settingsRef.current.remoteConnectedHost?.trim()) return;
+    if (!hasUnsyncedPortableChanges()) return;
     localPortableModifiedAtRef.current = new Date().toISOString();
   }, [
     mcpServers,
@@ -2399,6 +2691,7 @@ export default function App() {
     settings.maxAgentSteps,
     settings.modelContextOverrides,
     settings.modelReasoningOverrides,
+    settings.notificationChannels,
     settings.projectsContextFolder,
     settings.promptTemplates,
     settings.soundsEnabled,
@@ -2415,15 +2708,17 @@ export default function App() {
     slashCommands,
   ]);
 
-  // Auto-write secret-free settings to the configured local sync file (with conflict guard & OS-safe paths)
+  // Auto-write secret-free settings to the configured local sync file (only when local portable state truly changed)
   useEffect(() => {
     if (!isTauriRuntime() || !hydratedFromDiskRef.current) return;
     if (settings.remoteConnectedHost?.trim()) return;
     if (syncConflictState) return;
     const syncPath = (settings.settingsSyncFilePath ?? '').trim();
     if (!settings.settingsSyncEnabled || !syncPath) return;
+    if (!hasUnsyncedPortableChanges()) return;
     const timer = window.setTimeout(() => {
       if (settingsRef.current.remoteConnectedHost?.trim()) return;
+      if (!hasUnsyncedPortableChanges()) return;
       void handleSyncSettingsWrite(syncPath);
     }, 1100);
     return () => window.clearTimeout(timer);
@@ -2450,6 +2745,7 @@ export default function App() {
     settings.maxAgentSteps,
     settings.modelContextOverrides,
     settings.modelReasoningOverrides,
+    settings.notificationChannels,
     settings.projectsContextFolder,
     settings.promptTemplates,
     settings.remoteConnectedHost,
@@ -2467,6 +2763,53 @@ export default function App() {
     settings.watchKnowledgeFolder,
     settings.webSearchEnabled,
     slashCommands,
+  ]);
+
+  // Auto-pull incoming changes from OneDrive/Syncthing sync file on window focus and fast 4s watcher
+  useEffect(() => {
+    if (!isTauriRuntime() || !hydratedFromDiskRef.current) return;
+    if (settings.remoteConnectedHost?.trim()) return;
+    if (syncConflictState) return;
+    const syncPath = (settings.settingsSyncFilePath ?? '').trim();
+    if (!settings.settingsSyncEnabled || !syncPath) return;
+
+    const runBackgroundPull = async () => {
+      if (syncPullInFlightRef.current || settingsRef.current.remoteConnectedHost?.trim()) return;
+      syncPullInFlightRef.current = true;
+      try {
+        await handleSyncSettingsRead(syncPath, { silentIfUnchanged: true });
+      } finally {
+        syncPullInFlightRef.current = false;
+      }
+    };
+
+    const onFocusOrVisible = () => {
+      if (document.visibilityState === 'hidden') return;
+      void runBackgroundPull();
+    };
+    window.addEventListener('focus', onFocusOrVisible);
+    document.addEventListener('visibilitychange', onFocusOrVisible);
+    const startupFollowupId = window.setTimeout(() => {
+      if (document.visibilityState !== 'hidden') {
+        void runBackgroundPull();
+      }
+    }, 1_500);
+    const intervalId = window.setInterval(() => {
+      if (document.visibilityState === 'hidden') return;
+      void runBackgroundPull();
+    }, 4_000);
+    return () => {
+      window.removeEventListener('focus', onFocusOrVisible);
+      document.removeEventListener('visibilitychange', onFocusOrVisible);
+      window.clearTimeout(startupFollowupId);
+      window.clearInterval(intervalId);
+    };
+  }, [
+    hydratedReady,
+    settings.settingsSyncEnabled,
+    settings.settingsSyncFilePath,
+    settings.remoteConnectedHost,
+    syncConflictState,
   ]);
 
   const handleCreateManualPlan = (goal: string, steps: string[]) => {
@@ -2651,20 +2994,23 @@ export default function App() {
               typeof snap?.minimize_to_tray === 'boolean' ||
               typeof snap?.autostart_enabled === 'boolean')
           ) {
-            setSettings((prev) => ({
-              ...prev,
+            const hydratedSettings: SettingsState = {
+              ...settingsRef.current,
               platform:
-                detectedPlatform ?? (snap?.is_desktop === false ? 'android' : prev.platform),
-              chatsFolder: snap?.chats_dir || prev.chatsFolder,
+                detectedPlatform ??
+                (snap?.is_desktop === false ? 'android' : settingsRef.current.platform),
+              chatsFolder: snap?.chats_dir || settingsRef.current.chatsFolder,
               minimizeToTray:
                 typeof snap?.minimize_to_tray === 'boolean'
                   ? snap.minimize_to_tray
-                  : prev.minimizeToTray,
+                  : settingsRef.current.minimizeToTray,
               autostartEnabled:
                 typeof snap?.autostart_enabled === 'boolean'
                   ? snap.autostart_enabled
-                  : prev.autostartEnabled,
-            }));
+                  : settingsRef.current.autostartEnabled,
+            };
+            settingsRef.current = hydratedSettings;
+            setSettings(hydratedSettings);
           }
           if (!cancelled && Array.isArray(snap?.providers)) {
             const rawMapped = snap.providers.map(mapRustProviderToUi);
@@ -2678,6 +3024,7 @@ export default function App() {
                 }).catch(() => {});
               }
             }
+            providersRef.current = mapped;
             setProviders(mapped);
             setSelectedProviderId((prev) =>
               rawMapped.length === 0
@@ -2713,7 +3060,9 @@ export default function App() {
               const savedPlan = diskPlans[rp.id];
               return savedPlan !== undefined ? { ...uiProj, plan: savedPlan } : uiProj;
             });
-            setProjects((prev) => mergeProjectsOnHydration(mappedProjects, prev));
+            const mergedProjects = mergeProjectsOnHydration(mappedProjects, projectsRef.current);
+            projectsRef.current = mergedProjects;
+            setProjects(mergedProjects);
             const targetProjectId = mappedProjects.some((p) => p.id === initial.activeProjectId)
               ? initial.activeProjectId
               : mappedProjects[0].id;
@@ -2722,13 +3071,19 @@ export default function App() {
             );
             void hydrateProjectDetails(targetProjectId);
           } else if (!cancelled && resolvedRuntimePlatform !== 'windows') {
-            setProjects((prev) => sanitizeSeedProjectsForPlatform(prev, resolvedRuntimePlatform));
+            const sanitizedProjects = sanitizeSeedProjectsForPlatform(
+              projectsRef.current,
+              resolvedRuntimePlatform,
+            );
+            projectsRef.current = sanitizedProjects;
+            setProjects(sanitizedProjects);
           }
           if (
             !cancelled &&
             Array.isArray(snap?.self_learning_rules) &&
             snap.self_learning_rules.length > 0
           ) {
+            selfLearningRulesRef.current = snap.self_learning_rules;
             setSelfLearningRules(snap.self_learning_rules);
           }
           let loadedMcpServers: McpServerConfig[] = [];
@@ -2746,19 +3101,41 @@ export default function App() {
             mcpServersRef.current = loadedMcpServers;
           }
           if (!cancelled && Array.isArray(snap?.slash_commands) && snap.slash_commands.length > 0) {
-            setSlashCommands(
-              snap.slash_commands.map((c) => ({
-                command: c.command,
-                description: c.description,
-                category: c.category,
-                runOnStartup: c.run_on_startup,
-                agentAvailable: Boolean(c.agent_available),
-                executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
-                script: c.script || undefined,
-              })),
-            );
+            const loadedCommands: SlashCommandConfig[] = snap.slash_commands.map((c) => ({
+              command: c.command,
+              description: c.description,
+              category: c.category,
+              runOnStartup: c.run_on_startup,
+              agentAvailable: Boolean(c.agent_available),
+              executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
+              script: c.script || undefined,
+            }));
+            slashCommandsRef.current = loadedCommands;
+            setSlashCommands(loadedCommands);
           }
+
+          // Capture post-hydration baseline BEFORE enabling auto-write so hydration never triggers a false write!
+          hydrationBaselinePayloadRef.current = buildCurrentPortablePayload();
+          hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig(settingsRef.current);
+
+          // Startup auto-pull from shared sync file before enabling auto-write
+          const startupSyncPath = (settingsRef.current.settingsSyncFilePath ?? '').trim();
+          if (
+            !cancelled &&
+            settingsRef.current.settingsSyncEnabled &&
+            startupSyncPath &&
+            !settingsRef.current.remoteConnectedHost?.trim()
+          ) {
+            await handleSyncSettingsRead(startupSyncPath, {
+              silentIfUnchanged: true,
+              skipRawCache: true,
+            });
+          }
+
           hydratedFromDiskRef.current = true;
+          if (!cancelled) {
+            setHydratedReady(true);
+          }
           // Auto-probe enabled remote HTTP/SSE MCP servers in the background so Chat & Agent see their tools immediately.
           const autoProbeTargets = loadedMcpServers.filter(
             (m) => m.enabled && m.transport === 'http_sse' && /^https?:\/\//i.test(m.target.trim()),
@@ -13180,6 +13557,17 @@ export default function App() {
             choices,
             targetPlatform: settingsRef.current.platform,
           });
+          // Preserve auto-merged non-conflicting collection additions computed during 3-way merge
+          const conflictIds = new Set(cur.analysis.items.map((item) => item.id));
+          if (cur.preMergedPayload) {
+            if (!conflictIds.has('providers')) resolvedPayload.providers = cur.preMergedPayload.providers;
+            if (!conflictIds.has('mcp')) resolvedPayload.mcpServers = cur.preMergedPayload.mcpServers;
+            if (!conflictIds.has('commands')) resolvedPayload.slashCommands = cur.preMergedPayload.slashCommands;
+            if (!conflictIds.has('rules')) resolvedPayload.selfLearningRules = cur.preMergedPayload.selfLearningRules;
+            if (!conflictIds.has('projects') && cur.preMergedPayload.projects) {
+              resolvedPayload.projects = cur.preMergedPayload.projects;
+            }
+          }
           const resolvedJson = JSON.stringify(resolvedPayload);
           const applied = applyPortablePayload(resolvedJson, { markAsBaseSync: true });
           setSyncConflictState(null);

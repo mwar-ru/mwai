@@ -14,12 +14,14 @@ import {
   EyeOff,
   FileDown,
   FolderGit2,
+  FolderOpen,
   FolderSync,
   Globe,
   History,
   KeyRound,
   Loader2,
   Maximize2,
+  Monitor,
   Palette,
   Pencil,
   Play,
@@ -70,6 +72,7 @@ import {
   type ProviderPreset,
 } from '../../core/providerPresets';
 import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
+import { DEFAULT_WATCH_KNOWLEDGE_FOLDER } from '../../core/watchKnowledge';
 import {
   detectClientDeviceLabel,
   formatRemoteSyncSummary,
@@ -118,6 +121,7 @@ import type {
 
 export type SettingsSection =
   | 'hub'
+  | 'system'
   | 'providers'
   | 'prompts_memory'
   | 'search_mcp'
@@ -125,7 +129,6 @@ export type SettingsSection =
   | 'watch_telegram'
   | 'data_sync'
   | 'appearance'
-  | 'sounds_power'
   | 'remote'
   | 'updates_logs';
 
@@ -845,22 +848,16 @@ export function SettingsDrawer({
     icon: React.ReactNode;
   }> = [
     {
+      id: 'system',
+      title: powerCopy.hubTitle,
+      subtitle: powerCopy.hubSubtitle,
+      icon: <Monitor className="h-4 w-4 text-rose-600 dark:text-rose-400" />,
+    },
+    {
       id: 'providers',
-      title: 'Провайдеры, модели и параллельность',
+      title: 'Провайдеры и модели',
       subtitle: `${providers.length} провайдеров · лимиты параллельных запросов`,
       icon: <Cpu className="h-4 w-4 text-sky-600 dark:text-sky-400" />,
-    },
-    {
-      id: 'prompts_memory',
-      title: 'Инструкции и самообучение',
-      subtitle: `Базовые промпты Агент/Чат · ${selfLearningRules.filter((r) => r.enabled).length} правил памяти`,
-      icon: <BookOpen className="h-4 w-4 text-violet-600 dark:text-violet-400" />,
-    },
-    {
-      id: 'search_mcp',
-      title: 'Поиск, MCP (HTTP/stdio) и /-команды',
-      subtitle: `${mcpServers.length} MCP-серверов · ${slashCommands.length} команд`,
-      icon: <Search className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />,
     },
     {
       id: 'agent_git',
@@ -871,42 +868,48 @@ export function SettingsDrawer({
       icon: <FolderGit2 className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
     },
     {
+      id: 'search_mcp',
+      title: 'Поиск, MCP и /-команды',
+      subtitle: `${mcpServers.length} MCP-серверов · ${slashCommands.length} команд`,
+      icon: <Search className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />,
+    },
+    {
+      id: 'prompts_memory',
+      title: 'Промпты и память',
+      subtitle: `Системные инструкции · ${selfLearningRules.filter((r) => r.enabled).length} правил`,
+      icon: <BookOpen className="h-4 w-4 text-violet-600 dark:text-violet-400" />,
+    },
+    {
       id: 'watch_telegram',
-      title: 'Слежение (Watch), триггеры и Telegram',
+      title: 'Watch, триггеры и Telegram',
       subtitle: settings.telegramConfig?.enabled
-        ? `База знаний · Telegram активен${settings.telegramConfig.botUsername ? ` (@${settings.telegramConfig.botUsername.replace(/^@/, '')})` : ''}`
-        : 'Папка знаний, шаблоны сводок и Telegram-бот без сервера',
+        ? `Наблюдение CI · Telegram активен${settings.telegramConfig.botUsername ? ` (@${settings.telegramConfig.botUsername.replace(/^@/, '')})` : ''}`
+        : 'Наблюдение CI · Telegram-бот и HTTP Webhook',
       icon: <Eye className="h-4 w-4 text-teal-600 dark:text-teal-400" />,
     },
     {
       id: 'data_sync',
-      title: 'Данные, экспорт и синхронизация',
+      title: 'Синхронизация и бэкапы',
       subtitle: settings.settingsSyncEnabled && settings.settingsSyncFilePath
-        ? 'Файл синхронизации активен (без токенов)'
-        : 'Экспорт JSON/Markdown · бэкапы · синхронизация',
+        ? 'Общий файл синхронизации активен (без токенов)'
+        : 'Синхронизация между устройствами · экспорт · бэкапы',
       icon: <Database className="h-4 w-4 text-teal-600 dark:text-teal-400" />,
     },
     {
       id: 'appearance',
-      title: 'Оформление, тема, цвета и обои',
+      title: 'Оформление и масштаб',
       subtitle: `Тема: ${settings.theme === 'dark' ? 'Тёмная' : settings.theme === 'light' ? 'Светлая' : 'Системная'} · Акцент: ${normalizeHexColor(settings.accentColor)} · Узор: ${settings.wallpaperIntensity}%`,
       icon: <Palette className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />,
     },
     {
-      id: 'sounds_power',
-      title: powerCopy.hubTitle,
-      subtitle: powerCopy.hubSubtitle,
-      icon: <Bell className="h-4 w-4 text-rose-600 dark:text-rose-400" />,
-    },
-    {
       id: 'remote',
-      title: 'Удалённый доступ (Host / Client)',
-      subtitle: `Порт ${settings.remoteHostPort} · LAN / Tailscale + PWA`,
+      title: 'Удалённый доступ',
+      subtitle: `Remote Host · порт ${settings.remoteHostPort} · клиент и PWA`,
       icon: <Globe className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />,
     },
     {
       id: 'updates_logs',
-      title: 'Обновления, Patch Notes и Системный лог',
+      title: 'Обновления и журнал',
       subtitle: updateResult?.has_update
         ? `Доступна v${updateResult.latest_version} (текущая v${currentVersion})`
         : `v${currentVersion} · ${logs.length} записей в журнале`,
@@ -2567,52 +2570,18 @@ export function SettingsDrawer({
           {section === 'agent_git' && (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
               <div className="space-y-4">
-                <div className="space-y-3 rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
-                  <div className="font-semibold text-slate-900 dark:text-slate-100">
-                    Папки хранения
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white/55 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/45">
+                  <div className="min-w-0 flex-1 text-[0.6875rem] text-slate-600 dark:text-slate-300">
+                    Основные папки (чаты, контексты проектов, база знаний Watch) вынесены в раздел{' '}
+                    <strong className="text-slate-900 dark:text-slate-100">«Система»</strong>.
                   </div>
-                  <PathPickerInput
-                    mode="directory"
-                    label="Фиксированная папка хранения отдельных чатов"
-                    value={settings.chatsFolder}
-                    onChange={(val) => {
-                      setChatsFolderNotice(null);
-                      onUpdateSettings({ chatsFolder: val });
-                    }}
-                    onCommit={(val) => {
-                      void handleCommitChatsFolder(val);
-                    }}
-                    commitButtonLabel={chatsFolderBusy ? 'Применяю…' : 'Применить'}
-                    helperText={
-                      settings.chatsFolder.trim() !== appliedChatsFolder.trim()
-                        ? 'Путь изменён — нажмите «Применить» или Enter, чтобы сохранить и перенести папку чатов.'
-                        : 'Общая папка приложения: в ней сохраняются и загружаются отдельные JSON-файлы чатов.'
-                    }
-                    placeholder="C:\Users\...\Documents\mwai\chats"
-                    dialogTitle="Выберите папку хранения чатов"
-                    testId="input-chats-folder"
-                  />
-                  {chatsFolderNotice && (
-                    <div
-                      data-testid="chats-folder-notice"
-                      className={`rounded-lg px-2.5 py-1.5 text-[0.6875rem] ${
-                        chatsFolderNotice.ok
-                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                          : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
-                      }`}
-                    >
-                      {chatsFolderNotice.text}
-                    </div>
-                  )}
-                  <PathPickerInput
-                    mode="directory"
-                    label="Общая папка контекстов проектов"
-                    value={settings.projectsContextFolder}
-                    onChange={(val) => onUpdateSettings({ projectsContextFolder: val })}
-                    placeholder="C:\Users\...\Documents\mwai\projects"
-                    dialogTitle="Выберите общую папку контекстов проектов"
-                    testId="input-projects-context-folder"
-                  />
+                  <button
+                    type="button"
+                    onClick={() => setSection('system')}
+                    className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    Открыть «Система»
+                  </button>
                 </div>
 
                 {/* Git identity & Forge service settings */}
@@ -4113,80 +4082,175 @@ export function SettingsDrawer({
             );
           })()}
 
-          {section === 'sounds_power' && (
+          {section === 'system' && (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
-              <div className="space-y-3">
-              {isDesktop && (
-                <div className="rounded-xl border border-amber-300/70 bg-amber-50/70 p-3.5 dark:border-amber-500/35 dark:bg-amber-950/25">
-                  <label className="flex items-start gap-2.5">
-                    <input
-                      type="checkbox"
-                      checked={settings.keepAwakeDesktop}
-                      onChange={(e) => onUpdateSettings({ keepAwakeDesktop: e.target.checked })}
-                      className="mt-0.5 h-4 w-4 accent-sky-600"
-                    />
+              <div className="space-y-4">
+                <div
+                  data-testid="system-paths-card"
+                  className="space-y-3 rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                      <FolderOpen className="h-4 w-4 text-teal-600 dark:text-teal-400" />
+                      Основные пути и папки хранения
+                    </div>
+                    {onOpenPathAliasSetup && (
+                      <button
+                        type="button"
+                        onClick={onOpenPathAliasSetup}
+                        className="inline-flex items-center gap-1 rounded-lg border border-teal-500/35 bg-teal-500/10 px-2 py-1 text-[0.6875rem] font-medium text-teal-800 hover:bg-teal-500/20 dark:text-teal-200"
+                      >
+                        <FolderSync className="h-3 w-3" />
+                        Алиасы ОС{missingPathAliasCount > 0 ? ` (${missingPathAliasCount})` : ''}
+                      </button>
+                    )}
+                  </div>
+                  <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                    Все ключевые директории приложения на этом устройстве. Для кросс-платформенной работы в облаке пути каждой ОС запоминаются отдельно.
+                  </div>
+
+                  <PathPickerInput
+                    mode="directory"
+                    label="Фиксированная папка хранения отдельных чатов"
+                    value={settings.chatsFolder}
+                    onChange={(val) => {
+                      setChatsFolderNotice(null);
+                      onUpdateSettings({ chatsFolder: val });
+                    }}
+                    onCommit={(val) => {
+                      void handleCommitChatsFolder(val);
+                    }}
+                    commitButtonLabel={chatsFolderBusy ? 'Применяю…' : 'Применить'}
+                    helperText={
+                      settings.chatsFolder.trim() !== appliedChatsFolder.trim()
+                        ? 'Путь изменён — нажмите «Применить» или Enter, чтобы сохранить и перенести папку чатов.'
+                        : 'Общая папка приложения: в ней сохраняются и загружаются отдельные JSON-файлы чатов.'
+                    }
+                    placeholder="C:\Users\...\Documents\mwai\chats"
+                    dialogTitle="Выберите папку хранения чатов"
+                    testId="input-chats-folder"
+                  />
+                  {chatsFolderNotice && (
+                    <div
+                      data-testid="chats-folder-notice"
+                      className={`rounded-lg px-2.5 py-1.5 text-[0.6875rem] ${
+                        chatsFolderNotice.ok
+                          ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      }`}
+                    >
+                      {chatsFolderNotice.text}
+                    </div>
+                  )}
+
+                  <PathPickerInput
+                    mode="directory"
+                    label="Общая папка контекстов проектов"
+                    value={settings.projectsContextFolder}
+                    onChange={(val) => onUpdateSettings({ projectsContextFolder: val })}
+                    placeholder="C:\Users\...\Documents\mwai\projects"
+                    dialogTitle="Выберите общую папку контекстов проектов"
+                    testId="input-projects-context-folder"
+                  />
+
+                  <PathPickerInput
+                    id="watch-knowledge-folder-input"
+                    mode="directory"
+                    label="Папка базы знаний Watch и планов проектов"
+                    value={settings.watchKnowledgeFolder ?? DEFAULT_WATCH_KNOWLEDGE_FOLDER}
+                    onChange={(next) =>
+                      onUpdateSettings({
+                        watchKnowledgeFolder: next || DEFAULT_WATCH_KNOWLEDGE_FOLDER,
+                      })
+                    }
+                    helperText="Хранит OVERVIEW.md, EVENTS.md, PLAN.json и PLAN.md по каждому проекту."
+                    dialogTitle="Выберите папку для сводок Watch и локальных планов"
+                    placeholder={DEFAULT_WATCH_KNOWLEDGE_FOLDER}
+                    ariaLabel="Папка базы знаний и планов проектов"
+                    testId="watch-knowledge-folder-input"
+                  />
+
+                  <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/50">
                     <div>
-                      <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                        <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                        {powerCopy.keepAwakeTitle}
+                      <div className="font-medium text-slate-800 dark:text-slate-100">
+                        Дублировать планы проектов в папку знаний (PLAN.json + PLAN.md)
                       </div>
-                      <div className="mt-1 text-slate-600 dark:text-slate-400">
-                        {powerCopy.keepAwakeDescription}
+                      <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                        Каждый созданный или обновлённый план автоматически сохраняется в Markdown.
                       </div>
                     </div>
+                    <input
+                      type="checkbox"
+                      data-testid="sync-plans-knowledge-toggle"
+                      checked={settings.syncPlansToKnowledgeFolder ?? true}
+                      onChange={(e) => onUpdateSettings({ syncPlansToKnowledgeFolder: e.target.checked })}
+                      className="h-4 w-4 accent-teal-600 shrink-0"
+                    />
                   </label>
                 </div>
-              )}
 
-              <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                <label className="flex flex-1 items-center gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={settings.soundsEnabled}
-                    onChange={(e) => onUpdateSettings({ soundsEnabled: e.target.checked })}
-                    className="h-4 w-4 mwai-accent-checkbox"
-                  />
-                  <span className="font-medium text-slate-800 dark:text-slate-200">
-                    Звуковые сигналы завершения ответа и одобрений
-                  </span>
-                </label>
-                <button
-                  type="button"
-                  onClick={onTestSound}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
-                >
-                  <Volume2 className="h-3.5 w-3.5" />
-                  Проверить звук
-                </button>
+                <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50">
+                  <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                    <Bell className="h-4 w-4 text-rose-600 dark:text-rose-400" />
+                    Звуки и уведомления ОС
+                  </div>
+                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/80 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                    <label className="flex flex-1 items-center gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={settings.soundsEnabled}
+                        onChange={(e) => onUpdateSettings({ soundsEnabled: e.target.checked })}
+                        className="h-4 w-4 mwai-accent-checkbox"
+                      />
+                      <span className="font-medium text-slate-800 dark:text-slate-200">
+                        Звуковые сигналы завершения ответа и одобрений
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      onClick={onTestSound}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                    >
+                      <Volume2 className="h-3.5 w-3.5" />
+                      Проверить звук
+                    </button>
+                  </div>
+
+                  <label className="flex items-center justify-between rounded-lg border border-slate-200/80 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                    <span className="font-medium text-slate-800 dark:text-slate-200">
+                      Нативные системные уведомления ОС
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={settings.notificationsEnabled}
+                      onChange={(e) => onUpdateSettings({ notificationsEnabled: e.target.checked })}
+                      className="h-4 w-4 accent-sky-600"
+                    />
+                  </label>
+                </div>
               </div>
 
-              <label className="flex items-center justify-between rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                <span className="font-medium text-slate-800 dark:text-slate-200">
-                  Нативные системные уведомления ОС
-                </span>
-                <input
-                  type="checkbox"
-                  checked={settings.notificationsEnabled}
-                  onChange={(e) => onUpdateSettings({ notificationsEnabled: e.target.checked })}
-                  className="h-4 w-4 accent-sky-600"
-                />
-              </label>
-
-              </div>
-              <div className="space-y-3">
+              <div className="space-y-4">
                 {isDesktop ? (
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
-                    <label className="flex items-start justify-between gap-3">
+                  <div
+                    data-testid="system-desktop-behavior-card"
+                    className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3"
+                  >
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Автозапуск, трей и питание (ПК)
+                    </div>
+                    <label className="flex items-start justify-between gap-3 rounded-lg border border-slate-200/80 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
                       <div>
                         <div className="font-semibold text-slate-900 dark:text-slate-100">
                           {powerCopy.autostartTitle}
                         </div>
-                        <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                        <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                           {powerCopy.autostartDescription}
                         </div>
                       </div>
                       <input
                         type="checkbox"
+                        data-testid="toggle-autostart-enabled"
                         checked={settings.autostartEnabled}
                         onChange={(e) => onUpdateSettings({ autostartEnabled: e.target.checked })}
                         aria-label={powerCopy.autostartTitle}
@@ -4194,12 +4258,12 @@ export function SettingsDrawer({
                       />
                     </label>
 
-                    <label className="flex items-start justify-between gap-3 border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                    <label className="flex items-start justify-between gap-3 rounded-lg border border-slate-200/80 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
                       <div>
                         <div className="font-semibold text-slate-900 dark:text-slate-100">
                           Сворачивать в системный трей при закрытии окна
                         </div>
-                        <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                        <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                           Кнопка закрытия скрывает окно в трей вместо остановки активных запросов.
                           Вернуть окно можно кликом по иконке в трее, полностью выйти — через меню трея
                           или <code className="font-mono">Ctrl+Q</code>.
@@ -4213,7 +4277,43 @@ export function SettingsDrawer({
                       />
                     </label>
 
-                    <div className="border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                    <label className="flex items-start gap-2.5 rounded-lg border border-amber-300/70 bg-amber-50/70 p-2.5 dark:border-amber-500/35 dark:bg-amber-950/25">
+                      <input
+                        type="checkbox"
+                        checked={settings.keepAwakeDesktop}
+                        onChange={(e) => onUpdateSettings({ keepAwakeDesktop: e.target.checked })}
+                        className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
+                      />
+                      <div>
+                        <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                          <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                          {powerCopy.keepAwakeTitle}
+                        </div>
+                        <div className="mt-0.5 text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                          {powerCopy.keepAwakeDescription}
+                        </div>
+                      </div>
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={onQuitApp}
+                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-500/40 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/50"
+                    >
+                      <Power className="h-3.5 w-3.5" />
+                      {powerCopy.quitButtonLabel}
+                    </button>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
+                    Системный жест «Назад» закрывает открытые окна и подразделы по одному уровню.
+                    Выход из приложения выполняется только с корневого экрана «Чат».
+                  </div>
+                )}
+
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
+                  {isDesktop && (
+                    <div>
                       <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
                         Горячие клавиши
                       </div>
@@ -4241,48 +4341,44 @@ export function SettingsDrawer({
                         ))}
                       </div>
                     </div>
-
-                    <button
-                      type="button"
-                      onClick={onQuitApp}
-                      className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-700 hover:bg-rose-100 dark:border-rose-500/40 dark:bg-rose-950/30 dark:text-rose-300 dark:hover:bg-rose-950/50"
-                    >
-                      <Power className="h-3.5 w-3.5" />
-                      {powerCopy.quitButtonLabel}
-                    </button>
-                  </div>
-                ) : (
-                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400">
-                    Системный жест «Назад» закрывает открытые окна и подразделы по одному уровню.
-                    Выход из приложения выполняется только с корневого экрана «Чат».
-                  </div>
-                )}
-
-                <div className="flex items-center justify-between rounded-xl border border-slate-200 px-3 py-2.5 dark:border-slate-800">
-                  <span className="text-slate-600 dark:text-slate-400">
-                    {isTauri ? 'Платформа устройства:' : 'Предпросмотр платформы:'}
-                  </span>
-                  {isTauri ? (
-                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                      {getPlatformDisplayLabel(settings.platform)}
-                    </span>
-                  ) : (
-                    <AnimatedSelect<PlatformKind>
-                      value={settings.platform}
-                      onChange={(next) => onUpdateSettings({ platform: next })}
-                      ariaLabel="Платформа устройства"
-                      placement="top"
-                      align="right"
-                      size="sm"
-                      className="w-36"
-                      options={[
-                        { value: 'windows', label: 'Windows' },
-                        { value: 'linux', label: 'Linux' },
-                        { value: 'macos', label: 'macOS' },
-                        { value: 'android', label: 'Android' },
-                      ]}
-                    />
                   )}
+
+                  <div className="space-y-2 border-t border-slate-200/80 pt-2.5 first:border-t-0 first:pt-0 dark:border-slate-800">
+                    <div className="flex items-center justify-between">
+                      <span className="text-slate-600 dark:text-slate-400">
+                        {isTauri ? 'Платформа устройства:' : 'Предпросмотр платформы:'}
+                      </span>
+                      {isTauri ? (
+                        <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                          {getPlatformDisplayLabel(settings.platform)}
+                        </span>
+                      ) : (
+                        <AnimatedSelect<PlatformKind>
+                          value={settings.platform}
+                          onChange={(next) => onUpdateSettings({ platform: next })}
+                          ariaLabel="Платформа устройства"
+                          placement="top"
+                          align="right"
+                          size="sm"
+                          className="w-36"
+                          options={[
+                            { value: 'windows', label: 'Windows' },
+                            { value: 'linux', label: 'Linux' },
+                            { value: 'macos', label: 'macOS' },
+                            { value: 'android', label: 'Android' },
+                          ]}
+                        />
+                      )}
+                    </div>
+                    {detectedDeviceLabel && (
+                      <div className="flex items-center justify-between text-[0.6875rem]">
+                        <span className="text-slate-500 dark:text-slate-400">Имя устройства:</span>
+                        <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
+                          {detectedDeviceLabel}
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             </div>
@@ -5071,6 +5167,7 @@ export function SettingsDrawer({
               onUpdateTelegramUserAlias={onUpdateTelegramUserAlias}
               onForgetTelegramUser={onForgetTelegramUser}
               onTestNotificationChannel={onTestNotificationChannel}
+              onOpenSystemSettings={() => setSection('system')}
             />
           )}
           </div>

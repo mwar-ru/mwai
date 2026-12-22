@@ -109,8 +109,8 @@ export function getSettingsPowerCopy(
 ): SettingsPowerCopy {
   if (platform === 'android') {
     return {
-      hubTitle: 'Звук и уведомления',
-      hubSubtitle: 'Сигналы завершения и системные уведомления Android',
+      hubTitle: 'Система',
+      hubSubtitle: 'Основные пути · звуки и уведомления Android',
       autostartTitle: '',
       autostartDescription: '',
       keepAwakeTitle: '',
@@ -119,7 +119,7 @@ export function getSettingsPowerCopy(
     };
   }
 
-  const trayText = prefs.minimizeToTray ? 'в трей' : 'обычное закрытие';
+  const trayText = prefs.minimizeToTray ? 'трей' : 'обычное закрытие';
   const autostartText = prefs.autostartEnabled ? 'автозапуск вкл.' : 'автозапуск выкл.';
   const autostartDescription =
     platform === 'windows'
@@ -131,9 +131,9 @@ export function getSettingsPowerCopy(
           : 'Запускает mwai автоматически при входе в систему на ПК.';
 
   return {
-    hubTitle: 'Звук, питание, автозапуск и хоткеи',
-    hubSubtitle: `${autostartText} · ${trayText} · Ctrl+Q — выход`,
-    autostartTitle: 'Запускать mwai при включении ПК',
+    hubTitle: 'Система',
+    hubSubtitle: `Пути хранения · ${autostartText} · ${trayText} · хоткеи`,
+    autostartTitle: 'Запускать mwai вместе с устройством (при входе в систему)',
     autostartDescription,
     keepAwakeTitle: 'Не выключать экран и не уводить ПК в сон при работе моделей',
     keepAwakeDescription:

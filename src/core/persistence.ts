@@ -270,6 +270,7 @@ export function mergeProjectsOnHydration(
       ...remote,
       description: remote.description ?? localMatch.description,
       remoteRepo: remote.remoteRepo ?? localMatch.remoteRepo,
+      platformPaths: remote.platformPaths ?? localMatch.platformPaths,
       watchConfig: localMatch.watchConfig,
       watchState: localMatch.watchState,
       messages: remote.messages.length > 0 ? remote.messages : localMatch.messages,

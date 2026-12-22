@@ -4,14 +4,24 @@ import {
   POLLINATIONS_DEFAULT_MODEL,
   POLLINATIONS_PROVIDER_ID,
   analyzeSyncConflict,
+  analyzeSyncWriteGuard,
   buildPortableSettingsJson,
   ensurePollinationsProvider,
   findMissingOsPathAliases,
+  haveSamePortableContent,
   parseAndMergePortableSettings,
   resolveSyncConflictSelections,
+  threeWayMergePortablePayloads,
+  type SyncBaseSnapshot,
 } from './settingsSync';
 import { SEED_PROJECTS, SEED_SETTINGS } from '../data/seedData';
-import type { McpServerConfig, ProviderConfig, SelfLearningRule, SlashCommandConfig } from '../types/mwai';
+import type {
+  McpServerConfig,
+  ProjectSession,
+  ProviderConfig,
+  SelfLearningRule,
+  SlashCommandConfig,
+} from '../types/mwai';
 
 test('ensurePollinationsProvider adds Pollinations AI on empty or existing list and favorites openai-fast', () => {
   const empty = ensurePollinationsProvider([]);
@@ -692,6 +702,323 @@ test('provider sync shares provider list and config while keeping models and fav
   assert.equal(analysis.hasConflict, false);
   assert.equal(analysis.items.length, 0);
 });
+
+test('analyzeSyncWriteGuard prevents PC #2 from overwriting new slash commands added on PC #1', () => {
+  const initialCommands: SlashCommandConfig[] = [
+    { command: '/help', description: 'Help', category: 'builtin' },
+  ];
+  const basePayload = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.2',
+      deviceName: 'PC-1',
+      settings: { ...SEED_SETTINGS, platform: 'windows' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: initialCommands,
+      selfLearningRules: [],
+    }),
+  );
+  basePayload.exportedAt = '2026-12-22T09:00:00.000Z';
+
+  // PC #1 adds two new custom slash commands and syncs to OneDrive
+  const pc1Commands: SlashCommandConfig[] = [
+    ...initialCommands,
+    { command: '/deploy', description: 'Deploy app', category: 'custom', script: 'sh:npm run build' },
+    { command: '/check', description: 'Run lint', category: 'custom', script: 'sh:npm run lint' },
+  ];
+  const diskPayloadFromPc1 = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.2',
+      deviceName: 'PC-1',
+      settings: { ...SEED_SETTINGS, platform: 'windows' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: pc1Commands,
+      selfLearningRules: [],
+      previousPayload: basePayload,
+    }),
+  );
+  diskPayloadFromPc1.exportedAt = '2026-12-22T10:00:00.000Z';
+
+  // PC #2 launches later with its stale local state (still only /help)
+  const stalePc2Local = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.2',
+      deviceName: 'PC-2',
+      settings: { ...SEED_SETTINGS, platform: 'windows' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: initialCommands,
+      selfLearningRules: [],
+    }),
+  );
+  stalePc2Local.exportedAt = '2026-12-22T10:30:00.000Z';
+
+  // 1) Guard MUST refuse to overwrite disk and MUST ask to pull PC #1's commands instead
+  const guardStale = analyzeSyncWriteGuard({
+    basePayload,
+    localPayload: stalePc2Local,
+    diskPayload: diskPayloadFromPc1,
+    localUpdatedAt: stalePc2Local.exportedAt,
+    currentDeviceName: 'PC-2',
+    targetPlatform: 'windows',
+  });
+  assert.equal(guardStale.action, 'pull_only');
+
+  // 2) Fresh PC #2 with NO base snapshot pointing at existing OneDrive file must also pull_only
+  const guardNoBase = analyzeSyncWriteGuard({
+    basePayload: null,
+    localPayload: stalePc2Local,
+    diskPayload: diskPayloadFromPc1,
+    localUpdatedAt: '',
+    currentDeviceName: 'PC-2',
+    targetPlatform: 'windows',
+  });
+  assert.equal(guardNoBase.action, 'pull_only');
+
+  // 3) After PC #2 pulls PC #1's file, portable content is equal -> guard MUST return noop (no clobber / no device-stamp flip!)
+  const syncedPc2Local = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.2',
+      deviceName: 'PC-2',
+      settings: { ...SEED_SETTINGS, platform: 'windows' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: pc1Commands,
+      selfLearningRules: [],
+    }),
+  );
+  assert.equal(haveSamePortableContent(syncedPc2Local, diskPayloadFromPc1), true);
+  const guardSynced = analyzeSyncWriteGuard({
+    basePayload: diskPayloadFromPc1,
+    localPayload: syncedPc2Local,
+    diskPayload: diskPayloadFromPc1,
+    localUpdatedAt: diskPayloadFromPc1.exportedAt,
+    currentDeviceName: 'PC-2',
+    targetPlatform: 'windows',
+  });
+  assert.equal(guardSynced.action, 'noop');
+
+  // 4) If PC #2 changed theme (appearance) while PC #1 added commands (disjoint edits) -> auto-merges cleanly without losing either!
+  const editedPc2Local = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.2',
+      deviceName: 'PC-2',
+      settings: { ...SEED_SETTINGS, platform: 'windows', theme: 'light' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: initialCommands,
+      selfLearningRules: [],
+    }),
+  );
+  const guardDisjoint = analyzeSyncWriteGuard({
+    basePayload,
+    localPayload: editedPc2Local,
+    diskPayload: diskPayloadFromPc1,
+    localUpdatedAt: '2026-12-22T10:25:00.000Z',
+    currentDeviceName: 'PC-2',
+    targetPlatform: 'windows',
+  });
+  assert.equal(guardDisjoint.action, 'merge_and_write');
+  if (guardDisjoint.action === 'merge_and_write') {
+    const mergedObj = JSON.parse(guardDisjoint.mergedJson);
+    assert.equal(mergedObj.settings.theme, 'light');
+    assert.ok(mergedObj.slashCommands.some((c: SlashCommandConfig) => c.command === '/deploy'));
+  }
+
+  // 4b) If BOTH PC #1 and PC #2 modified the SAME setting (theme: system vs light) -> conflict modal!
+  const diskAlsoChangedTheme = {
+    ...diskPayloadFromPc1,
+    settings: { ...diskPayloadFromPc1.settings, theme: 'system' as const },
+  };
+  const guardOverlap = analyzeSyncWriteGuard({
+    basePayload,
+    localPayload: editedPc2Local,
+    diskPayload: diskAlsoChangedTheme,
+    localUpdatedAt: '2026-12-22T10:25:00.000Z',
+    currentDeviceName: 'PC-2',
+    targetPlatform: 'windows',
+  });
+  assert.equal(guardOverlap.action, 'conflict');
+
+  // 5) When disk matches base (no remote edits) and PC #2 adds a command -> safe to write
+  const pc2AddedCmdLocal = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.2',
+      deviceName: 'PC-2',
+      settings: { ...SEED_SETTINGS, platform: 'windows' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [
+        ...initialCommands,
+        { command: '/new', description: 'New', category: 'custom', script: 'sh:echo ok' },
+      ],
+      selfLearningRules: [],
+    }),
+  );
+  const guardWrite = analyzeSyncWriteGuard({
+    basePayload,
+    localPayload: pc2AddedCmdLocal,
+    diskPayload: basePayload,
+    localUpdatedAt: '2026-12-22T10:35:00.000Z',
+    currentDeviceName: 'PC-2',
+    targetPlatform: 'windows',
+  });
+  assert.equal(guardWrite.action, 'write');
+});
+
+test('threeWayMergePortablePayloads preserves concurrent delayed OneDrive delivery even after local write', () => {
+  const baseProj: ProjectSession = {
+    id: 'proj-core',
+    name: 'mwai',
+    rootPath: 'C:\\Dev\\mwai',
+    gitBranch: 'main',
+    policy: 'auto',
+    hasAgentsMd: true,
+    agentsFilesCount: 1,
+    previewRunning: false,
+    previewHtml: '',
+    files: [],
+    messages: [],
+    approvals: [],
+    ptyLines: [],
+    plan: null,
+  };
+  const baseCmds: SlashCommandConfig[] = [
+    { command: '/help', description: 'Help', category: 'builtin' },
+  ];
+
+  // S0 at 09:00 (agreed on both PCs)
+  const s0 = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.3',
+      deviceName: 'PC-1',
+      settings: { ...SEED_SETTINGS, platform: 'windows', theme: 'dark' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: baseCmds,
+      selfLearningRules: [],
+      projects: [baseProj],
+    }),
+  );
+  s0.exportedAt = '2026-12-22T09:00:00.000Z';
+
+  // PC #1 at 10:00 adds /deploy + new project proj-tasky
+  const taskyProj: ProjectSession = { ...baseProj, id: 'proj-tasky', name: 'Tasky', rootPath: 'C:\\Dev\\tasky' };
+  const sPc1 = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.3',
+      deviceName: 'PC-1',
+      settings: { ...SEED_SETTINGS, platform: 'windows', theme: 'dark' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [
+        ...baseCmds,
+        { command: '/deploy', description: 'Deploy', category: 'custom', script: 'sh:npm run build' },
+      ],
+      selfLearningRules: [],
+      projects: [baseProj, taskyProj],
+      previousPayload: s0,
+    }),
+  );
+  sPc1.exportedAt = '2026-12-22T10:00:00.000Z';
+
+  // PC #2 boots BEFORE OneDrive downloads sPc1, changes theme + adds /local-cmd + adds proj-notes, and writes S_B locally!
+  const notesProj: ProjectSession = { ...baseProj, id: 'proj-notes', name: 'Notes', rootPath: 'C:\\Dev\\notes' };
+  const sPc2 = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.4.3',
+      deviceName: 'PC-2',
+      settings: { ...SEED_SETTINGS, platform: 'windows', theme: 'light' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [
+        ...baseCmds,
+        { command: '/local-cmd', description: 'Local', category: 'custom', script: 'sh:echo hi' },
+      ],
+      selfLearningRules: [],
+      projects: [baseProj, notesProj],
+      previousPayload: s0,
+    }),
+  );
+  sPc2.exportedAt = '2026-12-22T12:00:05.000Z';
+
+  const knownBases: SyncBaseSnapshot[] = [
+    { syncedAt: sPc2.exportedAt, localModifiedAt: sPc2.exportedAt, payload: sPc2 },
+    { syncedAt: s0.exportedAt, localModifiedAt: s0.exportedAt, payload: s0 },
+  ];
+
+  // Now OneDrive delivers sPc1 *after* PC #2 already wrote sPc2 (so primaryBase is sPc2)!
+  const merged = threeWayMergePortablePayloads({
+    basePayload: sPc2,
+    knownBases,
+    localPayload: sPc2,
+    incomingPayload: sPc1,
+    localUpdatedAt: sPc2.exportedAt,
+    targetPlatform: 'windows',
+  });
+
+  assert.equal(merged.status, 'merged');
+  assert.equal(merged.needsApplyLocally, true);
+  assert.equal(merged.needsWriteBackToDisk, true);
+  assert.equal(merged.mergedPayload.settings.theme, 'light');
+  assert.deepEqual(
+    merged.mergedPayload.slashCommands.map((c) => c.command).sort(),
+    ['/deploy', '/help', '/local-cmd'],
+  );
+  assert.deepEqual(
+    (merged.mergedPayload.projects ?? []).map((p) => p.id).sort(),
+    ['proj-core', 'proj-notes', 'proj-tasky'],
+  );
+
+  // Also ensure a stale ancestor s0 delivered later NEVER reverts sPc2
+  const stale = threeWayMergePortablePayloads({
+    basePayload: sPc2,
+    knownBases,
+    localPayload: sPc2,
+    incomingPayload: s0,
+    localUpdatedAt: sPc2.exportedAt,
+    targetPlatform: 'windows',
+  });
+  assert.equal(stale.status, 'stale_incoming');
+  assert.equal(stale.needsApplyLocally, false);
+  assert.equal(stale.needsWriteBackToDisk, true);
+});
+
+test('mergePortableProjects replaces untouched SEED_PROJECTS cleanly with synced projects from another PC', () => {
+  const realProj: ProjectSession = {
+    ...SEED_PROJECTS[0],
+    id: 'proj-real-work',
+    name: 'mwai-prod',
+    rootPath: 'C:\\Users\\alice\\Code\\mwai',
+  };
+  const jsonFromPc1 = buildPortableSettingsJson({
+    appVersion: '0.4.3',
+    deviceName: 'PC-1',
+    settings: { ...SEED_SETTINGS, platform: 'windows' },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [realProj],
+  });
+
+  // Fresh PC #2 starts with SEED_PROJECTS and receives realProj from OneDrive
+  const imported = parseAndMergePortableSettings(jsonFromPc1, {
+    settings: { ...SEED_SETTINGS, platform: 'windows' },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: SEED_PROJECTS,
+  });
+
+  assert.equal(imported.projects?.length, 1);
+  assert.equal(imported.projects?.[0].id, 'proj-real-work');
+  assert.equal(imported.projects?.[0].name, 'mwai-prod');
+});
+
+
 
 
 

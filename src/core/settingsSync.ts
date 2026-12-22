@@ -252,6 +252,16 @@ export function buildPortableProjectsList(
   });
 }
 
+export function isUntouchedSeedProject(
+  project: Pick<ProjectSession, 'id' | 'rootPath'>,
+): boolean {
+  const root = (project.rootPath ?? '').trim();
+  return (
+    (project.id === 'proj-mwai' && root === 'C:\\Projects\\mwai') ||
+    (project.id === 'proj-docs-tool' && root === 'C:\\Projects\\llama-swap-configs')
+  );
+}
+
 export function mergePortableProjects(
   incomingProjects: PortableProjectSyncEntry[] | undefined,
   currentProjects: ProjectSession[],
@@ -260,6 +270,8 @@ export function mergePortableProjects(
   if (!Array.isArray(incomingProjects) || incomingProjects.length === 0) {
     return currentProjects;
   }
+  const allCurrentAreSeeds =
+    currentProjects.length > 0 && currentProjects.every((p) => isUntouchedSeedProject(p));
   const matchedCurrentIds = new Set<string>();
   const findExisting = (entry: PortableProjectSyncEntry): ProjectSession | undefined => {
     const byId = currentProjects.find((p) => p.id === entry.id);
@@ -307,8 +319,9 @@ export function mergePortableProjects(
       };
     }
 
+    const existingIsSeed = existing ? isUntouchedSeedProject(existing) : false;
     return {
-      id: existing?.id ?? entry.id,
+      id: existingIsSeed ? entry.id : (existing?.id ?? entry.id),
       name: entry.name || existing?.name || 'project',
       description: entry.description ?? existing?.description,
       rootPath: resolvedRootPath,
@@ -336,10 +349,12 @@ export function mergePortableProjects(
     };
   });
 
-  // Keep any strictly local projects not present in the incoming file
-  for (const existing of currentProjects) {
-    if (!matchedCurrentIds.has(existing.id)) {
-      mergedList.push(existing);
+  // Keep any strictly local non-seed projects not present in the incoming file
+  if (!allCurrentAreSeeds) {
+    for (const existing of currentProjects) {
+      if (!matchedCurrentIds.has(existing.id) && !isUntouchedSeedProject(existing)) {
+        mergedList.push(existing);
+      }
     }
   }
   return mergedList;
@@ -434,8 +449,16 @@ export function computePortableSettingsDiff(
   ) {
     changes.push('Профиль Git');
   }
-  if (stableJson(ps.telegramConfig) !== stableJson(ns.telegramConfig)) {
-    changes.push('Telegram-триггеры');
+  const stripTgSecrets = (s: Partial<SettingsState>) => ({
+    telegram: s.telegramConfig
+      ? { ...s.telegramConfig, botToken: undefined, relayAuthToken: undefined }
+      : null,
+    channels: Array.isArray(s.notificationChannels)
+      ? s.notificationChannels.map((ch) => ({ ...ch, webhookAuthHeaderValue: undefined }))
+      : [],
+  });
+  if (stableJson(stripTgSecrets(ps)) !== stableJson(stripTgSecrets(ns))) {
+    changes.push('Telegram / каналы уведомлений');
   }
   if (
     ps.allowLocalShellTool !== ns.allowLocalShellTool ||
@@ -1291,9 +1314,14 @@ function extractSectionValue(
     case 'prompts':
       return s.promptTemplates ?? null;
     case 'telegram':
-      return s.telegramConfig
-        ? { ...s.telegramConfig, botToken: undefined }
-        : null;
+      return {
+        telegramConfig: s.telegramConfig
+          ? { ...s.telegramConfig, botToken: undefined, relayAuthToken: undefined }
+          : null,
+        notificationChannels: Array.isArray(s.notificationChannels)
+          ? s.notificationChannels.map((ch) => ({ ...ch, webhookAuthHeaderValue: undefined }))
+          : [],
+      };
     case 'providers':
       return stripProviderSyncMetadata(payload?.providers ?? []);
     case 'overrides':
@@ -1314,6 +1342,30 @@ function extractSectionValue(
         platformPaths: undefined,
       }));
   }
+}
+
+export const ALL_SYNC_SECTION_IDS: SyncConflictSectionId[] = [
+  'appearance',
+  'agent',
+  'git',
+  'prompts',
+  'telegram',
+  'providers',
+  'overrides',
+  'mcp',
+  'commands',
+  'rules',
+  'projects',
+];
+
+export function haveSamePortableContent(
+  a: Partial<PortableSettingsPayload> | null | undefined,
+  b: Partial<PortableSettingsPayload> | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return ALL_SYNC_SECTION_IDS.every(
+    (id) => stableJson(extractSectionValue(a, id)) === stableJson(extractSectionValue(b, id)),
+  );
 }
 
 function summarizeConflictSection(
@@ -1343,10 +1395,13 @@ function summarizeConflictSection(
       const extra = protocolCount > 0 ? `, протокол: ${protocolCount} изм.` : '';
       return `Агент: ${(pt?.agentBaseTemplate ?? '').length} симв., Чат: ${(pt?.chatBaseTemplate ?? '').length} симв.${extra}`;
     }
-    case 'telegram':
-      return s.telegramConfig?.enabled
-        ? `Вкл (${s.telegramConfig.botUsername || s.telegramConfig.targetChatId || 'бот'})`
-        : 'Выкл';
+    case 'telegram': {
+      const tgLabel = s.telegramConfig?.enabled
+        ? `TG вкл (${s.telegramConfig.botUsername || s.telegramConfig.targetChatId || 'бот'})`
+        : 'TG выкл';
+      const chCount = Array.isArray(s.notificationChannels) ? s.notificationChannels.length : 0;
+      return chCount > 0 ? `${tgLabel} · каналов: ${chCount}` : tgLabel;
+    }
     case 'providers': {
       const provs = payload?.providers ?? [];
       return `Провайдеров: ${provs.length}`;
@@ -1402,19 +1457,7 @@ export function analyzeSyncConflict(input: {
       ? `${input.incomingPayload.sourcePlatform.toUpperCase()} устройство`
       : 'Другое устройство');
 
-  const sectionIds: SyncConflictSectionId[] = [
-    'appearance',
-    'agent',
-    'git',
-    'prompts',
-    'telegram',
-    'providers',
-    'overrides',
-    'mcp',
-    'commands',
-    'rules',
-    'projects',
-  ];
+  const sectionIds = ALL_SYNC_SECTION_IDS;
 
   // If no base snapshot exists, treat as conflict ONLY when local has recorded user edits after setup
   const hasBase = Boolean(input.basePayload && input.basePayload.settings);
@@ -1548,6 +1591,7 @@ export function resolveSyncConflictSelections(input: {
   }
   if (pick('telegram') === 'local') {
     mergedSettings.telegramConfig = ls.telegramConfig;
+    mergedSettings.notificationChannels = ls.notificationChannels;
   }
   if (pick('overrides') === 'local') {
     mergedSettings.modelContextOverrides = ls.modelContextOverrides;
@@ -1620,3 +1664,710 @@ export function resolveSyncConflictSelections(input: {
     ...(mergedProjects ? { projects: mergedProjects } : {}),
   };
 }
+
+export interface SyncBaseSnapshot {
+  syncedAt: string;
+  localModifiedAt: string;
+  payload: PortableSettingsPayload;
+}
+
+function getHistoryIdSet(payload: Partial<PortableSettingsPayload> | null | undefined): Set<string> {
+  const ids = new Set<string>();
+  for (const item of payload?.changeHistory ?? []) {
+    if (item?.id) ids.add(item.id);
+  }
+  return ids;
+}
+
+function mergeSyncHistoriesChronologically(
+  a: SettingsSyncHistoryEntry[] | undefined,
+  b: SettingsSyncHistoryEntry[] | undefined,
+): SettingsSyncHistoryEntry[] {
+  const historyMap = new Map<string, SettingsSyncHistoryEntry>();
+  for (const h of [...(a ?? []), ...(b ?? [])]) {
+    if (h?.id && !historyMap.has(h.id)) historyMap.set(h.id, h);
+  }
+  return Array.from(historyMap.values())
+    .sort((x, y) => y.timestamp.localeCompare(x.timestamp))
+    .slice(0, MAX_SETTINGS_SYNC_HISTORY);
+}
+
+function mergePlatformPathsUnion(
+  incomingPaths: Partial<Record<PlatformKind, PlatformPathsConfig>> | undefined,
+  localPaths: Partial<Record<PlatformKind, PlatformPathsConfig>> | undefined,
+  targetPlatform: PlatformKind,
+): Partial<Record<PlatformKind, PlatformPathsConfig>> {
+  const merged: Partial<Record<PlatformKind, PlatformPathsConfig>> = {
+    ...(incomingPaths ?? {}),
+    ...(localPaths ?? {}),
+  };
+  for (const plat of ALL_PLATFORMS) {
+    const incP = incomingPaths?.[plat];
+    const locP = localPaths?.[plat];
+    if (incP || locP) {
+      merged[plat] = {
+        ...(incP ?? {}),
+        ...(locP ?? {}),
+      };
+    }
+  }
+  if (incomingPaths?.[targetPlatform] && !merged[targetPlatform]) {
+    merged[targetPlatform] = incomingPaths[targetPlatform];
+  }
+  return merged;
+}
+
+/**
+ * Finds the best common ancestor base snapshot across `primaryBase` and `knownBases`
+ * so concurrent edits written locally while OneDrive hadn't finished syncing yet
+ * never overwrite or get wiped out by delayed remote delivery.
+ */
+export function findCommonAncestorSyncBase(input: {
+  primaryBase: SyncBaseSnapshot | null;
+  knownBases?: SyncBaseSnapshot[];
+  localPayload: PortableSettingsPayload;
+  incomingPayload: PortableSettingsPayload;
+}): {
+  basePayload: PortableSettingsPayload | null;
+  incomingIsStaleAncestor: boolean;
+} {
+  const candidates: SyncBaseSnapshot[] = [];
+  const seenKeys = new Set<string>();
+  const pushCandidate = (snap: SyncBaseSnapshot | null | undefined) => {
+    if (!snap?.payload?.settings) return;
+    const head = snap.payload.changeHistory?.[0]?.id ?? '';
+    const key = `${head}::${snap.syncedAt}::${snap.payload.exportedAt ?? ''}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    candidates.push(snap);
+  };
+  pushCandidate(input.primaryBase);
+  for (const b of input.knownBases ?? []) {
+    pushCandidate(b);
+  }
+  candidates.sort((a, b) => (b.syncedAt || '').localeCompare(a.syncedAt || ''));
+
+  const localHist = getHistoryIdSet(input.localPayload);
+  const incHist = getHistoryIdSet(input.incomingPayload);
+  const incHeadId = input.incomingPayload.changeHistory?.[0]?.id ?? '';
+  const localHeadId = input.localPayload.changeHistory?.[0]?.id ?? '';
+
+  // Detect stale/reverted incoming file: incoming head is strictly contained in local history,
+  // every incoming history entry is already in local, and local is strictly ahead in portable content.
+  if (
+    incHeadId &&
+    localHist.has(incHeadId) &&
+    incHeadId !== localHeadId &&
+    Array.from(incHist).every((id) => localHist.has(id)) &&
+    !haveSamePortableContent(input.localPayload, input.incomingPayload)
+  ) {
+    const matchingBase = candidates.find(
+      (c) =>
+        c.payload.changeHistory?.[0]?.id === incHeadId ||
+        haveSamePortableContent(c.payload, input.incomingPayload),
+    );
+    if (matchingBase) {
+      return {
+        basePayload: matchingBase.payload,
+        incomingIsStaleAncestor: true,
+      };
+    }
+  }
+
+  // Prefer the newest candidate base whose head is an ancestor of BOTH local and incoming
+  for (const cand of candidates) {
+    const head = cand.payload.changeHistory?.[0]?.id ?? '';
+    if (head && incHist.has(head) && (localHist.size === 0 || localHist.has(head))) {
+      return {
+        basePayload: cand.payload,
+        incomingIsStaleAncestor: false,
+      };
+    }
+  }
+
+  // Next, pick any candidate base whose head is present in incoming's changeHistory (handles local unpushed branch)
+  for (const cand of candidates) {
+    const head = cand.payload.changeHistory?.[0]?.id ?? '';
+    if (head && incHist.has(head)) {
+      return {
+        basePayload: cand.payload,
+        incomingIsStaleAncestor: false,
+      };
+    }
+  }
+
+  // Next, pick any candidate base whose portable content matches incoming or local cleanly
+  for (const cand of candidates) {
+    if (
+      haveSamePortableContent(cand.payload, input.incomingPayload) ||
+      haveSamePortableContent(cand.payload, input.localPayload)
+    ) {
+      return {
+        basePayload: cand.payload,
+        incomingIsStaleAncestor: false,
+      };
+    }
+  }
+
+  return {
+    basePayload: input.primaryBase?.payload ?? candidates[0]?.payload ?? null,
+    incomingIsStaleAncestor: false,
+  };
+}
+
+function threeWayMergeKeyedItems<T>(input: {
+  baseItems: T[] | null | undefined;
+  localItems: T[];
+  incomingItems: T[];
+  getKey: (item: T) => string;
+  normalizeForCompare?: (item: T) => unknown;
+  mergeTwo?: (preferred: T, secondary: T) => T;
+  isIgnoredSeed?: (item: T) => boolean;
+}): { items: T[]; hasConflict: boolean } {
+  const norm = input.normalizeForCompare ?? ((item: T) => item);
+  const mergePair = input.mergeTwo ?? ((preferred: T) => preferred);
+  const isSeed = input.isIgnoredSeed ?? (() => false);
+
+  const hasBase = Array.isArray(input.baseItems);
+  const baseMap = new Map<string, T>();
+  for (const item of input.baseItems ?? []) {
+    const k = input.getKey(item);
+    if (k) baseMap.set(k, item);
+  }
+  const localMap = new Map<string, T>();
+  for (const item of input.localItems) {
+    const k = input.getKey(item);
+    if (k) localMap.set(k, item);
+  }
+  const incMap = new Map<string, T>();
+  for (const item of input.incomingItems) {
+    const k = input.getKey(item);
+    if (k) incMap.set(k, item);
+  }
+
+  const orderedKeys: string[] = [];
+  const pushKey = (k: string) => {
+    if (k && !orderedKeys.includes(k)) orderedKeys.push(k);
+  };
+  for (const item of input.incomingItems) pushKey(input.getKey(item));
+  for (const item of input.localItems) pushKey(input.getKey(item));
+
+  const out: T[] = [];
+  let hasConflict = false;
+
+  for (const key of orderedKeys) {
+    const b = baseMap.get(key);
+    const l = localMap.get(key);
+    const r = incMap.get(key);
+
+    if (l && r) {
+      const lStr = stableJson(norm(l));
+      const rStr = stableJson(norm(r));
+      if (lStr === rStr) {
+        out.push(mergePair(r, l));
+        continue;
+      }
+      if (hasBase && b) {
+        const bStr = stableJson(norm(b));
+        if (lStr === bStr) {
+          out.push(mergePair(r, l));
+          continue;
+        }
+        if (rStr === bStr) {
+          out.push(mergePair(l, r));
+          continue;
+        }
+      }
+      // Both sides added or modified the exact same key differently
+      hasConflict = true;
+      out.push(mergePair(r, l));
+      continue;
+    }
+
+    if (l && !r) {
+      if (isSeed(l) && input.incomingItems.length > 0) {
+        continue;
+      }
+      if (hasBase && b) {
+        const bStr = stableJson(norm(b));
+        const lStr = stableJson(norm(l));
+        if (lStr === bStr) {
+          // Remote deleted an untouched item
+          continue;
+        }
+        // Local edited while remote deleted
+        hasConflict = true;
+        out.push(l);
+      } else {
+        // Added locally -> keep it!
+        out.push(l);
+      }
+      continue;
+    }
+
+    if (r && !l) {
+      if (hasBase && b) {
+        const bStr = stableJson(norm(b));
+        const rStr = stableJson(norm(r));
+        if (rStr === bStr) {
+          // Local deleted an untouched item
+          continue;
+        }
+        // Remote edited while local deleted
+        hasConflict = true;
+        out.push(r);
+      } else {
+        // Added remotely -> keep it!
+        out.push(r);
+      }
+    }
+  }
+
+  return { items: out, hasConflict };
+}
+
+function mergeTwoProjectsPreservingPaths(
+  preferred: PortableProjectSyncEntry,
+  secondary: PortableProjectSyncEntry,
+): PortableProjectSyncEntry {
+  const combinedPaths: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>> = {
+    ...(secondary.platformPaths ?? {}),
+    ...(preferred.platformPaths ?? {}),
+  };
+  return {
+    ...preferred,
+    platformPaths: Object.keys(combinedPaths).length > 0 ? combinedPaths : undefined,
+  };
+}
+
+export interface ThreeWayMergeResult {
+  status: 'identical' | 'pull_incoming' | 'keep_local' | 'stale_incoming' | 'merged' | 'conflict';
+  mergedPayload: PortableSettingsPayload;
+  needsApplyLocally: boolean;
+  needsWriteBackToDisk: boolean;
+  analysis: SyncConflictAnalysis;
+  baseUsed: PortableSettingsPayload | null;
+}
+
+/**
+ * Lossless 3-way merge across local state, incoming/disk file, and known ancestor bases:
+ * - Item-level merge for `slashCommands`, `mcpServers`, `selfLearningRules`, `projects`, and `providers`
+ *   so concurrent additions on two PCs (e.g. PC #1 adds `/deploy` & Project A, PC #2 adds `/check` & Project B)
+ *   combine seamlessly with zero data loss.
+ * - Disjoint scalar sections auto-merge cleanly without overwriting local edits or popping unnecessary modals.
+ * - Escalates to `'conflict'` only when BOTH sides modified the exact same scalar section or exact same item differently.
+ */
+export function threeWayMergePortablePayloads(input: {
+  basePayload: PortableSettingsPayload | null;
+  knownBases?: SyncBaseSnapshot[];
+  localPayload: PortableSettingsPayload;
+  incomingPayload: PortableSettingsPayload;
+  localUpdatedAt?: string | null;
+  targetPlatform: PlatformKind;
+}): ThreeWayMergeResult {
+  const ancestor = findCommonAncestorSyncBase({
+    primaryBase: input.basePayload
+      ? {
+          syncedAt: input.basePayload.exportedAt || '',
+          localModifiedAt: input.basePayload.exportedAt || '',
+          payload: input.basePayload,
+        }
+      : null,
+    knownBases: input.knownBases,
+    localPayload: input.localPayload,
+    incomingPayload: input.incomingPayload,
+  });
+  const basePayload = ancestor.basePayload;
+  const incomingUpdatedAt = input.incomingPayload.exportedAt || new Date().toISOString();
+  const localUpdatedAt = input.localUpdatedAt || input.localPayload.exportedAt || '';
+  const incomingDevice =
+    input.incomingPayload.exportedByDevice ||
+    (input.incomingPayload.sourcePlatform
+      ? `${input.incomingPayload.sourcePlatform.toUpperCase()} устройство`
+      : 'Другое устройство');
+  const emptyAnalysis: SyncConflictAnalysis = {
+    hasConflict: false,
+    localUpdatedAt,
+    incomingUpdatedAt,
+    incomingDevice,
+    incomingPlatform: input.incomingPayload.sourcePlatform,
+    items: [],
+  };
+
+  if (ancestor.incomingIsStaleAncestor) {
+    return {
+      status: 'stale_incoming',
+      mergedPayload: input.localPayload,
+      needsApplyLocally: false,
+      needsWriteBackToDisk: true,
+      analysis: emptyAnalysis,
+      baseUsed: basePayload,
+    };
+  }
+
+  if (haveSamePortableContent(input.localPayload, input.incomingPayload)) {
+    const mergedPlatformPaths = mergePlatformPathsUnion(
+      input.incomingPayload.platformPaths,
+      input.localPayload.platformPaths,
+      input.targetPlatform,
+    );
+    const mergedHistory = mergeSyncHistoriesChronologically(
+      input.localPayload.changeHistory,
+      input.incomingPayload.changeHistory,
+    );
+    const unified: PortableSettingsPayload = {
+      ...input.incomingPayload,
+      platformPaths: mergedPlatformPaths,
+      changeHistory: mergedHistory,
+      settings: {
+        ...input.incomingPayload.settings,
+        platformPaths: mergedPlatformPaths,
+      },
+    };
+    return {
+      status: 'identical',
+      mergedPayload: unified,
+      needsApplyLocally: false,
+      needsWriteBackToDisk: false,
+      analysis: emptyAnalysis,
+      baseUsed: basePayload,
+    };
+  }
+
+  const hasBase = Boolean(basePayload && basePayload.settings);
+  if (!hasBase && !input.localUpdatedAt) {
+    const cleanedProjects =
+      input.incomingPayload.projects &&
+      input.localPayload.projects &&
+      input.localPayload.projects.every((p) =>
+        isUntouchedSeedProject({ id: p.id, rootPath: p.platformPaths?.windows?.rootPath ?? '' }),
+      )
+        ? input.incomingPayload.projects
+        : input.incomingPayload.projects;
+    const mergedPlatformPaths = mergePlatformPathsUnion(
+      input.incomingPayload.platformPaths,
+      input.localPayload.platformPaths,
+      input.targetPlatform,
+    );
+    const mergedHistory = mergeSyncHistoriesChronologically(
+      input.localPayload.changeHistory,
+      input.incomingPayload.changeHistory,
+    );
+    const pulled: PortableSettingsPayload = {
+      ...input.incomingPayload,
+      platformPaths: mergedPlatformPaths,
+      changeHistory: mergedHistory,
+      settings: {
+        ...input.incomingPayload.settings,
+        platformPaths: mergedPlatformPaths,
+      },
+      ...(cleanedProjects ? { projects: cleanedProjects } : {}),
+    };
+    return {
+      status: 'pull_incoming',
+      mergedPayload: pulled,
+      needsApplyLocally: true,
+      needsWriteBackToDisk: false,
+      analysis: emptyAnalysis,
+      baseUsed: null,
+    };
+  }
+
+  if (hasBase) {
+    const localChangedVsBase = !haveSamePortableContent(basePayload, input.localPayload);
+    const diskChangedVsBase = !haveSamePortableContent(basePayload, input.incomingPayload);
+    if (!localChangedVsBase && diskChangedVsBase) {
+      return {
+        status: 'pull_incoming',
+        mergedPayload: input.incomingPayload,
+        needsApplyLocally: true,
+        needsWriteBackToDisk: false,
+        analysis: emptyAnalysis,
+        baseUsed: basePayload,
+      };
+    }
+    if (localChangedVsBase && !diskChangedVsBase) {
+      return {
+        status: 'keep_local',
+        mergedPayload: input.localPayload,
+        needsApplyLocally: false,
+        needsWriteBackToDisk: true,
+        analysis: emptyAnalysis,
+        baseUsed: basePayload,
+      };
+    }
+  }
+
+  // Concurrent edits on both sides (or offline edits before first sync): 3-way merge per scalar section & per collection item
+  const localMs = localUpdatedAt ? Date.parse(localUpdatedAt) : 0;
+  const incomingMs = Date.parse(incomingUpdatedAt) || 0;
+  const defaultNewerChoice: 'local' | 'incoming' = incomingMs >= localMs ? 'incoming' : 'local';
+
+  const conflictItems: SyncConflictItem[] = [];
+  const scalarSections: SyncConflictSectionId[] = [
+    'appearance',
+    'agent',
+    'git',
+    'prompts',
+    'telegram',
+    'overrides',
+  ];
+  const scalarChoices: Partial<Record<SyncConflictSectionId, 'local' | 'incoming'>> = {};
+
+  for (const id of scalarSections) {
+    const lVal = stableJson(extractSectionValue(input.localPayload, id));
+    const rVal = stableJson(extractSectionValue(input.incomingPayload, id));
+    if (lVal === rVal) {
+      scalarChoices[id] = 'incoming';
+      continue;
+    }
+    if (hasBase) {
+      const bVal = stableJson(extractSectionValue(basePayload, id));
+      const localChanged = lVal !== bVal;
+      const incomingChanged = rVal !== bVal;
+      if (localChanged && !incomingChanged) {
+        scalarChoices[id] = 'local';
+        continue;
+      }
+      if (!localChanged && incomingChanged) {
+        scalarChoices[id] = 'incoming';
+        continue;
+      }
+    }
+    // Both changed differently (or diverged with no common base and explicit localUpdatedAt)
+    scalarChoices[id] = defaultNewerChoice;
+    conflictItems.push({
+      id,
+      title: CONFLICT_SECTION_TITLES[id],
+      localSummary: summarizeConflictSection(input.localPayload, id),
+      incomingSummary: summarizeConflictSection(input.incomingPayload, id),
+      defaultChoice: defaultNewerChoice,
+    });
+  }
+
+  // Item-level 3-way merge for collections
+  const mergedCommands = threeWayMergeKeyedItems<SlashCommandConfig>({
+    baseItems: hasBase ? (basePayload?.slashCommands ?? []) : null,
+    localItems: input.localPayload.slashCommands ?? [],
+    incomingItems: input.incomingPayload.slashCommands ?? [],
+    getKey: (c) => c.command.trim().toLowerCase(),
+  });
+  if (mergedCommands.hasConflict) {
+    conflictItems.push({
+      id: 'commands',
+      title: CONFLICT_SECTION_TITLES.commands,
+      localSummary: summarizeConflictSection(input.localPayload, 'commands'),
+      incomingSummary: summarizeConflictSection(input.incomingPayload, 'commands'),
+      defaultChoice: defaultNewerChoice,
+    });
+  }
+
+  const mergedMcp = threeWayMergeKeyedItems<McpServerConfig>({
+    baseItems: hasBase ? stripSecretsFromMcp(basePayload?.mcpServers ?? []) : null,
+    localItems: stripSecretsFromMcp(input.localPayload.mcpServers ?? []),
+    incomingItems: stripSecretsFromMcp(input.incomingPayload.mcpServers ?? []),
+    getKey: (s) => s.id || `${s.transport}:${(s.target || '').trim().toLowerCase()}`,
+  });
+  if (mergedMcp.hasConflict) {
+    conflictItems.push({
+      id: 'mcp',
+      title: CONFLICT_SECTION_TITLES.mcp,
+      localSummary: summarizeConflictSection(input.localPayload, 'mcp'),
+      incomingSummary: summarizeConflictSection(input.incomingPayload, 'mcp'),
+      defaultChoice: defaultNewerChoice,
+    });
+  }
+
+  const mergedRules = threeWayMergeKeyedItems<SelfLearningRule>({
+    baseItems: hasBase ? (basePayload?.selfLearningRules ?? []) : null,
+    localItems: input.localPayload.selfLearningRules ?? [],
+    incomingItems: input.incomingPayload.selfLearningRules ?? [],
+    getKey: (r) => r.id,
+  });
+  if (mergedRules.hasConflict) {
+    conflictItems.push({
+      id: 'rules',
+      title: CONFLICT_SECTION_TITLES.rules,
+      localSummary: summarizeConflictSection(input.localPayload, 'rules'),
+      incomingSummary: summarizeConflictSection(input.incomingPayload, 'rules'),
+      defaultChoice: defaultNewerChoice,
+    });
+  }
+
+  const getProjKey = (p: PortableProjectSyncEntry): string =>
+    p.id || normalizeRepoMatchKey(p.remoteRepo) || p.name.trim().toLowerCase();
+  const mergedProjectsRes = threeWayMergeKeyedItems<PortableProjectSyncEntry>({
+    baseItems: hasBase ? (basePayload?.projects ?? []) : null,
+    localItems: input.localPayload.projects ?? [],
+    incomingItems: input.incomingPayload.projects ?? [],
+    getKey: getProjKey,
+    normalizeForCompare: (p) => ({ ...p, platformPaths: undefined }),
+    mergeTwo: mergeTwoProjectsPreservingPaths,
+    isIgnoredSeed: (p) =>
+      p.id === 'proj-docs-tool' ||
+      (p.id === 'proj-mwai' && p.platformPaths?.windows?.rootPath === 'C:\\Projects\\mwai'),
+  });
+  if (mergedProjectsRes.hasConflict) {
+    conflictItems.push({
+      id: 'projects',
+      title: CONFLICT_SECTION_TITLES.projects,
+      localSummary: summarizeConflictSection(input.localPayload, 'projects'),
+      incomingSummary: summarizeConflictSection(input.incomingPayload, 'projects'),
+      defaultChoice: defaultNewerChoice,
+    });
+  }
+
+  const getProvKey = (p: ProviderConfig): string =>
+    normalizeProviderBaseUrl(p.baseUrl || '') || p.id;
+  const mergedProvidersRes = threeWayMergeKeyedItems<ProviderConfig>({
+    baseItems: hasBase ? (basePayload?.providers ?? []) : null,
+    localItems: input.localPayload.providers ?? [],
+    incomingItems: input.incomingPayload.providers ?? [],
+    getKey: getProvKey,
+    normalizeForCompare: (p) => ({
+      ...p,
+      id: undefined,
+      apiKeyMasked: undefined,
+      models: undefined,
+      favoriteModels: undefined,
+      status: undefined,
+    }),
+    mergeTwo: (preferred, secondary) => ({
+      ...preferred,
+      id: secondary.id || preferred.id,
+      apiKeyMasked: secondary.apiKeyMasked,
+      models: secondary.models?.length ? secondary.models : preferred.models,
+      favoriteModels: secondary.favoriteModels ?? [],
+      status: secondary.status ?? preferred.status,
+    }),
+  });
+  if (mergedProvidersRes.hasConflict) {
+    conflictItems.push({
+      id: 'providers',
+      title: CONFLICT_SECTION_TITLES.providers,
+      localSummary: summarizeConflictSection(input.localPayload, 'providers'),
+      incomingSummary: summarizeConflictSection(input.incomingPayload, 'providers'),
+      defaultChoice: defaultNewerChoice,
+    });
+  }
+
+  // Build base merged payload using scalar choices + item-merged collections
+  const resolvedBase = resolveSyncConflictSelections({
+    localPayload: input.localPayload,
+    incomingPayload: input.incomingPayload,
+    choices: scalarChoices,
+    targetPlatform: input.targetPlatform,
+  });
+  const mergedPayload: PortableSettingsPayload = {
+    ...resolvedBase,
+    providers: mergedProvidersRes.items,
+    mcpServers: mergedMcp.items,
+    slashCommands: mergedCommands.items,
+    selfLearningRules: mergedRules.items,
+    projects: mergedProjectsRes.items,
+  };
+
+  const needsApplyLocally = !haveSamePortableContent(mergedPayload, input.localPayload);
+  const needsWriteBackToDisk = !haveSamePortableContent(mergedPayload, input.incomingPayload);
+
+  if (conflictItems.length > 0) {
+    return {
+      status: 'conflict',
+      mergedPayload,
+      needsApplyLocally,
+      needsWriteBackToDisk,
+      analysis: {
+        hasConflict: true,
+        localUpdatedAt,
+        incomingUpdatedAt,
+        incomingDevice,
+        incomingPlatform: input.incomingPayload.sourcePlatform,
+        items: conflictItems,
+      },
+      baseUsed: basePayload,
+    };
+  }
+
+  return {
+    status: 'merged',
+    mergedPayload,
+    needsApplyLocally,
+    needsWriteBackToDisk,
+    analysis: emptyAnalysis,
+    baseUsed: basePayload,
+  };
+}
+
+export type SyncWriteGuardAction =
+  | { action: 'write'; reason: string }
+  | { action: 'noop'; reason: string }
+  | { action: 'pull_only'; reason: string }
+  | { action: 'merge_and_write'; mergedJson: string; reason: string }
+  | { action: 'conflict'; analysis: SyncConflictAnalysis; reason: string };
+
+/**
+ * Decides whether a pending write to the shared sync file (`mwai-settings.json`) is safe:
+ * - Never overwrites newer changes made by another device when local has no edits (`pull_only`).
+ * - Never performs redundant writes + backups when portable content is already identical (`noop`).
+ * - Resolves concurrent additions & disjoint changes via 3-way merge (`merge_and_write`) or escalates overlapping edits (`conflict`).
+ */
+export function analyzeSyncWriteGuard(input: {
+  basePayload: PortableSettingsPayload | null;
+  knownBases?: SyncBaseSnapshot[];
+  localPayload: PortableSettingsPayload;
+  diskPayload: PortableSettingsPayload | null;
+  localUpdatedAt?: string | null;
+  currentDeviceName: string;
+  targetPlatform: PlatformKind;
+}): SyncWriteGuardAction {
+  if (!input.diskPayload || !input.diskPayload.settings) {
+    return { action: 'write', reason: 'Файл синхронизации на диске ещё отсутствует.' };
+  }
+
+  if (haveSamePortableContent(input.localPayload, input.diskPayload)) {
+    return { action: 'noop', reason: 'Локальные настройки уже совпадают с файлом на диске.' };
+  }
+
+  const mergeRes = threeWayMergePortablePayloads({
+    basePayload: input.basePayload,
+    knownBases: input.knownBases,
+    localPayload: input.localPayload,
+    incomingPayload: input.diskPayload,
+    localUpdatedAt: input.localUpdatedAt,
+    targetPlatform: input.targetPlatform,
+  });
+
+  if (mergeRes.status === 'identical') {
+    return { action: 'noop', reason: 'Переносимые настройки не изменились.' };
+  }
+  if (mergeRes.status === 'keep_local' || mergeRes.status === 'stale_incoming') {
+    return { action: 'write', reason: 'Локальные настройки изменены и актуальнее версии на диске.' };
+  }
+  if (mergeRes.status === 'pull_incoming') {
+    return {
+      action: 'pull_only',
+      reason: 'На диске появились новые изменения с другого устройства, а локальных правок нет — подтягиваем обновление вместо перезаписи.',
+    };
+  }
+  if (mergeRes.status === 'conflict') {
+    return {
+      action: 'conflict',
+      analysis: mergeRes.analysis,
+      reason: 'Файл на диске и локальные настройки изменились по одним и тем же полям — требуется выбор в окне сверки.',
+    };
+  }
+
+  // mergeRes.status === 'merged'
+  if (!mergeRes.needsWriteBackToDisk) {
+    return {
+      action: 'pull_only',
+      reason: 'Локальная база объединена с версией на диске без необходимости перезаписи.',
+    };
+  }
+  return {
+    action: 'merge_and_write',
+    mergedJson: JSON.stringify(mergeRes.mergedPayload),
+    reason: 'Выполнено 3-стороннее объединение изменений с диска и локальных правок без потери данных.',
+  };
+}
+

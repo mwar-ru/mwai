@@ -44,23 +44,25 @@ test('Linux and macOS update copy omits Windows and Shift hints', () => {
   }
 });
 
-test('Settings power copy hides tray, autostart, and Ctrl+Q on Android', () => {
+test('Settings power copy hides tray, autostart, and hotkeys on Android and uses System title', () => {
   const androidCopy = getSettingsPowerCopy('android', {
     minimizeToTray: true,
     autostartEnabled: true,
   });
   assert.equal(isDesktopPlatform('android'), false);
-  assert.equal(androidCopy.hubTitle, 'Звук и уведомления');
-  assert.equal(/ctrl|трей|автозапуск|пк/i.test(androidCopy.hubSubtitle), false);
+  assert.equal(androidCopy.hubTitle, 'Система');
+  assert.match(androidCopy.hubSubtitle, /Основные пути/);
+  assert.equal(/ctrl|трей|автозапуск|пк|хоткеи/i.test(androidCopy.hubSubtitle), false);
 
   const desktopCopy = getSettingsPowerCopy('windows', {
     minimizeToTray: true,
     autostartEnabled: true,
   });
   assert.equal(isDesktopPlatform('windows'), true);
-  assert.match(desktopCopy.hubTitle, /автозапуск/i);
+  assert.equal(desktopCopy.hubTitle, 'Система');
+  assert.match(desktopCopy.hubSubtitle, /Пути хранения/i);
   assert.match(desktopCopy.hubSubtitle, /автозапуск вкл\./i);
-  assert.match(desktopCopy.hubSubtitle, /Ctrl\+Q/);
+  assert.match(desktopCopy.hubSubtitle, /трей/i);
 });
 
 test('Composer, search label, quit toast, and OS normalization match platform', () => {
