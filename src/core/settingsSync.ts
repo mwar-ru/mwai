@@ -246,6 +246,7 @@ export function buildPortableProjectsList(
       remoteRepo: proj.remoteRepo,
       policy: proj.policy,
       trustedAutoRelease: proj.trustedAutoRelease,
+      permissions: proj.permissions ? { ...proj.permissions } : undefined,
       watchConfig: proj.watchConfig ? { ...proj.watchConfig } : undefined,
       platformPaths: Object.keys(platformPaths).length > 0 ? platformPaths : undefined,
     };
@@ -332,6 +333,7 @@ export function mergePortableProjects(
         Object.keys(combinedPlatformPaths).length > 0 ? combinedPlatformPaths : undefined,
       policy: entry.policy ?? existing?.policy ?? 'auto',
       trustedAutoRelease: entry.trustedAutoRelease ?? existing?.trustedAutoRelease,
+      permissions: entry.permissions ?? existing?.permissions,
       hasAgentsMd: existing?.hasAgentsMd ?? false,
       agentsFilesCount: existing?.agentsFilesCount ?? 0,
       agentsMdContent: existing?.agentsMdContent,

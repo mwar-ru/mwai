@@ -182,3 +182,30 @@ test('bubbleSurfaceMode and bubbleOpacity provide smooth blur curve with no 99->
   assert.equal(midTranslucent['--mwai-msg-backdrop'], 'none');
   assert.ok(midTranslucent['--mwai-ai-msg-bg'].includes('0.550'));
 });
+
+test('floating sidebar drawer uses high opacity and light accent-soft stays legible', () => {
+  const extractAlpha = (rgba: string) => {
+    const m = /rgba\([^,]+,[^,]+,[^,]+,\s*([\d.]+)\)/.exec(rgba);
+    return m ? Number(m[1]) : NaN;
+  };
+  const lightPurple = buildThemeCssVars({
+    accentColor: '#8b5cf6',
+    accentIntensity: 100,
+    wallpaperIntensity: 70,
+    gradientEnabled: true,
+    isDark: false,
+  });
+  assert.ok(extractAlpha(lightPurple['--mwai-sidebar-drawer-bg']) >= 0.94);
+  assert.ok(extractAlpha(lightPurple['--mwai-sidebar-bg']) >= 0.88);
+  assert.ok(extractAlpha(lightPurple['--mwai-accent-soft']) <= 0.25);
+
+  const darkPurple = buildThemeCssVars({
+    accentColor: '#8b5cf6',
+    accentIntensity: 100,
+    wallpaperIntensity: 70,
+    gradientEnabled: true,
+    isDark: true,
+  });
+  assert.ok(extractAlpha(darkPurple['--mwai-sidebar-drawer-bg']) >= 0.94);
+});
+

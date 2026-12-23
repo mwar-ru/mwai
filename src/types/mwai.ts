@@ -152,6 +152,30 @@ export interface ApprovalRequest {
   command: string;
   reason: string;
   status: 'pending' | 'approved' | 'rejected';
+  /** Optional structured agent tool call to execute directly upon user approval (e.g. git_push, github_repo_create). */
+  toolCall?: {
+    name: string;
+    args: Record<string, unknown>;
+  };
+}
+
+export type PermissionDecisionLevel = 'deny' | 'ask' | 'allow';
+
+export type ProjectPermissionPreset = 'restricted' | 'ask_default' | 'full_control' | 'custom';
+
+export interface ProjectAccessPermissions {
+  /** Read GitHub/Git-service repo info, commits, issues, PRs, CI, exact repo lookup. */
+  githubRead: PermissionDecisionLevel;
+  /** Create repo on GitHub (never delete!), push, create issues/PRs/releases, edit metadata. */
+  githubWrite: PermissionDecisionLevel;
+  /** Local git mutations: git init, commit, tag, branch, checkout, remote. */
+  gitLocalWrite: PermissionDecisionLevel;
+  /** Local test suites, linters, builds, and local release scripts. */
+  localBuildAndTest: PermissionDecisionLevel;
+  /** Arbitrary terminal/shell commands inside project workspace. */
+  shellCommands: PermissionDecisionLevel;
+  /** Installing packages/tools/dependencies on the device (npm/cargo/pip/apt/winget/etc.). */
+  installDependencies: PermissionDecisionLevel;
 }
 
 export type PlanStepStatus = 'pending' | 'in_progress' | 'done' | 'blocked' | 'skipped';
@@ -279,6 +303,7 @@ export interface PortableProjectSyncEntry {
   remoteRepo?: string;
   policy: AgentPolicy;
   trustedAutoRelease?: boolean;
+  permissions?: ProjectAccessPermissions;
   watchConfig?: ProjectWatchConfig;
   platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
 }
@@ -294,6 +319,7 @@ export interface ProjectSession {
   platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
   policy: AgentPolicy;
   trustedAutoRelease?: boolean;
+  permissions?: ProjectAccessPermissions;
   hasAgentsMd: boolean;
   agentsFilesCount: number;
   agentsMdContent?: string;

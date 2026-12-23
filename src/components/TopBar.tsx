@@ -27,7 +27,6 @@ import {
   type AgentDesktopPanels,
   type AgentPanelKey,
   type AgentSidePanelTab,
-  type GridRowCount,
 } from '../core/uiLayout';
 import { useContextMenuBinder, type ContextMenuItem } from './ui/ContextMenu';
 
@@ -38,10 +37,7 @@ export interface TopBarAgentControls {
   desktopPanels?: AgentDesktopPanels;
   panelOrder?: AgentPanelKey[];
   pinnedFiles: boolean;
-  showGrid2x2Control?: boolean;
-  isGrid2x2Forced?: boolean;
-  gridRowCount?: GridRowCount;
-  onChangeGridRowCount?: (rows: GridRowCount) => void;
+  onResetWorkspaceLayout?: () => void;
   onChangePolicy: (policy: AgentPolicy) => void;
   onChangeSideTab: (tab: AgentSidePanelTab) => void;
   onToggleDesktopPanel?: (panel: keyof AgentDesktopPanels) => void;
@@ -106,6 +102,7 @@ export function TopBar({
   onSyncRemote,
   onDisconnectRemote,
 }: TopBarProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
   const swipeStartYRef = useRef<number | null>(null);
   const swipeStartXRef = useRef<number | null>(null);
@@ -172,27 +169,22 @@ export function TopBar({
   const showPolicyInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 820;
   const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
   const showPanelLabelsInline = headerWidth >= 1380;
-  const showRowsInline =
-    mode === 'agent' &&
-    Boolean(agentControls?.showGrid2x2Control && agentControls?.onChangeGridRowCount) &&
-    headerWidth >= 1220;
   const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1260;
   const showAnalyticsInline = Boolean(analyticsSlot);
 
-  const hasDrawerContent =
-    (mode === 'chat' && Boolean(chatInfo) && !showTitleInline) ||
-    (mode === 'agent' &&
-      Boolean(agentControls) &&
-      (!showPolicyInline ||
-        !showPanelsInline ||
-        (Boolean(agentControls?.showGrid2x2Control) && !showRowsInline) ||
-        (filesActive && !showPinInline) ||
-        !showTitleInline ||
-        Boolean(
-          agentControls?.project.gitBranch ||
-            agentControls?.project.hasAgentsMd ||
-            agentControls?.project.trustedAutoRelease,
-        )));
+  // Expand topbar drawer ONLY when there are genuinely collapsed controls/info not shown inline
+  const hasCollapsedChatControls =
+    mode === 'chat' &&
+    ((Boolean(chatInfo) && !showTitleInline) || (!showAnalyticsInline && Boolean(analyticsSlot)));
+  const hasCollapsedAgentControls =
+    mode === 'agent' &&
+    Boolean(agentControls) &&
+    (!showTitleInline ||
+      !showPolicyInline ||
+      !showPanelsInline ||
+      (filesActive && !showPinInline) ||
+      (!showAnalyticsInline && Boolean(analyticsSlot)));
+  const hasDrawerContent = hasCollapsedChatControls || hasCollapsedAgentControls;
 
   useEffect(() => {
     if (!hasDrawerContent && isDrawerOpen) {
@@ -200,6 +192,30 @@ export function TopBar({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasDrawerContent]);
+
+  // Collapse topbar dropdown on any click/tap outside the topbar + drawer (e.g. workspace area)
+  useEffect(() => {
+    if (!isDrawerOpen) return;
+    const handleOutsidePointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (rootRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest('[data-portal-popover="true"]')) return;
+      setDrawerOpenSafe(false);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setDrawerOpenSafe(false);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutsidePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handleOutsidePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDrawerOpen]);
 
   const handlePanelPointerDown = (
     e: React.PointerEvent<HTMLButtonElement>,
@@ -459,69 +475,11 @@ export function TopBar({
     });
   };
 
-  const renderRowsControl = (inDrawer: boolean) => {
-    if (!agentControls?.showGrid2x2Control || !agentControls.onChangeGridRowCount) return null;
-    const isForced = Boolean(agentControls.isGrid2x2Forced);
-    const currentRows = agentControls.gridRowCount ?? 1;
-    const effectiveRows = isForced && currentRows === 1 ? 2 : currentRows;
-    return (
-      <div
-        role="group"
-        aria-label="Количество строк панелей"
-        data-testid="agent-grid-rows-group"
-        title={
-          isForced
-            ? 'Для текущего размера окна используется сетка из 2–3 строк'
-            : 'Количество строк для открытых правых панелей'
-        }
-        className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-slate-300/80 bg-slate-200/70 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900"
-      >
-        {(inDrawer || headerWidth >= 1460) && (
-          <span className="inline-flex items-center gap-1 pl-1 pr-0.5 text-[0.65625rem] text-slate-500 dark:text-slate-400">
-            <LayoutGrid className="h-3 w-3" />
-            Строк:
-          </span>
-        )}
-        {([1, 2, 3] as GridRowCount[]).map((cnt) => {
-          const active = effectiveRows === cnt;
-          const disabled = isForced && cnt === 1;
-          return (
-            <button
-              key={cnt}
-              type="button"
-              disabled={disabled}
-              data-testid={cnt === 2 ? 'agent-toggle-grid2x2' : `agent-grid-rows-${cnt}`}
-              data-rows-btn={cnt}
-              aria-pressed={active}
-              onClick={() => agentControls.onChangeGridRowCount?.(cnt)}
-              title={
-                disabled
-                  ? '1 строка недоступна: колонки не поместятся по ширине'
-                  : cnt === 1
-                    ? '1 строка (в ряд по колонкам)'
-                    : `Разместить открытые панели в ${cnt} строки`
-              }
-              className={`rounded font-mono font-semibold transition-colors ${
-                inDrawer ? 'px-2.5 py-1 text-xs' : 'px-1.5 py-0.5 text-[0.65625rem]'
-              } ${
-                active
-                  ? 'mwai-accent-soft shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-              } ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
-            >
-              {cnt}
-            </button>
-          );
-        })}
-      </div>
-    );
-  };
-
   const activeScopeTitle =
     mode === 'chat' ? chatInfo?.title ?? '' : agentControls?.project.name ?? '';
 
   return (
-    <div className="relative z-30 shrink-0">
+    <div ref={rootRef} className="relative z-30 shrink-0">
       {remoteConnectedHost && (
         <div
           data-testid="remote-connected-banner"
@@ -657,7 +615,6 @@ export function TopBar({
         <div className="flex shrink-0 flex-nowrap items-center gap-1 sm:gap-1.5">
           {showPolicyInline && renderPolicyControl(true)}
           {showPanelsInline && renderPanelToggles(false)}
-          {showRowsInline && renderRowsControl(false)}
           {showPinInline && agentControls && (
             <button
               type="button"
@@ -825,7 +782,7 @@ export function TopBar({
                 {!showPolicyInline && renderPolicyControl(false)}
 
                 {(!showPanelsInline ||
-                  (Boolean(agentControls.showGrid2x2Control) && !showRowsInline) ||
+                  Boolean(agentControls.onResetWorkspaceLayout) ||
                   (filesActive && !showPinInline)) && (
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     {!showPanelsInline && (
@@ -834,7 +791,20 @@ export function TopBar({
                       </div>
                     )}
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {!showRowsInline && renderRowsControl(true)}
+                      {agentControls.onResetWorkspaceLayout && (
+                        <button
+                          type="button"
+                          data-testid="topbar-reset-layout-btn"
+                          onClick={() => {
+                            agentControls.onResetWorkspaceLayout?.();
+                            setDrawerOpenSafe(false);
+                          }}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-300/80 px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900"
+                        >
+                          <LayoutGrid className="h-3.5 w-3.5" />
+                          <span>Сбросить макет блоков</span>
+                        </button>
+                      )}
                       {filesActive && !showPinInline && (
                         <button
                           type="button"

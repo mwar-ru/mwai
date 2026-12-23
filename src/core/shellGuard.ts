@@ -1,4 +1,9 @@
-import type { AgentPolicy, ProjectSession } from '../types/mwai';
+import type { AgentPolicy, ProjectAccessPermissions, ProjectSession } from '../types/mwai';
+import {
+  classifyShellCommandCapability,
+  isForbiddenRepoDeletionCommand,
+  PERMISSION_CAPABILITY_LABELS,
+} from './projectPermissions';
 
 export type ShellDecision = 'allow' | 'approval' | 'block';
 
@@ -8,6 +13,7 @@ export interface ShellCommandAssessment {
   title: string;
   reason: string;
   normalizedCommand: string;
+  workaroundHint?: string;
 }
 
 const DANGER_PATTERNS: Array<{ re: RegExp; reason: string }> = [
@@ -167,9 +173,28 @@ export function shouldCollapseShellOutput(output: string): boolean {
   return lineCount > 3 || clean.length > 220;
 }
 
+const CATASTROPHIC_OS_PATTERNS: Array<{ re: RegExp; reason: string }> = [
+  {
+    re: /\b(mkfs|format\s+[a-z]:|dd\s+if=|shutdown\b|reboot\b|chmod\s+777\b)/i,
+    reason: 'Системная или привилегированная команда вне безопасной песочницы',
+  },
+  {
+    re: /\b(curl|wget)\b[^|\n]+\|\s*(sh|bash|zsh|pwsh|powershell)\b/i,
+    reason: 'Загрузка и немедленное выполнение удалённого скрипта',
+  },
+  {
+    re: /\bgit\s+push\b[^\n]*(--force|-f\b|--force-with-lease)/i,
+    reason: 'Перезапись истории в удалённом Git-репозитории (--force)',
+  },
+  {
+    re: /\brm\s+-[a-z]*r[a-z]*f\s+(\/|~|\$HOME|C:\\)/i,
+    reason: 'Опасное рекурсивное удаление за пределами проекта',
+  },
+];
+
 /**
  * Evaluates whether a shell command should run directly, require explicit user approval
- * (RepoBoundaryLock), or be blocked by the active AgentPolicy / opt-in settings.
+ * (RepoBoundaryLock), or be blocked by the active AgentPolicy / project permissions.
  */
 export function assessShellCommand(
   rawCommand: string,
@@ -177,6 +202,7 @@ export function assessShellCommand(
     policy: AgentPolicy;
     allowLocalShellTool: boolean;
     source: 'pty' | 'agent';
+    permissions?: ProjectAccessPermissions;
   },
 ): ShellCommandAssessment {
   const normalizedCommand = rawCommand.trim();
@@ -190,7 +216,19 @@ export function assessShellCommand(
     };
   }
 
-  // Agent calls obey Plan/Watch read-only mode and explicit Local Shell opt-in first
+  // Hard invariant: deleting remote repositories is NEVER allowed in any mode
+  if (isForbiddenRepoDeletionCommand(normalizedCommand)) {
+    return {
+      decision: 'block',
+      severity: 'danger',
+      title: 'Удаление репозитория запрещено',
+      reason: 'Удаление GitHub/Git-репозиториев жёстко запрещено политикой безопасности mwai.',
+      normalizedCommand,
+      workaroundHint: 'Удаление репозитория пользователь может выполнить только вручную на сайте хостинга.',
+    };
+  }
+
+  // Agent calls obey Plan/Watch read-only mode first
   if (options.source === 'agent') {
     if (options.policy === 'plan' || options.policy === 'watch') {
       const modeName = options.policy === 'watch' ? 'Watch (Слежение)' : 'Plan';
@@ -202,6 +240,60 @@ export function assessShellCommand(
         normalizedCommand,
       };
     }
+
+    // When per-project granular permissions are provided, enforce deny / ask / allow
+    if (options.permissions) {
+      const perms = options.permissions;
+      // Catastrophic system-wide wipes or force-pushes always ask danger confirmation
+      for (const rule of CATASTROPHIC_OS_PATTERNS) {
+        if (rule.re.test(normalizedCommand)) {
+          return {
+            decision: 'approval',
+            severity: 'danger',
+            title: 'RepoBoundaryLock: критически опасная команда',
+            reason: rule.reason,
+            normalizedCommand,
+          };
+        }
+      }
+
+      const capability = classifyShellCommandCapability(normalizedCommand);
+      const level = perms[capability];
+      const capLabel = PERMISSION_CAPABILITY_LABELS[capability];
+
+      if (level === 'deny') {
+        return {
+          decision: 'block',
+          severity: 'amber',
+          title: `Запрещено правами проекта: ${capLabel}`,
+          reason: `Для этого проекта установлен полный запрет на «${capLabel}».`,
+          normalizedCommand,
+          workaroundHint:
+            'Не пытайся выполнить команду повторно — реши задачу иначе: подготовь готовый скрипт (.ps1/.sh/.bat) или пошаговую инструкцию, которую пользователь запустит вручную.',
+        };
+      }
+
+      if (level === 'ask') {
+        const isDanger = DANGER_PATTERNS.some((r) => r.re.test(normalizedCommand));
+        return {
+          decision: 'approval',
+          severity: isDanger ? 'danger' : 'amber',
+          title: `Требуется разрешение: ${capLabel}`,
+          reason: `В настройках проекта для «${capLabel}» выбран режим подтверждения пользователем.`,
+          normalizedCommand,
+        };
+      }
+
+      // level === 'allow' (autonomous execution inside project)
+      return {
+        decision: 'allow',
+        severity: 'amber',
+        title: `Разрешено правами проекта (${capLabel})`,
+        reason: 'Автономное выполнение разрешено настройками проекта.',
+        normalizedCommand,
+      };
+    }
+
     if (!options.allowLocalShellTool) {
       return {
         decision: 'block',

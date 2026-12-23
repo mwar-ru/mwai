@@ -2635,6 +2635,106 @@ async fn apply_git_identity(
 }
 
 #[tauri::command]
+async fn github_find_repo_for_project(
+    repo_name: String,
+    owner: Option<String>,
+    git_service_url: Option<String>,
+    git_service_token: Option<String>,
+) -> Result<Option<agent::GitHubRepoSummary>, String> {
+    agent::github_find_repo_exact(
+        &repo_name,
+        owner.as_deref(),
+        git_service_url.as_deref(),
+        git_service_token.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn github_create_repo_for_project(
+    repo_name: String,
+    owner: Option<String>,
+    description: Option<String>,
+    private: bool,
+    auto_init: bool,
+    root_path: Option<String>,
+    git_dir_override: Option<String>,
+    link_local_origin: Option<bool>,
+    git_service_url: Option<String>,
+    git_service_token: Option<String>,
+) -> Result<agent::GitHubRepoSummary, String> {
+    if let Ok(Some(existing)) = agent::github_find_repo_exact(
+        &repo_name,
+        owner.as_deref(),
+        git_service_url.as_deref(),
+        git_service_token.as_deref(),
+    )
+    .await
+    {
+        return Ok(existing);
+    }
+
+    let created = agent::github_create_repo_api(
+        &repo_name,
+        owner.as_deref(),
+        description.as_deref(),
+        private,
+        auto_init,
+        git_service_url.as_deref(),
+        git_service_token.as_deref(),
+    )
+    .await?;
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let should_link = link_local_origin.unwrap_or(true);
+        let local_root = root_path.unwrap_or_default().trim().to_string();
+        if should_link && !local_root.is_empty() && !created.clone_url.is_empty() {
+            let clone_url = created.clone_url.clone();
+            let git_dir = git_dir_override.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if !std::path::Path::new(&local_root).is_dir() {
+                    return;
+                }
+                let mut has_git = project::run_git_args(
+                    &local_root,
+                    git_dir.as_deref(),
+                    &["rev-parse", "--is-inside-work-tree"],
+                )
+                .is_ok();
+                if !has_git {
+                    has_git = project::run_git_args(&local_root, None, &["init", "-b", "main"])
+                        .or_else(|_| project::run_git_args(&local_root, None, &["init"]))
+                        .is_ok();
+                }
+                if has_git
+                    && project::run_git_args(
+                        &local_root,
+                        git_dir.as_deref(),
+                        &["remote", "get-url", "origin"],
+                    )
+                    .is_err()
+                {
+                    let _ = project::run_git_args(
+                        &local_root,
+                        git_dir.as_deref(),
+                        &["remote", "add", "origin", &clone_url],
+                    );
+                }
+            })
+            .await;
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (root_path, git_dir_override, link_local_origin);
+    }
+
+    Ok(created)
+}
+
+#[tauri::command]
 async fn save_project_knowledge_doc(
     state: State<'_, SharedState>,
     base_folder: Option<String>,
@@ -3022,6 +3122,8 @@ pub fn run() {
             list_sync_settings_backups,
             restore_sync_settings_backup,
             apply_git_identity,
+            github_find_repo_for_project,
+            github_create_repo_for_project,
             save_project_knowledge_doc,
             read_project_knowledge_doc,
             list_project_knowledge_files,

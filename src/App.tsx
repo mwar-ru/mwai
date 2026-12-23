@@ -30,41 +30,45 @@ import {
   DEFAULT_COLUMN_WIDTHS_BY_TIER,
   DEFAULT_DESKTOP_COLUMN_WIDTHS,
   DEFAULT_FILES_SPLIT_RATIO,
-  DEFAULT_GRID2X2_RATIO,
-  MIN_GRID_TOTAL_WIDTH_PX,
-  MIN_HEALTHY_FEED_WIDTH_PX,
   UI_COLUMNS_PROFILES_STORAGE_KEY,
   UI_COLUMNS_STORAGE_KEY,
   UI_NAV_STATE_STORAGE_KEY,
   clampDesktopColumnWidths,
   clampFilesSplitRatio,
-  clampGrid2x2Ratio,
-  clampGridRowRatios,
   getActiveDesktopPanelTabs,
   getViewportLayoutTier,
   getWidthsForTier,
   isVerticalLayoutViewport,
   isWideMultiColumnViewport,
-  moveAgentPanelDirection,
-  movePanelBetweenGridRows,
   parsePersistedColumnWidthProfiles,
   parsePersistedUiNavState,
   reorderAgentPanelOrder,
-  resolveAgentPanelLayout,
-  resolveGrid2x2Geometry,
   resolveInitialAgentSideTab,
   resolveInitialDesktopPanels,
-  resolveMultiRowGridRows,
   sanitizeAgentPanelOrder,
-  sanitizeGridRowCount,
   type AgentDesktopPanels,
   type AgentPanelKey,
   type ColumnWidthProfiles,
   type DesktopColumnWidths,
   type DesktopLayoutTier,
   type FilesPanelLayoutMode,
-  type GridRowCount,
 } from './core/uiLayout';
+import {
+  canEnableSplitWorkspace,
+  closePaneNode,
+  computeAvailableWorkspaceWidth,
+  countTreeLeaves,
+  createDefaultSplitTree,
+  deriveDesktopPanelsFromTree,
+  sanitizeSplitTree,
+  setPanePanel,
+  splitPaneNode,
+  togglePanelInSplitTree,
+  updateSplitRatio,
+  type SplitDirection,
+  type SplitLayoutNode,
+  type WorkspacePaneKind,
+} from './core/splitLayout';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
   SEED_CHATS,
@@ -112,6 +116,10 @@ import {
   AgentWorkspaceBar,
   type AgentSidePanelTab,
 } from './components/agent/AgentWorkspaceBar';
+import {
+  FeedPaneHeaderBar,
+  WorkspaceSplitView,
+} from './components/agent/WorkspaceSplitView';
 import {
   buildSafeSvgDataUrl,
   normalizeAssetPreviewFromRaw,
@@ -310,7 +318,14 @@ import {
   type SettingsSection,
 } from './components/modals/SettingsDrawer';
 import { ProjectPickerModal } from './components/modals/ProjectPickerModal';
-import { ProjectSettingsModal } from './components/modals/ProjectSettingsModal';
+import {
+  ProjectSettingsModal,
+  type GitHubRepoSummaryResult,
+} from './components/modals/ProjectSettingsModal';
+import {
+  evaluateAgentToolPermission,
+  normalizeProjectPermissions,
+} from './core/projectPermissions';
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
 import { SyncConflictModal } from './components/modals/SyncConflictModal';
 import { WatchDigestModal } from './components/modals/WatchDigestModal';
@@ -540,15 +555,9 @@ interface PersistedWorkspace {
   agentSideTabDesktop?: AgentSidePanelTab;
   agentDesktopPanels?: AgentDesktopPanels;
   agentPanelOrder?: AgentPanelKey[];
-  preferGrid2x2?: boolean;
-  gridRowCount?: GridRowCount;
-  gridPanelRows?: Partial<Record<AgentPanelKey, number>>;
-  gridRowRatios?: number[];
+  workspaceSplitTree?: SplitLayoutNode;
   filesPanelLayoutMode?: FilesPanelLayoutMode;
   filesPanelSplitRatio?: number;
-  grid2x2ColRatio?: number;
-  grid2x2RowRatio?: number;
-  grid2x2ExpandedPanel?: AgentPanelKey | null;
   providers: ProviderConfig[];
   selectedProviderId: string;
   selectedModel: string;
@@ -647,22 +656,16 @@ function loadWorkspace(): PersistedWorkspace {
           agentPanelOrder: sanitizeAgentPanelOrder(
             nav.agentPanelOrder ?? parsed.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER,
           ),
-          preferGrid2x2: nav.preferGrid2x2 ?? Boolean(parsed.preferGrid2x2),
-          gridRowCount: sanitizeGridRowCount(
-            nav.gridRowCount ?? parsed.gridRowCount ?? ((nav.preferGrid2x2 ?? parsed.preferGrid2x2) ? 2 : 1),
+          workspaceSplitTree: sanitizeSplitTree(
+            nav.workspaceSplitTree ?? parsed.workspaceSplitTree,
+            nav.agentDesktopPanels ??
+              parsed.agentDesktopPanels ??
+              resolveInitialDesktopPanels(undefined, resolvedDesktopTab),
           ),
-          gridPanelRows: nav.gridPanelRows ?? parsed.gridPanelRows ?? {},
-          gridRowRatios: nav.gridRowRatios ?? parsed.gridRowRatios,
           filesPanelLayoutMode: nav.filesPanelLayoutMode ?? parsed.filesPanelLayoutMode ?? 'auto',
           filesPanelSplitRatio: clampFilesSplitRatio(
             nav.filesPanelSplitRatio ?? parsed.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO,
           ),
-          grid2x2ColRatio: clampGrid2x2Ratio(nav.grid2x2ColRatio ?? parsed.grid2x2ColRatio),
-          grid2x2RowRatio: clampGrid2x2Ratio(nav.grid2x2RowRatio ?? parsed.grid2x2RowRatio),
-          grid2x2ExpandedPanel:
-            nav.grid2x2ExpandedPanel !== undefined
-              ? nav.grid2x2ExpandedPanel
-              : parsed.grid2x2ExpandedPanel ?? null,
           providers: finalProviders,
           selectedProviderId: nextSelectedProviderId,
           selectedModel: nextSelectedModel,
@@ -707,15 +710,12 @@ function loadWorkspace(): PersistedWorkspace {
     agentDesktopPanels:
       nav.agentDesktopPanels ?? resolveInitialDesktopPanels(undefined, nav.agentSideTabDesktop),
     agentPanelOrder: sanitizeAgentPanelOrder(nav.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER),
-    preferGrid2x2: Boolean(nav.preferGrid2x2),
-    gridRowCount: sanitizeGridRowCount(nav.gridRowCount ?? (nav.preferGrid2x2 ? 2 : 1)),
-    gridPanelRows: nav.gridPanelRows ?? {},
-    gridRowRatios: nav.gridRowRatios,
+    workspaceSplitTree: sanitizeSplitTree(
+      nav.workspaceSplitTree,
+      nav.agentDesktopPanels ?? resolveInitialDesktopPanels(undefined, nav.agentSideTabDesktop),
+    ),
     filesPanelLayoutMode: nav.filesPanelLayoutMode ?? 'auto',
     filesPanelSplitRatio: clampFilesSplitRatio(nav.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO),
-    grid2x2ColRatio: clampGrid2x2Ratio(nav.grid2x2ColRatio),
-    grid2x2RowRatio: clampGrid2x2Ratio(nav.grid2x2RowRatio),
-    grid2x2ExpandedPanel: nav.grid2x2ExpandedPanel ?? null,
     providers: seeded.providers,
     selectedProviderId: POLLINATIONS_PROVIDER_ID,
     selectedModel: POLLINATIONS_DEFAULT_MODEL,
@@ -869,16 +869,10 @@ export default function App() {
   const [agentPanelOrder, setAgentPanelOrder] = useState<AgentPanelKey[]>(() =>
     sanitizeAgentPanelOrder(initial.agentPanelOrder ?? DEFAULT_AGENT_PANEL_ORDER),
   );
-  const [gridRowCount, setGridRowCount] = useState<GridRowCount>(() =>
-    sanitizeGridRowCount(initial.gridRowCount ?? (initial.preferGrid2x2 ? 2 : 1)),
-  );
-  const [gridPanelRows, setGridPanelRows] = useState<Partial<Record<AgentPanelKey, number>>>(
-    () => initial.gridPanelRows ?? {},
-  );
-  const [gridRowRatios, setGridRowRatios] = useState<number[]>(() =>
-    clampGridRowRatios(
-      initial.gridRowRatios,
-      sanitizeGridRowCount(initial.gridRowCount ?? (initial.preferGrid2x2 ? 2 : 1)),
+  const [workspaceSplitTree, setWorkspaceSplitTree] = useState<SplitLayoutNode>(() =>
+    sanitizeSplitTree(
+      initial.workspaceSplitTree,
+      resolveInitialDesktopPanels(initial.agentDesktopPanels, initial.agentSideTabDesktop),
     ),
   );
   const [filesPanelLayoutMode, setFilesPanelLayoutMode] = useState<FilesPanelLayoutMode>(
@@ -887,24 +881,6 @@ export default function App() {
   const [filesPanelSplitRatio, setFilesPanelSplitRatio] = useState<number>(() =>
     clampFilesSplitRatio(initial.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO),
   );
-  const [preferGrid2x2, setPreferGrid2x2] = useState<boolean>(
-    () => sanitizeGridRowCount(initial.gridRowCount ?? (initial.preferGrid2x2 ? 2 : 1)) > 1,
-  );
-  const [grid2x2ColRatio, setGrid2x2ColRatio] = useState<number>(() =>
-    clampGrid2x2Ratio(initial.grid2x2ColRatio),
-  );
-  const [grid2x2RowRatio, setGrid2x2RowRatio] = useState<number>(() =>
-    clampGrid2x2Ratio(initial.grid2x2RowRatio),
-  );
-  const [grid2x2ExpandedPanel, setGrid2x2ExpandedPanel] = useState<AgentPanelKey | null>(
-    () => initial.grid2x2ExpandedPanel ?? null,
-  );
-  const grid2x2ContainerRef = useRef<HTMLDivElement | null>(null);
-  const handleChangeGridRowCount = (nextRows: GridRowCount) => {
-    setGridRowCount(nextRows);
-    setPreferGrid2x2(nextRows > 1);
-    setGridRowRatios((prev) => clampGridRowRatios(prev, nextRows));
-  };
   const [agentSideTab, setAgentSideTab] = useState<AgentSidePanelTab>(() =>
     resolveInitialAgentSideTab(initial.agentSideTabDesktop, initialVertical),
   );
@@ -946,16 +922,6 @@ export default function App() {
       return { ...prev, [activeDesktopTier]: next };
     });
   };
-  const [gridWidthByTier, setGridWidthByTier] = useState<Partial<Record<DesktopLayoutTier, number>>>(
-    () => {
-      try {
-        const raw = localStorage.getItem('mwai_ui_grid_widths_v1');
-        return raw ? (JSON.parse(raw) as Partial<Record<DesktopLayoutTier, number>>) : {};
-      } catch {
-        return {};
-      }
-    },
-  );
   const [agentLimitReachedByProject, setAgentLimitReachedByProject] = useState<
     Record<string, boolean>
   >({});
@@ -1028,6 +994,16 @@ export default function App() {
   });
   const [fileTreeSearchOpen, setFileTreeSearchOpen] = useState(false);
   const [fileTreeSearchFocusNonce, setFileTreeSearchFocusNonce] = useState(0);
+  const mainWorkspaceRef = useRef<HTMLElement | null>(null);
+  const [measuredWorkspaceWidth, setMeasuredWorkspaceWidth] = useState<number>(0);
+  const fallbackWorkspaceWidth = computeAvailableWorkspaceWidth(
+    viewportSize.width,
+    sidebarPinned,
+    columnWidths.sidebar,
+  );
+  const effectiveWorkspaceWidth =
+    measuredWorkspaceWidth > 0 ? measuredWorkspaceWidth : fallbackWorkspaceWidth;
+  const canUseSplitWorkspace = canEnableSplitWorkspace(effectiveWorkspaceWidth);
   const [topbarDrawerOpen, setTopbarDrawerOpen] = useState(false);
   const [activeSearchZone, setActiveSearchZone] = useState<SearchZone>('feed');
   const lastPointerZoneRef = useRef<SearchZone | null>(null);
@@ -1349,6 +1325,23 @@ export default function App() {
     return () => window.removeEventListener('resize', handleResize);
   }, [agentSideTabDesktop]);
 
+  // Measure actual chat/workspace area width (automatically subtracting pinned sidebar width)
+  useEffect(() => {
+    const el = mainWorkspaceRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const sync = () => {
+      const w = el.getBoundingClientRect().width;
+      if (w > 0) setMeasuredWorkspaceWidth(Math.round(w));
+    };
+    sync();
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect?.width;
+      if (w && w > 0) setMeasuredWorkspaceWidth(Math.round(w));
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [sidebarPinned]);
+
   // Persist per-viewport-tier column width profiles + legacy key for current tier
   useEffect(() => {
     try {
@@ -1358,14 +1351,6 @@ export default function App() {
       // Ignore storage errors
     }
   }, [columnProfiles, columnWidths]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem('mwai_ui_grid_widths_v1', JSON.stringify(gridWidthByTier));
-    } catch {
-      // Ignore storage errors
-    }
-  }, [gridWidthByTier]);
 
   const startColumnResize = (
     which: keyof DesktopColumnWidths,
@@ -1454,15 +1439,9 @@ export default function App() {
         agentSideTabDesktop,
         agentDesktopPanels,
         agentPanelOrder,
-        preferGrid2x2,
-        gridRowCount,
-        gridPanelRows,
-        gridRowRatios,
+        workspaceSplitTree,
         filesPanelLayoutMode,
         filesPanelSplitRatio,
-        grid2x2ColRatio,
-        grid2x2RowRatio,
-        grid2x2ExpandedPanel,
       });
       latestUiNavJsonRef.current = uiNavJson;
       localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, uiNavJson);
@@ -1476,15 +1455,9 @@ export default function App() {
     agentSideTabDesktop,
     agentDesktopPanels,
     agentPanelOrder,
-    preferGrid2x2,
-    gridRowCount,
-    gridPanelRows,
-    gridRowRatios,
+    workspaceSplitTree,
     filesPanelLayoutMode,
     filesPanelSplitRatio,
-    grid2x2ColRatio,
-    grid2x2RowRatio,
-    grid2x2ExpandedPanel,
   ]);
 
   // Persist full workspace to localStorage (+ synchronous pagehide flush)
@@ -1501,15 +1474,9 @@ export default function App() {
         agentSideTabDesktop,
         agentDesktopPanels,
         agentPanelOrder,
-        preferGrid2x2,
-        gridRowCount,
-        gridPanelRows,
-        gridRowRatios,
+        workspaceSplitTree,
         filesPanelLayoutMode,
         filesPanelSplitRatio,
-        grid2x2ColRatio,
-        grid2x2RowRatio,
-        grid2x2ExpandedPanel,
         providers,
         selectedProviderId,
         selectedModel,
@@ -1533,15 +1500,9 @@ export default function App() {
     agentSideTabDesktop,
     agentDesktopPanels,
     agentPanelOrder,
-    preferGrid2x2,
-    gridRowCount,
-    gridPanelRows,
-    gridRowRatios,
+    workspaceSplitTree,
     filesPanelLayoutMode,
     filesPanelSplitRatio,
-    grid2x2ColRatio,
-    grid2x2RowRatio,
-    grid2x2ExpandedPanel,
     providers,
     selectedProviderId,
     selectedModel,
@@ -3723,9 +3684,9 @@ export default function App() {
     [activeScopeMessages, activeTaskStartForScope, isCurrentScopeBusy, taskLiveNowMs],
   );
 
-  const desktopOpenAgentTabs = useMemo(
-    () => getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder),
-    [agentDesktopPanels, agentPanelOrder],
+  const desktopPanelsFromSplit = useMemo(
+    () => deriveDesktopPanelsFromTree(workspaceSplitTree),
+    [workspaceSplitTree],
   );
   const isWindowFocusedNow = () =>
     typeof document === 'undefined'
@@ -3862,24 +3823,6 @@ export default function App() {
     settings.platform,
   ]);
 
-  const desktopAgentLayout = useMemo(
-    () =>
-      resolveAgentPanelLayout({
-        viewportWidth: viewportSize.width,
-        viewportHeight: viewportSize.height,
-        openTabs: desktopOpenAgentTabs,
-        widths: columnWidths,
-        preferGrid2x2: gridRowCount > 1 || preferGrid2x2,
-      }),
-    [
-      viewportSize.width,
-      viewportSize.height,
-      desktopOpenAgentTabs,
-      columnWidths,
-      gridRowCount,
-      preferGrid2x2,
-    ],
-  );
   const keepAwakeActive = shouldKeepAwake(
     settings.keepAwakeDesktop,
     settings.platform,
@@ -3980,7 +3923,7 @@ export default function App() {
 
   // Poll live Tauri PTY output while terminal panel is visible and session is active
   const activePtyState = ptySessions[activeProject.id];
-  const isTerminalVisibleInDesktop = !isVerticalLayout
+  const isTerminalVisibleInDesktop = canUseSplitWorkspace
     ? agentDesktopPanels.terminal
     : agentSideTab === 'terminal';
   useEffect(() => {
@@ -4604,20 +4547,60 @@ export default function App() {
     }
   };
 
+  const syncDerivedPanelsFromSplitTree = (nextTree: SplitLayoutNode) => {
+    const panels = deriveDesktopPanelsFromTree(nextTree);
+    setAgentDesktopPanels(panels);
+    const activeList = getActiveDesktopPanelTabs(panels, true);
+    const nextPrimary = activeList[0] ?? 'none';
+    setAgentSideTab(nextPrimary);
+    setAgentSideTabDesktop(nextPrimary);
+  };
+
   const handleToggleDesktopPanel = (panel: keyof AgentDesktopPanels) => {
-    setAgentDesktopPanels((prev) => {
-      const next = { ...prev, [panel]: !prev[panel] };
-      const activeList = getActiveDesktopPanelTabs(next, true);
-      const nextPrimary = activeList[0] ?? 'none';
-      setAgentSideTab(nextPrimary);
-      setAgentSideTabDesktop(nextPrimary);
-      if (next[panel] && typeof window !== 'undefined' && activeList.length > 0) {
-        setColumnWidths((cw) =>
-          clampDesktopColumnWidths(cw, window.innerWidth, undefined, activeList),
-        );
-      }
+    setWorkspaceSplitTree((prev) => {
+      const next = togglePanelInSplitTree(prev, panel);
+      syncDerivedPanelsFromSplitTree(next);
       return next;
     });
+  };
+
+  const handleSplitWorkspacePane = (
+    leafId: string,
+    direction: SplitDirection,
+    newPanel?: WorkspacePaneKind,
+  ) => {
+    setWorkspaceSplitTree((prev) => {
+      const next = splitPaneNode(prev, leafId, direction, newPanel);
+      syncDerivedPanelsFromSplitTree(next);
+      return next;
+    });
+  };
+
+  const handleCloseWorkspacePane = (leafId: string) => {
+    setWorkspaceSplitTree((prev) => {
+      const next = closePaneNode(prev, leafId);
+      syncDerivedPanelsFromSplitTree(next);
+      return next;
+    });
+  };
+
+  const handleChangeWorkspacePanePanel = (leafId: string, panel: WorkspacePaneKind) => {
+    setWorkspaceSplitTree((prev) => {
+      const next = setPanePanel(prev, leafId, panel);
+      syncDerivedPanelsFromSplitTree(next);
+      return next;
+    });
+  };
+
+  const handleUpdateWorkspaceSplitRatio = (splitId: string, nextRatio: number) => {
+    setWorkspaceSplitTree((prev) => updateSplitRatio(prev, splitId, nextRatio));
+  };
+
+  const handleResetWorkspaceLayout = () => {
+    const next = createDefaultSplitTree(['files']);
+    setWorkspaceSplitTree(next);
+    syncDerivedPanelsFromSplitTree(next);
+    showToast('Макет блоков сброшен к стандартному');
   };
 
   const getCurrentContextualSearchZone = (): SearchZone => {
@@ -4627,7 +4610,7 @@ export default function App() {
         : null;
     const isFilesPanelVisible =
       mode === 'agent' &&
-      (isVerticalLayout ? agentSideTab === 'files' : Boolean(agentDesktopPanels.files));
+      (!canUseSplitWorkspace ? agentSideTab === 'files' : Boolean(agentDesktopPanels.files));
     const isSidebarVisible = (!isVerticalLayout && sidebarPinned) || sidebarMobileOpen;
     return resolveContextualSearchZone({
       sidebarMobileOpen,
@@ -4649,7 +4632,7 @@ export default function App() {
     if (zone === 'files') {
       const isFilesVisible =
         mode === 'agent' &&
-        (isVerticalLayout ? agentSideTab === 'files' : Boolean(agentDesktopPanels.files));
+        (!canUseSplitWorkspace ? agentSideTab === 'files' : Boolean(agentDesktopPanels.files));
       if (isFilesVisible) {
         setFileTreeSearchOpen(true);
         setFileTreeSearchFocusNonce((n) => n + 1);
@@ -4717,7 +4700,7 @@ export default function App() {
         settingsOpen,
         settingsSection,
         sidebarMobileOpen,
-        agentOverlayOpen: mode === 'agent' && isVerticalLayout && agentSideTab !== 'none',
+        agentOverlayOpen: mode === 'agent' && !canUseSplitWorkspace && agentSideTab !== 'none',
         findOpen,
         mode,
       },
@@ -6578,9 +6561,14 @@ export default function App() {
       ]
         .filter(Boolean)
         .join('\n\n') || undefined;
+    const effectivePerms = normalizeProjectPermissions(
+      proj.permissions,
+      proj.trustedAutoRelease,
+    );
     return buildAgentSystemPrompt({
       projectName: proj.name,
       rootPath: proj.rootPath,
+      remoteRepo: proj.remoteRepo,
       policy: proj.policy,
       filesSummary,
       allowLocalShellTool: curSettings.allowLocalShellTool,
@@ -6594,6 +6582,7 @@ export default function App() {
       selfLearningRules: selfLearningRulesRef.current,
       projectId: proj.id,
       trustedAutoRelease: Boolean(proj.trustedAutoRelease),
+      permissions: effectivePerms,
       autoSelfLearn: curSettings.autoSelfLearn ?? true,
       currentDate: runtimeCtx.currentDate,
       currentDateTime: runtimeCtx.currentDateTime,
@@ -7518,20 +7507,27 @@ export default function App() {
             }
           }
         }
-        // 3. Shell tool guarded by ShellGuard
+        // 3. Shell tool guarded by ShellGuard & per-project permissions
         else if (tc.name === 'project_run_command') {
           const rawCmd = String(tc.args.command ?? tc.args.cmd ?? tc.args.script ?? '');
+          const projectPerms = normalizeProjectPermissions(
+            curProj.permissions,
+            curProj.trustedAutoRelease,
+          );
           const assessment = assessShellCommand(rawCmd, {
             policy: curProj.policy,
             allowLocalShellTool: settingsRef.current.allowLocalShellTool,
             source: 'agent',
+            permissions: projectPerms,
           });
           if (assessment.decision === 'block') {
             execResult = {
               status: 'blocked',
               tool_name: tc.name,
               summary: assessment.title,
-              output: assessment.reason,
+              output: assessment.workaroundHint
+                ? `${assessment.reason}\n${assessment.workaroundHint}`
+                : assessment.reason,
             };
           } else if (assessment.decision === 'approval') {
             const apprId = `appr-${Date.now()}-${tIdx}`;
@@ -7559,7 +7555,7 @@ export default function App() {
               status: 'blocked',
               tool_name: tc.name,
               summary: `Ожидается подтверждение пользователя (${assessment.title})`,
-              output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения RepoBoundaryLock. Дождитесь одобрения пользователя.`,
+              output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения. Дождитесь одобрения пользователя или предложите ручной скрипт.`,
             };
             playUiSound('approval_needed', settingsRef.current.soundsEnabled);
             dispatchDesktopNotification(
@@ -7581,9 +7577,11 @@ export default function App() {
                 policy: curProj.policy,
                 toolName: tc.name,
                 args: tc.args,
-                allowLocalShell: settingsRef.current.allowLocalShellTool,
-                shellApproved: false,
-                trustedAutoRelease: Boolean(curProj.trustedAutoRelease),
+                allowLocalShell: true,
+                shellApproved: true,
+                trustedAutoRelease:
+                  Boolean(curProj.trustedAutoRelease) ||
+                  projectPerms.githubWrite === 'allow',
                 gitService: settingsRef.current.gitService || 'github',
                 gitServiceUrl: settingsRef.current.gitServiceUrl || null,
                 gitServiceToken: settingsRef.current.gitServiceToken || null,
@@ -7727,54 +7725,150 @@ export default function App() {
               };
             }
           } else {
-            const cacheKey = buildToolCallSignature(tc.name, tc.args);
-            const prefetched = prefetchedReadOnly.get(tIdx);
-            if (prefetched) {
-              execResult = prefetched;
-            } else if (tc.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
-              const cached = readOnlyCache.get(cacheKey)!;
+            const projectPerms = normalizeProjectPermissions(
+              curProj.permissions,
+              curProj.trustedAutoRelease,
+            );
+            const rawExecRepo =
+              typeof tc.args?.repo === 'string' && tc.args.repo.trim()
+                ? tc.args.repo
+                : curProj.remoteRepo;
+            const effectiveArgs =
+              (tc.name === 'git_ci_status' ||
+                tc.name === 'git_ci_wait' ||
+                tc.name === 'github_repo_manage') &&
+              rawExecRepo
+                ? { ...tc.args, repo: normalizeRemoteRepoInput(rawExecRepo) }
+                : tc.name === 'github_repo_find' &&
+                    !tc.args?.name &&
+                    !tc.args?.repo &&
+                    !tc.args?.project_name
+                  ? { ...tc.args, name: curProj.remoteRepo || curProj.name }
+                  : tc.args;
+
+            const permEval = evaluateAgentToolPermission({
+              toolName: tc.name,
+              args: effectiveArgs,
+              permissions: projectPerms,
+              trustedAutoRelease: curProj.trustedAutoRelease,
+              policy: curProj.policy,
+            });
+            if (permEval.decision === 'deny') {
               execResult = {
-                ...cached,
-                summary: `${cached.summary} (кэш текущего прогона)`,
+                status: 'blocked',
+                tool_name: tc.name,
+                summary: permEval.title,
+                output: permEval.workaroundHint
+                  ? `${permEval.reason}\n${permEval.workaroundHint}`
+                  : permEval.reason,
               };
+            } else if (permEval.decision === 'ask') {
+              const apprId = `appr-tool-${Date.now()}-${tIdx}`;
+              const displayCmd = `${tc.name} ${JSON.stringify(effectiveArgs).slice(0, 140)}`;
+              setProjects((prev) =>
+                prev.map((p) =>
+                  p.id === curProj.id
+                    ? {
+                        ...p,
+                        approvals: [
+                          ...p.approvals,
+                          {
+                            id: apprId,
+                            title: permEval.title,
+                            command: displayCmd,
+                            reason: permEval.reason,
+                            severity: permEval.severity,
+                            status: 'pending',
+                            toolCall: {
+                              name: tc.name,
+                              args: effectiveArgs,
+                            },
+                          },
+                        ],
+                      }
+                    : p,
+                ),
+              );
+              execResult = {
+                status: 'blocked',
+                tool_name: tc.name,
+                summary: `Ожидается подтверждение пользователя (${permEval.title})`,
+                output: `Инструмент \`${tc.name}\` отправлен в баннер подтверждения. Дождитесь одобрения пользователя.`,
+              };
+              playUiSound('approval_needed', settingsRef.current.soundsEnabled);
+              dispatchDesktopNotification(
+                `mwai · Требуется подтверждение`,
+                `${permEval.title}: ${tc.name}`,
+                settingsRef.current.notificationsEnabled,
+              );
+              void dispatchTriggerEvent({
+                kind: 'agent_approval_needed',
+                projectId: curProj.id,
+                projectName: curProj.name,
+                title: permEval.title,
+                summary: `Инструмент ${tc.name} ожидает подтверждения.\n${permEval.reason}`,
+              });
             } else {
-              try {
-                const rawExecRepo =
-                  typeof tc.args?.repo === 'string' && tc.args.repo.trim()
-                    ? tc.args.repo
-                    : curProj.remoteRepo;
-                const effectiveArgs =
-                  (tc.name === 'git_ci_status' || tc.name === 'git_ci_wait') && rawExecRepo
-                    ? { ...tc.args, repo: normalizeRemoteRepoInput(rawExecRepo) }
-                    : tc.args;
-                const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                  projectId: curProj.id,
-                  policy: curProj.policy,
-                  toolName: tc.name,
-                  args: effectiveArgs,
-                  allowLocalShell: settingsRef.current.allowLocalShellTool,
-                  shellApproved: false,
-                  trustedAutoRelease: Boolean(curProj.trustedAutoRelease),
-                  gitService: settingsRef.current.gitService || 'github',
-                  gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                  gitServiceToken: settingsRef.current.gitServiceToken || null,
-                });
-                execResult = res || {
-                  status: 'error',
-                  tool_name: tc.name,
-                  summary: 'Пустой ответ от диспетчера инструментов',
-                  output: '',
-                };
-                if (tc.name === 'project_read_file' && execResult.status === 'ok') {
-                  readOnlyCache.set(cacheKey, execResult);
-                }
-              } catch (err) {
+              const cacheKey = buildToolCallSignature(tc.name, effectiveArgs);
+              const prefetched = prefetchedReadOnly.get(tIdx);
+              if (prefetched) {
+                execResult = prefetched;
+              } else if (tc.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
+                const cached = readOnlyCache.get(cacheKey)!;
                 execResult = {
-                  status: 'error',
-                  tool_name: tc.name,
-                  summary: `Ошибка выполнения ${tc.name}`,
-                  output: formatError(err, 'unknown error'),
+                  ...cached,
+                  summary: `${cached.summary} (кэш текущего прогона)`,
                 };
+              } else {
+                try {
+                  const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                    projectId: curProj.id,
+                    policy: curProj.policy,
+                    toolName: tc.name,
+                    args: effectiveArgs,
+                    allowLocalShell: settingsRef.current.allowLocalShellTool,
+                    shellApproved: true,
+                    trustedAutoRelease:
+                      Boolean(curProj.trustedAutoRelease) ||
+                      projectPerms.githubWrite === 'allow' ||
+                      projectPerms.gitLocalWrite === 'allow',
+                    gitService: settingsRef.current.gitService || 'github',
+                    gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                    gitServiceToken: settingsRef.current.gitServiceToken || null,
+                  });
+                  execResult = res || {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: 'Пустой ответ от диспетчера инструментов',
+                    output: '',
+                  };
+                  if (tc.name === 'project_read_file' && execResult.status === 'ok') {
+                    readOnlyCache.set(cacheKey, execResult);
+                  }
+                  // Auto-link project.remoteRepo when github_repo_create or github_repo_find(link_remote) succeeds
+                  if (
+                    execResult.status === 'ok' &&
+                    (tc.name === 'github_repo_create' ||
+                      (tc.name === 'github_repo_find' && Boolean(effectiveArgs?.link_remote)))
+                  ) {
+                    const match = execResult.output.match(/REPO_FULL_NAME:\s*([^\s\r\n]+)/i);
+                    const linkedSlug = match?.[1]?.trim();
+                    if (linkedSlug) {
+                      setProjects((prev) =>
+                        prev.map((p) =>
+                          p.id === curProj.id ? { ...p, remoteRepo: linkedSlug } : p,
+                        ),
+                      );
+                    }
+                  }
+                } catch (err) {
+                  execResult = {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: `Ошибка выполнения ${tc.name}`,
+                    output: formatError(err, 'unknown error'),
+                  };
+                }
               }
             }
           }
@@ -12132,11 +12226,61 @@ export default function App() {
         });
       return;
     }
-    if (decision === 'approved' && target?.command) {
+    if (decision === 'approved' && target?.toolCall) {
+      const approvedTool = target.toolCall;
+      const curProj = projectsRef.current.find((p) => p.id === projId);
+      showToast(`Одобрено и запущено: ${approvedTool.name}`);
+      void (async () => {
+        try {
+          const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+            projectId: projId,
+            policy: curProj?.policy ?? 'auto',
+            toolName: approvedTool.name,
+            args: approvedTool.args,
+            allowLocalShell: true,
+            shellApproved: true,
+            trustedAutoRelease: true,
+            gitService: settingsRef.current.gitService || 'github',
+            gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+            gitServiceToken: settingsRef.current.gitServiceToken || null,
+          });
+          const summary = res?.summary || `Инструмент ${approvedTool.name} выполнен`;
+          const output = res?.output || '';
+          const match = output.match(/REPO_FULL_NAME:\s*([^\s\r\n]+)/i);
+          const linkedSlug = match?.[1]?.trim();
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projId
+                ? {
+                    ...p,
+                    ...(linkedSlug ? { remoteRepo: linkedSlug } : {}),
+                    messages: [
+                      ...p.messages,
+                      {
+                        id: `appr-tool-res-${Date.now()}`,
+                        role: 'user',
+                        isSystemTrigger: true,
+                        systemTriggerSummary: `⚙️ Результат одобренного действия (${approvedTool.name}): ${summary}`,
+                        content: output ? `${summary}\n\n\`\`\`\n${output.slice(0, 4000)}\n\`\`\`` : summary,
+                        createdAt: formatTime(),
+                        inContext: true,
+                        temporaryContext: false,
+                      },
+                    ],
+                  }
+                : p,
+            ),
+          );
+          showToast(summary);
+        } catch (err) {
+          showToast(formatError(err, `Ошибка выполнения ${approvedTool.name}`));
+        }
+      })();
+    } else if (decision === 'approved' && target?.command) {
       executeShellCommandForProject(projId, target.command);
       showToast(`Одобрено и запущено: ${target.command}`);
     } else if (decision === 'rejected') {
-      showToast('Команда отклонена');
+      showToast('Действие отклонено');
     }
   };
 
@@ -12609,21 +12753,14 @@ export default function App() {
             ? {
                 project: activeProject,
                 sideTab: agentSideTab,
-                isWideMultiColumn: !isVerticalLayout,
-                desktopPanels: agentDesktopPanels,
+                isWideMultiColumn: canUseSplitWorkspace,
+                desktopPanels: desktopPanelsFromSplit,
                 panelOrder: agentPanelOrder,
                 pinnedFiles,
-                showGrid2x2Control:
-                  !isVerticalLayout &&
-                  desktopOpenAgentTabs.length >= 2 &&
-                  (desktopAgentLayout.canToggleGrid2x2 || desktopAgentLayout.grid2x2Forced),
-                isGrid2x2Forced: desktopAgentLayout.grid2x2Forced,
-                gridRowCount:
-                  desktopAgentLayout.grid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount,
-                onChangeGridRowCount: (nextRows) => {
-                  if (desktopAgentLayout.grid2x2Forced && nextRows === 1) return;
-                  handleChangeGridRowCount(nextRows);
-                },
+                onResetWorkspaceLayout:
+                  canUseSplitWorkspace && countTreeLeaves(workspaceSplitTree) > 1
+                    ? handleResetWorkspaceLayout
+                    : undefined,
                 onChangePolicy: (pol) => {
                   setProjects((prev) =>
                     prev.map((p) => {
@@ -12788,35 +12925,21 @@ export default function App() {
         </div>
         )}
 
-        <main className="flex flex-1 flex-col min-w-0 min-h-0">
+        <main ref={mainWorkspaceRef} className="flex flex-1 flex-col min-w-0 min-h-0">
           {mode === 'agent' && (
             <AgentWorkspaceBar
               bannersOnly
               project={activeProject}
               sideTab={agentSideTab}
-              isWideMultiColumn={!isVerticalLayout}
-              desktopPanels={agentDesktopPanels}
+              isWideMultiColumn={canUseSplitWorkspace}
+              desktopPanels={desktopPanelsFromSplit}
               panelOrder={agentPanelOrder}
               pinnedFiles={pinnedFiles}
-              showGrid2x2Control={
-                !isVerticalLayout &&
-                desktopOpenAgentTabs.length >= 2 &&
-                (desktopAgentLayout.canToggleGrid2x2 || desktopAgentLayout.grid2x2Forced)
+              onResetWorkspaceLayout={
+                canUseSplitWorkspace && countTreeLeaves(workspaceSplitTree) > 1
+                  ? handleResetWorkspaceLayout
+                  : undefined
               }
-              isGrid2x2Active={desktopAgentLayout.mode === 'grid2x2'}
-              isGrid2x2Forced={desktopAgentLayout.grid2x2Forced}
-              gridRowCount={
-                desktopAgentLayout.grid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount
-              }
-              onChangeGridRowCount={(nextRows) => {
-                if (desktopAgentLayout.grid2x2Forced && nextRows === 1) return;
-                handleChangeGridRowCount(nextRows);
-              }}
-              onToggleGrid2x2={() => {
-                if (!desktopAgentLayout.grid2x2Forced) {
-                  handleChangeGridRowCount(gridRowCount === 1 ? 2 : 1);
-                }
-              }}
               onChangePolicy={(pol) => {
                 setProjects((prev) =>
                   prev.map((p) => {
@@ -12867,935 +12990,428 @@ export default function App() {
           )}
 
           <div className="relative flex flex-1 flex-col xl:flex-row min-h-0 min-w-0 overflow-hidden">
-            <div className="flex flex-1 flex-col min-h-0 min-w-0">
-              <MessageFeed
-                scopeKey={buildFeedScopeKey(
-                  mode,
-                  mode === 'chat' ? activeChat.id : activeProject.id,
-                )}
-                messages={currentMessages}
-                isChatMode={mode === 'chat'}
-                isStreaming={isCurrentScopeBusy}
-                activeRequestStartedAt={
-                  currentScopeSlot?.startedAt ??
-                  taskStartedAtRef.current[getScopeRunKey(mode, currentScopeId)] ??
-                  null
-                }
-                emptyTitle={
-                  mode === 'chat'
-                    ? 'Новый чистый диалог'
-                    : `Проект «${activeProject.name}» готов к задачам`
-                }
-                emptyDescription={
-                  mode === 'chat'
-                    ? 'Общайтесь напрямую с LLM без агентных промптов. История чата сохраняется отдельно в фиксированной папке.'
-                    : 'Выберите политику Auto / Plan / Build / Watch и поставьте задачу. Вы можете переключаться в чаты или другие проекты прямо во время работы агента.'
-                }
-                onToggleContext={handleToggleContext}
-                onDeleteMessage={handleDeleteMessage}
-                onContinueFromInterrupt={handleContinueFromInterrupt}
-                canContinueAgentTask={
-                  mode === 'agent' && Boolean(agentLimitReachedByProject[activeProject.id])
-                }
-                onContinueAgentTask={handleContinueAgentTask}
-                findOpen={findOpen}
-                onFindOpenChange={setFindOpen}
-                platform={settings.platform}
-                onReplaceSource={(filename, code) => {
-                  if (isTauriRuntime()) {
-                    void (async () => {
-                      try {
-                        await invokeBackend('write_project_file', {
-                          projectId: activeProject.id,
-                          relativePath: filename,
-                          content: code,
-                        });
-                        void hydrateProjectDetails(activeProject.id);
-                        appendLog('info', 'chat::replace', `Записан файл ${filename} в проекте ${activeProject.name}`);
-                        showToast(`Файл «${filename}» записан на диск`);
-                      } catch (err) {
-                        const msg = formatError(err, `Не удалось записать ${filename}`);
-                        appendLog('error', 'chat::replace', msg);
-                        showToast(msg);
-                      }
-                    })();
-                    return;
-                  }
-                  appendLog('info', 'chat::replace', `Применён код в файл ${filename}`);
-                  showToast(`Файл «${filename}» обновлён из блока кода (превью)`);
-                }}
-              />
-
-              <Composer
-                mode={mode}
-                modeLabel={mode === 'chat' ? 'Чат' : 'Агент'}
-                platform={settings.platform}
-                providers={providers}
-                selectedProviderId={selectedProviderId}
-                selectedModel={selectedModel}
-                reasoningEffort={reasoningEffort}
-                activeSlots={activeSlots}
-                isCurrentScopeStreaming={isCurrentScopeTaskActive}
-                busyLabel={currentScopeBusyLabel}
-                interruptNotice={currentScopeInterruptNotice}
-                queuedCount={0}
-                webSearchEnabled={settings.webSearchEnabled}
-                chatProjectContextEnabled={chatProjectContextEnabled}
-                chatLinkedProjectId={chatLinkedProjectId || activeProject.id}
-                projects={projects}
-                onToggleChatProjectContext={() => {
-                  setChatProjectContextEnabled((prev) => {
-                    const next = !prev;
-                    if (next && !chatLinkedProjectId) {
-                      setChatLinkedProjectId(activeProject.id);
-                    }
-                    showToast(
-                      next
-                        ? `Контекст проекта «${
-                            projects.find((p) => p.id === (chatLinkedProjectId || activeProject.id))
-                              ?.name || activeProject.name
-                          }» подключён к чату`
-                        : 'Контекст проекта отключён — чат работает автономно',
-                    );
-                    return next;
-                  });
-                }}
-                onSelectChatLinkedProject={(pid) => {
-                  setChatLinkedProjectId(pid);
-                  const target = projects.find((p) => p.id === pid);
-                  if (target) {
-                    showToast(`К чату подключён проект «${target.name}»`);
-                  }
-                }}
-                slashCommands={slashCommands}
-                capabilityCache={capabilityCache}
-                favoriteModelKeys={favoriteModelKeys}
-                recentModels={recentModels}
-                onSelectProviderModel={handleSelectProviderModel}
-                onToggleFavoriteModel={handleToggleFavoriteModel}
-                onRefreshProviderModels={async (pid, options) => {
-                  try {
-                    const msg = await handleRefreshProviderModels(pid, undefined, undefined, options);
-                    showToast(msg);
-                  } catch (err) {
-                    showToast(formatError(err, 'Не удалось обновить модели'));
-                  }
-                }}
-                onSelectEffort={setReasoningEffort}
-                onToggleWebSearch={() =>
-                  setSettings((prev) => ({
-                    ...prev,
-                    webSearchEnabled: !prev.webSearchEnabled,
-                  }))
-                }
-                onSend={handleSendMessage}
-                onStopCurrentScope={() => stopScopeExecution(mode, currentScopeId)}
-                insertMention={composerMention}
-              />
-            </div>
-
-            {mode === 'agent' && isVerticalLayout && (
-              <AgentSidePanel
-                key={`${activeProject.id}-overlay`}
-                project={activeProjectForPanels}
-                tab={agentSideTab}
-                isOverlay
-                platform={settings.platform}
-                isTauri={isTauriRuntime()}
-                isAgentRunning={isCurrentScopeBusy}
-                ptyRunning={Boolean(activePtyState?.running)}
-                ptyShellName={activePtyState?.shellName || ''}
-                slashCommands={slashCommands}
-                filesLayoutMode={filesPanelLayoutMode}
-                onChangeFilesLayoutMode={setFilesPanelLayoutMode}
-                filesSplitRatio={filesPanelSplitRatio}
-                onChangeFilesSplitRatio={setFilesPanelSplitRatio}
-                fileTreeSearchOpen={fileTreeSearchOpen}
-                onFileTreeSearchOpenChange={setFileTreeSearchOpen}
-                fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
-                onAddSlashCommand={handleAddSlashCommand}
-                onDeleteSlashCommand={handleDeleteSlashCommand}
-                onClose={() => handleChangeAgentSideTab('none')}
-                onRunPtyCommand={handleRunPtyCommand}
-                onStartPty={handleStartPtySession}
-                onStopPty={handleStopPtySession}
-                onSendCtrlC={handleSendPtyCtrlC}
-                onClearPty={handleClearPty}
-                onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
-                onReadProjectFilePreview={
-                  isTauriRuntime() ? handleReadProjectFilePreview : undefined
-                }
-                onOpenProjectPathInSystem={(rel) =>
-                  handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
-                }
-                onRevealProjectPathInExplorer={(rel) =>
-                  handleRevealPathInFileManager(joinProjectPath(activeProject.rootPath, rel))
-                }
-                onMentionProjectPath={handleMentionProjectPath}
-                onRefreshProjectFiles={() => {
-                  void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
-                  showToast('Дерево файлов обновлено');
-                }}
-                onAddPlanComment={handleAddPlanComment}
-                onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
-                onCreateManualPlan={handleCreateManualPlan}
-                onClearPlan={handleClearPlan}
-                onTogglePreviewServer={(start) => {
-                  void handleTogglePreviewServer(start);
-                }}
-                onOpenExternalUrl={(url) => {
-                  void handleOpenExternalUrl(url);
-                }}
-              />
-            )}
-
-            {mode === 'agent' &&
-              !isVerticalLayout &&
-              (() => {
-                const layout = desktopAgentLayout;
-
-                if (layout.visibleTabs.length === 0) return null;
-
-                const effectiveRows: GridRowCount =
-                  desktopAgentLayout.grid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount;
-
-                if (effectiveRows > 1 || layout.mode === 'grid2x2') {
-                  const maxGrid = Math.max(
-                    MIN_GRID_TOTAL_WIDTH_PX,
-                    Math.min(
-                      Math.round(viewportSize.width * 0.65),
-                      viewportSize.width - layout.sidebarWidthPx - MIN_HEALTHY_FEED_WIDTH_PX,
-                    ),
-                  );
-                  const savedGrid = gridWidthByTier[activeDesktopTier];
-                  const gridWidthPx = Math.max(
-                    MIN_GRID_TOTAL_WIDTH_PX,
-                    Math.min(savedGrid ?? layout.gridWidthPx ?? 560, maxGrid),
-                  );
-                  const startGridResize = (e: React.PointerEvent<HTMLDivElement>) => {
-                    if (e.button !== 0 && e.pointerType === 'mouse') return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const startX = e.clientX;
-                    const startW = gridWidthPx;
-                    setIsResizingColumn(true);
-                    document.body.style.cursor = 'col-resize';
-                    document.body.style.userSelect = 'none';
-                    let done = false;
-                    const cleanup = () => {
-                      if (done) return;
-                      done = true;
-                      setIsResizingColumn(false);
-                      document.body.style.cursor = '';
-                      document.body.style.userSelect = '';
-                      window.removeEventListener('pointermove', onMove);
-                      window.removeEventListener('pointerup', cleanup);
-                      window.removeEventListener('pointercancel', cleanup);
-                      window.removeEventListener('mouseup', cleanup);
-                      window.removeEventListener('blur', cleanup);
-                    };
-                    const onMove = (me: PointerEvent) => {
-                      if (me.pointerType === 'mouse' && me.buttons === 0) {
-                        cleanup();
-                        return;
-                      }
-                      const nextW = Math.max(
-                        MIN_GRID_TOTAL_WIDTH_PX,
-                        Math.min(startW - (me.clientX - startX), maxGrid),
-                      );
-                      setGridWidthByTier((prev) => ({
-                        ...prev,
-                        [activeDesktopTier]: Math.round(nextW),
-                      }));
-                    };
-                    window.addEventListener('pointermove', onMove);
-                    window.addEventListener('pointerup', cleanup);
-                    window.addEventListener('pointercancel', cleanup);
-                    window.addEventListener('mouseup', cleanup);
-                    window.addEventListener('blur', cleanup);
-                  };
-
-                  const multiRows = resolveMultiRowGridRows(
-                    layout.visibleTabs,
-                    effectiveRows,
-                    gridPanelRows,
-                  );
-                  const hasCustomRowAssignment = Object.keys(gridPanelRows).length > 0;
-                  const useLegacy2x2CssGrid =
-                    effectiveRows === 2 && !hasCustomRowAssignment && layout.visibleTabs.length <= 4;
-
-                  if (useLegacy2x2CssGrid) {
-                    const gridGeom = resolveGrid2x2Geometry(layout.visibleTabs, grid2x2ExpandedPanel);
-                    const colPct = Math.round(clampGrid2x2Ratio(grid2x2ColRatio) * 1000) / 10;
-                    const rowPct = Math.round(clampGrid2x2Ratio(grid2x2RowRatio) * 1000) / 10;
-
-                    const startInnerGridSplitDrag = (
-                      axis: 'col' | 'row' | 'both',
-                      e: React.PointerEvent<HTMLDivElement>,
-                    ) => {
-                      if (e.button !== 0) return;
-                      const container = grid2x2ContainerRef.current;
-                      if (!container) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      const rect = container.getBoundingClientRect();
-                      if (rect.width <= 0 || rect.height <= 0) return;
-                      setIsResizingColumn(true);
-                      document.body.style.cursor =
-                        axis === 'col' ? 'col-resize' : axis === 'row' ? 'row-resize' : 'move';
-                      document.body.style.userSelect = 'none';
-                      let done = false;
-                      const cleanup = () => {
-                        if (done) return;
-                        done = true;
-                        setIsResizingColumn(false);
-                        document.body.style.cursor = '';
-                        document.body.style.userSelect = '';
-                        window.removeEventListener('pointermove', onMove);
-                        window.removeEventListener('pointerup', cleanup);
-                        window.removeEventListener('pointercancel', cleanup);
-                        window.removeEventListener('mouseup', cleanup);
-                        window.removeEventListener('blur', cleanup);
-                      };
-                      const onMove = (me: PointerEvent) => {
-                        if (me.pointerType === 'mouse' && me.buttons === 0) {
-                          cleanup();
-                          return;
-                        }
-                        if (axis === 'col' || axis === 'both') {
-                          const nextCol = clampGrid2x2Ratio((me.clientX - rect.left) / rect.width);
-                          setGrid2x2ColRatio(nextCol);
-                        }
-                        if (axis === 'row' || axis === 'both') {
-                          const nextRow = clampGrid2x2Ratio((me.clientY - rect.top) / rect.height);
-                          setGrid2x2RowRatio(nextRow);
-                        }
-                      };
-                      window.addEventListener('pointermove', onMove);
-                      window.addEventListener('pointerup', cleanup);
-                      window.addEventListener('pointercancel', cleanup);
-                      window.addEventListener('mouseup', cleanup);
-                      window.addEventListener('blur', cleanup);
-                    };
-
+            {mode === 'agent' && canUseSplitWorkspace ? (
+              <WorkspaceSplitView
+                tree={workspaceSplitTree}
+                onSplitPane={handleSplitWorkspacePane}
+                onClosePane={handleCloseWorkspacePane}
+                onChangePanePanel={handleChangeWorkspacePanePanel}
+                onUpdateRatio={handleUpdateWorkspaceSplitRatio}
+                onResizeStateChange={setIsResizingColumn}
+                renderPane={({
+                  leaf,
+                  canSplitHorizontal,
+                  canSplitVertical,
+                  onSplit,
+                  onClose,
+                  onChangePanel,
+                }) => {
+                  if (leaf.panel === 'feed') {
                     return (
-                      <React.Fragment key={`${activeProject.id}-grid2x2`}>
-                        <div
-                          role="separator"
-                          aria-orientation="vertical"
-                          aria-label="Изменить ширину сетки панелей"
-                          data-testid="resize-handle-agent-grid"
-                          onPointerDown={startGridResize}
-                          onDoubleClick={() =>
-                            setGridWidthByTier((prev) => {
-                              const next = { ...prev };
-                              delete next[activeDesktopTier];
-                              return next;
-                            })
+                      <div className="flex flex-1 flex-col min-h-0 min-w-0">
+                        <FeedPaneHeaderBar
+                          projectName={activeProject.name}
+                          canSplitHorizontal={canSplitHorizontal}
+                          canSplitVertical={canSplitVertical}
+                          showReset={countTreeLeaves(workspaceSplitTree) > 1}
+                          onSplitHorizontal={() => onSplit('horizontal')}
+                          onSplitVertical={() => onSplit('vertical')}
+                          onResetLayout={handleResetWorkspaceLayout}
+                        />
+                        <MessageFeed
+                          scopeKey={buildFeedScopeKey(mode, activeProject.id)}
+                          messages={currentMessages}
+                          isChatMode={false}
+                          isStreaming={isCurrentScopeBusy}
+                          activeRequestStartedAt={
+                            currentScopeSlot?.startedAt ??
+                            taskStartedAtRef.current[getScopeRunKey(mode, currentScopeId)] ??
+                            null
                           }
-                          title="Потяните для изменения ширины сетки (двойной клик — сброс)"
-                          className="group relative z-20 hidden xl:flex w-2.5 -mx-0.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-transparent transition-colors hover:bg-sky-500/20 active:bg-sky-500/35"
-                        >
-                          <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
-                        </div>
-                        <div
-                          ref={grid2x2ContainerRef}
-                          data-testid="agent-panel-grid-2x2"
-                          data-col-ratio={grid2x2ColRatio.toFixed(3)}
-                          data-row-ratio={grid2x2RowRatio.toFixed(3)}
-                          data-expanded-panel={gridGeom.activeExpandedPanel ?? ''}
-                          style={{
-                            width: `${gridWidthPx}px`,
-                            gridTemplateColumns: gridGeom.showColSplitter
-                              ? `minmax(0, ${colPct}%) 6px minmax(0, 1fr)`
-                              : 'minmax(0, 1fr) 0px 0px',
-                            gridTemplateRows: gridGeom.showRowSplitter
-                              ? `minmax(0, ${rowPct}%) 6px minmax(0, 1fr)`
-                              : 'minmax(0, 1fr) 0px 0px',
+                          emptyTitle={`Проект «${activeProject.name}» готов к задачам`}
+                          emptyDescription="Выберите политику Auto / Plan / Build / Watch и поставьте задачу. Вы можете переключаться в чаты или другие проекты прямо во время работы агента."
+                          onToggleContext={handleToggleContext}
+                          onDeleteMessage={handleDeleteMessage}
+                          onContinueFromInterrupt={handleContinueFromInterrupt}
+                          canContinueAgentTask={Boolean(agentLimitReachedByProject[activeProject.id])}
+                          onContinueAgentTask={handleContinueAgentTask}
+                          findOpen={findOpen}
+                          onFindOpenChange={setFindOpen}
+                          platform={settings.platform}
+                          onReplaceSource={(filename, code) => {
+                            if (isTauriRuntime()) {
+                              void (async () => {
+                                try {
+                                  await invokeBackend('write_project_file', {
+                                    projectId: activeProject.id,
+                                    relativePath: filename,
+                                    content: code,
+                                  });
+                                  void hydrateProjectDetails(activeProject.id);
+                                  appendLog(
+                                    'info',
+                                    'chat::replace',
+                                    `Записан файл ${filename} в проекте ${activeProject.name}`,
+                                  );
+                                  showToast(`Файл «${filename}» записан на диск`);
+                                } catch (err) {
+                                  const msg = formatError(err, `Не удалось записать ${filename}`);
+                                  appendLog('error', 'chat::replace', msg);
+                                  showToast(msg);
+                                }
+                              })();
+                              return;
+                            }
+                            appendLog('info', 'chat::replace', `Применён код в файл ${filename}`);
+                            showToast(`Файл «${filename}» обновлён из блока кода (превью)`);
                           }}
-                          className="grid h-full shrink-0 min-h-0 overflow-hidden bg-slate-300/30 dark:bg-slate-900/50"
-                        >
-                          {gridGeom.cells.map((cell) => {
-                            const spansFullCol = cell.gridColumn === '1 / 4';
-                            const spansFullRow = cell.gridRow === '1 / 4';
-                            const visualRowIdx = cell.gridRow.startsWith('3') ? 1 : 0;
-                            const sameRowCells = gridGeom.cells.filter((c) => {
-                              if (c.gridRow === '1 / 4' || cell.gridRow === '1 / 4') {
-                                return c.gridRow === cell.gridRow;
+                        />
+                        <Composer
+                          mode={mode}
+                          modeLabel="Агент"
+                          platform={settings.platform}
+                          providers={providers}
+                          selectedProviderId={selectedProviderId}
+                          selectedModel={selectedModel}
+                          reasoningEffort={reasoningEffort}
+                          activeSlots={activeSlots}
+                          isCurrentScopeStreaming={isCurrentScopeTaskActive}
+                          busyLabel={currentScopeBusyLabel}
+                          interruptNotice={currentScopeInterruptNotice}
+                          queuedCount={0}
+                          webSearchEnabled={settings.webSearchEnabled}
+                          chatProjectContextEnabled={chatProjectContextEnabled}
+                          chatLinkedProjectId={chatLinkedProjectId || activeProject.id}
+                          projects={projects}
+                          onToggleChatProjectContext={() => {
+                            setChatProjectContextEnabled((prev) => {
+                              const next = !prev;
+                              if (next && !chatLinkedProjectId) {
+                                setChatLinkedProjectId(activeProject.id);
                               }
-                              return (c.gridRow.startsWith('3') ? 1 : 0) === visualRowIdx;
-                            });
-                            const orderedRowPanels = [...sameRowCells]
-                              .sort((a, b) => (a.gridColumn.startsWith('3') ? 1 : 0) - (b.gridColumn.startsWith('3') ? 1 : 0))
-                              .map((c) => c.panel);
-                            const idxInVisualRow = orderedRowPanels.indexOf(cell.panel);
-                            const visualRowCount = gridGeom.cells.length >= 2 ? 2 : 1;
-                            const moveFromVisualGrid = (dir: 'up' | 'down') => {
-                              if (spansFullRow) {
-                                // Un-expand a full-column panel and place it cleanly in the requested row
-                                const others = gridGeom.cells
-                                  .filter((c) => c.panel !== cell.panel)
-                                  .map((c) => c.panel);
-                                const nextMap: Partial<Record<AgentPanelKey, number>> = {};
-                                if (dir === 'up') {
-                                  nextMap[cell.panel] = 0;
-                                  others.forEach((p, i) => {
-                                    nextMap[p] = i === 0 ? 0 : 1;
-                                  });
-                                } else {
-                                  nextMap[cell.panel] = 1;
-                                  others.forEach((p, i) => {
-                                    nextMap[p] = i === 0 ? 0 : 1;
-                                  });
-                                }
-                                setGrid2x2ExpandedPanel(null);
-                                setGridPanelRows(nextMap);
-                                return;
-                              }
-                              const seededRows: Partial<Record<AgentPanelKey, number>> = {};
-                              for (const c of gridGeom.cells) {
-                                seededRows[c.panel] = c.gridRow.startsWith('3') ? 1 : 0;
-                              }
-                              setGridPanelRows(
-                                movePanelBetweenGridRows(
-                                  seededRows,
-                                  layout.visibleTabs,
-                                  effectiveRows,
-                                  cell.panel,
-                                  dir,
-                                ),
+                              showToast(
+                                next
+                                  ? `Контекст проекта «${
+                                      projects.find(
+                                        (p) => p.id === (chatLinkedProjectId || activeProject.id),
+                                      )?.name || activeProject.name
+                                    }» подключён к чату`
+                                  : 'Контекст проекта отключён — чат работает автономно',
                               );
-                            };
-                            return (
-                              <AgentSidePanel
-                                key={`${activeProject.id}-grid-${cell.panel}`}
-                                project={activeProjectForPanels}
-                                tab={cell.panel}
-                                isOverlay={false}
-                                fillContainer
-                                gridCellStyle={{
-                                  gridColumn: cell.gridColumn,
-                                  gridRow: cell.gridRow,
-                                }}
-                                gridExpandable={cell.canExpand}
-                                gridExpanded={cell.isExpanded}
-                                gridExpandDirection={cell.expandDirection}
-                                onToggleGridExpand={
-                                  cell.canExpand
-                                    ? () => {
-                                        const otherNeighbor = gridGeom.cells.find(
-                                          (c) => c.canExpand && c.panel !== cell.panel,
-                                        );
-                                        if (cell.isExpanded && otherNeighbor) {
-                                          setGrid2x2ExpandedPanel(otherNeighbor.panel);
-                                        } else {
-                                          setGrid2x2ExpandedPanel(cell.panel);
-                                        }
-                                      }
-                                    : undefined
-                                }
-                                onMovePanelOrder={(dir) =>
-                                  setAgentPanelOrder((prev) =>
-                                    moveAgentPanelDirection(prev, orderedRowPanels, cell.panel, dir),
-                                  )
-                                }
-                                canMovePrev={!spansFullCol && idxInVisualRow > 0}
-                                canMoveNext={!spansFullCol && idxInVisualRow >= 0 && idxInVisualRow < orderedRowPanels.length - 1}
-                                movePrevTitle={spansFullCol ? 'Панель занимает всю ширину строки' : 'Сдвинуть влево'}
-                                moveNextTitle={spansFullCol ? 'Панель занимает всю ширину строки' : 'Сдвинуть вправо'}
-                                onMovePanelRow={moveFromVisualGrid}
-                                canMoveRowUp={spansFullRow || visualRowIdx > 0}
-                                canMoveRowDown={spansFullRow || visualRowIdx < visualRowCount - 1}
-                                moveRowUpTitle={spansFullRow ? 'Сжать в верхнюю строку' : 'В строку выше'}
-                                moveRowDownTitle={spansFullRow ? 'Сжать в нижнюю строку' : 'В строку ниже'}
-                                filesLayoutMode={filesPanelLayoutMode}
-                                onChangeFilesLayoutMode={setFilesPanelLayoutMode}
-                                filesSplitRatio={filesPanelSplitRatio}
-                                onChangeFilesSplitRatio={setFilesPanelSplitRatio}
-                                fileTreeSearchOpen={fileTreeSearchOpen}
-                                onFileTreeSearchOpenChange={setFileTreeSearchOpen}
-                                fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
-                                platform={settings.platform}
-                                isTauri={isTauriRuntime()}
-                                isAgentRunning={isCurrentScopeBusy}
-                                ptyRunning={Boolean(activePtyState?.running)}
-                                ptyShellName={activePtyState?.shellName || ''}
-                                slashCommands={slashCommands}
-                                onAddSlashCommand={handleAddSlashCommand}
-                                onDeleteSlashCommand={handleDeleteSlashCommand}
-                                onClose={() => handleToggleDesktopPanel(cell.panel)}
-                                onRunPtyCommand={handleRunPtyCommand}
-                                onStartPty={handleStartPtySession}
-                                onStopPty={handleStopPtySession}
-                                onSendCtrlC={handleSendPtyCtrlC}
-                                onClearPty={handleClearPty}
-                                onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
-                                onReadProjectFilePreview={
-                                  isTauriRuntime() ? handleReadProjectFilePreview : undefined
-                                }
-                                onOpenProjectPathInSystem={(rel) =>
-                                  handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
-                                }
-                                onRevealProjectPathInExplorer={(rel) =>
-                                  handleRevealPathInFileManager(
-                                    joinProjectPath(activeProject.rootPath, rel),
-                                  )
-                                }
-                                onMentionProjectPath={handleMentionProjectPath}
-                                onRefreshProjectFiles={() => {
-                                  void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
-                                  showToast('Дерево файлов обновлено');
-                                }}
-                                onAddPlanComment={handleAddPlanComment}
-                                onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
-                                onCreateManualPlan={handleCreateManualPlan}
-                                onClearPlan={handleClearPlan}
-                                onTogglePreviewServer={(start) => {
-                                  void handleTogglePreviewServer(start);
-                                }}
-                                onOpenExternalUrl={(url) => {
-                                  void handleOpenExternalUrl(url);
-                                }}
-                              />
-                            );
-                          })}
-
-                          {gridGeom.showColSplitter && (
-                            <div
-                              role="separator"
-                              aria-orientation="vertical"
-                              aria-label="Переместить вертикальный разделитель сетки 2×2"
-                              data-testid="grid2x2-col-splitter"
-                              style={{ gridColumn: '2 / 3', gridRow: gridGeom.colSplitterRow }}
-                              onPointerDown={(e) => startInnerGridSplitDrag('col', e)}
-                              onDoubleClick={() => setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO)}
-                              title="Потяните по горизонтали для изменения ширины ячеек 2×2 (двойной клик — 50/50)"
-                              className="group relative z-20 flex h-full w-full cursor-col-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
-                            >
-                              <span className="h-8 w-0.5 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
-                            </div>
-                          )}
-
-                          {gridGeom.showRowSplitter && (
-                            <div
-                              role="separator"
-                              aria-orientation="horizontal"
-                              aria-label="Переместить горизонтальный разделитель сетки 2×2"
-                              data-testid="grid2x2-row-splitter"
-                              style={{ gridColumn: gridGeom.rowSplitterCol, gridRow: '2 / 3' }}
-                              onPointerDown={(e) => startInnerGridSplitDrag('row', e)}
-                              onDoubleClick={() => setGrid2x2RowRatio(DEFAULT_GRID2X2_RATIO)}
-                              title="Потяните по вертикали для изменения высоты ячеек 2×2 (двойной клик — 50/50)"
-                              className="group relative z-20 flex h-full w-full cursor-row-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
-                            >
-                              <span className="h-0.5 w-8 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
-                            </div>
-                          )}
-
-                          {gridGeom.showCenterHandle && (
-                            <div
-                              role="separator"
-                              aria-label="Переместить центр сетки 2×2"
-                              data-testid="grid2x2-center-splitter"
-                              style={{ gridColumn: '2 / 3', gridRow: '2 / 3' }}
-                              onPointerDown={(e) => startInnerGridSplitDrag('both', e)}
-                              onDoubleClick={() => {
-                                setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO);
-                                setGrid2x2RowRatio(DEFAULT_GRID2X2_RATIO);
-                              }}
-                              title="Потяните перекрестие для одновременного изменения ширины и высоты ячеек 2×2 (двойной клик — 50/50)"
-                              className="z-30 h-full w-full cursor-move touch-none select-none bg-sky-500/35 transition-colors hover:bg-sky-500/75"
-                            />
-                          )}
-                        </div>
-                      </React.Fragment>
+                              return next;
+                            });
+                          }}
+                          onSelectChatLinkedProject={(pid) => {
+                            setChatLinkedProjectId(pid);
+                            const target = projects.find((p) => p.id === pid);
+                            if (target) {
+                              showToast(`К чату подключён проект «${target.name}»`);
+                            }
+                          }}
+                          slashCommands={slashCommands}
+                          capabilityCache={capabilityCache}
+                          favoriteModelKeys={favoriteModelKeys}
+                          recentModels={recentModels}
+                          onSelectProviderModel={handleSelectProviderModel}
+                          onToggleFavoriteModel={handleToggleFavoriteModel}
+                          onRefreshProviderModels={async (pid, options) => {
+                            try {
+                              const msg = await handleRefreshProviderModels(
+                                pid,
+                                undefined,
+                                undefined,
+                                options,
+                              );
+                              showToast(msg);
+                            } catch (err) {
+                              showToast(formatError(err, 'Не удалось обновить модели'));
+                            }
+                          }}
+                          onSelectEffort={setReasoningEffort}
+                          onToggleWebSearch={() =>
+                            setSettings((prev) => ({
+                              ...prev,
+                              webSearchEnabled: !prev.webSearchEnabled,
+                            }))
+                          }
+                          onSend={handleSendMessage}
+                          onStopCurrentScope={() => stopScopeExecution(mode, currentScopeId)}
+                          insertMention={composerMention}
+                        />
+                      </div>
                     );
                   }
 
-                  // Flexible multi-row grid (supports 1 / 2 / 3 rows + manual row assignment via panel header controls)
-                  const normalizedRowRatios = clampGridRowRatios(gridRowRatios, multiRows.length);
-                  const colPct = Math.round(clampGrid2x2Ratio(grid2x2ColRatio) * 1000) / 10;
-
-                  const startMultiRowRatioDrag = (
-                    betweenIdx: number,
-                    e: React.PointerEvent<HTMLDivElement>,
-                  ) => {
-                    if (e.button !== 0) return;
-                    const container = grid2x2ContainerRef.current;
-                    if (!container) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const rect = container.getBoundingClientRect();
-                    if (rect.height <= 0) return;
-                    const startY = e.clientY;
-                    const startRatios = [...normalizedRowRatios];
-                    setIsResizingColumn(true);
-                    document.body.style.cursor = 'row-resize';
-                    document.body.style.userSelect = 'none';
-                    let done = false;
-                    const cleanup = () => {
-                      if (done) return;
-                      done = true;
-                      setIsResizingColumn(false);
-                      document.body.style.cursor = '';
-                      document.body.style.userSelect = '';
-                      window.removeEventListener('pointermove', onMove);
-                      window.removeEventListener('pointerup', cleanup);
-                      window.removeEventListener('pointercancel', cleanup);
-                      window.removeEventListener('mouseup', cleanup);
-                      window.removeEventListener('blur', cleanup);
-                    };
-                    const onMove = (me: PointerEvent) => {
-                      if (me.pointerType === 'mouse' && me.buttons === 0) {
-                        cleanup();
+                  return (
+                    <AgentSidePanel
+                      key={`${activeProject.id}-${leaf.id}`}
+                      project={activeProjectForPanels}
+                      tab={leaf.panel}
+                      isOverlay={false}
+                      fillContainer
+                      onSplitPane={(dir) => onSplit(dir)}
+                      canSplitHorizontal={canSplitHorizontal}
+                      canSplitVertical={canSplitVertical}
+                      onChangePanePanel={(nextPanel) => onChangePanel(nextPanel)}
+                      filesLayoutMode={filesPanelLayoutMode}
+                      onChangeFilesLayoutMode={setFilesPanelLayoutMode}
+                      filesSplitRatio={filesPanelSplitRatio}
+                      onChangeFilesSplitRatio={setFilesPanelSplitRatio}
+                      fileTreeSearchOpen={fileTreeSearchOpen}
+                      onFileTreeSearchOpenChange={setFileTreeSearchOpen}
+                      fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
+                      showGitignoredFiles={Boolean(settings.showGitignoredFiles)}
+                      onToggleShowGitignoredFiles={() =>
+                        setSettings((prev) => ({
+                          ...prev,
+                          showGitignoredFiles: !prev.showGitignoredFiles,
+                        }))
+                      }
+                      platform={settings.platform}
+                      isTauri={isTauriRuntime()}
+                      isAgentRunning={isCurrentScopeBusy}
+                      ptyRunning={Boolean(activePtyState?.running)}
+                      ptyShellName={activePtyState?.shellName || ''}
+                      slashCommands={slashCommands}
+                      onAddSlashCommand={handleAddSlashCommand}
+                      onDeleteSlashCommand={handleDeleteSlashCommand}
+                      onClose={onClose}
+                      onRunPtyCommand={handleRunPtyCommand}
+                      onStartPty={handleStartPtySession}
+                      onStopPty={handleStopPtySession}
+                      onSendCtrlC={handleSendPtyCtrlC}
+                      onClearPty={handleClearPty}
+                      onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                      onReadProjectFilePreview={
+                        isTauriRuntime() ? handleReadProjectFilePreview : undefined
+                      }
+                      onOpenProjectPathInSystem={(rel) =>
+                        handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
+                      }
+                      onRevealProjectPathInExplorer={(rel) =>
+                        handleRevealPathInFileManager(joinProjectPath(activeProject.rootPath, rel))
+                      }
+                      onMentionProjectPath={handleMentionProjectPath}
+                      onRefreshProjectFiles={() => {
+                        void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
+                        showToast('Дерево файлов обновлено');
+                      }}
+                      onAddPlanComment={handleAddPlanComment}
+                      onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                      onCreateManualPlan={handleCreateManualPlan}
+                      onClearPlan={handleClearPlan}
+                      onTogglePreviewServer={(start) => {
+                        void handleTogglePreviewServer(start);
+                      }}
+                      onOpenExternalUrl={(url) => {
+                        void handleOpenExternalUrl(url);
+                      }}
+                    />
+                  );
+                }}
+              />
+            ) : (
+              <>
+                <div className="flex flex-1 flex-col min-h-0 min-w-0">
+                  <MessageFeed
+                    scopeKey={buildFeedScopeKey(
+                      mode,
+                      mode === 'chat' ? activeChat.id : activeProject.id,
+                    )}
+                    messages={currentMessages}
+                    isChatMode={mode === 'chat'}
+                    isStreaming={isCurrentScopeBusy}
+                    activeRequestStartedAt={
+                      currentScopeSlot?.startedAt ??
+                      taskStartedAtRef.current[getScopeRunKey(mode, currentScopeId)] ??
+                      null
+                    }
+                    emptyTitle={
+                      mode === 'chat'
+                        ? 'Новый чистый диалог'
+                        : `Проект «${activeProject.name}» готов к задачам`
+                    }
+                    emptyDescription={
+                      mode === 'chat'
+                        ? 'Общайтесь напрямую с LLM без агентных промптов. История чата сохраняется отдельно в фиксированной папке.'
+                        : 'Выберите политику Auto / Plan / Build / Watch и поставьте задачу. Вы можете переключаться в чаты или другие проекты прямо во время работы агента.'
+                    }
+                    onToggleContext={handleToggleContext}
+                    onDeleteMessage={handleDeleteMessage}
+                    onContinueFromInterrupt={handleContinueFromInterrupt}
+                    canContinueAgentTask={
+                      mode === 'agent' && Boolean(agentLimitReachedByProject[activeProject.id])
+                    }
+                    onContinueAgentTask={handleContinueAgentTask}
+                    findOpen={findOpen}
+                    onFindOpenChange={setFindOpen}
+                    platform={settings.platform}
+                    onReplaceSource={(filename, code) => {
+                      if (isTauriRuntime()) {
+                        void (async () => {
+                          try {
+                            await invokeBackend('write_project_file', {
+                              projectId: activeProject.id,
+                              relativePath: filename,
+                              content: code,
+                            });
+                            void hydrateProjectDetails(activeProject.id);
+                            appendLog(
+                              'info',
+                              'chat::replace',
+                              `Записан файл ${filename} в проекте ${activeProject.name}`,
+                            );
+                            showToast(`Файл «${filename}» записан на диск`);
+                          } catch (err) {
+                            const msg = formatError(err, `Не удалось записать ${filename}`);
+                            appendLog('error', 'chat::replace', msg);
+                            showToast(msg);
+                          }
+                        })();
                         return;
                       }
-                      const deltaRatio = (me.clientY - startY) / rect.height;
-                      const pairSum = startRatios[betweenIdx] + startRatios[betweenIdx + 1];
-                      const nextFirst = Math.max(0.16, Math.min(pairSum - 0.16, startRatios[betweenIdx] + deltaRatio));
-                      const nextSecond = Math.max(0.16, pairSum - nextFirst);
-                      const updated = [...startRatios];
-                      updated[betweenIdx] = nextFirst;
-                      updated[betweenIdx + 1] = nextSecond;
-                      setGridRowRatios(clampGridRowRatios(updated, multiRows.length));
-                    };
-                    window.addEventListener('pointermove', onMove);
-                    window.addEventListener('pointerup', cleanup);
-                    window.addEventListener('pointercancel', cleanup);
-                    window.addEventListener('mouseup', cleanup);
-                    window.addEventListener('blur', cleanup);
-                  };
+                      appendLog('info', 'chat::replace', `Применён код в файл ${filename}`);
+                      showToast(`Файл «${filename}» обновлён из блока кода (превью)`);
+                    }}
+                  />
 
-                  const startMultiRowColSplitDrag = (e: React.PointerEvent<HTMLDivElement>) => {
-                    if (e.button !== 0) return;
-                    const container = grid2x2ContainerRef.current;
-                    if (!container) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const rect = container.getBoundingClientRect();
-                    if (rect.width <= 0) return;
-                    setIsResizingColumn(true);
-                    document.body.style.cursor = 'col-resize';
-                    document.body.style.userSelect = 'none';
-                    let done = false;
-                    const cleanup = () => {
-                      if (done) return;
-                      done = true;
-                      setIsResizingColumn(false);
-                      document.body.style.cursor = '';
-                      document.body.style.userSelect = '';
-                      window.removeEventListener('pointermove', onMove);
-                      window.removeEventListener('pointerup', cleanup);
-                      window.removeEventListener('pointercancel', cleanup);
-                      window.removeEventListener('mouseup', cleanup);
-                      window.removeEventListener('blur', cleanup);
-                    };
-                    const onMove = (me: PointerEvent) => {
-                      if (me.pointerType === 'mouse' && me.buttons === 0) {
-                        cleanup();
-                        return;
+                  <Composer
+                    mode={mode}
+                    modeLabel={mode === 'chat' ? 'Чат' : 'Агент'}
+                    platform={settings.platform}
+                    providers={providers}
+                    selectedProviderId={selectedProviderId}
+                    selectedModel={selectedModel}
+                    reasoningEffort={reasoningEffort}
+                    activeSlots={activeSlots}
+                    isCurrentScopeStreaming={isCurrentScopeTaskActive}
+                    busyLabel={currentScopeBusyLabel}
+                    interruptNotice={currentScopeInterruptNotice}
+                    queuedCount={0}
+                    webSearchEnabled={settings.webSearchEnabled}
+                    chatProjectContextEnabled={chatProjectContextEnabled}
+                    chatLinkedProjectId={chatLinkedProjectId || activeProject.id}
+                    projects={projects}
+                    onToggleChatProjectContext={() => {
+                      setChatProjectContextEnabled((prev) => {
+                        const next = !prev;
+                        if (next && !chatLinkedProjectId) {
+                          setChatLinkedProjectId(activeProject.id);
+                        }
+                        showToast(
+                          next
+                            ? `Контекст проекта «${
+                                projects.find(
+                                  (p) => p.id === (chatLinkedProjectId || activeProject.id),
+                                )?.name || activeProject.name
+                              }» подключён к чату`
+                            : 'Контекст проекта отключён — чат работает автономно',
+                        );
+                        return next;
+                      });
+                    }}
+                    onSelectChatLinkedProject={(pid) => {
+                      setChatLinkedProjectId(pid);
+                      const target = projects.find((p) => p.id === pid);
+                      if (target) {
+                        showToast(`К чату подключён проект «${target.name}»`);
                       }
-                      setGrid2x2ColRatio(clampGrid2x2Ratio((me.clientX - rect.left) / rect.width));
-                    };
-                    window.addEventListener('pointermove', onMove);
-                    window.addEventListener('pointerup', cleanup);
-                    window.addEventListener('pointercancel', cleanup);
-                    window.addEventListener('mouseup', cleanup);
-                    window.addEventListener('blur', cleanup);
-                  };
+                    }}
+                    slashCommands={slashCommands}
+                    capabilityCache={capabilityCache}
+                    favoriteModelKeys={favoriteModelKeys}
+                    recentModels={recentModels}
+                    onSelectProviderModel={handleSelectProviderModel}
+                    onToggleFavoriteModel={handleToggleFavoriteModel}
+                    onRefreshProviderModels={async (pid, options) => {
+                      try {
+                        const msg = await handleRefreshProviderModels(
+                          pid,
+                          undefined,
+                          undefined,
+                          options,
+                        );
+                        showToast(msg);
+                      } catch (err) {
+                        showToast(formatError(err, 'Не удалось обновить модели'));
+                      }
+                    }}
+                    onSelectEffort={setReasoningEffort}
+                    onToggleWebSearch={() =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        webSearchEnabled: !prev.webSearchEnabled,
+                      }))
+                    }
+                    onSend={handleSendMessage}
+                    onStopCurrentScope={() => stopScopeExecution(mode, currentScopeId)}
+                    insertMention={composerMention}
+                  />
+                </div>
 
-                  return (
-                    <React.Fragment key={`${activeProject.id}-multirow`}>
-                      <div
-                        role="separator"
-                        aria-orientation="vertical"
-                        aria-label="Изменить ширину сетки панелей"
-                        data-testid="resize-handle-agent-grid"
-                        onPointerDown={startGridResize}
-                        onDoubleClick={() =>
-                          setGridWidthByTier((prev) => {
-                            const next = { ...prev };
-                            delete next[activeDesktopTier];
-                            return next;
-                          })
-                        }
-                        title="Потяните для изменения ширины сетки (двойной клик — сброс)"
-                        className="group relative z-20 hidden xl:flex w-2.5 -mx-0.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-transparent transition-colors hover:bg-sky-500/20 active:bg-sky-500/35"
-                      >
-                        <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
-                      </div>
-                      <div
-                        ref={grid2x2ContainerRef}
-                        data-testid="agent-panel-grid-2x2"
-                        data-grid-rows={multiRows.length}
-                        style={{ width: `${gridWidthPx}px` }}
-                        className="flex flex-col h-full shrink-0 min-h-0 overflow-hidden bg-slate-300/30 dark:bg-slate-900/50"
-                      >
-                        {multiRows.map((rowObj, rPos) => {
-                          const rowFlex = normalizedRowRatios[rPos] ?? 1 / Math.max(1, multiRows.length);
-                          const isTwoCols = rowObj.panels.length === 2;
-                          return (
-                            <React.Fragment key={`grid-row-${rowObj.rowIndex}`}>
-                              <div
-                                style={{ flex: `${rowFlex} 1 0%` }}
-                                className="flex flex-row min-h-0 min-w-0 w-full overflow-hidden"
-                              >
-                                {rowObj.panels.map((panelTab, pPos) => (
-                                  <React.Fragment key={`${activeProject.id}-mrow-${panelTab}`}>
-                                    {pPos > 0 && isTwoCols && (
-                                      <div
-                                        role="separator"
-                                        aria-orientation="vertical"
-                                        aria-label="Изменить ширину ячеек строки"
-                                        data-testid="grid2x2-col-splitter"
-                                        onPointerDown={startMultiRowColSplitDrag}
-                                        onDoubleClick={() => setGrid2x2ColRatio(DEFAULT_GRID2X2_RATIO)}
-                                        className="group relative z-20 flex w-1.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
-                                      >
-                                        <span className="h-8 w-0.5 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
-                                      </div>
-                                    )}
-                                    {pPos > 0 && !isTwoCols && (
-                                      <div className="w-px shrink-0 bg-slate-300/70 dark:bg-slate-800" />
-                                    )}
-                                    <div
-                                      style={
-                                        isTwoCols
-                                          ? { flex: pPos === 0 ? `0 0 ${colPct}%` : '1 1 0%' }
-                                          : { flex: '1 1 0%' }
-                                      }
-                                      className="flex min-h-0 min-w-0 h-full overflow-hidden"
-                                    >
-                                      <AgentSidePanel
-                                        project={activeProjectForPanels}
-                                        tab={panelTab}
-                                        isOverlay={false}
-                                        fillContainer
-                                        onMovePanelOrder={(dir) =>
-                                          setAgentPanelOrder((prev) =>
-                                            moveAgentPanelDirection(prev, rowObj.panels, panelTab, dir),
-                                          )
-                                        }
-                                        canMovePrev={pPos > 0}
-                                        canMoveNext={pPos < rowObj.panels.length - 1}
-                                        movePrevTitle="Сдвинуть влево"
-                                        moveNextTitle="Сдвинуть вправо"
-                                        onMovePanelRow={(dir) =>
-                                          setGridPanelRows((prev) =>
-                                            movePanelBetweenGridRows(
-                                              prev,
-                                              layout.visibleTabs,
-                                              effectiveRows,
-                                              panelTab,
-                                              dir,
-                                            ),
-                                          )
-                                        }
-                                        canMoveRowUp={rowObj.rowIndex > 0 || rPos > 0}
-                                        canMoveRowDown={rowObj.rowIndex < effectiveRows - 1}
-                                        moveRowUpTitle="В строку выше"
-                                        moveRowDownTitle="В строку ниже"
-                                        filesLayoutMode={filesPanelLayoutMode}
-                                        onChangeFilesLayoutMode={setFilesPanelLayoutMode}
-                                        filesSplitRatio={filesPanelSplitRatio}
-                                        onChangeFilesSplitRatio={setFilesPanelSplitRatio}
-                                        fileTreeSearchOpen={fileTreeSearchOpen}
-                                        onFileTreeSearchOpenChange={setFileTreeSearchOpen}
-                                        fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
-                                        platform={settings.platform}
-                                        isTauri={isTauriRuntime()}
-                                        isAgentRunning={isCurrentScopeBusy}
-                                        ptyRunning={Boolean(activePtyState?.running)}
-                                        ptyShellName={activePtyState?.shellName || ''}
-                                        slashCommands={slashCommands}
-                                        onAddSlashCommand={handleAddSlashCommand}
-                                        onDeleteSlashCommand={handleDeleteSlashCommand}
-                                        onClose={() => handleToggleDesktopPanel(panelTab)}
-                                        onRunPtyCommand={handleRunPtyCommand}
-                                        onStartPty={handleStartPtySession}
-                                        onStopPty={handleStopPtySession}
-                                        onSendCtrlC={handleSendPtyCtrlC}
-                                        onClearPty={handleClearPty}
-                                        onReadProjectFile={
-                                          isTauriRuntime() ? handleReadProjectFile : undefined
-                                        }
-                                        onReadProjectFilePreview={
-                                          isTauriRuntime() ? handleReadProjectFilePreview : undefined
-                                        }
-                                        onOpenProjectPathInSystem={(rel) =>
-                                          handleOpenPathInSystem(
-                                            joinProjectPath(activeProject.rootPath, rel),
-                                          )
-                                        }
-                                        onRevealProjectPathInExplorer={(rel) =>
-                                          handleRevealPathInFileManager(
-                                            joinProjectPath(activeProject.rootPath, rel),
-                                          )
-                                        }
-                                        onMentionProjectPath={handleMentionProjectPath}
-                                        onRefreshProjectFiles={() => {
-                                          void hydrateProjectDetails(activeProject.id, {
-                                            notifyOnError: true,
-                                          });
-                                          showToast('Дерево файлов обновлено');
-                                        }}
-                                        onAddPlanComment={handleAddPlanComment}
-                                        onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
-                                        onCreateManualPlan={handleCreateManualPlan}
-                                        onClearPlan={handleClearPlan}
-                                        onTogglePreviewServer={(start) => {
-                                          void handleTogglePreviewServer(start);
-                                        }}
-                                        onOpenExternalUrl={(url) => {
-                                          void handleOpenExternalUrl(url);
-                                        }}
-                                      />
-                                    </div>
-                                  </React.Fragment>
-                                ))}
-                              </div>
-                              {rPos < multiRows.length - 1 && (
-                                <div
-                                  role="separator"
-                                  aria-orientation="horizontal"
-                                  aria-label="Изменить высоту строк сетки"
-                                  data-testid={rPos === 0 ? 'grid2x2-row-splitter' : `grid-row-splitter-${rPos}`}
-                                  onPointerDown={(e) => startMultiRowRatioDrag(rPos, e)}
-                                  onDoubleClick={() =>
-                                    setGridRowRatios(clampGridRowRatios([], multiRows.length))
-                                  }
-                                  className="group relative z-20 flex h-1.5 w-full shrink-0 cursor-row-resize touch-none select-none items-center justify-center bg-slate-300/60 transition-colors hover:bg-sky-500/35 active:bg-sky-500/55 dark:bg-slate-800/80"
-                                >
-                                  <span className="h-0.5 w-8 rounded-full bg-slate-500/50 transition-colors group-hover:bg-sky-400" />
-                                </div>
-                              )}
-                            </React.Fragment>
-                          );
-                        })}
-                      </div>
-                    </React.Fragment>
-                  );
-                }
-
-                return layout.visibleTabs.map((panelTab, colIdx) => {
-                  const widthKey = panelTab;
-                  const panelWidth = layout.panelWidths[widthKey] ?? columnWidths[widthKey];
-                  return (
-                    <React.Fragment key={`${activeProject.id}-${panelTab}`}>
-                      <div
-                        role="separator"
-                        aria-orientation="vertical"
-                        aria-label={`Изменить ширину панели ${panelTab}`}
-                        data-testid={`resize-handle-agent-${panelTab}`}
-                        onPointerDown={(e) => startColumnResize(widthKey, e)}
-                        onDoubleClick={() =>
-                          setColumnWidths((prev) =>
-                            clampDesktopColumnWidths(
-                              {
-                                ...prev,
-                                [widthKey]: DEFAULT_COLUMN_WIDTHS_BY_TIER[activeDesktopTier][widthKey],
-                              },
-                              viewportSize.width,
-                              widthKey,
-                              layout.visibleTabs,
-                            ),
-                          )
-                        }
-                        title="Потяните для изменения ширины (двойной клик — сброс)"
-                        className="group relative z-20 hidden xl:flex w-2.5 -mx-0.5 shrink-0 cursor-col-resize touch-none select-none items-center justify-center bg-transparent transition-colors hover:bg-sky-500/20 active:bg-sky-500/35"
-                      >
-                        <span className="h-10 w-0.5 rounded-full bg-slate-400/0 transition-colors group-hover:bg-sky-500/80 group-active:bg-sky-400" />
-                      </div>
-                      <AgentSidePanel
-                        project={activeProjectForPanels}
-                        tab={panelTab}
-                        isOverlay={false}
-                        widthPx={panelWidth}
-                        onMovePanelOrder={(dir) =>
-                          setAgentPanelOrder((prev) =>
-                            moveAgentPanelDirection(prev, layout.visibleTabs, panelTab, dir),
-                          )
-                        }
-                        canMovePrev={colIdx > 0}
-                        canMoveNext={colIdx < layout.visibleTabs.length - 1}
-                        movePrevTitle="Сдвинуть влево"
-                        moveNextTitle="Сдвинуть вправо"
-                        onMovePanelRow={
-                          layout.visibleTabs.length >= 2
-                            ? (dir) => {
-                                handleChangeGridRowCount(2);
-                                const nextMap: Partial<Record<AgentPanelKey, number>> = {};
-                                for (const t of layout.visibleTabs) {
-                                  nextMap[t] =
-                                    dir === 'up'
-                                      ? t === panelTab
-                                        ? 0
-                                        : 1
-                                      : t === panelTab
-                                        ? 1
-                                        : 0;
-                                }
-                                setGridPanelRows(nextMap);
-                              }
-                            : undefined
-                        }
-                        canMoveRowUp={layout.visibleTabs.length >= 2}
-                        canMoveRowDown={layout.visibleTabs.length >= 2}
-                        moveRowUpTitle="Вынести в верхнюю строку"
-                        moveRowDownTitle="Вынести в нижнюю строку"
-                        filesLayoutMode={filesPanelLayoutMode}
-                        onChangeFilesLayoutMode={setFilesPanelLayoutMode}
-                        filesSplitRatio={filesPanelSplitRatio}
-                        onChangeFilesSplitRatio={setFilesPanelSplitRatio}
-                        fileTreeSearchOpen={fileTreeSearchOpen}
-                        onFileTreeSearchOpenChange={setFileTreeSearchOpen}
-                        fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
-                        platform={settings.platform}
-                        isTauri={isTauriRuntime()}
-                        isAgentRunning={isCurrentScopeBusy}
-                        ptyRunning={Boolean(activePtyState?.running)}
-                        ptyShellName={activePtyState?.shellName || ''}
-                        slashCommands={slashCommands}
-                        onAddSlashCommand={handleAddSlashCommand}
-                        onDeleteSlashCommand={handleDeleteSlashCommand}
-                        onClose={() => handleToggleDesktopPanel(panelTab)}
-                        onRunPtyCommand={handleRunPtyCommand}
-                        onStartPty={handleStartPtySession}
-                        onStopPty={handleStopPtySession}
-                        onSendCtrlC={handleSendPtyCtrlC}
-                        onClearPty={handleClearPty}
-                        onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
-                        onReadProjectFilePreview={
-                          isTauriRuntime() ? handleReadProjectFilePreview : undefined
-                        }
-                        onOpenProjectPathInSystem={(rel) =>
-                          handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
-                        }
-                        onRevealProjectPathInExplorer={(rel) =>
-                          handleRevealPathInFileManager(
-                            joinProjectPath(activeProject.rootPath, rel),
-                          )
-                        }
-                        onMentionProjectPath={handleMentionProjectPath}
-                        onRefreshProjectFiles={() => {
-                          void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
-                          showToast('Дерево файлов обновлено');
-                        }}
-                        onAddPlanComment={handleAddPlanComment}
-                        onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
-                        onCreateManualPlan={handleCreateManualPlan}
-                        onClearPlan={handleClearPlan}
-                        onTogglePreviewServer={(start) => {
-                          void handleTogglePreviewServer(start);
-                        }}
-                        onOpenExternalUrl={(url) => {
-                          void handleOpenExternalUrl(url);
-                        }}
-                      />
-                    </React.Fragment>
-                  );
-                });
-              })()}
+                {mode === 'agent' && !canUseSplitWorkspace && (
+                  <AgentSidePanel
+                    key={`${activeProject.id}-overlay`}
+                    project={activeProjectForPanels}
+                    tab={agentSideTab}
+                    isOverlay
+                    platform={settings.platform}
+                    isTauri={isTauriRuntime()}
+                    isAgentRunning={isCurrentScopeBusy}
+                    ptyRunning={Boolean(activePtyState?.running)}
+                    ptyShellName={activePtyState?.shellName || ''}
+                    slashCommands={slashCommands}
+                    filesLayoutMode={filesPanelLayoutMode}
+                    onChangeFilesLayoutMode={setFilesPanelLayoutMode}
+                    filesSplitRatio={filesPanelSplitRatio}
+                    onChangeFilesSplitRatio={setFilesPanelSplitRatio}
+                    fileTreeSearchOpen={fileTreeSearchOpen}
+                    onFileTreeSearchOpenChange={setFileTreeSearchOpen}
+                    fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
+                    showGitignoredFiles={Boolean(settings.showGitignoredFiles)}
+                    onToggleShowGitignoredFiles={() =>
+                      setSettings((prev) => ({
+                        ...prev,
+                        showGitignoredFiles: !prev.showGitignoredFiles,
+                      }))
+                    }
+                    onAddSlashCommand={handleAddSlashCommand}
+                    onDeleteSlashCommand={handleDeleteSlashCommand}
+                    onClose={() => handleChangeAgentSideTab('none')}
+                    onRunPtyCommand={handleRunPtyCommand}
+                    onStartPty={handleStartPtySession}
+                    onStopPty={handleStopPtySession}
+                    onSendCtrlC={handleSendPtyCtrlC}
+                    onClearPty={handleClearPty}
+                    onReadProjectFile={isTauriRuntime() ? handleReadProjectFile : undefined}
+                    onReadProjectFilePreview={
+                      isTauriRuntime() ? handleReadProjectFilePreview : undefined
+                    }
+                    onOpenProjectPathInSystem={(rel) =>
+                      handleOpenPathInSystem(joinProjectPath(activeProject.rootPath, rel))
+                    }
+                    onRevealProjectPathInExplorer={(rel) =>
+                      handleRevealPathInFileManager(joinProjectPath(activeProject.rootPath, rel))
+                    }
+                    onMentionProjectPath={handleMentionProjectPath}
+                    onRefreshProjectFiles={() => {
+                      void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
+                      showToast('Дерево файлов обновлено');
+                    }}
+                    onAddPlanComment={handleAddPlanComment}
+                    onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                    onCreateManualPlan={handleCreateManualPlan}
+                    onClearPlan={handleClearPlan}
+                    onTogglePreviewServer={(start) => {
+                      void handleTogglePreviewServer(start);
+                    }}
+                    onOpenExternalUrl={(url) => {
+                      void handleOpenExternalUrl(url);
+                    }}
+                  />
+                )}
+              </>
+            )}
           </div>
         </main>
       </div>
@@ -13879,6 +13495,74 @@ export default function App() {
           showToast(res.message);
           return res;
         }}
+        onFindGitHubRepo={async ({ repoName, owner }) => {
+          if (!isTauriRuntime()) {
+            const clean = repoName.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
+            const fullName = clean.includes('/') ? clean : `mwar-ru/${clean}`;
+            return {
+              full_name: fullName,
+              name: fullName.split('/')[1] || clean,
+              owner: fullName.split('/')[0] || 'mwar-ru',
+              html_url: `https://github.com/${fullName}`,
+              clone_url: `https://github.com/${fullName}.git`,
+              ssh_url: `git@github.com:${fullName}.git`,
+              private: true,
+              default_branch: 'main',
+              description: 'Предпросмотр GitHub API (в десктопе выполняется реальный запрос к GitHub)',
+              open_issues_count: 0,
+              stargazers_count: 0,
+              forks_count: 0,
+            } satisfies GitHubRepoSummaryResult;
+          }
+          const res = await invokeBackend<GitHubRepoSummaryResult | null>(
+            'github_find_repo_for_project',
+            {
+              repoName,
+              owner: owner ?? null,
+              gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+              gitServiceToken: settingsRef.current.gitServiceToken || null,
+            },
+          );
+          return res ?? null;
+        }}
+        onCreateGitHubRepo={async ({ repoName, description, isPrivate, rootPath, gitDirOverride }) => {
+          if (!isTauriRuntime()) {
+            const clean = repoName.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
+            const fullName = clean.includes('/') ? clean : `mwar-ru/${clean}`;
+            return {
+              full_name: fullName,
+              name: fullName.split('/')[1] || clean,
+              owner: fullName.split('/')[0] || 'mwar-ru',
+              html_url: `https://github.com/${fullName}`,
+              clone_url: `https://github.com/${fullName}.git`,
+              ssh_url: `git@github.com:${fullName}.git`,
+              private: isPrivate,
+              default_branch: 'main',
+              description: description ?? '',
+              open_issues_count: 0,
+              stargazers_count: 0,
+              forks_count: 0,
+            } satisfies GitHubRepoSummaryResult;
+          }
+          const res = await invokeBackend<GitHubRepoSummaryResult>(
+            'github_create_repo_for_project',
+            {
+              repoName,
+              owner: null,
+              description: description ?? null,
+              private: isPrivate,
+              autoInit: false,
+              rootPath: rootPath ?? null,
+              gitDirOverride: gitDirOverride ?? null,
+              linkLocalOrigin: true,
+              gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+              gitServiceToken: settingsRef.current.gitServiceToken || null,
+            },
+          );
+          if (!res) throw new Error('Не удалось создать репозиторий на GitHub');
+          showToast(`Репозиторий ${res.full_name} создан на GitHub`);
+          return res;
+        }}
         onSave={async (projectId, rawPatch) => {
           const prevProject = projectsRef.current.find((p) => p.id === projectId);
           // Auto-clear legacy fake template gitDirOverride if rootPath changed to a real project folder
@@ -13921,6 +13605,7 @@ export default function App() {
                 remoteRepo: patch.remoteRepo,
                 policy: patch.policy,
                 trustedAutoRelease: patch.trustedAutoRelease,
+                permissions: patch.permissions,
                 watchConfig: nextWatchConfig,
                 watchState: nextWatchState,
                 platformPaths: nextPlatformPaths,

@@ -552,17 +552,18 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
   const aiBgMix = isDark ? 0.05 + aiFactor * 0.08 : 0.04 + aiFactor * 0.07;
   const userBorderAlpha = isDark ? 0.3 + aiFactor * 0.42 : 0.28 + aiFactor * 0.38;
   const surfaceTintAlpha = isDark ? aiFactor * 0.1 : aiFactor * 0.09;
-  const chromeBorderAlpha = isDark ? 0.12 + aiFactor * 0.24 : 0.14 + aiFactor * 0.2;
-  const activeBgAlpha = isDark ? 0.16 + aiFactor * 0.22 : 0.14 + aiFactor * 0.2;
+  const chromeBorderAlpha = isDark ? 0.16 + aiFactor * 0.24 : 0.22 + aiFactor * 0.22;
+  const activeBgAlpha = isDark ? 0.16 + aiFactor * 0.2 : 0.11 + aiFactor * 0.11;
 
   const baseBg = isDark ? '#070b14' : '#d6e0ec';
-  const chromeSolid = mixHex(isDark ? '#0b1120' : '#e6edf5', accent, surfaceTintAlpha);
-  const sidebarSolid = mixHex(isDark ? '#0d1424' : '#dde6f0', accent, surfaceTintAlpha);
+  const chromeSolid = mixHex(isDark ? '#0b1120' : '#e8eff7', accent, surfaceTintAlpha);
+  const sidebarSolid = mixHex(isDark ? '#0d1424' : '#e4ecf5', accent, surfaceTintAlpha);
   const aiBase = isDark ? '#11192a' : '#eef3f9';
   const aiSolid = mixHex(aiBase, accent, aiBgMix);
 
-  const chromeBg = hexToRgba(chromeSolid, isDark ? 0.72 : 0.76);
-  const sidebarBg = hexToRgba(sidebarSolid, isDark ? 0.74 : 0.78);
+  const chromeBg = hexToRgba(chromeSolid, isDark ? 0.82 : 0.88);
+  const sidebarBg = hexToRgba(sidebarSolid, isDark ? 0.84 : 0.9);
+  const sidebarDrawerBg = hexToRgba(sidebarSolid, isDark ? 0.95 : 0.96);
 
   const userStart = mixHex(aiBase, accent, userBgMix);
   const userEnd = mixHex(
@@ -621,6 +622,8 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
     input.wallpaperSeed ?? 133742,
   );
 
+  const accentHsl = rgbToHsl(hexToRgb(accent));
+
   return {
     '--mwai-accent': accent,
     '--mwai-accent-2': gradientEnd,
@@ -643,14 +646,15 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
     '--mwai-canvas-bg': baseBg,
     '--mwai-chrome-bg': chromeBg,
     '--mwai-sidebar-bg': sidebarBg,
+    '--mwai-sidebar-drawer-bg': sidebarDrawerBg,
     '--mwai-ai-msg-bg': aiMsgBg,
     '--mwai-ai-msg-border': aiMsgBorder,
     '--mwai-user-msg-bg': userMsgBg,
     '--mwai-user-msg-border': userMsgBorder,
     '--mwai-msg-backdrop': msgBackdrop,
     '--mwai-accent-text': isDark
-      ? rgbToHex(hslToRgb({ ...rgbToHsl(hexToRgb(accent)), l: Math.max(66, Math.min(78, rgbToHsl(hexToRgb(accent)).l + 14)) }))
-      : rgbToHex(hslToRgb({ ...rgbToHsl(hexToRgb(accent)), l: Math.max(30, Math.min(42, rgbToHsl(hexToRgb(accent)).l - 12)) })),
+      ? rgbToHex(hslToRgb({ ...accentHsl, l: Math.max(70, Math.min(82, accentHsl.l + 18)) }))
+      : rgbToHex(hslToRgb({ ...accentHsl, l: Math.max(24, Math.min(36, accentHsl.l - 18)) })),
     '--mwai-aura-1': hexToRgba(accent, (isDark ? 0.24 : 0.26) * Math.max(0.25, wpFactor)),
     '--mwai-aura-2': hexToRgba(gradientEnd, (isDark ? 0.2 : 0.22) * Math.max(0.25, wpFactor)),
   };

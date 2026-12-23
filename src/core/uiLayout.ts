@@ -1,3 +1,5 @@
+import { sanitizeSplitTree, type SplitLayoutNode } from './splitLayout';
+
 export type AgentSidePanelTab = 'none' | 'plan' | 'files' | 'terminal' | 'preview';
 
 export interface AgentDesktopPanels {
@@ -56,6 +58,7 @@ export interface PersistedUiNavState {
   grid2x2ExpandedPanel?: AgentPanelKey | null;
   filesPanelLayoutMode?: FilesPanelLayoutMode;
   filesPanelSplitRatio?: number;
+  workspaceSplitTree?: SplitLayoutNode;
 }
 
 export const DEFAULT_FILES_SPLIT_RATIO = 0.42;
@@ -886,6 +889,9 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
       out.grid2x2ExpandedPanel = parsed.grid2x2ExpandedPanel;
     } else if (parsed.grid2x2ExpandedPanel === null) {
       out.grid2x2ExpandedPanel = null;
+    }
+    if (parsed.workspaceSplitTree && typeof parsed.workspaceSplitTree === 'object') {
+      out.workspaceSplitTree = sanitizeSplitTree(parsed.workspaceSplitTree, out.agentDesktopPanels);
     }
     return out;
   } catch {

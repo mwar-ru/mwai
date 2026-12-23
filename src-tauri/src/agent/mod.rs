@@ -51,11 +51,14 @@ pub fn is_tool_allowed(policy: AgentPolicy, tool_name: &str) -> bool {
             | "project_generate_audio"
             | "project_generate_wav"
             | "project_run_command"
+            | "git_init"
             | "git_commit"
             | "git_tag"
             | "git_push"
+            | "git_pull"
             | "git_restore"
             | "git_repair_state"
+            | "github_repo_create"
     )
 }
 
@@ -461,19 +464,521 @@ pub fn execute_project_tool_with_trust(
             }
         }
         "git_log" => {
-            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(12).clamp(1, 50);
-            let n_arg = format!("-n{limit}");
-            match project::run_git_args(root_path, git_dir_override, &["log", &n_arg, "--oneline", "--decorate"]) {
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20).clamp(1, 500);
+            let all_refs = args.get("all").and_then(|v| v.as_bool()).unwrap_or(false);
+            let count_only = args.get("count_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let branch = arg_str(args, &["branch", "ref", "range"]).map(str::trim).filter(|s| !s.is_empty());
+            let author = arg_str(args, &["author"]).map(str::trim).filter(|s| !s.is_empty());
+            let since = arg_str(args, &["since"]).map(str::trim).filter(|s| !s.is_empty());
+            let until = arg_str(args, &["until"]).map(str::trim).filter(|s| !s.is_empty());
+            let grep_pat = arg_str(args, &["grep"]).map(str::trim).filter(|s| !s.is_empty());
+            let path_filter = arg_str(args, &["path"]).map(str::trim).filter(|s| !s.is_empty());
+
+            let head_count = project::run_git_args(root_path, git_dir_override, &["rev-list", "--count", "HEAD"])
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let all_count = project::run_git_args(root_path, git_dir_override, &["rev-list", "--count", "--all"])
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+
+            let mut rev_count_args: Vec<String> = vec!["rev-list".to_string(), "--count".to_string()];
+            if all_refs {
+                rev_count_args.push("--all".to_string());
+            } else if let Some(b) = branch {
+                rev_count_args.push(b.to_string());
+            } else {
+                rev_count_args.push("HEAD".to_string());
+            }
+            if let Some(a) = author {
+                rev_count_args.push(format!("--author={a}"));
+            }
+            if let Some(s) = since {
+                rev_count_args.push(format!("--since={s}"));
+            }
+            if let Some(u) = until {
+                rev_count_args.push(format!("--until={u}"));
+            }
+            if let Some(g) = grep_pat {
+                rev_count_args.push(format!("--grep={g}"));
+            }
+            if let Some(p) = path_filter {
+                rev_count_args.push("--".to_string());
+                rev_count_args.push(p.to_string());
+            }
+            let rev_count_refs: Vec<&str> = rev_count_args.iter().map(String::as_str).collect();
+            let filtered_count = project::run_git_args(root_path, git_dir_override, &rev_count_refs)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
+
+            let mut header_parts: Vec<String> = Vec::new();
+            if let Some(hc) = head_count {
+                header_parts.push(format!("Всего коммитов в HEAD: {hc}"));
+            }
+            if let Some(ac) = all_count {
+                header_parts.push(format!("Во всех ветках (--all): {ac}"));
+            }
+            if let Some(fc) = filtered_count {
+                let has_custom_filter = all_refs
+                    || branch.is_some()
+                    || author.is_some()
+                    || since.is_some()
+                    || until.is_some()
+                    || grep_pat.is_some()
+                    || path_filter.is_some();
+                if has_custom_filter {
+                    header_parts.push(format!("По заданному фильтру: {fc}"));
+                }
+            }
+            let header = if header_parts.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", header_parts.join(" · "))
+            };
+
+            if count_only {
+                let summary_count = filtered_count
+                    .or(head_count)
+                    .or(all_count)
+                    .map(|n| format!("git log count: {n}"))
+                    .unwrap_or_else(|| "git log count".to_string());
+                return AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: summary_count,
+                    output: if header.is_empty() {
+                        "Коммитов пока нет (репозиторий пуст).".to_string()
+                    } else {
+                        header.trim().to_string()
+                    },
+                };
+            }
+
+            let mut log_args: Vec<String> = vec!["log".to_string()];
+            if all_refs {
+                log_args.push("--all".to_string());
+            } else if let Some(b) = branch {
+                log_args.push(b.to_string());
+            }
+            log_args.push(format!("-n{limit}"));
+            log_args.push("--oneline".to_string());
+            log_args.push("--decorate".to_string());
+            if let Some(a) = author {
+                log_args.push(format!("--author={a}"));
+            }
+            if let Some(s) = since {
+                log_args.push(format!("--since={s}"));
+            }
+            if let Some(u) = until {
+                log_args.push(format!("--until={u}"));
+            }
+            if let Some(g) = grep_pat {
+                log_args.push(format!("--grep={g}"));
+            }
+            if let Some(p) = path_filter {
+                log_args.push("--".to_string());
+                log_args.push(p.to_string());
+            }
+            let log_refs: Vec<&str> = log_args.iter().map(String::as_str).collect();
+            match project::run_git_args(root_path, git_dir_override, &log_refs) {
+                Ok(out) => {
+                    let combined = format!("{header}{out}");
+                    let total_suffix = head_count
+                        .map(|n| format!(", всего в HEAD: {n}"))
+                        .unwrap_or_default();
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("git log (показано до {limit}{total_suffix})"),
+                        output: truncate_output(combined, 16000),
+                    }
+                }
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Ошибка git log".to_string(),
+                    output: err,
+                },
+            }
+        }
+        "git_repo_stats" => {
+            if project::run_git_args(root_path, git_dir_override, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+                return AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Локальный Git-репозиторий не инициализирован".to_string(),
+                    output: "В папке проекта отсутствует .git. Используйте git_init (с разрешения пользователя), чтобы инициализировать локальный репозиторий.".to_string(),
+                };
+            }
+            let branch = project::run_git_args(root_path, git_dir_override, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .unwrap_or_else(|_| "unknown".to_string());
+            let head_commits = project::run_git_args(root_path, git_dir_override, &["rev-list", "--count", "HEAD"])
+                .unwrap_or_else(|_| "0".to_string());
+            let all_commits = project::run_git_args(root_path, git_dir_override, &["rev-list", "--count", "--all"])
+                .unwrap_or_else(|_| "0".to_string());
+            let branches = project::run_git_args(root_path, git_dir_override, &["branch", "-a"])
+                .unwrap_or_default();
+            let tags_raw = project::run_git_args(root_path, git_dir_override, &["tag", "--sort=-creatordate"])
+                .unwrap_or_default();
+            let tag_list: Vec<&str> = tags_raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("git "))
+                .collect();
+            let tags_preview = tag_list.iter().take(20).copied().collect::<Vec<_>>().join(", ");
+            let remotes = project::run_git_args(root_path, git_dir_override, &["remote", "-v"])
+                .unwrap_or_else(|_| "(нет remotes)".to_string());
+            let contributors = project::run_git_args(root_path, git_dir_override, &["shortlog", "-sn", "--all"])
+                .unwrap_or_default();
+            let latest = project::run_git_args(
+                root_path,
+                git_dir_override,
+                &["log", "-n1", "--format=%h · %ad · %an — %s", "--date=short"],
+            )
+            .unwrap_or_else(|_| "(нет коммитов)".to_string());
+            let first = project::run_git_args(
+                root_path,
+                git_dir_override,
+                &["log", "--reverse", "--format=%h · %ad · %an — %s", "--date=short"],
+            )
+            .ok()
+            .and_then(|s| s.lines().next().map(ToString::to_string))
+            .unwrap_or_else(|| "(нет коммитов)".to_string());
+            let status_porcelain = project::run_git_args(root_path, git_dir_override, &["status", "--porcelain"])
+                .unwrap_or_default();
+            let dirty_count = status_porcelain
+                .lines()
+                .filter(|l| !l.trim().is_empty() && !l.starts_with("git "))
+                .count();
+
+            let report = format!(
+                "Текущая ветка: {branch}\nКоммитов в HEAD: {head_commits}\nКоммитов во всех ветках (--all): {all_commits}\nНезакоммиченных изменений: {dirty_count}\nПоследний коммит: {latest}\nПервый коммит: {first}\nТегов всего: {}{}\n\nRemotes:\n{remotes}\n\nВетки:\n{branches}\n\nАвторы (shortlog -sn --all):\n{contributors}",
+                tag_list.len(),
+                if tags_preview.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (последние: {tags_preview})")
+                }
+            );
+            AgentToolExecutionResult {
+                status: "ok".to_string(),
+                tool_name: normalized.to_string(),
+                summary: format!("Git статистика: {head_commits} коммитов в {branch}, {} тегов", tag_list.len()),
+                output: truncate_output(report, 12000),
+            }
+        }
+        "git_init" => {
+            let default_branch = arg_str(args, &["branch", "default_branch"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("main");
+            let remote_url = arg_str(args, &["remote_url", "origin"]).map(str::trim).filter(|s| !s.is_empty());
+
+            let init_res = project::run_git_args(root_path, None, &["init", "-b", default_branch])
+                .or_else(|_| project::run_git_args(root_path, None, &["init"]));
+            match init_res {
+                Ok(mut out) => {
+                    if let Some(url) = remote_url {
+                        let remote_res = project::run_git_args(root_path, None, &["remote", "add", "origin", url])
+                            .or_else(|_| project::run_git_args(root_path, None, &["remote", "set-url", "origin", url]));
+                        match remote_res {
+                            Ok(r_out) => {
+                                out.push_str(&format!("\norigin -> {url} ({r_out})"));
+                            }
+                            Err(r_err) => {
+                                out.push_str(&format!("\nПредупреждение remote origin: {r_err}"));
+                            }
+                        }
+                    }
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: format!("Инициализирован Git-репозиторий (ветка {default_branch})"),
+                        output: truncate_output(out, 4000),
+                    }
+                }
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Ошибка git init".to_string(),
+                    output: err,
+                },
+            }
+        }
+        "git_remote" => {
+            let action = arg_str(args, &["action"]).unwrap_or("list").trim().to_ascii_lowercase();
+            let remote_name = arg_str(args, &["name", "remote"]).unwrap_or("origin").trim();
+            let remote_url = arg_str(args, &["url"]).map(str::trim).filter(|s| !s.is_empty());
+
+            if action != "list" && (policy == AgentPolicy::Plan || policy == AgentPolicy::Watch) {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Заблокировано политикой только чтение: git_remote ({action})"),
+                    output: "Изменение remote запрещено в режиме Plan/Watch.".to_string(),
+                };
+            }
+
+            match action.as_str() {
+                "list" => match project::run_git_args(root_path, git_dir_override, &["remote", "-v"]) {
+                    Ok(out) => AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: "Список git remotes".to_string(),
+                        output: truncate_output(out, 4000),
+                    },
+                    Err(err) => AgentToolExecutionResult {
+                        status: "error".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: "Ошибка git remote -v".to_string(),
+                        output: err,
+                    },
+                },
+                "add" => {
+                    let Some(url) = remote_url else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: "Не указан параметр url для git_remote add".to_string(),
+                            output: "Ожидается {\"action\": \"add\", \"name\": \"origin\", \"url\": \"https://github.com/owner/repo.git\"}".to_string(),
+                        };
+                    };
+                    match project::run_git_args(root_path, git_dir_override, &["remote", "add", remote_name, url]) {
+                        Ok(out) => AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Добавлен remote {remote_name} -> {url}"),
+                            output: truncate_output(out, 4000),
+                        },
+                        Err(err) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Ошибка добавления remote {remote_name}"),
+                            output: err,
+                        },
+                    }
+                }
+                "set_url" => {
+                    if !trusted_auto_release {
+                        return AgentToolExecutionResult {
+                            status: "blocked".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("RepoBoundaryLock: требуется подтверждение для смены URL remote {remote_name}"),
+                            output: "Смена URL существующего remote требует одобрения пользователя.".to_string(),
+                        };
+                    }
+                    let Some(url) = remote_url else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: "Не указан параметр url для git_remote set_url".to_string(),
+                            output: "Ожидается {\"action\": \"set_url\", \"name\": \"origin\", \"url\": \"https://github.com/owner/repo.git\"}".to_string(),
+                        };
+                    };
+                    match project::run_git_args(root_path, git_dir_override, &["remote", "set-url", remote_name, url]) {
+                        Ok(out) => AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Обновлён remote {remote_name} -> {url}"),
+                            output: truncate_output(out, 4000),
+                        },
+                        Err(err) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Ошибка смены URL remote {remote_name}"),
+                            output: err,
+                        },
+                    }
+                }
+                "remove" => {
+                    if !trusted_auto_release {
+                        return AgentToolExecutionResult {
+                            status: "blocked".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("RepoBoundaryLock: требуется подтверждение для удаления remote {remote_name}"),
+                            output: "Удаление remote требует одобрения пользователя.".to_string(),
+                        };
+                    }
+                    match project::run_git_args(root_path, git_dir_override, &["remote", "remove", remote_name]) {
+                        Ok(out) => AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Удалён remote {remote_name}"),
+                            output: truncate_output(out, 4000),
+                        },
+                        Err(err) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Ошибка удаления remote {remote_name}"),
+                            output: err,
+                        },
+                    }
+                }
+                other => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Неизвестное действие git_remote: {other}"),
+                    output: "Допустимые действия: list, add, set_url, remove".to_string(),
+                },
+            }
+        }
+        "git_branch" => {
+            let action = arg_str(args, &["action"]).unwrap_or("list").trim().to_ascii_lowercase();
+            if action != "list" && (policy == AgentPolicy::Plan || policy == AgentPolicy::Watch) {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Заблокировано политикой только чтение: git_branch ({action})"),
+                    output: "Изменение веток запрещено в режиме Plan/Watch.".to_string(),
+                };
+            }
+            match action.as_str() {
+                "list" => match project::run_git_args(root_path, git_dir_override, &["branch", "-a", "-vv"]) {
+                    Ok(out) => AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: "Список веток Git".to_string(),
+                        output: truncate_output(out, 6000),
+                    },
+                    Err(err) => AgentToolExecutionResult {
+                        status: "error".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: "Ошибка git branch -a".to_string(),
+                        output: err,
+                    },
+                },
+                "create" => {
+                    let Some(name) = arg_str(args, &["name", "branch"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: "Не указано имя ветки".to_string(),
+                            output: "Ожидается {\"action\": \"create\", \"name\": \"feature/x\"}".to_string(),
+                        };
+                    };
+                    let mut b_args = vec!["checkout", "-b", name];
+                    if let Some(from) = arg_str(args, &["from"]).map(str::trim).filter(|s| !s.is_empty()) {
+                        b_args.push(from);
+                    }
+                    match project::run_git_args(root_path, git_dir_override, &b_args) {
+                        Ok(out) => AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Создана и выбрана ветка {name}"),
+                            output: truncate_output(out, 4000),
+                        },
+                        Err(err) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Ошибка создания ветки {name}"),
+                            output: err,
+                        },
+                    }
+                }
+                "checkout" => {
+                    let Some(name) = arg_str(args, &["name", "branch"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: "Не указано имя ветки для checkout".to_string(),
+                            output: "Ожидается {\"action\": \"checkout\", \"name\": \"main\"}".to_string(),
+                        };
+                    };
+                    match project::run_git_args(root_path, git_dir_override, &["checkout", name]) {
+                        Ok(out) => AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Переключено на ветку {name}"),
+                            output: truncate_output(out, 4000),
+                        },
+                        Err(err) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Ошибка переключения на ветку {name}"),
+                            output: err,
+                        },
+                    }
+                }
+                "delete" => {
+                    let Some(name) = arg_str(args, &["name", "branch"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: "Не указано имя ветки для удаления".to_string(),
+                            output: "Ожидается {\"action\": \"delete\", \"name\": \"old-branch\"}".to_string(),
+                        };
+                    };
+                    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let flag = if force { "-D" } else { "-d" };
+                    match project::run_git_args(root_path, git_dir_override, &["branch", flag, name]) {
+                        Ok(out) => AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Удалена локальная ветка {name}"),
+                            output: truncate_output(out, 4000),
+                        },
+                        Err(err) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Ошибка удаления ветки {name}"),
+                            output: err,
+                        },
+                    }
+                }
+                "rename" => {
+                    let Some(new_name) = arg_str(args, &["new_name", "name"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: "Не указано новое имя ветки".to_string(),
+                            output: "Ожидается {\"action\": \"rename\", \"new_name\": \"main\"}".to_string(),
+                        };
+                    };
+                    match project::run_git_args(root_path, git_dir_override, &["branch", "-M", new_name]) {
+                        Ok(out) => AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Текущая ветка переименована в {new_name}"),
+                            output: truncate_output(out, 4000),
+                        },
+                        Err(err) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!("Ошибка переименования ветки в {new_name}"),
+                            output: err,
+                        },
+                    }
+                }
+                other => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Неизвестное действие git_branch: {other}"),
+                    output: "Допустимые действия: list, create, checkout, delete, rename".to_string(),
+                },
+            }
+        }
+        "git_pull" => {
+            let remote = arg_str(args, &["remote"]).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("origin");
+            let branch = arg_str(args, &["branch"]).map(str::trim).filter(|s| !s.is_empty());
+            let rebase = args.get("rebase").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut pull_args: Vec<&str> = vec!["pull"];
+            if rebase {
+                pull_args.push("--rebase");
+            }
+            pull_args.push(remote);
+            if let Some(b) = branch {
+                pull_args.push(b);
+            }
+            match project::run_git_args(root_path, git_dir_override, &pull_args) {
                 Ok(out) => AgentToolExecutionResult {
                     status: "ok".to_string(),
                     tool_name: normalized.to_string(),
-                    summary: format!("git log (последние {limit})"),
+                    summary: format!("Выполнен git pull {remote}{}", branch.map(|b| format!(" {b}")).unwrap_or_default()),
                     output: truncate_output(out, 6000),
                 },
                 Err(err) => AgentToolExecutionResult {
                     status: "error".to_string(),
                     tool_name: normalized.to_string(),
-                    summary: "Ошибка git log".to_string(),
+                    summary: format!("Ошибка git pull {remote}"),
                     output: err,
                 },
             }
@@ -712,7 +1217,7 @@ pub fn execute_project_tool_with_trust(
             status: "error".to_string(),
             tool_name: other.to_string(),
             summary: format!("Неизвестный инструмент: {other}"),
-            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, project_generate_svg, project_generate_image, project_generate_icon, project_generate_audio, git_status, git_diff, git_log, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, git_ci_wait, project_run_command, web_search".to_string(),
+            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, project_generate_svg, project_generate_image, project_generate_icon, project_generate_audio, git_status, git_diff, git_log, git_repo_stats, git_init, git_remote, git_branch, git_pull, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, git_ci_wait, github_repo_find, github_repo_create, github_repo_manage, project_run_command, web_search".to_string(),
         },
     }
 }
@@ -1767,6 +2272,22 @@ pub async fn execute_project_tool_async(
             }
         }
     }
+    if normalized == "github_repo_find"
+        || normalized == "github_repo_create"
+        || normalized == "github_repo_manage"
+    {
+        return execute_github_repo_tool(
+            root_path,
+            git_dir_override,
+            policy,
+            normalized,
+            args,
+            trusted_auto_release || shell_approved,
+            git_service_url,
+            git_service_token,
+        )
+        .await;
+    }
     if normalized != "project_run_command" {
         return execute_project_tool_with_trust(
             root_path,
@@ -1809,6 +2330,15 @@ pub async fn execute_project_tool_async(
             output: "Ожидается {\"command\": \"cargo check\"}".to_string(),
         };
     };
+
+    if is_forbidden_repo_delete_shell_command(command) {
+        return AgentToolExecutionResult {
+            status: "blocked".to_string(),
+            tool_name: normalized.to_string(),
+            summary: "Удаление репозитория запрещено политикой безопасности mwai".to_string(),
+            output: "Команда содержит попытку удалить удалённый репозиторий (gh repo delete / API DELETE /repos/...). Удаление репозиториев всегда заблокировано.".to_string(),
+        };
+    }
 
     if project::requires_boundary_approval(command) && !shell_approved && !trusted_auto_release {
         return AgentToolExecutionResult {
@@ -1853,6 +2383,1418 @@ pub async fn execute_project_tool_async(
             tool_name: normalized.to_string(),
             summary: format!("Ошибка выполнения `{command}`"),
             output: err,
+        },
+    }
+}
+
+pub fn is_forbidden_repo_delete_shell_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    if lower.contains("gh repo delete") || lower.contains("gh api -x delete") && lower.contains("/repos/") {
+        return true;
+    }
+    if lower.contains("delete")
+        && (lower.contains("api.github.com/repos/") || lower.contains("/api/v3/repos/"))
+        && (lower.contains("-x delete")
+            || lower.contains("--request delete")
+            || lower.contains("--method delete")
+            || lower.contains("-m delete"))
+    {
+        return true;
+    }
+    false
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitHubRepoSummary {
+    pub full_name: String,
+    pub name: String,
+    pub owner: String,
+    pub html_url: String,
+    pub clone_url: String,
+    pub ssh_url: String,
+    pub private: bool,
+    pub default_branch: String,
+    pub description: String,
+    pub open_issues_count: u64,
+    pub stargazers_count: u64,
+    pub forks_count: u64,
+}
+
+fn resolve_github_api_base(git_service_url: Option<&str>) -> String {
+    let raw = git_service_url
+        .map(str::trim)
+        .unwrap_or("")
+        .trim_end_matches('/');
+    if raw.is_empty()
+        || raw.eq_ignore_ascii_case("https://github.com")
+        || raw.eq_ignore_ascii_case("http://github.com")
+        || raw.eq_ignore_ascii_case("github.com")
+    {
+        return "https://api.github.com".to_string();
+    }
+    if raw.contains("api.github.com") || raw.ends_with("/api/v3") {
+        return raw.to_string();
+    }
+    format!("{raw}/api/v3")
+}
+
+fn resolve_github_token(ui_token: Option<&str>) -> Option<String> {
+    if let Some(t) = ui_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(t.to_string());
+    }
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_github_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent(concat!("mwai-desktop/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Ошибка создания HTTP-клиента GitHub: {e}"))
+}
+
+fn parse_github_repo_summary(v: &Value) -> GitHubRepoSummary {
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let owner = v
+        .get("owner")
+        .and_then(|o| o.get("login"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let full_name = v
+        .get("full_name")
+        .and_then(|x| x.as_str())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            if !owner.is_empty() && !name.is_empty() {
+                format!("{owner}/{name}")
+            } else {
+                name.clone()
+            }
+        });
+    GitHubRepoSummary {
+        full_name,
+        name,
+        owner,
+        html_url: v
+            .get("html_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        clone_url: v
+            .get("clone_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        ssh_url: v
+            .get("ssh_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        private: v.get("private").and_then(|x| x.as_bool()).unwrap_or(false),
+        default_branch: v
+            .get("default_branch")
+            .and_then(|x| x.as_str())
+            .unwrap_or("main")
+            .to_string(),
+        description: v
+            .get("description")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string(),
+        open_issues_count: v
+            .get("open_issues_count")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
+        stargazers_count: v
+            .get("stargazers_count")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0),
+        forks_count: v.get("forks_count").and_then(|x| x.as_u64()).unwrap_or(0),
+    }
+}
+
+fn extract_github_slug_from_remote(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_part = if let Some(rest) = trimmed.strip_prefix("git@") {
+        rest.split_once(':').map(|(_, p)| p).unwrap_or("")
+    } else if let Some(idx) = trimmed.find("://") {
+        let after = &trimmed[idx + 3..];
+        after.split_once('/').map(|(_, p)| p).unwrap_or("")
+    } else {
+        trimmed
+    };
+    let clean = path_part
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/')
+        .trim_end_matches(".git")
+        .trim_matches('/');
+    let parts: Vec<&str> = clean.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() >= 2 {
+        Some(format!("{}/{}", parts[0], parts[1]))
+    } else {
+        None
+    }
+}
+
+fn sanitize_repo_name_for_github(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((_, repo)) = trimmed.rsplit_once('/') {
+        repo.trim().trim_end_matches(".git").to_string()
+    } else {
+        trimmed.trim_end_matches(".git").to_string()
+    }
+}
+
+async fn fetch_authenticated_github_login(
+    client: &reqwest::Client,
+    api_base: &str,
+    token: &str,
+) -> Result<String, String> {
+    let resp = client
+        .get(format!("{api_base}/user"))
+        .header("Accept", "application/vnd.github+json")
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(|e| format!("Сетевая ошибка при запросе /user: {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        return Err(format!(
+            "Не удалось определить аккаунт GitHub (HTTP {code}). Проверьте токен GitHub."
+        ));
+    }
+    let body: Value = resp.json().await.unwrap_or_default();
+    body.get("login")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub API /user не вернул поле login".to_string())
+}
+
+pub async fn github_find_repo_exact(
+    repo_name: &str,
+    owner: Option<&str>,
+    service_url: Option<&str>,
+    token_opt: Option<&str>,
+) -> Result<Option<GitHubRepoSummary>, String> {
+    let trimmed_input = repo_name.trim();
+    if trimmed_input.is_empty() {
+        return Err("Не указано имя репозитория для поиска на GitHub".to_string());
+    }
+    let api_base = resolve_github_api_base(service_url);
+    let token = resolve_github_token(token_opt);
+    let client = build_github_client()?;
+
+    let slug = if let Some(parsed) = extract_github_slug_from_remote(trimmed_input) {
+        if trimmed_input.contains('/') {
+            parsed
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let (resolved_owner, resolved_name) = if !slug.is_empty() {
+        let mut parts = slug.splitn(2, '/');
+        (
+            parts.next().unwrap_or("").to_string(),
+            parts.next().unwrap_or("").to_string(),
+        )
+    } else {
+        let clean_name = sanitize_repo_name_for_github(trimmed_input);
+        let owner_name = if let Some(o) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+            o.to_string()
+        } else if let Some(ref tok) = token {
+            fetch_authenticated_github_login(&client, &api_base, tok).await?
+        } else {
+            return Err(
+                "Укажите владельца (owner/repo) или настройте токен GitHub, чтобы искать по точному имени репозитория."
+                    .to_string(),
+            );
+        };
+        (owner_name, clean_name)
+    };
+
+    let url = format!("{api_base}/repos/{resolved_owner}/{resolved_name}");
+    let mut req = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(ref tok) = token {
+        req = req.bearer_auth(tok);
+    }
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Сетевая ошибка при поиске репозитория {resolved_owner}/{resolved_name}: {e}"))?;
+
+    if resp.status().as_u16() == 404 {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "GitHub API вернул HTTP {code} для {resolved_owner}/{resolved_name}: {}",
+            truncate_output(text, 400)
+        ));
+    }
+
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Ошибка разбора ответа GitHub API: {e}"))?;
+    Ok(Some(parse_github_repo_summary(&json)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn github_create_repo_api(
+    repo_name: &str,
+    owner: Option<&str>,
+    description: Option<&str>,
+    private: bool,
+    auto_init: bool,
+    service_url: Option<&str>,
+    token_opt: Option<&str>,
+) -> Result<GitHubRepoSummary, String> {
+    let token = resolve_github_token(token_opt).ok_or_else(|| {
+        "Для создания репозитория на GitHub требуется токен доступа (укажите его в Настройках → Git-хостинг)."
+            .to_string()
+    })?;
+    let trimmed_input = repo_name.trim();
+    if trimmed_input.is_empty() {
+        return Err("Не указано имя нового репозитория".to_string());
+    }
+
+    let (parsed_owner, parsed_name) = if let Some((o, n)) = trimmed_input.split_once('/') {
+        (Some(o.trim().to_string()), sanitize_repo_name_for_github(n))
+    } else {
+        (
+            owner.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+            sanitize_repo_name_for_github(trimmed_input),
+        )
+    };
+    if parsed_name.is_empty() {
+        return Err("Некорректное имя репозитория для GitHub".to_string());
+    }
+
+    let api_base = resolve_github_api_base(service_url);
+    let client = build_github_client()?;
+    let auth_login = fetch_authenticated_github_login(&client, &api_base, &token).await?;
+
+    let create_url = match parsed_owner.as_deref() {
+        Some(target_owner) if !target_owner.eq_ignore_ascii_case(&auth_login) => {
+            format!("{api_base}/orgs/{target_owner}/repos")
+        }
+        _ => format!("{api_base}/user/repos"),
+    };
+
+    let payload = serde_json::json!({
+        "name": parsed_name,
+        "description": description.unwrap_or("").trim(),
+        "private": private,
+        "auto_init": auto_init,
+    });
+
+    let resp = client
+        .post(&create_url)
+        .header("Accept", "application/vnd.github+json")
+        .bearer_auth(&token)
+        .json(&payload)
+        .send()
+        .await
+        .map_err(|e| format!("Сетевая ошибка при создании репозитория: {e}"))?;
+
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "GitHub API не смог создать репозиторий (HTTP {code}): {}",
+            truncate_output(err_body, 600)
+        ));
+    }
+
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Ошибка разбора ответа создания репозитория: {e}"))?;
+    Ok(parse_github_repo_summary(&json))
+}
+
+fn extract_last_page_from_link_header(link: &str) -> Option<u64> {
+    for part in link.split(',') {
+        if part.contains("rel=\"last\"") {
+            if let Some(page_pos) = part.find("page=") {
+                let tail = &part[page_pos + 5..];
+                let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(n) = digits.parse::<u64>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_github_repo_tool(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    policy: AgentPolicy,
+    tool_name: &str,
+    args: &Value,
+    write_approved: bool,
+    git_service_url: Option<&str>,
+    git_service_token: Option<&str>,
+) -> AgentToolExecutionResult {
+    match tool_name {
+        "github_repo_find" => {
+            let explicit_name = arg_str(args, &["name", "repo", "project_name"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let owner = arg_str(args, &["owner", "org"]).map(str::trim).filter(|s| !s.is_empty());
+            let link_remote = args.get("link_remote").and_then(|v| v.as_bool()).unwrap_or(false);
+
+            let Some(repo_query) = explicit_name else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Не указано имя репозитория для поиска".to_string(),
+                    output: "Ожидается {\"name\": \"my-repo\", \"owner\": \"optional-owner\"}".to_string(),
+                };
+            };
+
+            match github_find_repo_exact(repo_query, owner, git_service_url, git_service_token).await {
+                Ok(Some(summary)) => {
+                    let mut notes = Vec::new();
+                    if link_remote && !root_path.trim().is_empty() && write_approved && policy != AgentPolicy::Plan && policy != AgentPolicy::Watch {
+                        if project::run_git_args(root_path, git_dir_override, &["rev-parse", "--is-inside-work-tree"]).is_ok() {
+                            let existing = project::run_git_args(root_path, git_dir_override, &["remote", "get-url", "origin"]);
+                            if existing.is_err() && !summary.clone_url.is_empty() {
+                                if project::run_git_args(root_path, git_dir_override, &["remote", "add", "origin", &summary.clone_url]).is_ok() {
+                                    notes.push(format!("Добавлен локальный remote origin -> {}", summary.clone_url));
+                                }
+                            }
+                        }
+                    }
+                    let extra = if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{}", notes.join("\n"))
+                    };
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: format!("Репозиторий найден на GitHub: {}", summary.full_name),
+                        output: format!(
+                            "FOUND: true\nREPO_FULL_NAME: {}\nREPO_URL: {}\nCLONE_URL: {}\nVISIBILITY: {}\nDEFAULT_BRANCH: {}\nDESCRIPTION: {}\nSTARS: {} · FORKS: {} · OPEN_ISSUES: {}{extra}",
+                            summary.full_name,
+                            summary.html_url,
+                            summary.clone_url,
+                            if summary.private { "private" } else { "public" },
+                            summary.default_branch,
+                            if summary.description.is_empty() { "—" } else { &summary.description },
+                            summary.stargazers_count,
+                            summary.forks_count,
+                            summary.open_issues_count
+                        ),
+                    }
+                }
+                Ok(None) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Репозиторий «{repo_query}» на GitHub не найден (точное совпадение)"),
+                    output: format!(
+                        "FOUND: false\nРепозиторий с точным именем «{repo_query}» не найден. Если пользователь явно разрешил/инициировал работу на GitHub, можно создать его через github_repo_create."
+                    ),
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Ошибка поиска репозитория «{repo_query}»"),
+                    output: err,
+                },
+            }
+        }
+        "github_repo_create" => {
+            if policy == AgentPolicy::Plan || policy == AgentPolicy::Watch {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Создание репозитория заблокировано в режиме Plan/Watch".to_string(),
+                    output: "Переключите политику агента в Auto или Build.".to_string(),
+                };
+            }
+            if !write_approved {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Требуется разрешение пользователя на создание репозитория на GitHub".to_string(),
+                    output: "Подтвердите создание репозитория или включите разрешение «Запись в GitHub» для проекта.".to_string(),
+                };
+            }
+            let Some(name) = arg_str(args, &["name", "repo", "project_name"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Не указано имя нового репозитория".to_string(),
+                    output: "Ожидается {\"name\": \"my-project\", \"private\": true, \"description\": \"...\"}".to_string(),
+                };
+            };
+            let owner = arg_str(args, &["owner", "org"]).map(str::trim).filter(|s| !s.is_empty());
+            let description = arg_str(args, &["description", "desc"]);
+            let private = args.get("private").and_then(|v| v.as_bool()).unwrap_or(true);
+            let auto_init = args.get("auto_init").and_then(|v| v.as_bool()).unwrap_or(false);
+            let init_local_git = args.get("init_local_git").and_then(|v| v.as_bool()).unwrap_or(true);
+            let link_origin = args.get("link_origin").and_then(|v| v.as_bool()).unwrap_or(true);
+
+            // Check exact match first to avoid accidental duplicate creation
+            if let Ok(Some(existing)) = github_find_repo_exact(name, owner, git_service_url, git_service_token).await {
+                let mut local_note = String::new();
+                if link_origin && !root_path.trim().is_empty() && !existing.clone_url.is_empty() {
+                    if init_local_git && project::run_git_args(root_path, git_dir_override, &["rev-parse", "--is-inside-work-tree"]).is_err() {
+                        let _ = project::run_git_args(root_path, None, &["init", "-b", "main"])
+                            .or_else(|_| project::run_git_args(root_path, None, &["init"]));
+                    }
+                    if project::run_git_args(root_path, git_dir_override, &["remote", "get-url", "origin"]).is_err() {
+                        if project::run_git_args(root_path, git_dir_override, &["remote", "add", "origin", &existing.clone_url]).is_ok() {
+                            local_note = format!("\nПодключён локальный remote origin -> {}", existing.clone_url);
+                        }
+                    }
+                }
+                return AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Репозиторий {} уже существует на GitHub (переиспользован)", existing.full_name),
+                    output: format!(
+                        "CREATED: false\nEXISTING: true\nREPO_FULL_NAME: {}\nREPO_URL: {}\nCLONE_URL: {}\nVISIBILITY: {}{local_note}",
+                        existing.full_name,
+                        existing.html_url,
+                        existing.clone_url,
+                        if existing.private { "private" } else { "public" }
+                    ),
+                };
+            }
+
+            match github_create_repo_api(
+                name,
+                owner,
+                description,
+                private,
+                auto_init,
+                git_service_url,
+                git_service_token,
+            )
+            .await
+            {
+                Ok(created) => {
+                    let mut notes: Vec<String> = Vec::new();
+                    if !root_path.trim().is_empty() && std::path::Path::new(root_path).is_dir() {
+                        let mut has_git = project::run_git_args(root_path, git_dir_override, &["rev-parse", "--is-inside-work-tree"]).is_ok();
+                        if init_local_git && !has_git {
+                            match project::run_git_args(root_path, None, &["init", "-b", "main"])
+                                .or_else(|_| project::run_git_args(root_path, None, &["init"]))
+                            {
+                                Ok(_) => {
+                                    has_git = true;
+                                    notes.push("Инициализирован локальный .git (ветка main)".to_string());
+                                }
+                                Err(e) => notes.push(format!("Предупреждение git init: {e}")),
+                            }
+                        }
+                        if link_origin && has_git && !created.clone_url.is_empty() {
+                            let existing_origin = project::run_git_args(root_path, git_dir_override, &["remote", "get-url", "origin"]);
+                            if existing_origin.is_err() {
+                                match project::run_git_args(root_path, git_dir_override, &["remote", "add", "origin", &created.clone_url]) {
+                                    Ok(_) => notes.push(format!("Добавлен remote origin -> {}", created.clone_url)),
+                                    Err(e) => notes.push(format!("Предупреждение remote add origin: {e}")),
+                                }
+                            } else {
+                                notes.push("Локальный remote origin уже задан (не перезаписан)".to_string());
+                            }
+                        }
+                    }
+                    let extra = if notes.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n{}", notes.join("\n"))
+                    };
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: format!("Создан репозиторий на GitHub: {}", created.full_name),
+                        output: format!(
+                            "CREATED: true\nREPO_FULL_NAME: {}\nREPO_URL: {}\nCLONE_URL: {}\nVISIBILITY: {}\nDEFAULT_BRANCH: {}{extra}",
+                            created.full_name,
+                            created.html_url,
+                            created.clone_url,
+                            if created.private { "private" } else { "public" },
+                            created.default_branch
+                        ),
+                    }
+                }
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Не удалось создать репозиторий «{name}»"),
+                    output: err,
+                },
+            }
+        }
+        "github_repo_manage" => {
+            let action = arg_str(args, &["action"])
+                .unwrap_or("repo_info")
+                .trim()
+                .to_ascii_lowercase();
+
+            // Hard invariant: repository deletion is NEVER allowed
+            if action.contains("delete") && (action.contains("repo") || action == "delete") {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Удаление репозитория строго запрещено политикой безопасности mwai".to_string(),
+                    output: "Инструмент github_repo_manage никогда не удаляет репозитории. Удаление возможно только вручную на сайте GitHub.".to_string(),
+                };
+            }
+
+            let is_write = matches!(
+                action.as_str(),
+                "create_issue"
+                    | "update_issue"
+                    | "comment_issue"
+                    | "create_pull"
+                    | "comment_pull"
+                    | "create_release"
+                    | "update_repo"
+            );
+
+            if is_write && (policy == AgentPolicy::Plan || policy == AgentPolicy::Watch) {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Действие GitHub «{action}» запрещено в режиме Plan/Watch"),
+                    output: "Переключите политику агента в Auto или Build.".to_string(),
+                };
+            }
+            if is_write && !write_approved {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Требуется подтверждение пользователя для GitHub «{action}»"),
+                    output: "Разрешите действие в баннере подтверждения или включите «Запись в GitHub» в настройках проекта.".to_string(),
+                };
+            }
+
+            let remote_origin = project::run_git_args(root_path, git_dir_override, &["remote", "get-url", "origin"])
+                .unwrap_or_default();
+            let slug = arg_str(args, &["repo"])
+                .and_then(extract_github_slug_from_remote)
+                .or_else(|| extract_github_slug_from_remote(&remote_origin));
+
+            let Some(slug) = slug else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Не удалось определить owner/repo для GitHub".to_string(),
+                    output: "Укажите параметр {\"repo\": \"owner/repo\"} или подключите локальный remote origin.".to_string(),
+                };
+            };
+
+            let api_base = resolve_github_api_base(git_service_url);
+            let token = resolve_github_token(git_service_token);
+            if is_write && token.is_none() {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Нет токена GitHub для «{action}»"),
+                    output: "Укажите токен GitHub в Настройках → Git-хостинг.".to_string(),
+                };
+            }
+
+            let client = match build_github_client() {
+                Ok(c) => c,
+                Err(err) => {
+                    return AgentToolExecutionResult {
+                        status: "error".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: "Ошибка HTTP-клиента".to_string(),
+                        output: err,
+                    };
+                }
+            };
+
+            let apply_headers = |mut rb: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
+                rb = rb.header("Accept", "application/vnd.github+json");
+                if let Some(ref tok) = token {
+                    rb = rb.bearer_auth(tok);
+                }
+                rb
+            };
+
+            match action.as_str() {
+                "repo_info" => {
+                    let resp = apply_headers(client.get(format!("{api_base}/repos/{slug}"))).send().await;
+                    match resp {
+                        Ok(r) if r.status().is_success() => {
+                            let v: Value = r.json().await.unwrap_or_default();
+                            let s = parse_github_repo_summary(&v);
+                            let pushed_at = v.get("pushed_at").and_then(|x| x.as_str()).unwrap_or("—");
+                            let language = v.get("language").and_then(|x| x.as_str()).unwrap_or("—");
+                            let size_kb = v.get("size").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let archived = v.get("archived").and_then(|x| x.as_bool()).unwrap_or(false);
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub repo_info: {}", s.full_name),
+                                output: format!(
+                                    "REPO_FULL_NAME: {}\nURL: {}\nCLONE_URL: {}\nВидимость: {} · Ветка по умолчанию: {} · Архив: {}\nЯзык: {} · Размер: {} KB · Последний push: {}\nStars: {} · Forks: {} · Open issues: {}\nОписание: {}",
+                                    s.full_name,
+                                    s.html_url,
+                                    s.clone_url,
+                                    if s.private { "private" } else { "public" },
+                                    s.default_branch,
+                                    if archived { "да" } else { "нет" },
+                                    language,
+                                    size_kb,
+                                    pushed_at,
+                                    s.stargazers_count,
+                                    s.forks_count,
+                                    s.open_issues_count,
+                                    if s.description.is_empty() { "—" } else { &s.description }
+                                ),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub repo_info вернул HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка repo_info".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "list_commits" => {
+                    let per_page = args.get("per_page").or_else(|| args.get("limit")).and_then(|v| v.as_u64()).unwrap_or(30).clamp(1, 100);
+                    let base_commits_url = format!("{api_base}/repos/{slug}/commits");
+                    let per_page_str = per_page.to_string();
+                    let mut list_params: Vec<(&str, &str)> = vec![("per_page", &per_page_str)];
+                    let sha_opt = arg_str(args, &["branch", "sha"]).map(str::trim).filter(|s| !s.is_empty());
+                    let author_opt = arg_str(args, &["author"]).map(str::trim).filter(|s| !s.is_empty());
+                    let path_opt = arg_str(args, &["path"]).map(str::trim).filter(|s| !s.is_empty());
+                    if let Some(sha) = sha_opt {
+                        list_params.push(("sha", sha));
+                    }
+                    if let Some(author) = author_opt {
+                        list_params.push(("author", author));
+                    }
+                    if let Some(path) = path_opt {
+                        list_params.push(("path", path));
+                    }
+                    // Also fetch 1-per-page HEAD commit count via Link header for exact remote commit count
+                    let mut count_params: Vec<(&str, &str)> = vec![("per_page", "1")];
+                    if let Some(sha) = sha_opt {
+                        count_params.push(("sha", sha));
+                    }
+                    let exact_remote_count = match apply_headers(client.get(&base_commits_url).query(&count_params)).send().await {
+                        Ok(cr) if cr.status().is_success() => {
+                            let link = cr
+                                .headers()
+                                .get("link")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_string();
+                            if let Some(last) = extract_last_page_from_link_header(&link) {
+                                Some(last)
+                            } else {
+                                let arr: Value = cr.json().await.unwrap_or_default();
+                                arr.as_array().map(|a| a.len() as u64)
+                            }
+                        }
+                        _ => None,
+                    };
+
+                    match apply_headers(client.get(&base_commits_url).query(&list_params)).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let items: Vec<Value> = r.json().await.unwrap_or_default();
+                            let lines: Vec<String> = items
+                                .iter()
+                                .map(|c| {
+                                    let sha = c.get("sha").and_then(|x| x.as_str()).unwrap_or("").chars().take(7).collect::<String>();
+                                    let msg = c.get("commit").and_then(|x| x.get("message")).and_then(|x| x.as_str()).unwrap_or("").lines().next().unwrap_or("");
+                                    let author = c.get("commit").and_then(|x| x.get("author")).and_then(|x| x.get("name")).and_then(|x| x.as_str()).unwrap_or("—");
+                                    let date = c.get("commit").and_then(|x| x.get("author")).and_then(|x| x.get("date")).and_then(|x| x.as_str()).unwrap_or("").chars().take(10).collect::<String>();
+                                    format!("{sha} · {date} · {author} — {msg}")
+                                })
+                                .collect();
+                            let header = match exact_remote_count {
+                                Some(total) => format!("Всего коммитов на GitHub ({slug}): {total} (показано {})\n", lines.len()),
+                                None => format!("Показано {} коммитов ({slug}):\n", lines.len()),
+                            };
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub commits ({slug}): показаны последние {}", lines.len()),
+                                output: truncate_output(format!("{header}{}", lines.join("\n")), 14000),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub list_commits вернул HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка list_commits".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "list_branches" => {
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/branches?per_page=100"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let items: Vec<Value> = r.json().await.unwrap_or_default();
+                            let lines: Vec<String> = items
+                                .iter()
+                                .map(|b| {
+                                    let name = b.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+                                    let sha = b.get("commit").and_then(|c| c.get("sha")).and_then(|x| x.as_str()).unwrap_or("").chars().take(7).collect::<String>();
+                                    let protected = b.get("protected").and_then(|x| x.as_bool()).unwrap_or(false);
+                                    format!("{name} ({sha}){}", if protected { " [protected]" } else { "" })
+                                })
+                                .collect();
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub ветки ({slug}): {}", lines.len()),
+                                output: truncate_output(lines.join("\n"), 8000),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub list_branches HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка list_branches".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "list_tags" => {
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/tags?per_page=100"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let items: Vec<Value> = r.json().await.unwrap_or_default();
+                            let lines: Vec<String> = items
+                                .iter()
+                                .map(|t| {
+                                    let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+                                    let sha = t.get("commit").and_then(|c| c.get("sha")).and_then(|x| x.as_str()).unwrap_or("").chars().take(7).collect::<String>();
+                                    format!("{name} ({sha})")
+                                })
+                                .collect();
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub теги ({slug}): {}", lines.len()),
+                                output: truncate_output(lines.join("\n"), 8000),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub list_tags HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка list_tags".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "list_releases" => {
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/releases?per_page=30"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let items: Vec<Value> = r.json().await.unwrap_or_default();
+                            let lines: Vec<String> = items
+                                .iter()
+                                .map(|rel| {
+                                    let tag = rel.get("tag_name").and_then(|x| x.as_str()).unwrap_or("?");
+                                    let name = rel.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                                    let published = rel.get("published_at").and_then(|x| x.as_str()).unwrap_or("draft").chars().take(10).collect::<String>();
+                                    let assets = rel.get("assets").and_then(|x| x.as_array()).map(|a| a.len()).unwrap_or(0);
+                                    format!("{tag} · {name} · {published} · assets: {assets}")
+                                })
+                                .collect();
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub релизы ({slug}): {}", lines.len()),
+                                output: truncate_output(lines.join("\n"), 8000),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub list_releases HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка list_releases".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "list_issues" => {
+                    let state = arg_str(args, &["state"]).unwrap_or("open");
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/issues?state={state}&per_page=30"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let items: Vec<Value> = r.json().await.unwrap_or_default();
+                            let lines: Vec<String> = items
+                                .iter()
+                                .filter(|i| i.get("pull_request").is_none())
+                                .map(|i| {
+                                    let num = i.get("number").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let title = i.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                                    let st = i.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                                    format!("#{num} [{st}] {title}")
+                                })
+                                .collect();
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub issues ({slug}, {state}): {}", lines.len()),
+                                output: if lines.is_empty() {
+                                    "Задач (issues) с таким статусом нет.".to_string()
+                                } else {
+                                    truncate_output(lines.join("\n"), 8000)
+                                },
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub list_issues HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка list_issues".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "get_issue" => {
+                    let Some(number) = args.get("number").and_then(|v| v.as_u64()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указан номер issue (number)".to_string(),
+                            output: "Ожидается {\"action\": \"get_issue\", \"number\": 1}".to_string(),
+                        };
+                    };
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/issues/{number}"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let i: Value = r.json().await.unwrap_or_default();
+                            let title = i.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                            let state = i.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                            let body = i.get("body").and_then(|x| x.as_str()).unwrap_or("(пусто)");
+                            let html_url = i.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Issue #{number} [{state}]: {title}"),
+                                output: truncate_output(format!("#{number} [{state}] {title}\n{html_url}\n\n{body}"), 10000),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub get_issue #{number} HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка get_issue".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "list_pulls" => {
+                    let state = arg_str(args, &["state"]).unwrap_or("open");
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/pulls?state={state}&per_page=30"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let items: Vec<Value> = r.json().await.unwrap_or_default();
+                            let lines: Vec<String> = items
+                                .iter()
+                                .map(|pr| {
+                                    let num = pr.get("number").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let title = pr.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                                    let st = pr.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                                    let head = pr.get("head").and_then(|h| h.get("ref")).and_then(|x| x.as_str()).unwrap_or("");
+                                    let base = pr.get("base").and_then(|b| b.get("ref")).and_then(|x| x.as_str()).unwrap_or("");
+                                    format!("PR #{num} [{st}] {title} ({head} -> {base})")
+                                })
+                                .collect();
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub PRs ({slug}, {state}): {}", lines.len()),
+                                output: if lines.is_empty() {
+                                    "Pull Request с таким статусом нет.".to_string()
+                                } else {
+                                    truncate_output(lines.join("\n"), 8000)
+                                },
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub list_pulls HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка list_pulls".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "get_pull" => {
+                    let Some(number) = args.get("number").and_then(|v| v.as_u64()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указан номер PR (number)".to_string(),
+                            output: "Ожидается {\"action\": \"get_pull\", \"number\": 1}".to_string(),
+                        };
+                    };
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/pulls/{number}"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let pr: Value = r.json().await.unwrap_or_default();
+                            let title = pr.get("title").and_then(|x| x.as_str()).unwrap_or("");
+                            let state = pr.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                            let body = pr.get("body").and_then(|x| x.as_str()).unwrap_or("(пусто)");
+                            let url = pr.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+                            let mergeable = pr.get("mergeable_state").and_then(|x| x.as_str()).unwrap_or("unknown");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("PR #{number} [{state}]: {title}"),
+                                output: truncate_output(format!("PR #{number} [{state}] (mergeable: {mergeable}) {title}\n{url}\n\n{body}"), 10000),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub get_pull #{number} HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка get_pull".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "list_workflows" => {
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/actions/workflows"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let body: Value = r.json().await.unwrap_or_default();
+                            let items = body.get("workflows").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            let lines: Vec<String> = items
+                                .iter()
+                                .map(|w| {
+                                    let id = w.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let name = w.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+                                    let path = w.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                                    let state = w.get("state").and_then(|x| x.as_str()).unwrap_or("");
+                                    format!("#{id} {name} ({path}) [{state}]")
+                                })
+                                .collect();
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub workflows ({slug}): {}", lines.len()),
+                                output: truncate_output(lines.join("\n"), 6000),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub list_workflows HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка list_workflows".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "list_runs" => {
+                    match apply_headers(client.get(format!("{api_base}/repos/{slug}/actions/runs?per_page=15"))).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let body: Value = r.json().await.unwrap_or_default();
+                            let items = body.get("workflow_runs").and_then(|x| x.as_array()).cloned().unwrap_or_default();
+                            let lines: Vec<String> = items
+                                .iter()
+                                .map(|run| {
+                                    let id = run.get("id").and_then(|x| x.as_u64()).unwrap_or(0);
+                                    let name = run.get("name").and_then(|x| x.as_str()).unwrap_or("?");
+                                    let status = run.get("status").and_then(|x| x.as_str()).unwrap_or("");
+                                    let conclusion = run.get("conclusion").and_then(|x| x.as_str()).unwrap_or("running");
+                                    let branch = run.get("head_branch").and_then(|x| x.as_str()).unwrap_or("");
+                                    format!("#{id} {name} · {branch} · {status}/{conclusion}")
+                                })
+                                .collect();
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("GitHub runs ({slug}): {}", lines.len()),
+                                output: truncate_output(lines.join("\n"), 6000),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("GitHub list_runs HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка list_runs".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "create_issue" => {
+                    let Some(title) = arg_str(args, &["title"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указан title для create_issue".to_string(),
+                            output: "Ожидается {\"action\": \"create_issue\", \"title\": \"...\", \"body\": \"...\"}".to_string(),
+                        };
+                    };
+                    let mut payload = serde_json::json!({
+                        "title": title,
+                        "body": arg_str(args, &["body"]).unwrap_or(""),
+                    });
+                    if let Some(labels) = args.get("labels").and_then(|v| v.as_array()) {
+                        payload["labels"] = Value::Array(labels.clone());
+                    }
+                    match apply_headers(client.post(format!("{api_base}/repos/{slug}/issues"))).json(&payload).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let created: Value = r.json().await.unwrap_or_default();
+                            let num = created.get("number").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let url = created.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Создан issue #{num} в {slug}"),
+                                output: format!("Создан issue #{num}: {title}\n{url}"),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("Ошибка create_issue HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка create_issue".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "update_issue" => {
+                    let Some(number) = args.get("number").and_then(|v| v.as_u64()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указан номер issue (number)".to_string(),
+                            output: "Ожидается {\"action\": \"update_issue\", \"number\": 1, \"state\": \"closed\"}".to_string(),
+                        };
+                    };
+                    let mut map = serde_json::Map::new();
+                    if let Some(t) = arg_str(args, &["title"]) {
+                        map.insert("title".to_string(), Value::String(t.to_string()));
+                    }
+                    if let Some(b) = arg_str(args, &["body"]) {
+                        map.insert("body".to_string(), Value::String(b.to_string()));
+                    }
+                    if let Some(s) = arg_str(args, &["state"]) {
+                        map.insert("state".to_string(), Value::String(s.to_string()));
+                    }
+                    if let Some(labels) = args.get("labels").and_then(|v| v.as_array()) {
+                        map.insert("labels".to_string(), Value::Array(labels.clone()));
+                    }
+                    match apply_headers(client.patch(format!("{api_base}/repos/{slug}/issues/{number}"))).json(&Value::Object(map)).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let updated: Value = r.json().await.unwrap_or_default();
+                            let url = updated.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Обновлён issue #{number} в {slug}"),
+                                output: format!("Issue #{number} обновлён.\n{url}"),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("Ошибка update_issue HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка update_issue".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "comment_issue" | "comment_pull" => {
+                    let Some(number) = args.get("number").and_then(|v| v.as_u64()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указан номер issue/PR (number)".to_string(),
+                            output: "Ожидается {\"action\": \"comment_issue\", \"number\": 1, \"body\": \"...\"}".to_string(),
+                        };
+                    };
+                    let Some(body) = arg_str(args, &["body", "comment"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указан текст комментария (body)".to_string(),
+                            output: "Ожидается непустой параметр body.".to_string(),
+                        };
+                    };
+                    let payload = serde_json::json!({ "body": body });
+                    match apply_headers(client.post(format!("{api_base}/repos/{slug}/issues/{number}/comments"))).json(&payload).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let created: Value = r.json().await.unwrap_or_default();
+                            let url = created.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Добавлен комментарий к #{number} в {slug}"),
+                                output: format!("Комментарий добавлен.\n{url}"),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("Ошибка комментария HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка комментария".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "create_pull" => {
+                    let Some(title) = arg_str(args, &["title"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указан title для create_pull".to_string(),
+                            output: "Ожидается {\"action\": \"create_pull\", \"title\": \"...\", \"head\": \"feature\", \"base\": \"main\"}".to_string(),
+                        };
+                    };
+                    let Some(head) = arg_str(args, &["head"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указана ветка head для create_pull".to_string(),
+                            output: "Ожидается параметр head (исходная ветка).".to_string(),
+                        };
+                    };
+                    let base = arg_str(args, &["base"]).map(str::trim).filter(|s| !s.is_empty()).unwrap_or("main");
+                    let payload = serde_json::json!({
+                        "title": title,
+                        "head": head,
+                        "base": base,
+                        "body": arg_str(args, &["body"]).unwrap_or(""),
+                        "draft": args.get("draft").and_then(|v| v.as_bool()).unwrap_or(false),
+                    });
+                    match apply_headers(client.post(format!("{api_base}/repos/{slug}/pulls"))).json(&payload).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let pr: Value = r.json().await.unwrap_or_default();
+                            let num = pr.get("number").and_then(|x| x.as_u64()).unwrap_or(0);
+                            let url = pr.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Создан PR #{num} ({head} -> {base})"),
+                                output: format!("Pull Request #{num}: {title}\n{url}"),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("Ошибка create_pull HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка create_pull".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "create_release" => {
+                    let Some(tag_name) = arg_str(args, &["tag_name", "tag"]).map(str::trim).filter(|s| !s.is_empty()) else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указан tag_name для create_release".to_string(),
+                            output: "Ожидается {\"action\": \"create_release\", \"tag_name\": \"v0.5.0\", \"name\": \"...\", \"body\": \"...\"}".to_string(),
+                        };
+                    };
+                    let mut payload = serde_json::json!({
+                        "tag_name": tag_name,
+                        "name": arg_str(args, &["name"]).unwrap_or(tag_name),
+                        "body": arg_str(args, &["body"]).unwrap_or(""),
+                        "draft": args.get("draft").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "prerelease": args.get("prerelease").and_then(|v| v.as_bool()).unwrap_or(false),
+                    });
+                    if let Some(target) = arg_str(args, &["target_commitish"]).map(str::trim).filter(|s| !s.is_empty()) {
+                        payload["target_commitish"] = Value::String(target.to_string());
+                    }
+                    match apply_headers(client.post(format!("{api_base}/repos/{slug}/releases"))).json(&payload).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let rel: Value = r.json().await.unwrap_or_default();
+                            let url = rel.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Создан релиз {tag_name} в {slug}"),
+                                output: format!("Релиз {tag_name} создан.\n{url}"),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("Ошибка create_release HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка create_release".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                "update_repo" => {
+                    let mut map = serde_json::Map::new();
+                    if let Some(d) = arg_str(args, &["description"]) {
+                        map.insert("description".to_string(), Value::String(d.to_string()));
+                    }
+                    if let Some(h) = arg_str(args, &["homepage"]) {
+                        map.insert("homepage".to_string(), Value::String(h.to_string()));
+                    }
+                    if let Some(b) = arg_str(args, &["default_branch"]) {
+                        map.insert("default_branch".to_string(), Value::String(b.to_string()));
+                    }
+                    if let Some(p) = args.get("private").and_then(|v| v.as_bool()) {
+                        map.insert("private".to_string(), Value::Bool(p));
+                    }
+                    if let Some(hi) = args.get("has_issues").and_then(|v| v.as_bool()) {
+                        map.insert("has_issues".to_string(), Value::Bool(hi));
+                    }
+                    if let Some(hw) = args.get("has_wiki").and_then(|v| v.as_bool()) {
+                        map.insert("has_wiki".to_string(), Value::Bool(hw));
+                    }
+                    if map.is_empty() {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Не указаны поля для update_repo".to_string(),
+                            output: "Передайте хотя бы одно поле: description, homepage, private, default_branch, has_issues, has_wiki.".to_string(),
+                        };
+                    }
+                    match apply_headers(client.patch(format!("{api_base}/repos/{slug}"))).json(&Value::Object(map)).send().await {
+                        Ok(r) if r.status().is_success() => {
+                            let updated: Value = r.json().await.unwrap_or_default();
+                            let url = updated.get("html_url").and_then(|x| x.as_str()).unwrap_or("");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Настройки репозитория {slug} обновлены"),
+                                output: format!("Репозиторий {slug} успешно обновлён.\n{url}"),
+                            }
+                        }
+                        Ok(r) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("Ошибка update_repo HTTP {}", r.status()),
+                            output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                        },
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: "Сетевая ошибка update_repo".to_string(),
+                            output: e.to_string(),
+                        },
+                    }
+                }
+                other => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Неизвестное действие github_repo_manage: {other}"),
+                    output: "Допустимые действия: repo_info, list_commits, list_branches, list_tags, list_releases, list_issues, get_issue, list_pulls, get_pull, list_workflows, list_runs, create_issue, update_issue, comment_issue, create_pull, comment_pull, create_release, update_repo (удаление репозиториев запрещено).".to_string(),
+                },
+            }
+        }
+        _ => AgentToolExecutionResult {
+            status: "error".to_string(),
+            tool_name: tool_name.to_string(),
+            summary: format!("Неизвестный GitHub-инструмент: {tool_name}"),
+            output: "Используйте github_repo_find, github_repo_create или github_repo_manage.".to_string(),
         },
     }
 }

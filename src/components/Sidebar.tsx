@@ -173,7 +173,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={() => setChatsExpanded((v) => !v)}
-          className="inline-flex items-center gap-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+          className="inline-flex items-center gap-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-slate-100"
         >
           {chatsExpanded ? (
             <ChevronDown className="h-3 w-3" />
@@ -205,7 +205,7 @@ export function Sidebar({
           onClick={onCreateChat}
           title="Новый чат"
           aria-label="Новый чат"
-          className="rounded p-1 text-slate-400 hover:bg-slate-200/80 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          className="rounded p-1 text-slate-600 hover:bg-slate-300/60 hover:text-slate-950 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
         >
           <MessageSquarePlus className="h-3.5 w-3.5" />
         </button>
@@ -213,7 +213,7 @@ export function Sidebar({
       {(chatsExpanded || hasActiveQuery) && (
         <div className="space-y-1">
           {filteredChats.length === 0 ? (
-            <p className="px-2 py-1.5 text-[0.71875rem] text-slate-500 dark:text-slate-400">
+            <p className="px-2 py-1.5 text-[0.71875rem] text-slate-600 dark:text-slate-400">
               Чаты не найдены
             </p>
           ) : filteredChats.map((chat) => {
@@ -276,14 +276,14 @@ export function Sidebar({
                 })}
                 className={`group flex items-start justify-between gap-1 rounded-lg border px-2.5 py-1.5 transition-colors ${
                   isSelected
-                    ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
+                    ? 'mwai-accent-soft text-slate-950 shadow-xs dark:text-slate-50'
                     : hasUnreadError
-                      ? 'border-rose-500/60 bg-rose-500/[0.09] text-slate-900 shadow-xs hover:bg-rose-500/[0.14] dark:border-rose-500/55 dark:bg-rose-500/[0.13] dark:text-rose-50'
+                      ? 'border-rose-500/60 bg-rose-500/[0.11] text-slate-900 shadow-xs hover:bg-rose-500/[0.16] dark:border-rose-500/55 dark:bg-rose-500/[0.14] dark:text-rose-50'
                       : hasUnread
-                        ? 'border-emerald-500/55 bg-emerald-500/[0.09] text-slate-900 shadow-xs hover:bg-emerald-500/[0.14] dark:border-emerald-500/50 dark:bg-emerald-500/[0.12] dark:text-emerald-50'
+                        ? 'border-emerald-500/55 bg-emerald-500/[0.11] text-slate-900 shadow-xs hover:bg-emerald-500/[0.16] dark:border-emerald-500/50 dark:bg-emerald-500/[0.13] dark:text-emerald-50'
                         : isLastActive
-                          ? 'border-slate-400/25 bg-slate-200/35 text-slate-800 hover:bg-slate-300/40 dark:border-slate-700/60 dark:bg-slate-800/35 dark:text-slate-200 dark:hover:bg-slate-800/60'
-                          : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                          ? 'border-slate-400/40 bg-white/55 text-slate-900 hover:bg-white/75 dark:border-slate-700/70 dark:bg-slate-800/50 dark:text-slate-100 dark:hover:bg-slate-800/75'
+                          : 'border-transparent text-slate-800 hover:bg-white/45 dark:text-slate-200 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <button
@@ -327,7 +327,13 @@ export function Sidebar({
                       </span>
                     )}
                   </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                  <div
+                    className={`mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] tabular-nums ${
+                      isSelected
+                        ? 'text-slate-800 dark:text-slate-200'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
                     <span>{chat.messages.length} сообщ.</span>
                     {lastReply && (
                       <>
@@ -343,19 +349,23 @@ export function Sidebar({
                     {chat.systemPrompt && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="mwai-accent-text font-medium">Промпт</span>
+                        <span className="mwai-accent-text font-semibold">Промпт</span>
                       </>
                     )}
                   </div>
                 </button>
 
-                <div className="flex items-center gap-0.5 shrink-0 opacity-80 group-hover:opacity-100">
+                <div className="flex items-center gap-0.5 shrink-0 opacity-90 group-hover:opacity-100">
                   <button
                     type="button"
                     onClick={() => onEditChat(chat)}
                     aria-label={`Настроить чат ${chat.title}`}
                     title="Переименовать и задать системный промпт"
-                    className="rounded p-1 text-slate-400 hover:bg-slate-200 hover:text-slate-800 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+                    className={`rounded p-1 transition-colors ${
+                      isSelected
+                        ? 'text-slate-700 hover:bg-white/60 hover:text-slate-950 dark:text-slate-200 dark:hover:bg-slate-800/70 dark:hover:text-white'
+                        : 'text-slate-600 hover:bg-slate-300/60 hover:text-slate-950 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100'
+                    }`}
                   >
                     <Pencil className="h-3.5 w-3.5" />
                   </button>
@@ -365,7 +375,11 @@ export function Sidebar({
                       onClick={() => onDeleteChat(chat.id)}
                       aria-label={`Удалить чат ${chat.title}`}
                       title="Удалить чат"
-                      className="rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:text-rose-400"
+                      className={`rounded p-1 transition-colors ${
+                        isSelected
+                          ? 'text-slate-700 hover:bg-rose-500/15 hover:text-rose-700 dark:text-slate-200 dark:hover:text-rose-300'
+                          : 'text-slate-600 hover:bg-rose-500/15 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400'
+                      }`}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
@@ -389,7 +403,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={() => setProjectsExpanded((v) => !v)}
-          className="inline-flex items-center gap-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+          className="inline-flex items-center gap-1 text-[0.6875rem] font-semibold uppercase tracking-wider text-slate-700 hover:text-slate-950 dark:text-slate-300 dark:hover:text-slate-100"
         >
           {projectsExpanded ? (
             <ChevronDown className="h-3 w-3" />
@@ -422,7 +436,7 @@ export function Sidebar({
           onClick={onCreateProject}
           title="Открыть проект"
           aria-label="Открыть проект"
-          className="rounded p-1 text-slate-400 hover:bg-slate-200/80 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          className="rounded p-1 text-slate-600 hover:bg-slate-300/60 hover:text-slate-950 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
         >
           <FolderPlus className="h-3.5 w-3.5" />
         </button>
@@ -430,7 +444,7 @@ export function Sidebar({
       {(projectsExpanded || hasActiveQuery) && (
         <div className="space-y-1">
           {filteredProjects.length === 0 ? (
-            <p className="px-2 py-1.5 text-[0.71875rem] text-slate-500 dark:text-slate-400">
+            <p className="px-2 py-1.5 text-[0.71875rem] text-slate-600 dark:text-slate-400">
               Проекты не найдены
             </p>
           ) : filteredProjects.map((proj) => {
@@ -525,14 +539,14 @@ export function Sidebar({
                 })}
                 className={`group flex w-full items-start justify-between gap-1 rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
                   isSelected
-                    ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
+                    ? 'mwai-accent-soft text-slate-950 shadow-xs dark:text-slate-50'
                     : hasUnreadError
-                      ? 'border-rose-500/60 bg-rose-500/[0.09] text-slate-900 shadow-xs hover:bg-rose-500/[0.14] dark:border-rose-500/55 dark:bg-rose-500/[0.13] dark:text-rose-50'
+                      ? 'border-rose-500/60 bg-rose-500/[0.11] text-slate-900 shadow-xs hover:bg-rose-500/[0.16] dark:border-rose-500/55 dark:bg-rose-500/[0.14] dark:text-rose-50'
                       : hasUnread
-                        ? 'border-emerald-500/55 bg-emerald-500/[0.09] text-slate-900 shadow-xs hover:bg-emerald-500/[0.14] dark:border-emerald-500/50 dark:bg-emerald-500/[0.12] dark:text-emerald-50'
+                        ? 'border-emerald-500/55 bg-emerald-500/[0.11] text-slate-900 shadow-xs hover:bg-emerald-500/[0.16] dark:border-emerald-500/50 dark:bg-emerald-500/[0.13] dark:text-emerald-50'
                         : isLastActive
-                          ? 'border-slate-400/25 bg-slate-200/35 text-slate-800 hover:bg-slate-300/40 dark:border-slate-700/60 dark:bg-slate-800/35 dark:text-slate-200 dark:hover:bg-slate-800/60'
-                          : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                          ? 'border-slate-400/40 bg-white/55 text-slate-900 hover:bg-white/75 dark:border-slate-700/70 dark:bg-slate-800/50 dark:text-slate-100 dark:hover:bg-slate-800/75'
+                          : 'border-transparent text-slate-800 hover:bg-white/45 dark:text-slate-200 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <button
@@ -559,10 +573,18 @@ export function Sidebar({
                           title={hasUnreadError ? 'Непрочитанная ошибка' : 'Новое событие / ответ'}
                         />
                       ) : (
-                        <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                        <FolderGit2
+                          className={`h-3.5 w-3.5 shrink-0 ${
+                            isSelected
+                              ? 'mwai-accent-text'
+                              : 'text-slate-600 dark:text-slate-400'
+                          }`}
+                        />
                       )}
                       <span
-                        className={`truncate text-[0.8125rem] ${hasUnread ? 'font-semibold' : 'font-medium'}`}
+                        className={`truncate text-[0.8125rem] ${
+                          hasUnread || isSelected ? 'font-semibold' : 'font-medium'
+                        }`}
                       >
                         {proj.name}
                       </span>
@@ -578,14 +600,22 @@ export function Sidebar({
                       </span>
                     )}
                   </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                  <div
+                    className={`mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] tabular-nums ${
+                      isSelected
+                        ? 'text-slate-800 dark:text-slate-200'
+                        : 'text-slate-600 dark:text-slate-400'
+                    }`}
+                  >
                     <span className="font-mono">{proj.gitBranch}</span>
                     <span aria-hidden="true">·</span>
                     <span className="capitalize">{proj.policy}</span>
                     {proj.hasAgentsMd && (
                       <>
                         <span aria-hidden="true">·</span>
-                        <span className="text-emerald-600 dark:text-emerald-400">AGENTS.md</span>
+                        <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                          AGENTS.md
+                        </span>
                       </>
                     )}
                     {lastReply && (
@@ -611,7 +641,11 @@ export function Sidebar({
                     data-testid={`sidebar-project-settings-${proj.id}`}
                     aria-label={`Настройки проекта ${proj.name}`}
                     title="Настройки проекта (пути, Git, GitHub, Watch)"
-                    className="shrink-0 rounded p-1 text-slate-400 opacity-75 hover:bg-slate-200 hover:text-slate-800 group-hover:opacity-100 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+                    className={`shrink-0 rounded p-1 transition-colors ${
+                      isSelected
+                        ? 'text-slate-700 hover:bg-white/60 hover:text-slate-950 dark:text-slate-200 dark:hover:bg-slate-800/70 dark:hover:text-white'
+                        : 'text-slate-600 opacity-85 hover:bg-slate-300/60 hover:text-slate-950 group-hover:opacity-100 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100'
+                    }`}
                   >
                     <Settings2 className="h-3.5 w-3.5" />
                   </button>
@@ -628,14 +662,14 @@ export function Sidebar({
     <aside
       aria-label="История чатов и проектов"
       data-search-zone="sidebar"
-      data-testid={isDesktopColumn ? 'desktop-sidebar' : undefined}
+      data-testid={isDesktopColumn ? 'desktop-sidebar' : 'drawer-sidebar'}
       style={isDesktopColumn && widthPx ? { width: `${widthPx}px` } : undefined}
-      className={`flex h-full shrink-0 flex-col border-r mwai-sidebar ${
-        isDesktopColumn && widthPx ? '' : 'w-[248px]'
-      }`}
+      className={`flex h-full shrink-0 flex-col border-r ${
+        isDesktopColumn ? 'mwai-sidebar' : 'mwai-sidebar-drawer shadow-2xl'
+      } ${isDesktopColumn && widthPx ? '' : 'w-[248px]'}`}
     >
       {/* Header action */}
-      <div className="flex items-center justify-between gap-1.5 border-b border-slate-400/20 px-2 py-1.5 dark:border-slate-700/50">
+      <div className="flex items-center justify-between gap-1.5 border-b border-slate-400/30 px-2 py-1.5 dark:border-slate-700/60">
         {mode === 'chat' ? (
           <button
             type="button"
@@ -669,7 +703,7 @@ export function Sidebar({
             aria-label={pinned ? 'Открепить левую панель' : 'Закрепить левую панель'}
             className={`hidden lg:flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
               pinned
-                ? 'border-slate-400/30 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/70'
+                ? 'border-slate-400/45 bg-white/55 text-slate-700 hover:bg-white/85 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-200 dark:hover:bg-slate-800/80'
                 : 'mwai-accent-soft'
             }`}
           >
@@ -688,7 +722,7 @@ export function Sidebar({
           } ${
             searchOpen
               ? 'mwai-accent-soft'
-              : 'border-slate-400/30 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800/70'
+              : 'border-slate-400/45 bg-white/55 text-slate-700 hover:bg-white/85 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-200 dark:hover:bg-slate-800/80'
           }`}
         >
           <Search className="h-3.5 w-3.5" />
@@ -698,7 +732,7 @@ export function Sidebar({
           data-testid="sidebar-close-button"
           onClick={onCloseMobile}
           aria-label="Закрыть боковую панель"
-          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800/70 ${
+          className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-300/60 hover:text-slate-950 dark:text-slate-300 dark:hover:bg-slate-800/70 dark:hover:text-slate-100 ${
             pinned ? 'lg:hidden' : ''
           }`}
         >
@@ -710,9 +744,9 @@ export function Sidebar({
       {searchOpen && (
         <div
           data-testid="sidebar-search-bar"
-          className="flex items-center gap-1 border-b border-slate-400/20 bg-white/60 px-2 py-1.5 dark:border-slate-700/50 dark:bg-slate-950/50"
+          className="flex items-center gap-1 border-b border-slate-400/30 bg-white/75 px-2 py-1.5 dark:border-slate-700/60 dark:bg-slate-950/60"
         >
-          <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <Search className="h-3.5 w-3.5 shrink-0 text-slate-600 dark:text-slate-400" />
           <input
             ref={isDesktopColumn ? desktopSearchInputRef : mobileSearchInputRef}
             type="text"
@@ -727,13 +761,13 @@ export function Sidebar({
             placeholder="Поиск чатов и проектов…"
             aria-label="Поиск по чатам и проектам"
             data-testid="sidebar-search-input"
-            className="min-w-0 flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 outline-none dark:text-slate-100"
+            className="min-w-0 flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-500 outline-none dark:text-slate-100 dark:placeholder:text-slate-400"
           />
           <button
             type="button"
             onClick={() => setSearchOpen(false)}
             aria-label="Закрыть поиск по списку"
-            className="rounded p-0.5 text-slate-400 hover:bg-slate-200/80 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            className="rounded p-0.5 text-slate-600 hover:bg-slate-300/60 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -742,7 +776,7 @@ export function Sidebar({
 
       {/* Sub-caption showing fixed chats folder */}
       {mode === 'chat' && (
-        <div className="border-b border-slate-400/15 px-2.5 py-1 text-[0.65625rem] text-slate-500 dark:border-slate-700/40 dark:text-slate-400">
+        <div className="border-b border-slate-400/25 px-2.5 py-1 text-[0.65625rem] text-slate-600 dark:border-slate-700/50 dark:text-slate-400">
           <div className="truncate font-mono" title={chatsFolder}>
             Папка: {chatsFolder}
           </div>
@@ -754,14 +788,14 @@ export function Sidebar({
         {mode === 'chat' ? (
           <>
             {renderChatsSection()}
-            <div className="border-t border-slate-400/20 pt-2.5 dark:border-slate-700/45">
+            <div className="border-t border-slate-400/30 pt-2.5 dark:border-slate-700/55">
               {renderProjectsSection()}
             </div>
           </>
         ) : (
           <>
             {renderProjectsSection()}
-            <div className="border-t border-slate-400/20 pt-2.5 dark:border-slate-700/45">
+            <div className="border-t border-slate-400/30 pt-2.5 dark:border-slate-700/55">
               {renderChatsSection()}
             </div>
           </>
@@ -818,7 +852,7 @@ export function Sidebar({
             className={`fixed inset-0 z-50 flex ${pinned ? 'lg:hidden' : ''}`}
           >
             <div
-              className={`fixed inset-0 bg-slate-950/50 backdrop-blur-[1px] ${
+              className={`fixed inset-0 bg-slate-950/35 backdrop-blur-[1.5px] ${
                 openMobile ? 'mwai-anim-backdrop-in' : 'mwai-anim-backdrop-out pointer-events-none'
               }`}
               onClick={(e) => {

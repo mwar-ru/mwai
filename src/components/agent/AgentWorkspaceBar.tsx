@@ -10,11 +10,13 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
   Code2,
   Columns2,
   Copy,
   ExternalLink,
   Eye,
+  EyeOff,
   FileCode2,
   Folder,
   FolderOpen,
@@ -71,7 +73,15 @@ import { tokenizeCodeLines } from '../../core/syntaxHighlight';
 import { HighlightedTokenList } from '../chat/MarkdownRenderer';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
+import { PortalPopover } from '../ui/PortalPopover';
 import { filterProjectFileTree } from '../../core/contextualSearch';
+import {
+  findFileNodeByPath,
+  loadProjectFileTreeState,
+  normalizeTreePath,
+  saveProjectFileTreeState,
+  toggleExpandedDirPath,
+} from '../../core/fileTreeState';
 
 import {
   clampFilesSplitRatio,
@@ -81,7 +91,6 @@ import {
   type AgentPanelKey,
   type AgentSidePanelTab,
   type FilesPanelLayoutMode,
-  type GridRowCount,
 } from '../../core/uiLayout';
 export type { AgentSidePanelTab };
 
@@ -99,12 +108,7 @@ interface AgentWorkspaceBarProps {
   desktopPanels?: AgentDesktopPanels;
   panelOrder?: AgentPanelKey[];
   pinnedFiles: boolean;
-  showGrid2x2Control?: boolean;
-  isGrid2x2Active?: boolean;
-  isGrid2x2Forced?: boolean;
-  gridRowCount?: GridRowCount;
-  onChangeGridRowCount?: (rows: GridRowCount) => void;
-  onToggleGrid2x2?: () => void;
+  onResetWorkspaceLayout?: () => void;
   onChangePolicy: (policy: AgentPolicy) => void;
   onChangeSideTab: (tab: AgentSidePanelTab) => void;
   onToggleDesktopPanel?: (panel: keyof AgentDesktopPanels) => void;
@@ -131,12 +135,7 @@ export function AgentWorkspaceBar({
   desktopPanels,
   panelOrder = DEFAULT_AGENT_PANEL_ORDER,
   pinnedFiles,
-  showGrid2x2Control = false,
-  isGrid2x2Active = false,
-  isGrid2x2Forced = false,
-  gridRowCount = 1,
-  onChangeGridRowCount,
-  onToggleGrid2x2,
+  onResetWorkspaceLayout,
   onChangePolicy,
   onChangeSideTab,
   onToggleDesktopPanel,
@@ -162,7 +161,7 @@ export function AgentWorkspaceBar({
   const barRef = useRef<HTMLDivElement | null>(null);
   const [barWidth, setBarWidth] = useState(1280);
   const [overflowOpen, setOverflowOpen] = useState(false);
-  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
   const bindContextMenu = useContextMenuBinder();
   const pendingApprovals = project.approvals.filter((a) => a.status === 'pending');
   const planSummary = useMemo(() => summarizePlanProgress(project.plan), [project.plan]);
@@ -185,30 +184,11 @@ export function AgentWorkspaceBar({
     return () => ro.disconnect();
   }, []);
 
-  useEffect(() => {
-    if (!overflowOpen) return;
-    const handleOutside = (e: PointerEvent) => {
-      if (overflowMenuRef.current && !overflowMenuRef.current.contains(e.target as Node)) {
-        setOverflowOpen(false);
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOverflowOpen(false);
-    };
-    window.addEventListener('pointerdown', handleOutside);
-    window.addEventListener('keydown', handleKey);
-    return () => {
-      window.removeEventListener('pointerdown', handleOutside);
-      window.removeEventListener('keydown', handleKey);
-    };
-  }, [overflowOpen]);
-
   const showProjectMetaInline = barWidth >= 1020;
   const showPanelLabelsInline = barWidth >= 760;
-  const showRowsInline = showGrid2x2Control && barWidth >= 860;
   const showUtilityInline = barWidth >= 680;
   const hasBarOverflow =
-    (!showRowsInline && showGrid2x2Control) ||
+    Boolean(onResetWorkspaceLayout) ||
     (!showUtilityInline && (filesActive || Boolean(onOpenSearch) || Boolean(onOpenProjectSettings))) ||
     (!showProjectMetaInline && Boolean(project.gitBranch || project.hasAgentsMd || project.trustedAutoRelease));
   void onSwitchProjectPrompt;
@@ -453,82 +433,6 @@ export function AgentWorkspaceBar({
             );
           })}
 
-          {showRowsInline && (
-            onChangeGridRowCount ? (
-              <div
-                role="group"
-                aria-label="Количество строк панелей"
-                data-testid="agent-grid-rows-group"
-                title={
-                  isGrid2x2Forced
-                    ? 'Для текущего размера окна используется сетка из 2–3 строк'
-                    : 'Количество строк для открытых правых панелей'
-                }
-                className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-slate-300/80 bg-slate-200/70 p-0.5 text-xs dark:border-slate-800 dark:bg-slate-900"
-              >
-                {barWidth >= 1140 && (
-                  <span className="inline-flex items-center gap-1 pl-1 pr-0.5 text-[0.65625rem] text-slate-500 dark:text-slate-400">
-                    <LayoutGrid className="h-3 w-3" />
-                    Строк:
-                  </span>
-                )}
-                {([1, 2, 3] as GridRowCount[]).map((cnt) => {
-                  const effectiveRows = isGrid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount;
-                  const active = effectiveRows === cnt;
-                  const disabled = isGrid2x2Forced && cnt === 1;
-                  return (
-                    <button
-                      key={cnt}
-                      type="button"
-                      disabled={disabled}
-                      data-testid={cnt === 2 ? 'agent-toggle-grid2x2' : `agent-grid-rows-${cnt}`}
-                      data-rows-btn={cnt}
-                      aria-pressed={active}
-                      onClick={() => onChangeGridRowCount(cnt)}
-                      title={
-                        disabled
-                          ? '1 строка недоступна: колонки не поместятся по ширине'
-                          : cnt === 1
-                            ? '1 строка (в ряд по колонкам)'
-                            : `Разместить открытые панели в ${cnt} строки`
-                      }
-                      className={`rounded px-1.5 py-0.5 font-mono text-[0.65625rem] font-semibold transition-colors ${
-                        active
-                          ? 'mwai-accent-soft shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                      } ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
-                    >
-                      {cnt}
-                    </button>
-                  );
-                })}
-              </div>
-            ) : onToggleGrid2x2 ? (
-              <button
-                type="button"
-                data-testid="agent-toggle-grid2x2"
-                onClick={onToggleGrid2x2}
-                disabled={isGrid2x2Forced}
-                aria-pressed={isGrid2x2Active}
-                title={
-                  isGrid2x2Forced
-                    ? 'Сетка 2×2 включена для комфортной ширины колонок'
-                    : isGrid2x2Active
-                      ? 'Вернуть панели в отдельные столбцы'
-                      : 'Переключить панели в сетку 2×2'
-                }
-                className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.71875rem] font-medium transition-colors whitespace-nowrap ${
-                  isGrid2x2Active
-                    ? 'mwai-accent-soft'
-                    : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-800 dark:text-slate-300 dark:hover:bg-slate-900'
-                } ${isGrid2x2Forced ? 'opacity-80 cursor-default' : ''}`}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                <span>2×2</span>
-              </button>
-            ) : null
-          )}
-
           {showUtilityInline && filesActive && (
             <button
               type="button"
@@ -547,14 +451,15 @@ export function AgentWorkspaceBar({
           )}
 
           {hasBarOverflow && (
-            <div ref={overflowMenuRef} className="relative shrink-0">
+            <div className="relative shrink-0">
               <button
+                ref={overflowBtnRef}
                 type="button"
                 data-testid="agent-bar-overflow-btn"
                 aria-haspopup="menu"
                 aria-expanded={overflowOpen}
                 aria-label="Ещё действия проекта"
-                title="Дополнительные действия и параметры сетки"
+                title="Дополнительные действия и параметры макета"
                 onClick={() => setOverflowOpen((v) => !v)}
                 className={`rounded-md border p-1 transition-colors ${
                   overflowOpen
@@ -564,89 +469,75 @@ export function AgentWorkspaceBar({
               >
                 <MoreHorizontal className="h-3.5 w-3.5" />
               </button>
-              {overflowOpen && (
-                <div
-                  role="menu"
-                  className="mwai-popover absolute right-0 top-full z-50 mt-1 w-56 max-w-[calc(100vw-1rem)] max-h-[calc(var(--mwai-vvh,100dvh)-4rem)] overflow-y-auto overscroll-contain rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-xs shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
-                >
-                  {!showProjectMetaInline && (
-                    <div className="mb-1 border-b border-slate-200/80 px-2 py-1 text-[0.6875rem] text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                      <div className="font-mono text-slate-700 dark:text-slate-200">
-                        {project.gitBranch}
-                      </div>
-                      {project.hasAgentsMd && (
-                        <div className="font-mono text-emerald-700 dark:text-emerald-400">
-                          AGENTS.md{project.agentsFilesCount > 1 ? ` (+${project.agentsFilesCount - 1})` : ''}
-                        </div>
-                      )}
-                      {project.trustedAutoRelease && (
-                        <div className="text-sky-700 dark:text-sky-400">Авто-релиз Git</div>
-                      )}
+              <PortalPopover
+                open={overflowOpen}
+                anchorEl={overflowBtnRef.current}
+                onClose={() => setOverflowOpen(false)}
+                align="right"
+                role="menu"
+                testId="agent-bar-overflow-menu"
+                minWidth={210}
+                maxWidth={260}
+                className="mwai-popover w-56 rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-xs shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+              >
+                {!showProjectMetaInline && (
+                  <div className="mb-1 border-b border-slate-200/80 px-2 py-1 text-[0.6875rem] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                    <div className="font-mono text-slate-700 dark:text-slate-200">
+                      {project.gitBranch}
                     </div>
-                  )}
-                  {!showRowsInline && showGrid2x2Control && onChangeGridRowCount && (
-                    <div className="mb-1 border-b border-slate-200/80 px-2 py-1 dark:border-slate-800">
-                      <div className="mb-1 text-[0.65625rem] font-medium text-slate-500 dark:text-slate-400">
-                        Строк панелей
+                    {project.hasAgentsMd && (
+                      <div className="font-mono text-emerald-700 dark:text-emerald-400">
+                        AGENTS.md{project.agentsFilesCount > 1 ? ` (+${project.agentsFilesCount - 1})` : ''}
                       </div>
-                      <div className="flex items-center gap-1">
-                        {([1, 2, 3] as GridRowCount[]).map((cnt) => {
-                          const effectiveRows = isGrid2x2Forced && gridRowCount === 1 ? 2 : gridRowCount;
-                          const active = effectiveRows === cnt;
-                          const disabled = isGrid2x2Forced && cnt === 1;
-                          return (
-                            <button
-                              key={cnt}
-                              type="button"
-                              disabled={disabled}
-                              data-testid={cnt === 2 ? 'agent-toggle-grid2x2' : `agent-grid-rows-${cnt}`}
-                              onClick={() => {
-                                onChangeGridRowCount(cnt);
-                                setOverflowOpen(false);
-                              }}
-                              className={`flex-1 rounded border py-0.5 font-mono text-[0.6875rem] font-semibold ${
-                                active
-                                  ? 'mwai-accent-soft'
-                                  : 'border-slate-300/80 text-slate-700 hover:bg-slate-200/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
-                              } ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
-                            >
-                              {cnt}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-                  {!showUtilityInline && filesActive && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        onTogglePinFiles();
-                        setOverflowOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
-                    >
-                      <Pin className="h-3.5 w-3.5" />
-                      <span>{pinnedFiles ? 'Открепить дерево файлов' : 'Закрепить дерево файлов'}</span>
-                    </button>
-                  )}
-                  {!showUtilityInline && onOpenSearch && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        onOpenSearch();
-                        setOverflowOpen(false);
-                      }}
-                      className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
-                    >
-                      <Search className="h-3.5 w-3.5" />
-                      <span>Поиск по сообщениям</span>
-                    </button>
-                  )}
-                </div>
-              )}
+                    )}
+                    {project.trustedAutoRelease && (
+                      <div className="text-sky-700 dark:text-sky-400">Авто-релиз Git</div>
+                    )}
+                  </div>
+                )}
+                {onResetWorkspaceLayout && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onResetWorkspaceLayout();
+                      setOverflowOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    <span>Сбросить макет блоков</span>
+                  </button>
+                )}
+                {!showUtilityInline && filesActive && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onTogglePinFiles();
+                      setOverflowOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Pin className="h-3.5 w-3.5" />
+                    <span>{pinnedFiles ? 'Открепить дерево файлов' : 'Закрепить дерево файлов'}</span>
+                  </button>
+                )}
+                {!showUtilityInline && onOpenSearch && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      onOpenSearch();
+                      setOverflowOpen(false);
+                    }}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <Search className="h-3.5 w-3.5" />
+                    <span>Поиск по сообщениям</span>
+                  </button>
+                )}
+              </PortalPopover>
             </div>
           )}
         </div>
@@ -886,6 +777,10 @@ interface AgentSidePanelProps {
   canMoveRowDown?: boolean;
   moveRowUpTitle?: string;
   moveRowDownTitle?: string;
+  onSplitPane?: (direction: 'horizontal' | 'vertical') => void;
+  canSplitHorizontal?: boolean;
+  canSplitVertical?: boolean;
+  onChangePanePanel?: (panel: AgentPanelKey) => void;
   filesLayoutMode?: FilesPanelLayoutMode;
   onChangeFilesLayoutMode?: (mode: FilesPanelLayoutMode) => void;
   filesSplitRatio?: number;
@@ -920,12 +815,16 @@ interface AgentSidePanelProps {
   fileTreeSearchOpen?: boolean;
   onFileTreeSearchOpenChange?: (open: boolean) => void;
   fileTreeSearchFocusNonce?: number;
+  showGitignoredFiles?: boolean;
+  onToggleShowGitignoredFiles?: () => void;
 }
 
 function FileTreeItem({
   node,
   depth,
   selectedPath,
+  expandedDirs,
+  onToggleDir,
   projectRootPath,
   desktop,
   bindContextMenu,
@@ -939,6 +838,8 @@ function FileTreeItem({
   node: ProjectFileNode;
   depth: number;
   selectedPath: string | null;
+  expandedDirs: ReadonlySet<string>;
+  onToggleDir: (dirPath: string) => void;
   projectRootPath: string;
   desktop: boolean;
   bindContextMenu: ReturnType<typeof useContextMenuBinder>;
@@ -949,8 +850,8 @@ function FileTreeItem({
   onRefreshTree?: () => void;
   forceOpen?: boolean;
 }) {
-  const [open, setOpen] = useState(true);
-  const isExpanded = forceOpen || open;
+  const normalizedPath = normalizeTreePath(node.path);
+  const isExpanded = forceOpen || expandedDirs.has(normalizedPath);
   const fullPath = joinDisplayPath(projectRootPath, node.path);
 
   if (node.kind === 'dir') {
@@ -960,7 +861,7 @@ function FileTreeItem({
           id: 'dir-toggle',
           label: isExpanded ? 'Свернуть папку' : 'Развернуть папку',
           icon: isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />,
-          onSelect: () => setOpen((o) => !o),
+          onSelect: () => onToggleDir(node.path),
         },
       ];
       if (desktop && onOpenInSystem) {
@@ -1015,7 +916,9 @@ function FileTreeItem({
         <button
           type="button"
           data-testid={`file-tree-node-${node.path}`}
-          onClick={() => setOpen((o) => !o)}
+          data-expanded={isExpanded ? 'true' : 'false'}
+          aria-expanded={isExpanded}
+          onClick={() => onToggleDir(node.path)}
           {...folderMenu}
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
           className="flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/60"
@@ -1031,6 +934,8 @@ function FileTreeItem({
               node={child}
               depth={depth + 1}
               selectedPath={selectedPath}
+              expandedDirs={expandedDirs}
+              onToggleDir={onToggleDir}
               projectRootPath={projectRootPath}
               desktop={desktop}
               bindContextMenu={bindContextMenu}
@@ -1148,6 +1053,10 @@ export function AgentSidePanel({
   canMoveRowDown = false,
   moveRowUpTitle,
   moveRowDownTitle,
+  onSplitPane,
+  canSplitHorizontal = true,
+  canSplitVertical = true,
+  onChangePanePanel,
   filesLayoutMode = 'auto',
   onChangeFilesLayoutMode,
   filesSplitRatio,
@@ -1182,6 +1091,8 @@ export function AgentSidePanel({
   fileTreeSearchOpen,
   onFileTreeSearchOpenChange,
   fileTreeSearchFocusNonce = 0,
+  showGitignoredFiles = false,
+  onToggleShowGitignoredFiles,
 }: AgentSidePanelProps) {
   const bindContextMenu = useContextMenuBinder();
   const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
@@ -1189,7 +1100,15 @@ export function AgentSidePanel({
   const [liveReload, setLiveReload] = useState(true);
   const [lastReloadAt, setLastReloadAt] = useState<string | null>(null);
   const previewFingerprintRef = useRef<string | null>(null);
-  const [selectedFile, setSelectedFile] = useState<ProjectFileNode | null>(null);
+  const fileTreeProjectKey = project.id || project.rootPath || 'default';
+  const [expandedDirs, setExpandedDirs] = useState<string[]>(
+    () => loadProjectFileTreeState(fileTreeProjectKey).expandedDirs,
+  );
+  const expandedDirsSet = useMemo(() => new Set(expandedDirs), [expandedDirs]);
+  const [selectedFile, setSelectedFile] = useState<ProjectFileNode | null>(() => {
+    const saved = loadProjectFileTreeState(fileTreeProjectKey);
+    return findFileNodeByPath(project.files, saved.selectedFilePath);
+  });
   const [loadedPreview, setLoadedPreview] = useState<ProjectFilePreviewData | null>(null);
   const [svgViewMode, setSvgViewMode] = useState<'visual' | 'code'>('visual');
   const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
@@ -1214,7 +1133,9 @@ export function AgentSidePanel({
   const panelSectionRef = useRef<HTMLElement | null>(null);
   const [panelWidth, setPanelWidth] = useState<number>(widthPx ?? 420);
   const [panelMenuOpen, setPanelMenuOpen] = useState(false);
-  const panelMenuRef = useRef<HTMLDivElement | null>(null);
+  const panelMenuBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [panelSwitcherOpen, setPanelSwitcherOpen] = useState(false);
+  const panelSwitcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const filesContainerRef = useRef<HTMLDivElement | null>(null);
   const [filesContainerSize, setFilesContainerSize] = useState<{ w: number; h: number }>({
     w: 420,
@@ -1255,24 +1176,6 @@ export function AgentSidePanel({
     ro.observe(el);
     return () => ro.disconnect();
   }, [tab]);
-
-  useEffect(() => {
-    if (!panelMenuOpen) return;
-    const handleOutside = (e: PointerEvent) => {
-      if (panelMenuRef.current && !panelMenuRef.current.contains(e.target as Node)) {
-        setPanelMenuOpen(false);
-      }
-    };
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPanelMenuOpen(false);
-    };
-    window.addEventListener('pointerdown', handleOutside);
-    window.addEventListener('keydown', handleKey);
-    return () => {
-      window.removeEventListener('pointerdown', handleOutside);
-      window.removeEventListener('keydown', handleKey);
-    };
-  }, [panelMenuOpen]);
 
   useEffect(() => {
     if (!isTauri || !project.previewRunning || !project.previewUrl || !liveReload || tab !== 'preview') {
@@ -1388,8 +1291,90 @@ export function AgentSidePanel({
     }
   }, [tab, project.ptyLines.length]);
 
+  const handleToggleDir = (dirPath: string) => {
+    setExpandedDirs((prev) => {
+      const next = toggleExpandedDirPath(prev, dirPath);
+      saveProjectFileTreeState(fileTreeProjectKey, {
+        expandedDirs: next,
+        selectedFilePath: selectedFile?.path ?? null,
+      });
+      return next;
+    });
+  };
+
+  const handleCollapseAllDirs = () => {
+    setExpandedDirs([]);
+    saveProjectFileTreeState(fileTreeProjectKey, {
+      expandedDirs: [],
+      selectedFilePath: selectedFile?.path ?? null,
+    });
+  };
+
+  // Restore per-project expanded folders & selected file whenever switching projects
+  const lastTreeProjectKeyRef = useRef<string>(fileTreeProjectKey);
+  useEffect(() => {
+    if (lastTreeProjectKeyRef.current === fileTreeProjectKey) return;
+    lastTreeProjectKeyRef.current = fileTreeProjectKey;
+    const saved = loadProjectFileTreeState(fileTreeProjectKey);
+    setExpandedDirs(saved.expandedDirs);
+    const restoredFile = findFileNodeByPath(project.files, saved.selectedFilePath);
+    setSelectedFile(restoredFile);
+    setLoadedPreview(
+      restoredFile && restoredFile.content !== undefined
+        ? normalizeAssetPreviewFromRaw(restoredFile.path, restoredFile.content, restoredFile.sizeBytes)
+        : null,
+    );
+    setFileError(null);
+  }, [fileTreeProjectKey, project.files]);
+
+  // Hydrate initial restored selectedFile preview once if restored on mount without inline content
+  const hydratedInitialFileRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!selectedFile) return;
+    const key = `${fileTreeProjectKey}:${selectedFile.path}`;
+    if (hydratedInitialFileRef.current === key) return;
+    hydratedInitialFileRef.current = key;
+    if (selectedFile.content !== undefined) {
+      setLoadedPreview(
+        normalizeAssetPreviewFromRaw(selectedFile.path, selectedFile.content, selectedFile.sizeBytes),
+      );
+      return;
+    }
+    if (!onReadProjectFilePreview && !onReadProjectFile) return;
+    let cancelled = false;
+    setLoadingFile(true);
+    void (async () => {
+      try {
+        if (onReadProjectFilePreview) {
+          const preview = await onReadProjectFilePreview(selectedFile.path);
+          if (!cancelled) setLoadedPreview(preview);
+        } else if (onReadProjectFile) {
+          const content = await onReadProjectFile(selectedFile.path);
+          if (!cancelled) {
+            setLoadedPreview(
+              content !== null
+                ? normalizeAssetPreviewFromRaw(selectedFile.path, content, selectedFile.sizeBytes)
+                : null,
+            );
+          }
+        }
+      } catch {
+        // Ignore silent restore error
+      } finally {
+        if (!cancelled) setLoadingFile(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [fileTreeProjectKey, selectedFile, onReadProjectFilePreview, onReadProjectFile]);
+
   const handleSelectFile = async (node: ProjectFileNode) => {
     setSelectedFile(node);
+    saveProjectFileTreeState(fileTreeProjectKey, {
+      expandedDirs,
+      selectedFilePath: node.path,
+    });
     setTightPaneStage('preview');
     setFileError(null);
     setImageDims(null);
@@ -1544,15 +1529,83 @@ export function AgentSidePanel({
       {/* Single-line compact panel header */}
       <div className="flex h-8 min-h-8 shrink-0 flex-nowrap items-center justify-between gap-1 border-b border-slate-300/70 px-2 text-[0.71875rem] font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
         <div className="flex min-w-0 items-center gap-1.5">
-          <span className="truncate">
-            {activeTab === 'plan'
-              ? 'План'
-              : activeTab === 'files'
-                ? 'Файлы'
-                : activeTab === 'terminal'
-                  ? 'PTY'
-                  : 'HTML-демо'}
-          </span>
+          {onChangePanePanel ? (
+            <>
+              <button
+                ref={panelSwitcherBtnRef}
+                type="button"
+                data-testid={`pane-switcher-${activeTab}`}
+                aria-haspopup="menu"
+                aria-expanded={panelSwitcherOpen}
+                onClick={() => setPanelSwitcherOpen((v) => !v)}
+                title="Переключить тип панели в этом блоке"
+                className="inline-flex min-w-0 items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-slate-200/75 dark:hover:bg-slate-800"
+              >
+                <span className="truncate">
+                  {activeTab === 'plan'
+                    ? 'План'
+                    : activeTab === 'files'
+                      ? 'Файлы'
+                      : activeTab === 'terminal'
+                        ? 'PTY'
+                        : 'HTML-демо'}
+                </span>
+                <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
+              </button>
+              <PortalPopover
+                open={panelSwitcherOpen}
+                anchorEl={panelSwitcherBtnRef.current}
+                onClose={() => setPanelSwitcherOpen(false)}
+                align="left"
+                role="menu"
+                testId={`pane-switcher-menu-${activeTab}`}
+                minWidth={168}
+                maxWidth={220}
+                className="mwai-popover w-44 rounded-lg border border-slate-300/90 bg-white/98 p-1 text-[0.71875rem] font-normal shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+              >
+                {(
+                  [
+                    { id: 'files', label: 'Файлы', icon: <FolderOpen className="h-3.5 w-3.5" /> },
+                    { id: 'terminal', label: 'PTY (Терминал)', icon: <Terminal className="h-3.5 w-3.5" /> },
+                    { id: 'plan', label: 'План задач', icon: <ListChecks className="h-3.5 w-3.5" /> },
+                    { id: 'preview', label: 'HTML-демо', icon: <Globe className="h-3.5 w-3.5" /> },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="menuitem"
+                    data-testid={`pane-switch-to-${item.id}`}
+                    onClick={() => {
+                      onChangePanePanel(item.id);
+                      setPanelSwitcherOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+                      activeTab === item.id
+                        ? 'mwai-accent-soft font-medium'
+                        : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {item.icon}
+                      {item.label}
+                    </span>
+                    {activeTab === item.id && <Check className="h-3 w-3" />}
+                  </button>
+                ))}
+              </PortalPopover>
+            </>
+          ) : (
+            <span className="truncate">
+              {activeTab === 'plan'
+                ? 'План'
+                : activeTab === 'files'
+                  ? 'Файлы'
+                  : activeTab === 'terminal'
+                    ? 'PTY'
+                    : 'HTML-демо'}
+            </span>
+          )}
           {showInlineFilesLayout && (
             <div
               role="group"
@@ -1609,16 +1662,88 @@ export function AgentSidePanel({
               <Search className="h-3 w-3" />
             </button>
           )}
+          {activeTab === 'files' && onToggleShowGitignoredFiles && (
+            <button
+              type="button"
+              data-testid="files-toggle-gitignore"
+              onClick={onToggleShowGitignoredFiles}
+              aria-pressed={showGitignoredFiles}
+              title={
+                showGitignoredFiles
+                  ? 'Скрывать файлы из .gitignore в дереве проекта'
+                  : 'Показывать скрытые файлы из .gitignore в дереве проекта'
+              }
+              aria-label="Показывать файлы из .gitignore"
+              className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium transition-colors ${
+                showGitignoredFiles
+                  ? 'mwai-accent-soft'
+                  : 'text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+              }`}
+            >
+              {showGitignoredFiles ? (
+                <Eye className="h-3 w-3 shrink-0" />
+              ) : (
+                <EyeOff className="h-3 w-3 shrink-0" />
+              )}
+              {panelWidth >= 400 && <span className="font-mono">.gitignore</span>}
+            </button>
+          )}
+          {activeTab === 'files' && expandedDirs.length > 0 && (
+            <button
+              type="button"
+              data-testid="files-collapse-all-dirs"
+              onClick={handleCollapseAllDirs}
+              title="Свернуть все папки до корня"
+              aria-label="Свернуть все папки"
+              className="rounded p-1 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <ChevronsDownUp className="h-3 w-3" />
+            </button>
+          )}
           {activeTab === 'files' && onRefreshProjectFiles && (
             <button
               type="button"
               onClick={onRefreshProjectFiles}
               title="Обновить дерево файлов"
               aria-label="Обновить дерево файлов"
-              className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              className="rounded p-1 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
             >
               <RefreshCw className="h-3 w-3" />
             </button>
+          )}
+          {onSplitPane && (
+            <>
+              <button
+                type="button"
+                data-testid={`split-pane-horizontal-${activeTab}`}
+                disabled={!canSplitHorizontal}
+                onClick={() => onSplitPane('horizontal')}
+                title={
+                  canSplitHorizontal
+                    ? 'Добавить горизонтальный блок (новый столбец справа)'
+                    : 'Достигнут минимальный порог ширины блока'
+                }
+                aria-label={`Разделить блок ${activeTab} по горизонтали`}
+                className="rounded p-1 text-slate-500 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              >
+                <Columns2 className="h-3 w-3" />
+              </button>
+              <button
+                type="button"
+                data-testid={`split-pane-vertical-${activeTab}`}
+                disabled={!canSplitVertical}
+                onClick={() => onSplitPane('vertical')}
+                title={
+                  canSplitVertical
+                    ? 'Добавить вертикальный блок (новая строка снизу)'
+                    : 'Достигнут минимальный порог высоты блока'
+                }
+                aria-label={`Разделить блок ${activeTab} по вертикали`}
+                className="rounded p-1 text-slate-500 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              >
+                <Rows2 className="h-3 w-3" />
+              </button>
+            </>
           )}
           {showInlineArrows && onMovePanelOrder && hasMoveOrderActions && (
             <>
@@ -1685,8 +1810,8 @@ export function AgentSidePanel({
               onClick={onToggleGridExpand}
               title={
                 gridExpanded
-                  ? `Блок расширен на свободную ячейку (${gridExpandDirection === 'vertical' ? 'по вертикали' : 'по горизонтали'})`
-                  : `Занять свободную ячейку (${gridExpandDirection === 'vertical' ? 'по вертикали' : 'по горизонтали'})`
+                  ? `Блок расширен на свободную ячейку (${gridExpandDirection === 'vertical' ? 'высота' : 'ширина'})`
+                  : `Занять свободную ячейку (${gridExpandDirection === 'vertical' ? 'высота' : 'ширина'})`
               }
               aria-label={`Расширить панель ${activeTab} на свободную ячейку`}
               className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[0.65625rem] font-medium transition-colors ${
@@ -1704,14 +1829,15 @@ export function AgentSidePanel({
             </button>
           )}
           {showPanelOverflowMenu && (
-            <div ref={panelMenuRef} className="relative">
+            <div className="relative">
               <button
+                ref={panelMenuBtnRef}
                 type="button"
                 data-testid={`panel-overflow-menu-${activeTab}`}
                 aria-haspopup="menu"
                 aria-expanded={panelMenuOpen}
                 aria-label="Параметры панели"
-                title="Макет и перемещение панели"
+                title="Параметры блока"
                 onClick={() => setPanelMenuOpen((v) => !v)}
                 className={`rounded p-1 transition-colors ${
                   panelMenuOpen
@@ -1721,153 +1847,184 @@ export function AgentSidePanel({
               >
                 <MoreHorizontal className="h-3.5 w-3.5" />
               </button>
-              {panelMenuOpen && (
-                <div
-                  role="menu"
-                  className="mwai-popover absolute right-0 top-full z-50 mt-1 w-52 max-w-[calc(100vw-1rem)] max-h-[calc(var(--mwai-vvh,100dvh)-4rem)] overflow-y-auto overscroll-contain rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-[0.71875rem] font-normal shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
-                >
-                  {activeTab === 'files' && !showInlineFilesLayout && (
-                    <div className="mb-1 border-b border-slate-200/80 pb-1 dark:border-slate-800">
-                      <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
-                        Расположение
-                      </div>
-                      {filesLayoutOptions.map((opt) => (
+              <PortalPopover
+                open={panelMenuOpen}
+                anchorEl={panelMenuBtnRef.current}
+                onClose={() => setPanelMenuOpen(false)}
+                align="right"
+                role="menu"
+                testId={`panel-overflow-popover-${activeTab}`}
+                minWidth={200}
+                maxWidth={240}
+                className="mwai-popover w-52 rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-[0.71875rem] font-normal shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+              >
+                {activeTab === 'files' && !showInlineFilesLayout && (
+                  <div className="mb-1 border-b border-slate-200/80 pb-1 dark:border-slate-800">
+                    <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
+                      Расположение
+                    </div>
+                    {filesLayoutOptions.map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="menuitem"
+                        data-testid={`files-layout-${opt.id}`}
+                        aria-pressed={activeFilesLayoutMode === opt.id}
+                        onClick={() => {
+                          handleSetFilesLayoutMode(opt.id);
+                          if (opt.id === 'tree') setTightPaneStage('tree');
+                          if (opt.id === 'preview') setTightPaneStage('preview');
+                          setPanelMenuOpen(false);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
+                          activeFilesLayoutMode === opt.id
+                            ? 'mwai-accent-soft font-medium'
+                            : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          {'icon' in opt ? opt.icon : <LayoutGrid className="h-3 w-3 opacity-60" />}
+                          {opt.label}
+                        </span>
+                        {activeFilesLayoutMode === opt.id && <Check className="h-3 w-3" />}
+                      </button>
+                    ))}
+                    {onToggleShowGitignoredFiles && (
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={showGitignoredFiles}
+                        onClick={() => {
+                          onToggleShowGitignoredFiles();
+                          setPanelMenuOpen(false);
+                        }}
+                        className={`mt-1 flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
+                          showGitignoredFiles
+                            ? 'mwai-accent-soft font-medium'
+                            : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <span className="inline-flex items-center gap-1.5">
+                          {showGitignoredFiles ? (
+                            <Eye className="h-3 w-3" />
+                          ) : (
+                            <EyeOff className="h-3 w-3" />
+                          )}
+                          <span>Показывать .gitignore</span>
+                        </span>
+                        {showGitignoredFiles && <Check className="h-3 w-3" />}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {!showInlineArrows && (onMovePanelOrder || onMovePanelRow) && (
+                  <div className="mb-0.5">
+                    <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
+                      Позиция в сетке
+                    </div>
+                    {onMovePanelOrder && (
+                      <>
                         <button
-                          key={opt.id}
                           type="button"
                           role="menuitem"
-                          data-testid={`files-layout-${opt.id}`}
-                          aria-pressed={activeFilesLayoutMode === opt.id}
+                          disabled={!canMovePrev}
+                          data-testid={`panel-move-prev-${activeTab}`}
+                          title={movePrevTitle}
                           onClick={() => {
-                            handleSetFilesLayoutMode(opt.id);
-                            if (opt.id === 'tree') setTightPaneStage('tree');
-                            if (opt.id === 'preview') setTightPaneStage('preview');
+                            onMovePanelOrder('prev');
                             setPanelMenuOpen(false);
                           }}
-                          className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
-                            activeFilesLayoutMode === opt.id
-                              ? 'mwai-accent-soft font-medium'
-                              : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
-                          }`}
+                          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
                         >
-                          <span className="inline-flex items-center gap-1.5">
-                            {'icon' in opt ? opt.icon : <LayoutGrid className="h-3 w-3 opacity-60" />}
-                            {opt.label}
-                          </span>
-                          {activeFilesLayoutMode === opt.id && <Check className="h-3 w-3" />}
+                          <ArrowLeft className="h-3 w-3" />
+                          <span>{movePrevTitle || 'Влево'}</span>
                         </button>
-                      ))}
-                    </div>
-                  )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!canMoveNext}
+                          data-testid={`panel-move-next-${activeTab}`}
+                          title={moveNextTitle}
+                          onClick={() => {
+                            onMovePanelOrder('next');
+                            setPanelMenuOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <ArrowRight className="h-3 w-3" />
+                          <span>{moveNextTitle || 'Вправо'}</span>
+                        </button>
+                      </>
+                    )}
+                    {onMovePanelRow && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!canMoveRowUp}
+                          data-testid={`panel-move-up-${activeTab}`}
+                          title={moveRowUpTitle}
+                          onClick={() => {
+                            onMovePanelRow('up');
+                            setPanelMenuOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <ArrowUp className="h-3 w-3" />
+                          <span>{moveRowUpTitle || 'В строку выше'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          disabled={!canMoveRowDown}
+                          data-testid={`panel-move-down-${activeTab}`}
+                          title={moveRowDownTitle}
+                          onClick={() => {
+                            onMovePanelRow('down');
+                            setPanelMenuOpen(false);
+                          }}
+                          className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <ArrowDown className="h-3 w-3" />
+                          <span>{moveRowDownTitle || 'В строку ниже'}</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
 
-                  {!showInlineArrows && (onMovePanelOrder || onMovePanelRow) && (
-                    <div className="mb-0.5">
-                      <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
-                        Позиция в сетке
-                      </div>
-                      {onMovePanelOrder && (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={!canMovePrev}
-                            data-testid={`panel-move-prev-${activeTab}`}
-                            title={movePrevTitle}
-                            onClick={() => {
-                              onMovePanelOrder('prev');
-                              setPanelMenuOpen(false);
-                            }}
-                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
-                          >
-                            <ArrowLeft className="h-3 w-3" />
-                            <span>{movePrevTitle || 'Влево'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={!canMoveNext}
-                            data-testid={`panel-move-next-${activeTab}`}
-                            title={moveNextTitle}
-                            onClick={() => {
-                              onMovePanelOrder('next');
-                              setPanelMenuOpen(false);
-                            }}
-                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
-                          >
-                            <ArrowRight className="h-3 w-3" />
-                            <span>{moveNextTitle || 'Вправо'}</span>
-                          </button>
-                        </>
-                      )}
-                      {onMovePanelRow && (
-                        <>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={!canMoveRowUp}
-                            data-testid={`panel-move-up-${activeTab}`}
-                            title={moveRowUpTitle}
-                            onClick={() => {
-                              onMovePanelRow('up');
-                              setPanelMenuOpen(false);
-                            }}
-                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
-                          >
-                            <ArrowUp className="h-3 w-3" />
-                            <span>{moveRowUpTitle || 'В строку выше'}</span>
-                          </button>
-                          <button
-                            type="button"
-                            role="menuitem"
-                            disabled={!canMoveRowDown}
-                            data-testid={`panel-move-down-${activeTab}`}
-                            title={moveRowDownTitle}
-                            onClick={() => {
-                              onMovePanelRow('down');
-                              setPanelMenuOpen(false);
-                            }}
-                            className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
-                          >
-                            <ArrowDown className="h-3 w-3" />
-                            <span>{moveRowDownTitle || 'В строку ниже'}</span>
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  )}
-
-                  {!showInlineArrows && gridExpandable && onToggleGridExpand && (
-                    <button
-                      type="button"
-                      role="menuitemcheckbox"
-                      aria-checked={gridExpanded}
-                      data-testid={`panel-grid-expand-${activeTab}`}
-                      onClick={() => {
-                        onToggleGridExpand();
-                        setPanelMenuOpen(false);
-                      }}
-                      className="mt-0.5 flex w-full items-center gap-2 rounded border-t border-slate-200/80 px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:border-slate-800 dark:text-slate-200 dark:hover:bg-slate-800"
-                    >
-                      {gridExpanded ? (
-                        <CheckSquare className="h-3 w-3 mwai-accent-text" />
-                      ) : (
-                        <Square className="h-3 w-3" />
-                      )}
-                      <span>
-                        На свободную ячейку (
-                        {gridExpandDirection === 'vertical' ? 'высота' : 'ширина'})
-                      </span>
-                    </button>
-                  )}
-                </div>
-              )}
+                {!showInlineArrows && gridExpandable && onToggleGridExpand && (
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={gridExpanded}
+                    data-testid={`panel-grid-expand-${activeTab}`}
+                    onClick={() => {
+                      onToggleGridExpand();
+                      setPanelMenuOpen(false);
+                    }}
+                    className="mt-0.5 flex w-full items-center gap-2 rounded border-t border-slate-200/80 px-2 py-1.5 text-left text-slate-700 hover:bg-slate-200/70 dark:border-slate-800 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    {gridExpanded ? (
+                      <CheckSquare className="h-3 w-3 mwai-accent-text" />
+                    ) : (
+                      <Square className="h-3 w-3" />
+                    )}
+                    <span>
+                      На свободную ячейку (
+                      {gridExpandDirection === 'vertical' ? 'высота' : 'ширина'})
+                    </span>
+                  </button>
+                )}
+              </PortalPopover>
             </div>
           )}
           <button
             type="button"
             onClick={onClose}
             aria-label="Скрыть панель агента"
-            title="Скрыть панель"
+            title="Закрыть блок"
             className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-3 w-3" />
@@ -2015,6 +2172,8 @@ export function AgentSidePanel({
                         node={node}
                         depth={0}
                         selectedPath={selectedFile?.path || null}
+                        expandedDirs={expandedDirsSet}
+                        onToggleDir={handleToggleDir}
                         projectRootPath={project.rootPath}
                         desktop={desktop}
                         bindContextMenu={bindContextMenu}

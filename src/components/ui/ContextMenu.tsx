@@ -7,6 +7,7 @@ import React, {
   useRef,
   useState,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { Clipboard, Copy, Scissors, TextSelect } from 'lucide-react';
 
 export interface ContextMenuItem {
@@ -415,62 +416,65 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
   return (
     <ContextMenuContext.Provider value={{ openContextMenu, closeContextMenu }}>
       {children}
-      {menu && (
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label={menu.title || 'Контекстное меню'}
-          data-testid="app-context-menu"
-          style={{
-            left: `${pos.left}px`,
-            top: `${pos.top}px`,
-            maxHeight: `${pos.maxHeight}px`,
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-          }}
-          className="fixed z-[120] min-w-[200px] max-w-[min(290px,calc(100vw-20px))] overflow-y-auto overscroll-contain rounded-xl border border-slate-300/90 bg-white/95 p-1.5 text-xs text-slate-800 shadow-2xl backdrop-blur-xl dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100 mwai-anim-pop-down-in select-none"
-        >
-          {menu.title && (
-            <div className="mb-1 border-b border-slate-200/80 px-2.5 py-1 text-[0.65625rem] font-semibold text-slate-500 truncate dark:border-slate-800 dark:text-slate-400">
-              {menu.title}
-            </div>
-          )}
-          {menu.items.map((item) => (
-            <React.Fragment key={item.id}>
-              {item.dividerBefore && (
-                <div className="my-1 border-t border-slate-200/80 dark:border-slate-800" />
-              )}
-              <button
-                type="button"
-                role="menuitem"
-                disabled={item.disabled}
-                onClick={() => {
-                  if (item.disabled) return;
-                  setMenu(null);
-                  item.onSelect();
-                }}
-                className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
-                  item.danger
-                    ? 'text-rose-600 hover:bg-rose-500/12 dark:text-rose-400'
-                    : 'text-slate-700 hover:bg-slate-200/75 dark:text-slate-200 dark:hover:bg-slate-800/85'
-                }`}
-              >
-                <span className="flex items-center gap-2 min-w-0">
-                  {item.icon && <span className="shrink-0 opacity-80">{item.icon}</span>}
-                  <span className="truncate font-medium">{item.label}</span>
-                </span>
-                {item.shortcut && (
-                  <span className="shrink-0 font-mono text-[0.625rem] text-slate-400 dark:text-slate-500">
-                    {item.shortcut}
-                  </span>
+      {menu &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label={menu.title || 'Контекстное меню'}
+            data-testid="app-context-menu"
+            style={{
+              left: `${pos.left}px`,
+              top: `${pos.top}px`,
+              maxHeight: `${pos.maxHeight}px`,
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+            }}
+            className="fixed z-[9999] min-w-[200px] max-w-[min(290px,calc(100vw-20px))] overflow-y-auto overscroll-contain rounded-xl border border-slate-300/90 bg-white/95 p-1.5 text-xs text-slate-800 shadow-2xl backdrop-blur-xl dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100 mwai-anim-pop-down-in select-none"
+          >
+            {menu.title && (
+              <div className="mb-1 border-b border-slate-200/80 px-2.5 py-1 text-[0.65625rem] font-semibold text-slate-500 truncate dark:border-slate-800 dark:text-slate-400">
+                {menu.title}
+              </div>
+            )}
+            {menu.items.map((item) => (
+              <React.Fragment key={item.id}>
+                {item.dividerBefore && (
+                  <div className="my-1 border-t border-slate-200/80 dark:border-slate-800" />
                 )}
-              </button>
-            </React.Fragment>
-          ))}
-        </div>
-      )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  disabled={item.disabled}
+                  onClick={() => {
+                    if (item.disabled) return;
+                    setMenu(null);
+                    item.onSelect();
+                  }}
+                  className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+                    item.danger
+                      ? 'text-rose-600 hover:bg-rose-500/12 dark:text-rose-400'
+                      : 'text-slate-700 hover:bg-slate-200/75 dark:text-slate-200 dark:hover:bg-slate-800/85'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    {item.icon && <span className="shrink-0 opacity-80">{item.icon}</span>}
+                    <span className="truncate font-medium">{item.label}</span>
+                  </span>
+                  {item.shortcut && (
+                    <span className="shrink-0 font-mono text-[0.625rem] text-slate-400 dark:text-slate-500">
+                      {item.shortcut}
+                    </span>
+                  )}
+                </button>
+              </React.Fragment>
+            ))}
+          </div>,
+          document.body,
+        )}
     </ContextMenuContext.Provider>
   );
 }

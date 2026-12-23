@@ -18,13 +18,14 @@
     --mwai-wp-size: auto;
     --mwai-wp-layer-opacity: 0.7;
     --mwai-accent-btn: linear-gradient(135deg, #0ea5e9 0%, #6366f1 100%);
-    --mwai-accent-soft: rgba(14, 165, 233, 0.2);
-    --mwai-accent-border: rgba(14, 165, 233, 0.34);
+    --mwai-accent-soft: rgba(14, 165, 233, 0.16);
+    --mwai-accent-border: rgba(14, 165, 233, 0.38);
     --mwai-accent-text: #0369a1;
     --mwai-canvas-bg: #d6e0ec;
-    --mwai-chrome-bg: rgba(230, 237, 245, 0.76);
-    --mwai-sidebar-bg: rgba(221, 230, 240, 0.78);
-    --mwai-ai-msg-bg: rgba(238, 243, 249, 0.72);
+    --mwai-chrome-bg: rgba(232, 239, 247, 0.88);
+    --mwai-sidebar-bg: rgba(228, 236, 245, 0.90);
+    --mwai-sidebar-drawer-bg: rgba(232, 239, 247, 0.96);
+    --mwai-ai-msg-bg: rgba(238, 243, 249, 0.78);
     --mwai-ai-msg-border: rgba(15, 23, 42, 0.16);
     --mwai-user-msg-bg: linear-gradient(135deg, rgba(14, 165, 233, 0.24), rgba(99, 102, 241, 0.18));
     --mwai-user-msg-border: rgba(14, 165, 233, 0.48);
@@ -38,9 +39,10 @@
   .dark {
     --mwai-accent-text: #38bdf8;
     --mwai-canvas-bg: #070b14;
-    --mwai-chrome-bg: rgba(11, 17, 32, 0.72);
-    --mwai-sidebar-bg: rgba(13, 20, 36, 0.74);
-    --mwai-ai-msg-bg: rgba(17, 25, 42, 0.68);
+    --mwai-chrome-bg: rgba(11, 17, 32, 0.82);
+    --mwai-sidebar-bg: rgba(13, 20, 36, 0.84);
+    --mwai-sidebar-drawer-bg: rgba(13, 20, 36, 0.95);
+    --mwai-ai-msg-bg: rgba(17, 25, 42, 0.72);
     --mwai-ai-msg-border: rgba(148, 163, 184, 0.22);
     --mwai-user-msg-bg: linear-gradient(135deg, rgba(14, 165, 233, 0.24), rgba(99, 102, 241, 0.18));
     --mwai-user-msg-border: rgba(14, 165, 233, 0.5);
@@ -93,54 +95,89 @@
   padding-right: env(safe-area-inset-right, 0px);
 }
 
-/* Frosted translucent chrome, sidebar, composer, and distinct message cards */
-.mwai-chrome {
-  background-color: var(--mwai-chrome-bg);
-  border-color: var(--mwai-accent-border);
-  backdrop-filter: blur(12px) saturate(1.18);
-  -webkit-backdrop-filter: blur(12px) saturate(1.18);
-}
+@layer components {
+  /* Frosted translucent chrome, sidebar, floating drawer, composer, and distinct message cards */
+  .mwai-chrome {
+    background-color: var(--mwai-chrome-bg);
+    border-color: var(--mwai-accent-border);
+    backdrop-filter: blur(14px) saturate(1.18);
+    -webkit-backdrop-filter: blur(14px) saturate(1.18);
+  }
 
-.mwai-sidebar {
-  background-color: var(--mwai-sidebar-bg);
-  border-color: var(--mwai-accent-border);
-  backdrop-filter: blur(12px) saturate(1.16);
-  -webkit-backdrop-filter: blur(12px) saturate(1.16);
-}
+  .mwai-sidebar {
+    background-color: var(--mwai-sidebar-bg);
+    border-color: var(--mwai-accent-border);
+    backdrop-filter: blur(14px) saturate(1.16);
+    -webkit-backdrop-filter: blur(14px) saturate(1.16);
+  }
 
-.mwai-glass-card {
-  background-color: var(--mwai-ai-msg-bg);
-  border-color: var(--mwai-ai-msg-border);
-  backdrop-filter: blur(8px) saturate(1.12);
-  -webkit-backdrop-filter: blur(8px) saturate(1.12);
-}
+  .mwai-sidebar-drawer {
+    background-color: var(--mwai-sidebar-drawer-bg);
+    border-color: var(--mwai-accent-border);
+    backdrop-filter: blur(22px) saturate(1.22);
+    -webkit-backdrop-filter: blur(22px) saturate(1.22);
+  }
 
-.mwai-accent-btn {
-  background: var(--mwai-accent-btn);
-  color: #ffffff;
-  transition: filter 150ms ease, opacity 150ms ease;
-}
+  .mwai-glass-card {
+    background-color: var(--mwai-ai-msg-bg);
+    border-color: var(--mwai-ai-msg-border);
+    backdrop-filter: blur(8px) saturate(1.12);
+    -webkit-backdrop-filter: blur(8px) saturate(1.12);
+  }
 
-.mwai-accent-btn:hover:not(:disabled) {
-  filter: brightness(1.08);
-}
+  .mwai-accent-btn {
+    background: var(--mwai-accent-btn);
+    color: #ffffff;
+    transition: filter 150ms ease, opacity 150ms ease;
+  }
 
-.mwai-accent-text {
-  color: var(--mwai-accent-text);
-}
+  .mwai-accent-btn:hover:not(:disabled) {
+    filter: brightness(1.08);
+  }
 
-.mwai-accent-soft {
-  background-color: var(--mwai-accent-soft);
-  border-color: var(--mwai-accent-border);
-  color: var(--mwai-accent-text);
-}
+  .mwai-accent-text {
+    color: var(--mwai-accent-text);
+  }
 
-.mwai-accent-dot {
-  background: var(--mwai-accent-btn);
-}
+  .mwai-accent-soft {
+    background-color: var(--mwai-accent-soft);
+    border-color: var(--mwai-accent-border);
+    color: var(--mwai-accent-text);
+  }
 
-.mwai-accent-range {
-  accent-color: var(--mwai-accent);
+  .mwai-accent-dot {
+    background: var(--mwai-accent-btn);
+  }
+
+  .mwai-accent-range {
+    accent-color: var(--mwai-accent);
+  }
+
+  .mwai-accent-checkbox {
+    accent-color: var(--mwai-accent);
+    cursor: pointer;
+  }
+
+  .mwai-focus-ring:focus-within {
+    border-color: var(--mwai-accent);
+    box-shadow: 0 0 0 1px var(--mwai-accent-border);
+  }
+
+  .mwai-msg-user {
+    background: var(--mwai-user-msg-bg);
+    border-color: var(--mwai-user-msg-border);
+    backdrop-filter: var(--mwai-msg-backdrop, none);
+    -webkit-backdrop-filter: var(--mwai-msg-backdrop, none);
+    transition: background-color 180ms ease, border-color 180ms ease, backdrop-filter 180ms ease;
+  }
+
+  .mwai-msg-ai {
+    background-color: var(--mwai-ai-msg-bg);
+    border-color: var(--mwai-ai-msg-border);
+    backdrop-filter: var(--mwai-msg-backdrop, none);
+    -webkit-backdrop-filter: var(--mwai-msg-backdrop, none);
+    transition: background-color 180ms ease, border-color 180ms ease, backdrop-filter 180ms ease;
+  }
 }
 
 html.dark {
@@ -149,32 +186,6 @@ html.dark {
 
 html:not(.dark) {
   color-scheme: light;
-}
-
-.mwai-accent-checkbox {
-  accent-color: var(--mwai-accent);
-  cursor: pointer;
-}
-
-.mwai-focus-ring:focus-within {
-  border-color: var(--mwai-accent);
-  box-shadow: 0 0 0 1px var(--mwai-accent-border);
-}
-
-.mwai-msg-user {
-  background: var(--mwai-user-msg-bg);
-  border-color: var(--mwai-user-msg-border);
-  backdrop-filter: var(--mwai-msg-backdrop, none);
-  -webkit-backdrop-filter: var(--mwai-msg-backdrop, none);
-  transition: background-color 180ms ease, border-color 180ms ease, backdrop-filter 180ms ease;
-}
-
-.mwai-msg-ai {
-  background-color: var(--mwai-ai-msg-bg);
-  border-color: var(--mwai-ai-msg-border);
-  backdrop-filter: var(--mwai-msg-backdrop, none);
-  -webkit-backdrop-filter: var(--mwai-msg-backdrop, none);
-  transition: background-color 180ms ease, border-color 180ms ease, backdrop-filter 180ms ease;
 }
 
 /* Soft daylight canvas overrides */

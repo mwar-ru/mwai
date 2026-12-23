@@ -367,7 +367,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
               width: popoverCoords ? `${popoverCoords.width}px` : 'min(92vw, 420px)',
               maxHeight: popoverCoords ? `${popoverCoords.maxHeight}px` : '410px',
             }}
-            className={`fixed z-[125] flex flex-col rounded-xl border border-slate-300/95 dark:border-slate-700/95 bg-[#f6f8fc] dark:bg-[#0b1220] shadow-2xl shadow-slate-950/40 overflow-hidden ${
+            className={`fixed z-[9995] flex flex-col rounded-xl border border-slate-300/95 dark:border-slate-700/95 bg-[#f6f8fc] dark:bg-[#0b1220] shadow-2xl shadow-slate-950/40 overflow-hidden ${
               popoverCoords?.placement === 'bottom'
                 ? open
                   ? 'mwai-anim-pop-down-in'

@@ -1,9 +1,11 @@
 import type {
   AgentPolicy,
+  ProjectAccessPermissions,
   ProjectTaskPlan,
   SelfLearningRule,
 } from '../types/mwai';
 import { formatPlanForPrompt } from './agentPlan';
+import { formatProjectPermissionsForPrompt } from './projectPermissions';
 import {
   DEFAULT_AGENT_BASE_TEMPLATE,
   DEFAULT_TOOL_FORMAT_HEADER,
@@ -58,11 +60,17 @@ const MUTATING_FILE_TOOLS = new Set([
   'project_edit_file',
   'project_multi_edit',
   'project_delete_file',
+  'git_init',
+  'git_remote',
+  'git_branch',
+  'git_pull',
   'git_commit',
   'git_tag',
   'git_push',
   'git_restore',
   'git_repair_state',
+  'github_repo_create',
+  'github_repo_manage',
 ]);
 
 const READ_ONLY_AGENT_TOOLS = new Set([
@@ -74,7 +82,9 @@ const READ_ONLY_AGENT_TOOLS = new Set([
   'git_status',
   'git_diff',
   'git_log',
+  'git_repo_stats',
   'git_ci_status',
+  'github_repo_find',
   'web_search',
 ]);
 
@@ -95,6 +105,7 @@ export function buildAgentToolsSpec(params: {
   allowLocalShellTool?: boolean;
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
+  permissions?: ProjectAccessPermissions;
   autoSelfLearn?: boolean;
   mcpPromptSection?: string;
   customCommandsPromptSection?: string;
@@ -105,6 +116,7 @@ export function buildAgentToolsSpec(params: {
     allowLocalShellTool,
     webSearchEnabled,
     trustedAutoRelease,
+    permissions,
     autoSelfLearn = true,
     mcpPromptSection,
     customCommandsPromptSection,
@@ -112,10 +124,16 @@ export function buildAgentToolsSpec(params: {
   } = params;
 
   const isReadOnly = policy === 'plan' || policy === 'watch';
-  const shellLine =
-    allowLocalShellTool && !isReadOnly
-      ? `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду в корне проекта (сборка, тесты, скрипты)`
-      : `- project_run_command: отключён (либо активен режим Plan/Watch, либо не включён opt-in «Локальный shell» в настройках)`;
+  const shellCanBeUsed =
+    !isReadOnly &&
+    (Boolean(allowLocalShellTool) ||
+      permissions?.shellCommands !== 'deny' ||
+      permissions?.localBuildAndTest !== 'deny' ||
+      permissions?.installDependencies !== 'deny');
+
+  const shellLine = shellCanBeUsed
+    ? `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду в корне проекта (сборка, тесты, скрипты, установка зависимостей — в соответствии с правами проекта; при режиме «Запрос» пользователь подтвердит команду)`
+    : `- project_run_command: отключён (активен режим Plan/Watch или полный запрет в правах проекта — при запрете подготовь готовый скрипт/инструкцию для ручного запуска)`;
 
   const searchLine = webSearchEnabled
     ? `- web_search: {"query": "поисковый запрос", "max_results": 5} — выполнить живой поиск в интернете`
@@ -124,9 +142,11 @@ export function buildAgentToolsSpec(params: {
   const gitPushHint =
     policy === 'watch'
       ? 'ЗАБЛОКИРОВАНО в режиме Watch'
-      : trustedAutoRelease
-        ? 'автономно разрешён (Доверенный авто-релиз)'
-        : 'требует одобрения RepoBoundaryLock';
+      : permissions?.githubWrite === 'deny'
+        ? 'ЗАПРЕЩЕНО правами проекта'
+        : permissions?.githubWrite === 'allow' || trustedAutoRelease
+          ? 'автономно разрешён правами проекта'
+          : 'требует подтверждения пользователя';
 
   const watchToolsBlock =
     policy === 'watch'
@@ -174,21 +194,35 @@ export function buildAgentToolsSpec(params: {
           `- project_generate_audio: {"path": "assets/notify.wav", "preset": "chime|success|error|click|notification|levelup|beep", "notes": [{"freq": 523.25, "duration_ms": 140, "wave": "sine|triangle|square|sawtooth", "gain": 0.45}]} — сгенерировать WAV-звук`,
         ]),
     ``,
-    `Git и выпуск релизов:`,
-    `- git_status: {} — ветка и изменённые файлы`,
+    `Git (полные данные репозитория, ветки и релизы):`,
+    `- git_repo_stats: {} — ПОЛНАЯ статистика репозитория: точное число коммитов в HEAD и --all, первый/последний коммит, ветки, теги, авторы, remotes`,
+    `- git_status: {} — текущая ветка и изменённые файлы`,
     `- git_diff: {"staged": false, "path": "опционально"} — просмотреть diff`,
-    `- git_log: {"limit": 10} — последние коммиты`,
+    `- git_log: {"limit": 50, "all": false, "branch": "опц.", "author": "опц.", "since": "опц.", "grep": "опц.", "path": "опц.", "count_only": false} — история до 500 коммитов + всегда точное общее число коммитов`,
+    `- git_branch: {"action": "list|create|checkout|delete|rename", "name": "..."} — просмотр и управление ветками`,
+    `- git_remote: {"action": "list|add|set_url|remove", "name": "origin", "url": "..."} — просмотр и настройка remotes`,
     ...(isReadOnly
       ? []
       : [
+          `- git_init: {"branch": "main", "remote_url": "опционально"} — инициализировать локальный Git в папке проекта`,
+          `- git_pull: {"remote": "origin", "branch": "опционально", "rebase": false} — подтянуть изменения с удалённого репозитория`,
           `- git_commit: {"message": "feat: ...", "add_all": true} — зафиксировать изменения`,
-          `- git_tag: {"name": "v0.1.18", "message": "Release v0.1.18"} — создать аннотированный тег`,
+          `- git_tag: {"name": "v0.5.0", "message": "Release v0.5.0"} — создать аннотированный тег`,
           `- git_push: {"remote": "origin", "branch": "main", "tags": true} — отправить коммиты/теги (${gitPushHint})`,
           `- git_restore: {"path": "относительный/путь"} — откатить незафиксированные правки файла`,
           `- git_repair_state: {"action": "abort_merge|abort_rebase|status"} — безопасно починить состояние git`,
         ]),
+    ``,
+    `GitHub и CI (удаление репозиториев СТРОГО ЗАПРЕЩЕНО):`,
+    `- github_repo_find: {"name": "имя_проекта_или_owner/repo", "owner": "опц.", "link_remote": false} — проверить по точному совпадению, существует ли репозиторий на GitHub (всегда вызывай перед созданием!)`,
+    ...(isReadOnly
+      ? []
+      : [
+          `- github_repo_create: {"name": "имя_репозитория", "owner": "опц.", "description": "...", "private": true, "auto_init": false, "init_local_git": true, "link_origin": true} — создать репозиторий на GitHub (только если пользователь явно инициировал работу на GitHub или попросил создать репозиторий; не создавай раньше времени!)`,
+        ]),
+    `- github_repo_manage: {"action": "repo_info|list_commits|list_branches|list_tags|list_releases|list_issues|get_issue|list_pulls|get_pull|list_workflows|list_runs|create_issue|update_issue|comment_issue|create_pull|comment_pull|create_release|update_repo", "repo": "owner/repo (опц.)", ...} — полноценная работа с данными и объектами GitHub-репозитория (кроме удаления репозитория)`,
     `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5, "run_id": 0, "branch": "main"} — проверить текущий статус CI (GitHub / GitLab / Gitea / Bitbucket)`,
-    `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — повесить фоновую задачу ожидания CI: если сборка ещё идёт (queued/in_progress), агент ставит задачу на паузу, освобождает слот и автоматически продолжит работу сразу после успеха или падения CI`,
+    `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — фоновая задача ожидания CI (ставит задачу на паузу, освобождает слот и продолжает сразу после завершения CI)`,
     ``,
     `Команды, веб и память:`,
     shellLine,
@@ -215,11 +249,13 @@ export function buildAgentSystemPrompt(params: {
   projectId?: string;
   projectName: string;
   rootPath: string;
+  remoteRepo?: string;
   policy: AgentPolicy;
   filesSummary: string[];
   allowLocalShellTool?: boolean;
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
+  permissions?: ProjectAccessPermissions;
   autoSelfLearn?: boolean;
   agentsMdContent?: string;
   plan?: ProjectTaskPlan | null;
@@ -237,11 +273,13 @@ export function buildAgentSystemPrompt(params: {
     projectId,
     projectName,
     rootPath,
+    remoteRepo,
     policy,
     filesSummary,
     allowLocalShellTool,
     webSearchEnabled,
     trustedAutoRelease,
+    permissions,
     autoSelfLearn = true,
     agentsMdContent,
     plan,
@@ -266,6 +304,7 @@ export function buildAgentSystemPrompt(params: {
     allowLocalShellTool,
     webSearchEnabled,
     trustedAutoRelease,
+    permissions,
     autoSelfLearn,
     mcpPromptSection,
     customCommandsPromptSection,
@@ -274,6 +313,19 @@ export function buildAgentSystemPrompt(params: {
 
   const template = baseTemplate?.trim() || DEFAULT_AGENT_BASE_TEMPLATE;
   const fallbackDate = currentDate ?? new Date().toISOString().slice(0, 10);
+  const policyText = [
+    formatPolicyRulesForPrompt(policy, trustedAutoRelease),
+    permissions
+      ? formatProjectPermissionsForPrompt({
+          projectName,
+          remoteRepo,
+          permissions,
+          trustedAutoRelease,
+        })
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
   return renderPromptTemplate(template, {
     current_date: fallbackDate,
@@ -282,7 +334,7 @@ export function buildAgentSystemPrompt(params: {
     env_capabilities: envCapabilities ?? 'базовые инструменты агента',
     project_name: projectName,
     root_path: rootPath,
-    policy_rules: formatPolicyRulesForPrompt(policy, trustedAutoRelease),
+    policy_rules: policyText,
     files_summary: fileList,
     agents_md: agentsMdContent?.trim()
       ? agentsMdContent.trim().slice(0, 6000)

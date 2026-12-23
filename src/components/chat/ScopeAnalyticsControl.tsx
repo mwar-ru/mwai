@@ -8,6 +8,7 @@ import {
   type ScopeContextUsage,
   type TaskRunStats,
 } from '../../core/telemetryAnalytics';
+import { PortalPopover } from '../ui/PortalPopover';
 
 interface ScopeAnalyticsControlProps {
   mode: AppMode;
@@ -40,29 +41,11 @@ export function ScopeAnalyticsControl({
 }: ScopeAnalyticsControlProps) {
   const [open, setOpen] = useState(false);
   const [ctxDraft, setCtxDraft] = useState(() => String(contextUsage.contextLimit));
-  const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     setCtxDraft(String(contextLimitOverride ?? contextUsage.contextLimit));
   }, [contextLimitOverride, contextUsage.contextLimit, open]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
-    };
-  }, [open]);
 
   const statusBarClass =
     contextUsage.status === 'danger'
@@ -91,8 +74,9 @@ export function ScopeAnalyticsControl({
   };
 
   return (
-    <div ref={rootRef} className="relative flex items-center min-w-0">
+    <div className="relative flex items-center min-w-0">
       <button
+        ref={triggerRef}
         type="button"
         data-testid="scope-analytics-trigger"
         aria-expanded={open}
@@ -146,13 +130,18 @@ export function ScopeAnalyticsControl({
         />
       </button>
 
-      {open && (
-        <div
-          data-testid="scope-analytics-popover"
-          role="dialog"
-          aria-label="Сводка контекста и задачи"
-          className="fixed inset-x-3 top-11 z-50 max-h-[calc(var(--mwai-vvh,100dvh)-3.5rem)] max-w-[calc(100vw-1.5rem)] overflow-y-auto overscroll-contain rounded-xl border border-slate-300/80 bg-white/95 p-3.5 text-xs text-slate-800 shadow-xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-[376px] dark:border-slate-700/85 dark:bg-slate-900/95 dark:text-slate-100"
-        >
+      <PortalPopover
+        open={open}
+        anchorEl={triggerRef.current}
+        onClose={() => setOpen(false)}
+        align="right"
+        role="dialog"
+        ariaLabel="Сводка контекста и задачи"
+        testId="scope-analytics-popover"
+        minWidth={300}
+        maxWidth={384}
+        className="w-[min(376px,calc(100vw-16px))] rounded-xl border border-slate-300/80 bg-white/97 p-3.5 text-xs text-slate-800 shadow-2xl backdrop-blur-xl dark:border-slate-700/85 dark:bg-slate-900/97 dark:text-slate-100"
+      >
           <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-slate-200/80 pb-2 dark:border-slate-800">
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-50">
@@ -371,8 +360,7 @@ export function ScopeAnalyticsControl({
               </div>
             )}
           </div>
-        </div>
-      )}
+      </PortalPopover>
     </div>
   );
 }

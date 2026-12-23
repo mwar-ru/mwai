@@ -298,7 +298,7 @@ export function AnimatedSelect<T extends string = string>({
               maxWidth: coords ? `${coords.maxWidth}px` : 'calc(100vw - 16px)',
               maxHeight: coords ? `${coords.maxHeight}px` : '320px',
             }}
-            className={`fixed z-[130] flex flex-col overflow-hidden rounded-xl border border-slate-300/95 dark:border-slate-700/95 bg-[#f6f8fc] dark:bg-[#0b1220] shadow-2xl shadow-slate-950/40 ${animClass} ${menuClassName}`}
+            className={`fixed z-[9995] flex flex-col overflow-hidden rounded-xl border border-slate-300/95 dark:border-slate-700/95 bg-[#f6f8fc] dark:bg-[#0b1220] shadow-2xl shadow-slate-950/40 ${animClass} ${menuClassName}`}
           >
             {searchable && (
               <div className="shrink-0 border-b border-slate-200/80 dark:border-slate-800/90 p-1.5">
