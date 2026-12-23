@@ -20,6 +20,7 @@ import {
   FileCode2,
   Folder,
   FolderOpen,
+  GitCommitHorizontal,
   Globe,
   GripVertical,
   Image as ImageIcon,
@@ -27,6 +28,7 @@ import {
   ListChecks,
   Loader2,
   Maximize2,
+  MessageSquare,
   MoreHorizontal,
   MoveLeft,
   MoveRight,
@@ -62,6 +64,8 @@ import {
 } from '../../core/assetPreview';
 import { AgentPlanPanel } from './AgentPlanPanel';
 import { AssetImageViewport } from './AssetImageViewport';
+import { GitHistoryPanel } from './GitHistoryPanel';
+import type { GitHistoryCommit } from '../../core/gitHistory';
 import {
   normalizeSlashCommandName,
   resolveCustomSlashCommand,
@@ -85,6 +89,7 @@ import {
 import {
   FILES_AUTO_SINGLE_HEIGHT_PX,
   FILES_AUTO_SINGLE_WIDTH_PX,
+  type WorkspacePaneKind,
 } from '../../core/splitLayout';
 import {
   findFileNodeByPath,
@@ -184,6 +189,7 @@ export function AgentWorkspaceBar({
     files: filesActive,
     terminal: isWideMultiColumn ? Boolean(desktopPanels?.terminal) : sideTab === 'terminal',
     preview: isWideMultiColumn ? Boolean(desktopPanels?.preview) : sideTab === 'preview',
+    git: isWideMultiColumn ? Boolean(desktopPanels?.git) : sideTab === 'git',
   };
 
   useEffect(() => {
@@ -793,7 +799,7 @@ interface AgentSidePanelProps {
   onSplitPane?: (direction: 'horizontal' | 'vertical') => void;
   canSplitHorizontal?: boolean;
   canSplitVertical?: boolean;
-  onChangePanePanel?: (panel: AgentPanelKey) => void;
+  onChangePanePanel?: (panel: WorkspacePaneKind) => void;
   filesLayoutMode?: FilesPanelLayoutMode;
   onChangeFilesLayoutMode?: (mode: FilesPanelLayoutMode) => void;
   filesSplitRatio?: number;
@@ -836,6 +842,14 @@ interface AgentSidePanelProps {
   previewSearchFocusNonce?: number;
   showGitignoredFiles?: boolean;
   onToggleShowGitignoredFiles?: () => void;
+  gitFileFilter?: string | null;
+  onChangeGitFileFilter?: (path: string | null) => void;
+  onOpenFileGitHistory?: (path: string) => void;
+  onLoadGitHistory?: (projectId: string, filePath: string | null) => Promise<GitHistoryCommit[]>;
+  onLoadGitCommitDiff?: (projectId: string, hash: string, filePath: string | null) => Promise<string>;
+  gitSearchOpen?: boolean;
+  onGitSearchOpenChange?: (open: boolean) => void;
+  gitSearchFocusNonce?: number;
 }
 
 function FileTreeItem({
@@ -1118,6 +1132,14 @@ export function AgentSidePanel({
   previewSearchFocusNonce = 0,
   showGitignoredFiles = false,
   onToggleShowGitignoredFiles,
+  gitFileFilter = null,
+  onChangeGitFileFilter,
+  onOpenFileGitHistory,
+  onLoadGitHistory,
+  onLoadGitCommitDiff,
+  gitSearchOpen,
+  onGitSearchOpenChange,
+  gitSearchFocusNonce = 0,
 }: AgentSidePanelProps) {
   const bindContextMenu = useContextMenuBinder();
   const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
@@ -1664,7 +1686,9 @@ export function AgentSidePanel({
             ? 'terminal'
             : activeTab === 'preview'
               ? 'preview'
-              : undefined
+              : activeTab === 'git'
+                ? 'git'
+                : undefined
       }
       style={
         gridCellStyle
@@ -1705,7 +1729,9 @@ export function AgentSidePanel({
                       ? 'Файлы'
                       : activeTab === 'terminal'
                         ? 'PTY'
-                        : 'HTML-демо'}
+                        : activeTab === 'git'
+                          ? 'История Git'
+                          : 'HTML-демо'}
                 </span>
                 <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
               </button>
@@ -1716,14 +1742,16 @@ export function AgentSidePanel({
                 align="left"
                 role="menu"
                 testId={`pane-switcher-menu-${activeTab}`}
-                minWidth={168}
-                maxWidth={220}
+                minWidth={172}
+                maxWidth={228}
                 className="mwai-popover w-44 rounded-lg border border-slate-300/90 bg-white/98 p-1 text-[0.71875rem] font-normal shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
               >
                 {(
                   [
+                    { id: 'feed', label: 'Диалог', icon: <MessageSquare className="h-3.5 w-3.5" /> },
                     { id: 'files', label: 'Файлы', icon: <FolderOpen className="h-3.5 w-3.5" /> },
                     { id: 'terminal', label: 'PTY (Терминал)', icon: <Terminal className="h-3.5 w-3.5" /> },
+                    { id: 'git', label: 'История Git', icon: <GitCommitHorizontal className="h-3.5 w-3.5" /> },
                     { id: 'plan', label: 'План задач', icon: <ListChecks className="h-3.5 w-3.5" /> },
                     { id: 'preview', label: 'HTML-демо', icon: <Globe className="h-3.5 w-3.5" /> },
                   ] as const
@@ -1760,7 +1788,9 @@ export function AgentSidePanel({
                   ? 'Файлы'
                   : activeTab === 'terminal'
                     ? 'PTY'
-                    : 'HTML-демо'}
+                    : activeTab === 'git'
+                      ? 'История Git'
+                      : 'HTML-демо'}
             </span>
           )}
           {showInlineFilesLayout && (
@@ -2805,6 +2835,18 @@ export function AgentSidePanel({
                               </button>
                             </div>
                           )}
+                          {onOpenFileGitHistory && (
+                            <button
+                              type="button"
+                              data-testid="files-open-git-history-btn"
+                              onClick={() => onOpenFileGitHistory(selectedFile.path)}
+                              title="Открыть историю Git и diff для этого файла"
+                              className="inline-flex h-5 items-center gap-1 rounded px-1 text-[0.65625rem] font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-teal-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-teal-300"
+                            >
+                              <GitCommitHorizontal className="h-3 w-3" />
+                              <span className="hidden sm:inline">Git</span>
+                            </button>
+                          )}
                           {(!loadedPreview || loadedPreview.kind === 'text' || (loadedPreview.kind === 'svg' && svgViewMode === 'code')) && (
                             <button
                               type="button"
@@ -3462,6 +3504,29 @@ export function AgentSidePanel({
               }`}
             />
           )}
+        </div>
+      )}
+
+      {activeTab === 'git' && (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <GitHistoryPanel
+            project={project}
+            fileFilter={gitFileFilter}
+            onChangeFileFilter={onChangeGitFileFilter}
+            onLoadHistory={onLoadGitHistory}
+            onLoadCommitDiff={onLoadGitCommitDiff}
+            searchOpen={gitSearchOpen}
+            onToggleSearch={onGitSearchOpenChange}
+            searchFocusNonce={gitSearchFocusNonce}
+            onOpenFileInTree={(relPath) => {
+              const targetNode = findFileNodeByPath(project.files, relPath);
+              if (targetNode) {
+                void handleSelectFile(targetNode);
+              }
+              if (onChangePanePanel) onChangePanePanel('files');
+            }}
+            isDesktop={desktop}
+          />
         </div>
       )}
     </section>

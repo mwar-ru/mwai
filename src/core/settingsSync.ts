@@ -147,6 +147,12 @@ export function extractPlatformPathsFromSettings(settings: Partial<SettingsState
   if (typeof settings.watchKnowledgeFolder === 'string' && settings.watchKnowledgeFolder.trim()) {
     out.watchKnowledgeFolder = settings.watchKnowledgeFolder.trim();
   }
+  if (typeof settings.defaultProjectsDir === 'string' && settings.defaultProjectsDir.trim()) {
+    out.defaultProjectsDir = settings.defaultProjectsDir.trim();
+  }
+  if (typeof settings.defaultSeparateGitDir === 'string' && settings.defaultSeparateGitDir.trim()) {
+    out.defaultSeparateGitDir = settings.defaultSeparateGitDir.trim();
+  }
   return out;
 }
 
@@ -170,6 +176,18 @@ export function sanitizePlatformPathsForTarget(
     isPathCompatibleWithPlatform(paths.watchKnowledgeFolder, targetPlatform)
   ) {
     out.watchKnowledgeFolder = paths.watchKnowledgeFolder;
+  }
+  if (
+    paths.defaultProjectsDir &&
+    isPathCompatibleWithPlatform(paths.defaultProjectsDir, targetPlatform)
+  ) {
+    out.defaultProjectsDir = paths.defaultProjectsDir;
+  }
+  if (
+    paths.defaultSeparateGitDir &&
+    isPathCompatibleWithPlatform(paths.defaultSeparateGitDir, targetPlatform)
+  ) {
+    out.defaultSeparateGitDir = paths.defaultSeparateGitDir;
   }
   return out;
 }
@@ -933,6 +951,14 @@ export function parseAndMergePortableSettings(
     'watchKnowledgeFolder',
     current.settings.watchKnowledgeFolder,
   );
+  const resolvedDefaultProjectsDir = resolveOsPath(
+    'defaultProjectsDir',
+    current.settings.defaultProjectsDir,
+  );
+  const resolvedDefaultSeparateGitDir = resolveOsPath(
+    'defaultSeparateGitDir',
+    current.settings.defaultSeparateGitDir,
+  );
 
   // Also ensure mergedPlatformPaths[targetPlatform] reflects the resolved paths for this OS
   mergedPlatformPaths[targetPlatform] = sanitizePlatformPathsForTarget(
@@ -940,6 +966,8 @@ export function parseAndMergePortableSettings(
       chatsFolder: resolvedChatsFolder,
       projectsContextFolder: resolvedProjectsContextFolder,
       watchKnowledgeFolder: resolvedWatchKnowledgeFolder,
+      defaultProjectsDir: resolvedDefaultProjectsDir,
+      defaultSeparateGitDir: resolvedDefaultSeparateGitDir,
     },
     targetPlatform,
   );
@@ -978,6 +1006,8 @@ export function parseAndMergePortableSettings(
     chatsFolder: resolvedChatsFolder,
     projectsContextFolder: resolvedProjectsContextFolder,
     watchKnowledgeFolder: resolvedWatchKnowledgeFolder,
+    defaultProjectsDir: resolvedDefaultProjectsDir,
+    defaultSeparateGitDir: resolvedDefaultSeparateGitDir,
     platformPaths: mergedPlatformPaths,
     settingsSyncHistory: mergedHistory,
     ...(mergedTelegram ? { telegramConfig: mergedTelegram } : {}),
@@ -1122,6 +1152,16 @@ const CORE_PATH_META: Array<{
     label: 'Папка базы знаний Watch',
     description: 'Папка для сохранения сводок наблюдения (.md) и отчётов CI.',
   },
+  {
+    field: 'defaultProjectsDir',
+    label: 'Папка проектов (исходный код)',
+    description: 'Папка по умолчанию, где хранятся рабочие директории проектов.',
+  },
+  {
+    field: 'defaultSeparateGitDir',
+    label: 'Папка внешних Git-репозиториев',
+    description: 'Папка по умолчанию для хранения внешних каталогов .git (--separate-git-dir).',
+  },
 ];
 
 const ALL_PLATFORMS: PlatformKind[] = ['windows', 'linux', 'macos', 'android'];
@@ -1133,7 +1173,13 @@ const ALL_PLATFORMS: PlatformKind[] = ['windows', 'linux', 'macos', 'android'];
 export function findMissingOsPathAliases(input: {
   settings: Pick<
     SettingsState,
-    'platform' | 'chatsFolder' | 'projectsContextFolder' | 'watchKnowledgeFolder' | 'platformPaths'
+    | 'platform'
+    | 'chatsFolder'
+    | 'projectsContextFolder'
+    | 'watchKnowledgeFolder'
+    | 'defaultProjectsDir'
+    | 'defaultSeparateGitDir'
+    | 'platformPaths'
   >;
   projects: ProjectSession[];
   incomingPayload?: Partial<PortableSettingsPayload> | null;

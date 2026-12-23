@@ -11,17 +11,21 @@ import {
   countTreeLeaves,
   createDefaultSplitTree,
   deriveDesktopPanelsFromTree,
+  getDefaultSplitTreeForTier,
   getMinSubtreeSize,
+  getWorkspaceWidthTier,
   MIN_FEED_HEIGHT_PX,
   MIN_FEED_WIDTH_PX,
   MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX,
   MIN_PANE_HEIGHT_PX,
   MIN_PANE_WIDTH_PX,
+  sanitizeLayoutPresetsByTier,
   sanitizeSplitTree,
   setPanePanel,
   splitPaneNode,
   SPLITTER_SIZE_PX,
   togglePanelInSplitTree,
+  toggleWorkspacePaneInSplitTree,
   updateSplitRatio,
   type SplitBranchNode,
 } from './splitLayout';
@@ -40,6 +44,7 @@ describe('splitLayout recursive DevTools builder', () => {
       files: true,
       terminal: false,
       preview: false,
+      git: false,
     });
   });
 
@@ -79,7 +84,6 @@ describe('splitLayout recursive DevTools builder', () => {
 
   it('clamps split ratios so neither child falls below its minimum pixel width or height', () => {
     const tree = createDefaultSplitTree(['files']) as SplitBranchNode;
-    // Container width = 1000px; feed min = 300px, files min = 220px, splitter = 6px -> avail = 994px
     const tooSmall = clampSplitRatioForContainer(tree, 1000, 0.05);
     assert.ok(tooSmall * (1000 - SPLITTER_SIZE_PX) >= MIN_FEED_WIDTH_PX - 1);
 
@@ -102,22 +106,18 @@ describe('splitLayout recursive DevTools builder', () => {
   });
 
   it('computes first-column eligibility from chat workspace width subtracting pinned sidebar', () => {
-    // At 1040px viewport with a 460px pinned sidebar, remaining chat width is 580px (< 606px) -> disabled
     const narrowChat = computeAvailableWorkspaceWidth(1040, true, 460);
     assert.equal(narrowChat, 580);
     assert.equal(canEnableSplitWorkspace(narrowChat), false);
 
-    // Same 1040px viewport with unpinned sidebar -> full 1040px available -> enabled
     const unpinnedChat = computeAvailableWorkspaceWidth(1040, false, 460);
     assert.equal(unpinnedChat, 1040);
     assert.equal(canEnableSplitWorkspace(unpinnedChat), true);
 
-    // Compact 640px desktop window (below lg breakpoint, sidebar is drawer) -> 640px >= 606px -> enabled
     const compactWindow = computeAvailableWorkspaceWidth(640, true, 248);
     assert.equal(compactWindow, 640);
     assert.equal(canEnableSplitWorkspace(compactWindow), true);
 
-    // Mobile phone 480px -> below MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX (606px) -> disabled
     assert.equal(canEnableSplitWorkspace(480), false);
     assert.equal(
       MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX,
@@ -125,32 +125,34 @@ describe('splitLayout recursive DevTools builder', () => {
     );
   });
 
-  it('collapses parent split when closing a pane and protects the last feed pane', () => {
+  it('allows closing any pane (including feed) as long as at least one pane remains', () => {
     let tree = createDefaultSplitTree(['files']);
-    const filesLeaf = collectTreeLeaves(tree).find((l) => l.panel === 'files')!;
     const feedLeaf = collectTreeLeaves(tree).find((l) => l.panel === 'feed')!;
 
-    // Cannot close sole feed pane
-    const afterTryCloseFeed = closePaneNode(tree, feedLeaf.id);
-    assert.equal(countTreeLeaves(afterTryCloseFeed), 2);
+    // Closing feed leaves files as the sole remaining pane
+    const afterCloseFeed = closePaneNode(tree, feedLeaf.id);
+    assert.equal(countTreeLeaves(afterCloseFeed), 1);
+    assert.deepEqual(collectTreePanels(afterCloseFeed), ['files']);
 
-    // Closing files collapses back to single feed leaf
-    tree = closePaneNode(tree, filesLeaf.id);
-    assert.equal(tree.type, 'leaf');
-    assert.equal(tree.panel, 'feed');
+    // Cannot close the very last pane
+    const afterTryCloseLast = closePaneNode(afterCloseFeed, collectTreeLeaves(afterCloseFeed)[0].id);
+    assert.equal(countTreeLeaves(afterTryCloseLast), 1);
+
+    // Reopening feed brings it back cleanly
+    const reopened = toggleWorkspacePaneInSplitTree(afterCloseFeed, 'feed');
+    assert.deepEqual(collectTreePanels(reopened), ['feed', 'files']);
   });
 
-  it('switches panel type in a leaf without losing the sole feed pane', () => {
+  it('allows switching any leaf pane type including feed and supports git panel', () => {
     const tree = createDefaultSplitTree(['files']);
     const filesLeaf = collectTreeLeaves(tree).find((l) => l.panel === 'files')!;
     const feedLeaf = collectTreeLeaves(tree).find((l) => l.panel === 'feed')!;
 
-    const switched = setPanePanel(tree, filesLeaf.id, 'terminal');
-    assert.deepEqual(collectTreePanels(switched), ['feed', 'terminal']);
+    const switched = setPanePanel(tree, filesLeaf.id, 'git');
+    assert.deepEqual(collectTreePanels(switched), ['feed', 'git']);
 
-    // Cannot switch sole feed pane into preview
-    const blockedFeedSwitch = setPanePanel(switched, feedLeaf.id, 'preview');
-    assert.deepEqual(collectTreePanels(blockedFeedSwitch), ['feed', 'terminal']);
+    const feedSwitched = setPanePanel(switched, feedLeaf.id, 'preview');
+    assert.deepEqual(collectTreePanels(feedSwitched), ['preview', 'git']);
   });
 
   it('toggles panels from toolbar and updates split ratios cleanly', () => {
@@ -169,12 +171,25 @@ describe('splitLayout recursive DevTools builder', () => {
     assert.deepEqual(collectTreePanels(tree), ['feed', 'terminal']);
   });
 
-  it('sanitizes persisted or malformed split trees and always recovers feed', () => {
-    const recovered = sanitizeSplitTree({ type: 'leaf', id: 'only-files', panel: 'files' });
-    assert.ok(collectTreePanels(recovered).includes('feed'));
-    assert.ok(collectTreePanels(recovered).includes('files'));
+  it('sanitizes persisted split trees without forcibly injecting feed and supports width tiers', () => {
+    const onlyFiles = sanitizeSplitTree({ type: 'leaf', id: 'only-files', panel: 'files' });
+    assert.deepEqual(collectTreePanels(onlyFiles), ['files']);
 
     const fallback = sanitizeSplitTree('corrupt-json', ['plan']);
     assert.deepEqual(collectTreePanels(fallback), ['feed', 'plan']);
+
+    assert.equal(getWorkspaceWidthTier(480), 'cols1');
+    assert.equal(getWorkspaceWidthTier(720), 'cols2');
+    assert.equal(getWorkspaceWidthTier(1180), 'cols3');
+    assert.equal(getWorkspaceWidthTier(1600), 'cols4');
+
+    const presets = sanitizeLayoutPresetsByTier({
+      cols1: { type: 'leaf', id: 'c1', panel: 'feed' },
+      cols3: getDefaultSplitTreeForTier('cols3'),
+      invalidTier: { type: 'leaf', id: 'bad', panel: 'files' },
+    });
+    assert.deepEqual(collectTreePanels(presets.cols1!), ['feed']);
+    assert.ok(collectTreePanels(presets.cols3!).includes('terminal'));
+    assert.equal((presets as Record<string, unknown>).invalidTier, undefined);
   });
 });

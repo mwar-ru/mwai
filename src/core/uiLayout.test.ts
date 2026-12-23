@@ -111,7 +111,7 @@ test('parsePersistedUiNavState restores valid mode, ids, panels, and desktop tab
       activeChatId: 'chat-2',
       activeProjectId: 'proj-9',
       agentSideTabDesktop: 'terminal',
-      agentDesktopPanels: { plan: false, files: true, terminal: true, preview: false },
+      agentDesktopPanels: { plan: false, files: true, terminal: true, preview: false, git: false },
     },
   );
   assert.deepEqual(parsePersistedUiNavState('{invalid'), {});
@@ -123,14 +123,14 @@ test('parsePersistedUiNavState restores valid mode, ids, panels, and desktop tab
     parsePersistedUiNavState(
       JSON.stringify({ agentPanelOrder: ['preview', 'terminal', 'invalid', 'preview'] }),
     ),
-    { agentPanelOrder: ['preview', 'terminal', 'plan', 'files'] },
+    { agentPanelOrder: ['preview', 'terminal', 'plan', 'files', 'git'] },
   );
 });
 
 test('reorderAgentPanelOrder and sanitizeAgentPanelOrder drive desktop column order', () => {
-  assert.deepEqual(sanitizeAgentPanelOrder(['terminal', 'bogus']), ['terminal', 'plan', 'files', 'preview']);
+  assert.deepEqual(sanitizeAgentPanelOrder(['terminal', 'bogus']), ['terminal', 'plan', 'files', 'preview', 'git']);
   const moved = reorderAgentPanelOrder(DEFAULT_AGENT_PANEL_ORDER, 'preview', 'plan');
-  assert.deepEqual(moved, ['preview', 'plan', 'files', 'terminal']);
+  assert.deepEqual(moved, ['preview', 'plan', 'files', 'terminal', 'git']);
 
   const panels = resolveInitialDesktopPanels({ plan: true, files: false, terminal: true, preview: true });
   assert.deepEqual(getActiveDesktopPanelTabs(panels, true, moved), ['preview', 'plan', 'terminal']);
@@ -300,7 +300,7 @@ test('multi-row grid distributes panels across 1, 2, or 3 rows and moves panels 
 
   // Reordering panel left/right in visible list
   const swapped = moveAgentPanelDirection([...all4], [...all4], 'files', 'prev');
-  assert.deepEqual(swapped, ['files', 'plan', 'terminal', 'preview']);
+  assert.deepEqual(swapped, ['files', 'plan', 'terminal', 'preview', 'git']);
 
   assert.deepEqual(clampGridRowRatios([0.5, 0.25, 0.25], 3), [0.5, 0.25, 0.25]);
   assert.equal(clampGridRowRatios(undefined, 3).length, 3);

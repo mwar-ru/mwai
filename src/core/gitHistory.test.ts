@@ -1,0 +1,73 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import type { ProjectSession } from '../types/mwai';
+import {
+  buildDemoGitHistory,
+  collectUniqueCommitPaths,
+  extractDiffForFile,
+  filterGitHistoryByFile,
+  parseUnifiedDiff,
+} from './gitHistory';
+
+test('parseUnifiedDiff extracts files, hunks, line numbers, and stats accurately', () => {
+  const raw = [
+    'diff --git a/src/app.ts b/src/app.ts',
+    'index 1111111..2222222 100644',
+    '--- a/src/app.ts',
+    '+++ b/src/app.ts',
+    '@@ -10,4 +10,5 @@ export function demo() {',
+    ' const a = 1;',
+    '-const b = 2;',
+    '+const b = 3;',
+    '+const c = 4;',
+    ' return a + b;',
+    'diff --git a/README.md b/README.md',
+    'new file mode 100644',
+    '--- /dev/null',
+    '+++ b/README.md',
+    '@@ -0,0 +1,2 @@',
+    '+# Hello',
+    '+World',
+  ].join('\n');
+
+  const parsed = parseUnifiedDiff(raw);
+  assert.equal(parsed.files.length, 2);
+  assert.equal(parsed.totalAdditions, 4);
+  assert.equal(parsed.totalDeletions, 1);
+
+  const first = parsed.files[0];
+  assert.equal(first.path, 'src/app.ts');
+  assert.equal(first.additions, 2);
+  assert.equal(first.deletions, 1);
+
+  const delLine = first.lines.find((l) => l.kind === 'del');
+  const addLine = first.lines.find((l) => l.kind === 'add');
+  assert.equal(delLine?.oldLine, 11);
+  assert.equal(delLine?.text, 'const b = 2;');
+  assert.equal(addLine?.newLine, 11);
+  assert.equal(addLine?.text, 'const b = 3;');
+});
+
+test('filterGitHistoryByFile and extractDiffForFile narrow commits and diff to one file', () => {
+  const commits = buildDemoGitHistory({
+    id: 'p1',
+    name: 'mwai-demo',
+    gitBranch: 'main',
+    files: [
+      { name: 'App.tsx', path: 'src/App.tsx', kind: 'file' },
+      { name: 'util.ts', path: 'src/util.ts', kind: 'file' },
+      { name: 'README.md', path: 'README.md', kind: 'file' },
+    ],
+  } as ProjectSession);
+
+  assert.equal(commits.length, 3);
+  const paths = collectUniqueCommitPaths(commits);
+  assert.deepEqual(paths, ['README.md', 'src/App.tsx', 'src/util.ts']);
+
+  const forUtil = filterGitHistoryByFile(commits, 'src/util.ts');
+  assert.equal(forUtil.length, 2);
+
+  const onlyReadmeDiff = extractDiffForFile(commits[0].diff ?? '', 'README.md');
+  assert.ok(onlyReadmeDiff.includes('diff --git a/README.md b/README.md'));
+  assert.ok(!onlyReadmeDiff.includes('diff --git a/src/App.tsx b/src/App.tsx'));
+});

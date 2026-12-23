@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Eye,
   FolderOpen,
+  GitCommitHorizontal,
   Globe,
   GripVertical,
   LayoutGrid,
@@ -52,6 +53,8 @@ export interface TopBarAgentControls {
   onOpenWatchDigest?: () => void;
   onCheckCiWatchNow?: () => void;
   onWatchInlineChange?: (inline: boolean) => void;
+  feedVisible?: boolean;
+  onToggleFeedPane?: () => void;
 }
 
 export interface TopBarChatInfo {
@@ -169,8 +172,11 @@ export function TopBar({
         preview: agentControls.isWideMultiColumn
           ? Boolean(agentControls.desktopPanels?.preview)
           : agentControls.sideTab === 'preview',
+        git: agentControls.isWideMultiColumn
+          ? Boolean(agentControls.desktopPanels?.git)
+          : agentControls.sideTab === 'git',
       }
-    : { plan: false, files: false, terminal: false, preview: false };
+    : { plan: false, files: false, terminal: false, preview: false, git: false };
 
   // Responsive single-row collapse thresholds — context % ALWAYS stays visible
   const showWordmarkInline = headerWidth >= 430;
@@ -401,7 +407,24 @@ export function TopBar({
 
   const renderPanelToggles = (inDrawer: boolean) => {
     if (!agentControls) return null;
-    return panelOrder.map((panelKey, idx) => {
+    const reopenFeedBtn =
+      agentControls.onToggleFeedPane && agentControls.feedVisible === false ? (
+        <button
+          key="reopen-feed"
+          type="button"
+          data-testid="agent-reopen-feed"
+          onClick={() => {
+            agentControls.onToggleFeedPane?.();
+            if (inDrawer) setDrawerOpenSafe(false);
+          }}
+          title="Вернуть блок «Диалог» в рабочую область"
+          className="inline-flex h-7 items-center gap-1 rounded-lg border border-sky-500/45 bg-sky-500/15 px-2 text-[0.71875rem] font-medium text-sky-700 transition-colors hover:bg-sky-500/25 dark:text-sky-200"
+        >
+          <MessageSquare className="h-3.5 w-3.5" />
+          {(inDrawer || showPanelLabelsInline) && <span>Диалог</span>}
+        </button>
+      ) : null;
+    const items = panelOrder.map((panelKey, idx) => {
       const isActive = activeByKey[panelKey];
       const isDropTarget =
         !inDrawer && draggedTab !== null && draggedTab !== panelKey && dragOverTab === panelKey;
@@ -412,7 +435,9 @@ export function TopBar({
             ? { icon: <FolderOpen className="h-3.5 w-3.5" />, label: 'Файлы' }
             : panelKey === 'terminal'
               ? { icon: <Terminal className="h-3.5 w-3.5" />, label: 'PTY' }
-              : { icon: <Globe className="h-3.5 w-3.5" />, label: 'Демо' };
+              : panelKey === 'git'
+                ? { icon: <GitCommitHorizontal className="h-3.5 w-3.5" />, label: 'Git' }
+                : { icon: <Globe className="h-3.5 w-3.5" />, label: 'Демо' };
       const panelMenu =
         !inDrawer && agentControls.onReorderPanel
           ? bindContextMenu(() => {
@@ -491,6 +516,7 @@ export function TopBar({
         </button>
       );
     });
+    return reopenFeedBtn ? [reopenFeedBtn, ...items] : items;
   };
 
   const activeScopeTitle =

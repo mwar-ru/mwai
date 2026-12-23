@@ -739,6 +739,54 @@ async fn get_project_git_status(
 }
 
 #[tauri::command]
+async fn git_history_list(
+    state: State<'_, SharedState>,
+    project_id: String,
+    file_path: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<project::GitHistoryCommitDto>, String> {
+    let (root_path, git_dir_override) = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| (p.root_path.clone(), p.git_dir_override.clone()))
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::get_git_history_list(
+        &root_path,
+        git_dir_override.as_deref(),
+        file_path.as_deref(),
+        limit,
+    )
+}
+
+#[tauri::command]
+async fn git_commit_detail(
+    state: State<'_, SharedState>,
+    project_id: String,
+    hash: String,
+    file_path: Option<String>,
+) -> Result<String, String> {
+    let (root_path, git_dir_override) = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| (p.root_path.clone(), p.git_dir_override.clone()))
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::get_git_commit_detail(
+        &root_path,
+        git_dir_override.as_deref(),
+        &hash,
+        file_path.as_deref(),
+    )
+}
+
+#[tauri::command]
 async fn inspect_project_git_sync(
     state: State<'_, SharedState>,
     project_id: Option<String>,
@@ -3061,6 +3109,8 @@ pub fn run() {
             run_project_shell_command,
             open_external_terminal,
             get_project_git_status,
+            git_history_list,
+            git_commit_detail,
             inspect_project_git_sync,
             sync_project_git_pull,
             upsert_mcp_server,

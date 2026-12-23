@@ -58,20 +58,29 @@ import {
   MIN_FEED_WIDTH_PX,
   canEnableSplitWorkspace,
   closePaneNode,
+  collectTreePanels,
   computeAvailableWorkspaceWidth,
   countTreeLeaves,
   createDefaultSplitTree,
   deriveDesktopPanelsFromTree,
+  getDefaultSplitTreeForTier,
   getMinSubtreeSize,
+  getWorkspaceWidthTier,
+  getWorkspaceWidthTierLabel,
+  sanitizeLayoutPresetsByTier,
   sanitizeSplitTree,
   setPanePanel,
   splitPaneNode,
   togglePanelInSplitTree,
+  toggleWorkspacePaneInSplitTree,
   updateSplitRatio,
+  type LayoutPresetsByTier,
   type SplitDirection,
   type SplitLayoutNode,
   type WorkspacePaneKind,
+  type WorkspaceWidthTier,
 } from './core/splitLayout';
+import type { GitHistoryCommit } from './core/gitHistory';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
   SEED_CHATS,
@@ -562,6 +571,7 @@ interface PersistedWorkspace {
   agentDesktopPanels?: AgentDesktopPanels;
   agentPanelOrder?: AgentPanelKey[];
   workspaceSplitTree?: SplitLayoutNode;
+  layoutPresetsByTier?: LayoutPresetsByTier;
   filesPanelLayoutMode?: FilesPanelLayoutMode;
   filesPanelSplitRatio?: number;
   providers: ProviderConfig[];
@@ -668,6 +678,9 @@ function loadWorkspace(): PersistedWorkspace {
               parsed.agentDesktopPanels ??
               resolveInitialDesktopPanels(undefined, resolvedDesktopTab),
           ),
+          layoutPresetsByTier: sanitizeLayoutPresetsByTier(
+            nav.layoutPresetsByTier ?? parsed.layoutPresetsByTier ?? parsed.settings?.layoutPresetsByTier,
+          ),
           filesPanelLayoutMode: nav.filesPanelLayoutMode ?? parsed.filesPanelLayoutMode ?? 'auto',
           filesPanelSplitRatio: clampFilesSplitRatio(
             nav.filesPanelSplitRatio ?? parsed.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO,
@@ -720,6 +733,7 @@ function loadWorkspace(): PersistedWorkspace {
       nav.workspaceSplitTree,
       nav.agentDesktopPanels ?? resolveInitialDesktopPanels(undefined, nav.agentSideTabDesktop),
     ),
+    layoutPresetsByTier: sanitizeLayoutPresetsByTier(nav.layoutPresetsByTier),
     filesPanelLayoutMode: nav.filesPanelLayoutMode ?? 'auto',
     filesPanelSplitRatio: clampFilesSplitRatio(nav.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO),
     providers: seeded.providers,
@@ -881,6 +895,12 @@ export default function App() {
       resolveInitialDesktopPanels(initial.agentDesktopPanels, initial.agentSideTabDesktop),
     ),
   );
+  const [layoutPresetsByTier, setLayoutPresetsByTier] = useState<LayoutPresetsByTier>(() =>
+    sanitizeLayoutPresetsByTier(initial.layoutPresetsByTier ?? initial.settings.layoutPresetsByTier),
+  );
+  const layoutPresetsByTierRef = useRef<LayoutPresetsByTier>(layoutPresetsByTier);
+  layoutPresetsByTierRef.current = layoutPresetsByTier;
+  const lastWorkspaceTierRef = useRef<WorkspaceWidthTier | null>(null);
   const [filesPanelLayoutMode, setFilesPanelLayoutMode] = useState<FilesPanelLayoutMode>(
     () => initial.filesPanelLayoutMode ?? 'auto',
   );
@@ -1005,6 +1025,9 @@ export default function App() {
   const [terminalSearchFocusNonce, setTerminalSearchFocusNonce] = useState(0);
   const [previewSearchOpen, setPreviewSearchOpen] = useState(false);
   const [previewSearchFocusNonce, setPreviewSearchFocusNonce] = useState(0);
+  const [gitSearchOpen, setGitSearchOpen] = useState(false);
+  const [gitSearchFocusNonce, setGitSearchFocusNonce] = useState(0);
+  const [gitFileFilter, setGitFileFilter] = useState<string | null>(null);
   const [watchInlineInTopBar, setWatchInlineInTopBar] = useState(false);
   const mainWorkspaceRef = useRef<HTMLElement | null>(null);
   const [measuredWorkspaceWidth, setMeasuredWorkspaceWidth] = useState<number>(0);
@@ -1015,7 +1038,11 @@ export default function App() {
   );
   const effectiveWorkspaceWidth =
     measuredWorkspaceWidth > 0 ? measuredWorkspaceWidth : fallbackWorkspaceWidth;
-  const canUseSplitWorkspace = canEnableSplitWorkspace(effectiveWorkspaceWidth);
+  const activeWorkspaceTier = getWorkspaceWidthTier(effectiveWorkspaceWidth);
+  const activeWorkspaceTierRef = useRef<WorkspaceWidthTier>(activeWorkspaceTier);
+  activeWorkspaceTierRef.current = activeWorkspaceTier;
+  const canUseSplitWorkspace = true;
+  void canEnableSplitWorkspace;
   const [topbarDrawerOpen, setTopbarDrawerOpen] = useState(false);
   const [activeSearchZone, setActiveSearchZone] = useState<SearchZone>('feed');
   const lastPointerZoneRef = useRef<SearchZone | null>(null);
@@ -1420,7 +1447,8 @@ export default function App() {
         return;
       }
       const deltaX = moveEvent.clientX - startX;
-      const nextVal = isRightSidePanel ? startWidth - deltaX : startWidth + deltaX;
+      const safeStartWidth = startWidth ?? 320;
+      const nextVal = isRightSidePanel ? safeStartWidth - deltaX : safeStartWidth + deltaX;
       if (which === 'sidebar') {
         const clampedSidebar = clampSidebarWidthForWorkspace(
           nextVal,
@@ -1465,6 +1493,7 @@ export default function App() {
         agentDesktopPanels,
         agentPanelOrder,
         workspaceSplitTree,
+        layoutPresetsByTier,
         filesPanelLayoutMode,
         filesPanelSplitRatio,
       });
@@ -1481,6 +1510,7 @@ export default function App() {
     agentDesktopPanels,
     agentPanelOrder,
     workspaceSplitTree,
+    layoutPresetsByTier,
     filesPanelLayoutMode,
     filesPanelSplitRatio,
   ]);
@@ -1500,6 +1530,7 @@ export default function App() {
         agentDesktopPanels,
         agentPanelOrder,
         workspaceSplitTree,
+        layoutPresetsByTier,
         filesPanelLayoutMode,
         filesPanelSplitRatio,
         providers,
@@ -1526,6 +1557,7 @@ export default function App() {
     agentDesktopPanels,
     agentPanelOrder,
     workspaceSplitTree,
+    layoutPresetsByTier,
     filesPanelLayoutMode,
     filesPanelSplitRatio,
     providers,
@@ -4581,9 +4613,63 @@ export default function App() {
     setAgentSideTabDesktop(nextPrimary);
   };
 
+  const skipTierPersistRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    if (lastWorkspaceTierRef.current === null) {
+      lastWorkspaceTierRef.current = activeWorkspaceTier;
+      if (!layoutPresetsByTierRef.current[activeWorkspaceTier]) {
+        const nextPresets = { ...layoutPresetsByTierRef.current, [activeWorkspaceTier]: workspaceSplitTree };
+        layoutPresetsByTierRef.current = nextPresets;
+        setLayoutPresetsByTier(nextPresets);
+      }
+      return;
+    }
+    if (lastWorkspaceTierRef.current === activeWorkspaceTier) return;
+    lastWorkspaceTierRef.current = activeWorkspaceTier;
+    const saved = layoutPresetsByTierRef.current[activeWorkspaceTier];
+    const nextTree = saved ? sanitizeSplitTree(saved) : getDefaultSplitTreeForTier(activeWorkspaceTier);
+    skipTierPersistRef.current = true;
+    setWorkspaceSplitTree(nextTree);
+    syncDerivedPanelsFromSplitTree(nextTree);
+  }, [activeWorkspaceTier]);
+
+  useEffect(() => {
+    if (lastWorkspaceTierRef.current === null) return;
+    if (skipTierPersistRef.current) {
+      skipTierPersistRef.current = false;
+      return;
+    }
+    const tier = activeWorkspaceTierRef.current;
+    const prevTree = layoutPresetsByTierRef.current[tier];
+    if (prevTree === workspaceSplitTree) return;
+    const nextPresets = { ...layoutPresetsByTierRef.current, [tier]: workspaceSplitTree };
+    layoutPresetsByTierRef.current = nextPresets;
+    setLayoutPresetsByTier(nextPresets);
+    setSettings((prev) => ({
+      ...prev,
+      layoutPresetsByTier: {
+        ...(prev.layoutPresetsByTier ?? {}),
+        [tier]: workspaceSplitTree,
+      },
+    }));
+  }, [workspaceSplitTree]);
+
   const handleToggleDesktopPanel = (panel: keyof AgentDesktopPanels) => {
     setWorkspaceSplitTree((prev) => {
       const next = togglePanelInSplitTree(prev, panel);
+      syncDerivedPanelsFromSplitTree(next);
+      return next;
+    });
+  };
+
+  const handleToggleFeedPane = () => {
+    setWorkspaceSplitTree((prev) => {
+      const next = toggleWorkspacePaneInSplitTree(
+        prev,
+        'feed',
+        activeWorkspaceTierRef.current === 'cols1' ? 'vertical' : 'horizontal',
+      );
       syncDerivedPanelsFromSplitTree(next);
       return next;
     });
@@ -4622,10 +4708,50 @@ export default function App() {
   };
 
   const handleResetWorkspaceLayout = () => {
-    const next = createDefaultSplitTree(['files']);
+    const next = getDefaultSplitTreeForTier(activeWorkspaceTierRef.current);
     setWorkspaceSplitTree(next);
     syncDerivedPanelsFromSplitTree(next);
-    showToast('Макет блоков сброшен к стандартному');
+    showToast(`Макет блоков сброшен (${getWorkspaceWidthTierLabel(activeWorkspaceTierRef.current)})`);
+  };
+
+  const handleOpenFileGitHistory = (relPath: string) => {
+    setGitFileFilter(relPath);
+    setWorkspaceSplitTree((prev) => {
+      const hasGit = collectTreePanels(prev).includes('git');
+      if (hasGit) return prev;
+      const next = togglePanelInSplitTree(prev, 'git');
+      syncDerivedPanelsFromSplitTree(next);
+      return next;
+    });
+  };
+
+  const handleLoadGitHistory = async (
+    projectId: string,
+    filePath: string | null,
+  ): Promise<GitHistoryCommit[]> => {
+    if (!isTauriRuntime()) {
+      throw new Error('use_demo_fallback');
+    }
+    const res = await invokeBackend<GitHistoryCommit[]>('git_history_list', {
+      projectId,
+      filePath,
+      limit: 80,
+    });
+    return Array.isArray(res) ? res : [];
+  };
+
+  const handleLoadGitCommitDiff = async (
+    projectId: string,
+    hash: string,
+    filePath: string | null,
+  ): Promise<string> => {
+    if (!isTauriRuntime()) return '';
+    const res = await invokeBackend<string>('git_commit_detail', {
+      projectId,
+      hash,
+      filePath,
+    });
+    return typeof res === 'string' ? res : '';
   };
 
   const getCurrentContextualSearchZone = (): SearchZone => {
@@ -4642,12 +4768,16 @@ export default function App() {
     const isPreviewPanelVisible =
       mode === 'agent' &&
       (!canUseSplitWorkspace ? agentSideTab === 'preview' : Boolean(desktopPanelsFromSplit.preview));
+    const isGitPanelVisible =
+      mode === 'agent' &&
+      (!canUseSplitWorkspace ? agentSideTab === 'git' : Boolean(desktopPanelsFromSplit.git));
     const isSidebarVisible = (!isVerticalLayout && sidebarPinned) || sidebarMobileOpen;
     return resolveContextualSearchZone({
       sidebarMobileOpen,
       filesVisible: isFilesPanelVisible,
       terminalVisible: isTerminalPanelVisible,
       previewVisible: isPreviewPanelVisible,
+      gitVisible: isGitPanelVisible,
       sidebarVisible: isSidebarVisible,
       activeElementZone: extractSearchZoneFromElement(activeEl),
       lastPointerZone: lastPointerZoneRef.current,
@@ -4666,6 +4796,9 @@ export default function App() {
     }
     if (zone === 'preview') {
       return !canUseSplitWorkspace ? agentSideTab === 'preview' : Boolean(desktopPanelsFromSplit.preview);
+    }
+    if (zone === 'git') {
+      return !canUseSplitWorkspace ? agentSideTab === 'git' : Boolean(desktopPanelsFromSplit.git);
     }
     return false;
   };
@@ -4691,6 +4824,11 @@ export default function App() {
     if (zone === 'preview' && isSearchZoneAvailable('preview')) {
       setPreviewSearchOpen(true);
       setPreviewSearchFocusNonce((n) => n + 1);
+      return;
+    }
+    if (zone === 'git' && isSearchZoneAvailable('git')) {
+      setGitSearchOpen(true);
+      setGitSearchFocusNonce((n) => n + 1);
       return;
     }
     setFindOpen(true);
@@ -7875,6 +8013,18 @@ export default function App() {
               typeof tc.args?.repo === 'string' && tc.args.repo.trim()
                 ? tc.args.repo
                 : curProj.remoteRepo;
+            const defaultSepGitBase = settingsRef.current.defaultSeparateGitDir?.trim();
+            const shouldUseDefaultSeparateGit =
+              tc.name === 'git_init' &&
+              settingsRef.current.defaultGitStorageMode === 'separate_dir' &&
+              Boolean(defaultSepGitBase) &&
+              !String(tc.args?.separate_git_dir ?? tc.args?.separateGitDir ?? '').trim();
+            const autoSepGitDir = shouldUseDefaultSeparateGit && defaultSepGitBase
+              ? joinProjectPath(
+                  defaultSepGitBase,
+                  `${curProj.name.trim().replace(/[^a-zA-Z0-9._-]+/g, '-') || curProj.id}.git`,
+                )
+              : null;
             const effectiveArgs =
               (tc.name === 'git_ci_status' ||
                 tc.name === 'git_ci_wait' ||
@@ -7886,7 +8036,9 @@ export default function App() {
                     !tc.args?.repo &&
                     !tc.args?.project_name
                   ? { ...tc.args, name: curProj.remoteRepo || curProj.name }
-                  : tc.args;
+                  : autoSepGitDir
+                    ? { ...tc.args, separate_git_dir: autoSepGitDir }
+                    : tc.args;
 
             const permEval = evaluateAgentToolPermission({
               toolName: tc.name,
@@ -13086,6 +13238,8 @@ export default function App() {
                   void pollCiWatchForProject(activeProject.id, true);
                 },
                 onWatchInlineChange: setWatchInlineInTopBar,
+                feedVisible: collectTreePanels(workspaceSplitTree).includes('feed'),
+                onToggleFeedPane: handleToggleFeedPane,
               }
             : undefined
         }
@@ -13316,9 +13470,13 @@ export default function App() {
                           projectName={activeProject.name}
                           canSplitHorizontal={canSplitHorizontal}
                           canSplitVertical={canSplitVertical}
+                          canClose={countTreeLeaves(workspaceSplitTree) > 1}
                           showReset={countTreeLeaves(workspaceSplitTree) > 1}
+                          tierLabel={getWorkspaceWidthTierLabel(activeWorkspaceTier)}
                           onSplitHorizontal={() => onSplit('horizontal')}
                           onSplitVertical={() => onSplit('vertical')}
+                          onClose={onClose}
+                          onChangePanel={onChangePanel}
                           onResetLayout={handleResetWorkspaceLayout}
                         />
                         <MessageFeed
@@ -13477,6 +13635,14 @@ export default function App() {
                           showGitignoredFiles: !prev.showGitignoredFiles,
                         }))
                       }
+                      gitFileFilter={gitFileFilter}
+                      onChangeGitFileFilter={setGitFileFilter}
+                      onOpenFileGitHistory={handleOpenFileGitHistory}
+                      onLoadGitHistory={isTauriRuntime() ? handleLoadGitHistory : undefined}
+                      onLoadGitCommitDiff={isTauriRuntime() ? handleLoadGitCommitDiff : undefined}
+                      gitSearchOpen={gitSearchOpen}
+                      onGitSearchOpenChange={setGitSearchOpen}
+                      gitSearchFocusNonce={gitSearchFocusNonce}
                       platform={settings.platform}
                       isTauri={isTauriRuntime()}
                       isAgentRunning={isCurrentScopeBusy}
@@ -13692,6 +13858,14 @@ export default function App() {
                         showGitignoredFiles: !prev.showGitignoredFiles,
                       }))
                     }
+                    gitFileFilter={gitFileFilter}
+                    onChangeGitFileFilter={setGitFileFilter}
+                    onOpenFileGitHistory={handleOpenFileGitHistory}
+                    onLoadGitHistory={isTauriRuntime() ? handleLoadGitHistory : undefined}
+                    onLoadGitCommitDiff={isTauriRuntime() ? handleLoadGitCommitDiff : undefined}
+                    gitSearchOpen={gitSearchOpen}
+                    onGitSearchOpenChange={setGitSearchOpen}
+                    gitSearchFocusNonce={gitSearchFocusNonce}
                     onAddSlashCommand={handleAddSlashCommand}
                     onDeleteSlashCommand={handleDeleteSlashCommand}
                     onClose={() => handleChangeAgentSideTab('none')}

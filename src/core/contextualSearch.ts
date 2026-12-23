@@ -1,12 +1,13 @@
 import type { ChatSession, ProjectFileNode, ProjectSession } from '../types/mwai';
 
-export type SearchZone = 'feed' | 'files' | 'terminal' | 'preview' | 'sidebar';
+export type SearchZone = 'feed' | 'files' | 'terminal' | 'preview' | 'git' | 'sidebar';
 
 export interface ContextualSearchZoneInput {
   sidebarMobileOpen: boolean;
   filesVisible: boolean;
   terminalVisible?: boolean;
   previewVisible?: boolean;
+  gitVisible?: boolean;
   sidebarVisible: boolean;
   activeElementZone: SearchZone | null;
   lastPointerZone: SearchZone | null;
@@ -25,6 +26,7 @@ export function resolveContextualSearchZone(input: ContextualSearchZoneInput): S
     if (zone === 'files') return input.filesVisible;
     if (zone === 'terminal') return Boolean(input.terminalVisible);
     if (zone === 'preview') return Boolean(input.previewVisible);
+    if (zone === 'git') return Boolean(input.gitVisible);
     if (zone === 'sidebar') return input.sidebarVisible;
     return false;
   };
@@ -44,6 +46,7 @@ export function getSearchZoneLabel(zone: SearchZone, desktop: boolean): string {
   if (zone === 'files') return `Поиск по файлам${hint}`;
   if (zone === 'terminal') return `Поиск по терминалу${hint}`;
   if (zone === 'preview') return `Поиск по HTML-демо${hint}`;
+  if (zone === 'git') return `Поиск по истории Git${hint}`;
   if (zone === 'sidebar') return `Поиск по чатам и проектам${hint}`;
   return `Поиск по сообщениям${hint}`;
 }
@@ -129,6 +132,7 @@ export function extractSearchZoneFromElement(target: EventTarget | null): Search
     val === 'files' ||
     val === 'terminal' ||
     val === 'preview' ||
+    val === 'git' ||
     val === 'sidebar'
   ) {
     return val;

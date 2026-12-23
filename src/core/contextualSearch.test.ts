@@ -58,6 +58,7 @@ test('resolveContextualSearchZone prioritizes mobile drawer, focused element, la
   assert.equal(getSearchZoneLabel('files', true), 'Поиск по файлам (Ctrl+F)');
   assert.equal(getSearchZoneLabel('terminal', true), 'Поиск по терминалу (Ctrl+F)');
   assert.equal(getSearchZoneLabel('preview', false), 'Поиск по HTML-демо');
+  assert.equal(getSearchZoneLabel('git', true), 'Поиск по истории Git (Ctrl+F)');
   assert.equal(getSearchZoneLabel('sidebar', false), 'Поиск по чатам и проектам');
 
   assert.equal(
@@ -71,6 +72,19 @@ test('resolveContextualSearchZone prioritizes mobile drawer, focused element, la
       lastPointerZone: 'feed',
     }),
     'terminal',
+  );
+  assert.equal(
+    resolveContextualSearchZone({
+      sidebarMobileOpen: false,
+      filesVisible: true,
+      terminalVisible: false,
+      previewVisible: true,
+      gitVisible: true,
+      sidebarVisible: true,
+      activeElementZone: null,
+      lastPointerZone: 'git',
+    }),
+    'git',
   );
   assert.equal(
     resolveContextualSearchZone({

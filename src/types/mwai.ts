@@ -1,3 +1,5 @@
+import type { LayoutPresetsByTier } from '../core/splitLayout';
+
 export type AppMode = 'chat' | 'agent';
 export type AgentPolicy = 'auto' | 'plan' | 'build' | 'watch';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
@@ -441,6 +443,8 @@ export interface PlatformPathsConfig {
   chatsFolder?: string;
   projectsContextFolder?: string;
   watchKnowledgeFolder?: string;
+  defaultProjectsDir?: string;
+  defaultSeparateGitDir?: string;
 }
 
 export interface SettingsSyncHistoryEntry {
@@ -483,6 +487,14 @@ export interface SettingsState {
   chatsFolder: string;
   projectsContextFolder: string;
   watchKnowledgeFolder?: string;
+  /** Default parent folder where project source code repositories are stored. */
+  defaultProjectsDir?: string;
+  /** Default parent folder for external Git directories (`git init --separate-git-dir`). */
+  defaultSeparateGitDir?: string;
+  /** Default Git storage strategy when initializing a new repository. */
+  defaultGitStorageMode?: 'in_project' | 'separate_dir';
+  /** Per-width-breakpoint saved split layouts synced in app config. */
+  layoutPresetsByTier?: LayoutPresetsByTier;
   platformPaths?: Partial<Record<PlatformKind, PlatformPathsConfig>>;
   watchDigestTemplate?: string;
   watchAiAnalysis?: WatchAiAnalysisConfig;

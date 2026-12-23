@@ -61,8 +61,29 @@ export function canEnableSplitWorkspace(workspaceWidthPx: number): boolean {
   return Number.isFinite(workspaceWidthPx) && workspaceWidthPx >= MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX;
 }
 
-const VALID_PANELS = new Set<WorkspacePaneKind>(['feed', 'plan', 'files', 'terminal', 'preview']);
-const SIDE_PANEL_CYCLE: AgentPanelKey[] = ['files', 'terminal', 'plan', 'preview'];
+export type WorkspaceWidthTier = 'cols1' | 'cols2' | 'cols3' | 'cols4';
+
+export const TIER_BREAKPOINT_COLS2_PX = MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX;
+export const TIER_BREAKPOINT_COLS3_PX = 1000;
+export const TIER_BREAKPOINT_COLS4_PX = 1400;
+
+export function getWorkspaceWidthTier(workspaceWidthPx: number): WorkspaceWidthTier {
+  const safeW = Number.isFinite(workspaceWidthPx) ? workspaceWidthPx : 0;
+  if (safeW >= TIER_BREAKPOINT_COLS4_PX) return 'cols4';
+  if (safeW >= TIER_BREAKPOINT_COLS3_PX) return 'cols3';
+  if (safeW >= TIER_BREAKPOINT_COLS2_PX) return 'cols2';
+  return 'cols1';
+}
+
+export function getWorkspaceWidthTierLabel(tier: WorkspaceWidthTier): string {
+  if (tier === 'cols4') return '4+ ст.';
+  if (tier === 'cols3') return '3 ст.';
+  if (tier === 'cols2') return '2 ст.';
+  return '1 ст.';
+}
+
+const VALID_PANELS = new Set<WorkspacePaneKind>(['feed', 'plan', 'files', 'terminal', 'preview', 'git']);
+const SIDE_PANEL_CYCLE: AgentPanelKey[] = ['files', 'terminal', 'git', 'plan', 'preview'];
 
 let nextNodeCounter = 1;
 export function createSplitNodeId(prefix: 'leaf' | 'split' = 'leaf'): string {
@@ -180,10 +201,11 @@ export function createDefaultSplitTree(
   let sidePanels: AgentPanelKey[] = [];
   if (Array.isArray(openPanels)) {
     sidePanels = openPanels.filter(
-      (p): p is AgentPanelKey => p === 'plan' || p === 'files' || p === 'terminal' || p === 'preview',
+      (p): p is AgentPanelKey =>
+        p === 'plan' || p === 'files' || p === 'terminal' || p === 'preview' || p === 'git',
     );
   } else if (openPanels && typeof openPanels === 'object') {
-    sidePanels = (['files', 'plan', 'terminal', 'preview'] as AgentPanelKey[]).filter(
+    sidePanels = (['files', 'git', 'plan', 'terminal', 'preview'] as AgentPanelKey[]).filter(
       (k) => Boolean(openPanels[k]),
     );
   } else {
@@ -279,12 +301,6 @@ export function closePaneNode(tree: SplitLayoutNode, leafId: string): SplitLayou
   if (!target) return tree;
   if (leaves.length <= 1) return tree;
 
-  // Never allow closing the sole remaining feed pane
-  if (target.panel === 'feed') {
-    const feedCount = leaves.filter((l) => l.panel === 'feed').length;
-    if (feedCount <= 1) return tree;
-  }
-
   const remove = (node: SplitLayoutNode): SplitLayoutNode | null => {
     if (node.type === 'leaf') {
       return node.id === leafId ? null : node;
@@ -329,12 +345,6 @@ export function setPanePanel(
   const target = leaves.find((l) => l.id === leafId);
   if (!target || target.panel === nextPanel) return tree;
 
-  // Prevent switching away from the sole 'feed' pane so the user can never lose the chat feed
-  if (target.panel === 'feed' && nextPanel !== 'feed') {
-    const feedCount = leaves.filter((l) => l.panel === 'feed').length;
-    if (feedCount <= 1) return tree;
-  }
-
   const visit = (node: SplitLayoutNode): SplitLayoutNode => {
     if (node.type === 'leaf') {
       return node.id === leafId ? { ...node, panel: nextPanel } : node;
@@ -355,23 +365,48 @@ export function setPanePanel(
  *   - When one or more side panels exist, splits the last side panel vertically (or horizontally if already deep)
  *     so the new block appears cleanly in the DevTools workspace.
  */
-export function togglePanelInSplitTree(
+export function toggleWorkspacePaneInSplitTree(
   tree: SplitLayoutNode,
-  panel: AgentPanelKey,
+  panel: WorkspacePaneKind,
+  preferDirection?: SplitDirection,
 ): SplitLayoutNode {
   const leaves = collectTreeLeaves(tree);
   const existing = leaves.find((l) => l.panel === panel);
   if (existing) {
     return closePaneNode(tree, existing.id);
   }
+  if (panel === 'feed') {
+    const targetLeaf = leaves[0];
+    const dir: SplitDirection = preferDirection ?? 'horizontal';
+    return {
+      type: 'split',
+      id: createSplitNodeId('split'),
+      direction: dir,
+      ratio: 0.56,
+      first: {
+        type: 'leaf',
+        id: createSplitNodeId('leaf'),
+        panel: 'feed',
+      },
+      second: tree,
+    };
+    void targetLeaf;
+  }
   const sideLeaves = leaves.filter((l) => l.panel !== 'feed');
   if (sideLeaves.length === 0) {
     const feedLeaf = leaves[0];
-    return splitPaneNode(tree, feedLeaf.id, 'horizontal', panel);
+    return splitPaneNode(tree, feedLeaf.id, preferDirection ?? 'horizontal', panel);
   }
   const targetLeaf = sideLeaves[sideLeaves.length - 1];
-  const dir: SplitDirection = sideLeaves.length % 2 === 1 ? 'vertical' : 'horizontal';
+  const dir: SplitDirection = preferDirection ?? (sideLeaves.length % 2 === 1 ? 'vertical' : 'horizontal');
   return splitPaneNode(tree, targetLeaf.id, dir, panel);
+}
+
+export function togglePanelInSplitTree(
+  tree: SplitLayoutNode,
+  panel: AgentPanelKey,
+): SplitLayoutNode {
+  return toggleWorkspacePaneInSplitTree(tree, panel);
 }
 
 export function deriveDesktopPanelsFromTree(tree: SplitLayoutNode): AgentDesktopPanels {
@@ -381,6 +416,62 @@ export function deriveDesktopPanelsFromTree(tree: SplitLayoutNode): AgentDesktop
     files: panels.has('files'),
     terminal: panels.has('terminal'),
     preview: panels.has('preview'),
+    git: panels.has('git'),
+  };
+}
+
+export function getDefaultSplitTreeForTier(tier: WorkspaceWidthTier): SplitLayoutNode {
+  if (tier === 'cols1') {
+    return { type: 'leaf', id: 'leaf-feed', panel: 'feed' };
+  }
+  if (tier === 'cols2') {
+    return createDefaultSplitTree(['files']);
+  }
+  if (tier === 'cols3') {
+    return {
+      type: 'split',
+      id: 'split-cols3-root',
+      direction: 'horizontal',
+      ratio: 0.52,
+      first: { type: 'leaf', id: 'leaf-feed', panel: 'feed' },
+      second: {
+        type: 'split',
+        id: 'split-cols3-side',
+        direction: 'vertical',
+        ratio: 0.56,
+        first: { type: 'leaf', id: 'leaf-files', panel: 'files' },
+        second: { type: 'leaf', id: 'leaf-terminal', panel: 'terminal' },
+      },
+    };
+  }
+  return {
+    type: 'split',
+    id: 'split-cols4-root',
+    direction: 'horizontal',
+    ratio: 0.44,
+    first: { type: 'leaf', id: 'leaf-feed', panel: 'feed' },
+    second: {
+      type: 'split',
+      id: 'split-cols4-mid',
+      direction: 'horizontal',
+      ratio: 0.52,
+      first: {
+        type: 'split',
+        id: 'split-cols4-left-stack',
+        direction: 'vertical',
+        ratio: 0.56,
+        first: { type: 'leaf', id: 'leaf-files', panel: 'files' },
+        second: { type: 'leaf', id: 'leaf-git', panel: 'git' },
+      },
+      second: {
+        type: 'split',
+        id: 'split-cols4-right-stack',
+        direction: 'vertical',
+        ratio: 0.52,
+        first: { type: 'leaf', id: 'leaf-terminal', panel: 'terminal' },
+        second: { type: 'leaf', id: 'leaf-plan', panel: 'plan' },
+      },
+    },
   };
 }
 
@@ -446,15 +537,19 @@ export function sanitizeSplitTree(
   if (!parsed) {
     return createDefaultSplitTree(fallbackPanels);
   }
-  if (!collectTreePanels(parsed).includes('feed')) {
-    return {
-      type: 'split',
-      id: ensureId('split-feed-recovery', 'split'),
-      direction: 'horizontal',
-      ratio: 0.58,
-      first: { type: 'leaf', id: ensureId('leaf-feed', 'leaf'), panel: 'feed' },
-      second: parsed,
-    };
-  }
   return parsed;
+}
+
+export type LayoutPresetsByTier = Partial<Record<WorkspaceWidthTier, SplitLayoutNode>>;
+
+export function sanitizeLayoutPresetsByTier(raw: unknown): LayoutPresetsByTier {
+  const out: LayoutPresetsByTier = {};
+  if (!raw || typeof raw !== 'object') return out;
+  const obj = raw as Record<string, unknown>;
+  for (const tier of ['cols1', 'cols2', 'cols3', 'cols4'] as const) {
+    if (obj[tier] && typeof obj[tier] === 'object') {
+      out[tier] = sanitizeSplitTree(obj[tier]);
+    }
+  }
+  return out;
 }

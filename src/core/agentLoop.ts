@@ -204,7 +204,7 @@ export function buildAgentToolsSpec(params: {
     ...(isReadOnly
       ? []
       : [
-          `- git_init: {"branch": "main", "remote_url": "опционально"} — инициализировать локальный Git в папке проекта`,
+          `- git_init: {"branch": "main", "remote_url": "опционально", "separate_git_dir": "опционально — путь для внешнего .git (--separate-git-dir)"} — инициализировать локальный Git (или внешний Git вне папки проекта, если задан separate_git_dir или в настройках выбрано внешнее хранение)`,
           `- git_pull: {"remote": "origin", "branch": "опционально", "rebase": false} — подтянуть изменения с удалённого репозитория`,
           `- git_commit: {"message": "feat: ...", "add_all": true} — зафиксировать изменения`,
           `- git_tag: {"name": "v0.5.0", "message": "Release v0.5.0"} — создать аннотированный тег`,

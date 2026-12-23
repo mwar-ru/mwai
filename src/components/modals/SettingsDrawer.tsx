@@ -4324,6 +4324,67 @@ export function SettingsDrawer({
                     testId="watch-knowledge-folder-input"
                   />
 
+                  <PathPickerInput
+                    id="default-projects-dir-input"
+                    mode="directory"
+                    label="Папка проектов по умолчанию (исходный код)"
+                    value={settings.defaultProjectsDir ?? ''}
+                    onChange={(val) => onUpdateSettings({ defaultProjectsDir: val })}
+                    helperText="Где по умолчанию создаются и открываются папки с кодом проектов (отдельно от истории агента)."
+                    placeholder="C:\Projects или /home/user/projects"
+                    dialogTitle="Выберите папку проектов по умолчанию"
+                    testId="input-default-projects-dir"
+                  />
+
+                  <PathPickerInput
+                    id="default-separate-git-dir-input"
+                    mode="directory"
+                    label="Папка внешних Git-репозиториев (--separate-git-dir)"
+                    value={settings.defaultSeparateGitDir ?? ''}
+                    onChange={(val) => onUpdateSettings({ defaultSeparateGitDir: val })}
+                    helperText="При инициализации Git агент сможет создать внешний каталог <путь>/<проект>.git вне папки исходников."
+                    placeholder="C:\Other\AI\Builds\GitRepos"
+                    dialogTitle="Выберите папку для внешних Git-репозиториев"
+                    testId="input-default-separate-git-dir"
+                  />
+
+                  <div className="space-y-1.5 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/50">
+                    <div className="font-medium text-slate-800 dark:text-slate-100">
+                      Поведение Git по умолчанию при инициализации
+                    </div>
+                    <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      Куда сохранять служебный каталог .git, если агент создаёт репозиторий в проекте без Git.
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      <button
+                        type="button"
+                        data-testid="git-storage-mode-in-project"
+                        aria-pressed={(settings.defaultGitStorageMode ?? 'in_project') === 'in_project'}
+                        onClick={() => onUpdateSettings({ defaultGitStorageMode: 'in_project' })}
+                        className={`rounded-md border px-2.5 py-1 text-[0.6875rem] font-medium transition-colors ${
+                          (settings.defaultGitStorageMode ?? 'in_project') === 'in_project'
+                            ? 'mwai-accent-soft'
+                            : 'border-slate-300/80 text-slate-600 hover:bg-slate-200/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        В папке проекта (.git)
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="git-storage-mode-separate-dir"
+                        aria-pressed={settings.defaultGitStorageMode === 'separate_dir'}
+                        onClick={() => onUpdateSettings({ defaultGitStorageMode: 'separate_dir' })}
+                        className={`rounded-md border px-2.5 py-1 text-[0.6875rem] font-medium transition-colors ${
+                          settings.defaultGitStorageMode === 'separate_dir'
+                            ? 'mwai-accent-soft'
+                            : 'border-slate-300/80 text-slate-600 hover:bg-slate-200/60 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        Внешний Git по указанному пути
+                      </button>
+                    </div>
+                  </div>
+
                   <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-950/50">
                     <div>
                       <div className="font-medium text-slate-800 dark:text-slate-100">

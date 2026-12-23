@@ -1020,6 +1020,163 @@ pub fn sync_git_pull(
     Ok(refreshed)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitFileChangeDto {
+    pub path: String,
+    pub status: String,
+    pub old_path: Option<String>,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitHistoryCommitDto {
+    pub hash: String,
+    pub short_hash: String,
+    pub author: String,
+    pub email: String,
+    pub date: String,
+    pub relative_date: String,
+    pub subject: String,
+    pub body: Option<String>,
+    pub refs: Vec<String>,
+    pub parents: Vec<String>,
+    pub files: Vec<GitCommitFileChangeDto>,
+}
+
+pub fn get_git_history_list(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    file_path: Option<&str>,
+    limit: Option<u32>,
+) -> Result<Vec<GitHistoryCommitDto>, String> {
+    let max_items = limit.unwrap_or(80).clamp(1, 300);
+    let max_arg = format!("-n{max_items}");
+    let pretty = "--pretty=format:%x1e%H%x1f%h%x1f%an%x1f%ae%x1f%ai%x1f%ar%x1f%D%x1f%P%x1f%s%x1f%b%x1d";
+    let mut args: Vec<String> = vec![
+        "log".to_string(),
+        max_arg,
+        pretty.to_string(),
+        "--numstat".to_string(),
+    ];
+    let trimmed_file = file_path.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(fp) = trimmed_file {
+        args.push("--follow".to_string());
+        args.push("--".to_string());
+        args.push(fp.to_string());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let raw = run_git_args(root_path, git_dir_override, &arg_refs)?;
+    if raw.starts_with("git log ") && raw.contains("выполнен успешно") {
+        return Ok(Vec::new());
+    }
+
+    let mut commits: Vec<GitHistoryCommitDto> = Vec::new();
+    for record in raw.split('\x1e') {
+        let rec = record.trim();
+        if rec.is_empty() {
+            continue;
+        }
+        let (meta_part, files_part) = match rec.split_once('\x1d') {
+            Some((m, f)) => (m, f),
+            None => (rec, ""),
+        };
+        let parts: Vec<&str> = meta_part.split('\x1f').collect();
+        if parts.len() < 9 {
+            continue;
+        }
+        let refs: Vec<String> = parts[6]
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let parents: Vec<String> = parts[7]
+            .split_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        let body = parts
+            .get(9)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+
+        let mut files: Vec<GitCommitFileChangeDto> = Vec::new();
+        for line in files_part.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() >= 3 {
+                let additions = cols[0].parse::<u32>().unwrap_or(0);
+                let deletions = cols[1].parse::<u32>().unwrap_or(0);
+                let path = cols[2].trim().to_string();
+                files.push(GitCommitFileChangeDto {
+                    path,
+                    status: "M".to_string(),
+                    old_path: None,
+                    additions,
+                    deletions,
+                });
+            }
+        }
+
+        commits.push(GitHistoryCommitDto {
+            hash: parts[0].to_string(),
+            short_hash: parts[1].to_string(),
+            author: parts[2].to_string(),
+            email: parts[3].to_string(),
+            date: parts[4].to_string(),
+            relative_date: parts[5].to_string(),
+            subject: parts[8].to_string(),
+            body,
+            refs,
+            parents,
+            files,
+        });
+    }
+    Ok(commits)
+}
+
+pub fn get_git_commit_detail(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    hash: &str,
+    file_path: Option<&str>,
+) -> Result<String, String> {
+    let trimmed_hash = hash.trim();
+    if trimmed_hash.is_empty()
+        || !trimmed_hash
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '~' || c == '^')
+    {
+        return Err("Некорректный хеш коммита".to_string());
+    }
+    let mut args: Vec<String> = vec![
+        "show".to_string(),
+        "--format=".to_string(),
+        "--unified=3".to_string(),
+        "--no-color".to_string(),
+        trimmed_hash.to_string(),
+    ];
+    if let Some(fp) = file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--".to_string());
+        args.push(fp.to_string());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = run_git_args(root_path, git_dir_override, &arg_refs)?;
+    if out.len() > 220_000 {
+        let mut truncated = out[..220_000].to_string();
+        truncated.push_str("\n... [diff обрезан по лимиту 220 КБ]");
+        return Ok(truncated);
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,5 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Columns2, RotateCcw, Rows2 } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  Columns2,
+  FolderOpen,
+  GitCommitHorizontal,
+  Globe,
+  ListChecks,
+  MessageSquare,
+  RotateCcw,
+  Rows2,
+  Terminal,
+  X,
+} from 'lucide-react';
 import {
   canSplitPaneInBounds,
   clampSplitRatioForContainer,
@@ -14,6 +27,7 @@ import {
   type SplitLeafNode,
   type WorkspacePaneKind,
 } from '../../core/splitLayout';
+import { PortalPopover } from '../ui/PortalPopover';
 
 export interface WorkspacePaneRenderContext {
   leaf: SplitLeafNode;
@@ -40,7 +54,6 @@ interface WorkspaceSplitViewProps {
 function SplitLeafContainer({
   leaf,
   totalLeaves,
-  feedCount,
   onSplitPane,
   onClosePane,
   onChangePanePanel,
@@ -82,7 +95,7 @@ function SplitLeafContainer({
     underLimit && canSplitPaneInBounds(leaf.panel, 'files', 'horizontal', bounds.w, bounds.h);
   const canSplitVertical =
     underLimit && canSplitPaneInBounds(leaf.panel, 'files', 'vertical', bounds.w, bounds.h);
-  const canClose = totalLeaves > 1 && (leaf.panel !== 'feed' || feedCount > 1);
+  const canClose = totalLeaves > 1;
 
   return (
     <div
@@ -413,33 +426,118 @@ export function WorkspaceSplitView({
 
 /**
  * Slim DevTools-style pane header for the main Agent dialog feed so the user
- * can split the dialog pane itself horizontally (+ Столбец) or vertically (+ Строка)
- * into arbitrary multi-row / multi-column workspaces.
+ * can switch it to any block, split horizontally/vertically, or close it when another pane exists.
  */
 export function FeedPaneHeaderBar({
   projectName,
   canSplitHorizontal,
   canSplitVertical,
+  canClose = false,
   showReset,
+  tierLabel,
   onSplitHorizontal,
   onSplitVertical,
+  onClose,
+  onChangePanel,
   onResetLayout,
 }: {
   projectName: string;
   canSplitHorizontal: boolean;
   canSplitVertical: boolean;
+  canClose?: boolean;
   showReset: boolean;
+  tierLabel?: string;
   onSplitHorizontal: () => void;
   onSplitVertical: () => void;
+  onClose?: () => void;
+  onChangePanel?: (panel: WorkspacePaneKind) => void;
   onResetLayout?: () => void;
 }) {
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const switcherBtnRef = useRef<HTMLButtonElement | null>(null);
+
   return (
     <div
       data-testid="feed-split-toolbar"
-      className="flex h-8 min-h-8 shrink-0 items-center justify-between gap-2 border-b border-slate-300/70 bg-slate-100/55 px-2.5 text-[0.71875rem] dark:border-slate-800 dark:bg-slate-950/60"
+      className="flex h-8 min-h-8 shrink-0 items-center justify-between gap-2 border-b border-slate-300/70 bg-slate-100/55 px-2 text-[0.71875rem] dark:border-slate-800 dark:bg-slate-950/60"
     >
       <div className="flex min-w-0 items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
-        <span className="truncate">Диалог · {projectName}</span>
+        {onChangePanel ? (
+          <>
+            <button
+              ref={switcherBtnRef}
+              type="button"
+              data-testid="pane-switcher-feed"
+              aria-haspopup="menu"
+              aria-expanded={switcherOpen}
+              onClick={() => setSwitcherOpen((v) => !v)}
+              title="Переключить тип панели в этом блоке"
+              className="inline-flex min-w-0 items-center gap-1 rounded px-1 py-0.5 transition-colors hover:bg-slate-200/75 dark:hover:bg-slate-800"
+            >
+              <MessageSquare className="h-3 w-3 shrink-0 opacity-75" />
+              <span className="truncate">Диалог</span>
+              <ChevronDown className="h-3 w-3 shrink-0 opacity-60" />
+            </button>
+            <PortalPopover
+              open={switcherOpen}
+              anchorEl={switcherBtnRef.current}
+              onClose={() => setSwitcherOpen(false)}
+              align="left"
+              role="menu"
+              testId="pane-switcher-menu-feed"
+              minWidth={172}
+              maxWidth={228}
+              className="mwai-popover w-44 rounded-lg border border-slate-300/90 bg-white/98 p-1 text-[0.71875rem] font-normal shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+            >
+              {(
+                [
+                  { id: 'feed', label: 'Диалог', icon: <MessageSquare className="h-3.5 w-3.5" /> },
+                  { id: 'files', label: 'Файлы', icon: <FolderOpen className="h-3.5 w-3.5" /> },
+                  { id: 'terminal', label: 'PTY (Терминал)', icon: <Terminal className="h-3.5 w-3.5" /> },
+                  { id: 'git', label: 'История Git', icon: <GitCommitHorizontal className="h-3.5 w-3.5" /> },
+                  { id: 'plan', label: 'План задач', icon: <ListChecks className="h-3.5 w-3.5" /> },
+                  { id: 'preview', label: 'HTML-демо', icon: <Globe className="h-3.5 w-3.5" /> },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="menuitem"
+                  data-testid={`pane-switch-feed-to-${item.id}`}
+                  onClick={() => {
+                    onChangePanel(item.id);
+                    setSwitcherOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+                    item.id === 'feed'
+                      ? 'mwai-accent-soft font-medium'
+                      : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5">
+                    {item.icon}
+                    {item.label}
+                  </span>
+                  {item.id === 'feed' && <Check className="h-3 w-3" />}
+                </button>
+              ))}
+            </PortalPopover>
+            <span className="hidden truncate font-normal text-slate-500 sm:inline dark:text-slate-400">
+              · {projectName}
+            </span>
+          </>
+        ) : (
+          <span className="truncate">Диалог · {projectName}</span>
+        )}
+        {tierLabel && (
+          <span
+            data-testid="workspace-width-tier-chip"
+            title="Активный пресет раскладки для текущей ширины рабочей области"
+            className="hidden shrink-0 rounded border border-slate-300/75 bg-white/70 px-1 py-0 text-[0.59375rem] font-medium text-slate-500 md:inline dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-400"
+          >
+            {tierLabel}
+          </span>
+        )}
       </div>
       <div className="flex shrink-0 items-center gap-1">
         <button
@@ -477,10 +575,21 @@ export function FeedPaneHeaderBar({
             type="button"
             data-testid="reset-workspace-split-btn"
             onClick={onResetLayout}
-            title="Сбросить макет блоков к стандартному"
+            title="Сбросить макет блоков для текущей ширины окна к стандартному"
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-500 transition-colors hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <RotateCcw className="h-3 w-3" />
+          </button>
+        )}
+        {canClose && onClose && (
+          <button
+            type="button"
+            data-testid="close-pane-feed"
+            onClick={onClose}
+            title="Закрыть блок «Диалог»"
+            className="inline-flex h-5 w-5 items-center justify-center rounded text-slate-500 transition-colors hover:bg-rose-500/15 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400"
+          >
+            <X className="h-3 w-3" />
           </button>
         )}
       </div>

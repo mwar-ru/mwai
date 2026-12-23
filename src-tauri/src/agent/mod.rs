@@ -672,14 +672,32 @@ pub fn execute_project_tool_with_trust(
                 .filter(|s| !s.is_empty())
                 .unwrap_or("main");
             let remote_url = arg_str(args, &["remote_url", "origin"]).map(str::trim).filter(|s| !s.is_empty());
+            let separate_git_dir = arg_str(args, &["separate_git_dir", "separateGitDir", "git_dir"])
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(git_dir_override);
 
-            let init_res = project::run_git_args(root_path, None, &["init", "-b", default_branch])
-                .or_else(|_| project::run_git_args(root_path, None, &["init"]));
+            let init_res = if let Some(ext_git_dir) = separate_git_dir {
+                if let Some(parent) = std::path::Path::new(ext_git_dir).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let sep_arg = format!("--separate-git-dir={ext_git_dir}");
+                project::run_git_args(root_path, None, &["init", &sep_arg, "-b", default_branch])
+                    .or_else(|_| project::run_git_args(root_path, None, &["init", &sep_arg]))
+            } else {
+                project::run_git_args(root_path, None, &["init", "-b", default_branch])
+                    .or_else(|_| project::run_git_args(root_path, None, &["init"]))
+            };
             match init_res {
                 Ok(mut out) => {
+                    if let Some(ext_git_dir) = separate_git_dir {
+                        out.push_str(&format!("\nВнешний Git-каталог: {ext_git_dir}"));
+                    }
                     if let Some(url) = remote_url {
-                        let remote_res = project::run_git_args(root_path, None, &["remote", "add", "origin", url])
-                            .or_else(|_| project::run_git_args(root_path, None, &["remote", "set-url", "origin", url]));
+                        let remote_res = project::run_git_args(root_path, separate_git_dir, &["remote", "add", "origin", url])
+                            .or_else(|_| project::run_git_args(root_path, separate_git_dir, &["remote", "set-url", "origin", url]));
                         match remote_res {
                             Ok(r_out) => {
                                 out.push_str(&format!("\norigin -> {url} ({r_out})"));
@@ -689,10 +707,15 @@ pub fn execute_project_tool_with_trust(
                             }
                         }
                     }
+                    let summary = if let Some(ext_git_dir) = separate_git_dir {
+                        format!("Инициализирован внешний Git-репозиторий ({ext_git_dir}, ветка {default_branch})")
+                    } else {
+                        format!("Инициализирован Git-репозиторий (ветка {default_branch})")
+                    };
                     AgentToolExecutionResult {
                         status: "ok".to_string(),
                         tool_name: normalized.to_string(),
-                        summary: format!("Инициализирован Git-репозиторий (ветка {default_branch})"),
+                        summary,
                         output: truncate_output(out, 4000),
                     }
                 }

@@ -1,12 +1,18 @@
-import { sanitizeSplitTree, type SplitLayoutNode } from './splitLayout';
+import {
+  sanitizeLayoutPresetsByTier,
+  sanitizeSplitTree,
+  type LayoutPresetsByTier,
+  type SplitLayoutNode,
+} from './splitLayout';
 
-export type AgentSidePanelTab = 'none' | 'plan' | 'files' | 'terminal' | 'preview';
+export type AgentSidePanelTab = 'none' | 'plan' | 'files' | 'terminal' | 'preview' | 'git';
 
 export interface AgentDesktopPanels {
   plan: boolean;
   files: boolean;
   terminal: boolean;
   preview: boolean;
+  git?: boolean;
 }
 
 export interface DesktopColumnWidths {
@@ -15,6 +21,7 @@ export interface DesktopColumnWidths {
   files: number;
   terminal: number;
   preview: number;
+  git: number;
 }
 
 export type ResizableColumnKey = keyof DesktopColumnWidths;
@@ -32,11 +39,12 @@ export const DEFAULT_DESKTOP_COLUMN_WIDTHS: DesktopColumnWidths = {
   files: 300,
   terminal: 360,
   preview: 400,
+  git: 360,
 };
 
 export type AgentPanelKey = Exclude<AgentSidePanelTab, 'none'>;
 
-export const DEFAULT_AGENT_PANEL_ORDER: AgentPanelKey[] = ['plan', 'files', 'terminal', 'preview'];
+export const DEFAULT_AGENT_PANEL_ORDER: AgentPanelKey[] = ['plan', 'files', 'terminal', 'preview', 'git'];
 
 export type GridRowCount = 1 | 2 | 3;
 
@@ -59,6 +67,7 @@ export interface PersistedUiNavState {
   filesPanelLayoutMode?: FilesPanelLayoutMode;
   filesPanelSplitRatio?: number;
   workspaceSplitTree?: SplitLayoutNode;
+  layoutPresetsByTier?: LayoutPresetsByTier;
 }
 
 export const DEFAULT_FILES_SPLIT_RATIO = 0.42;
@@ -249,7 +258,7 @@ export function sanitizeAgentPanelOrder(raw: unknown): AgentPanelKey[] {
   if (Array.isArray(raw)) {
     for (const item of raw) {
       if (
-        (item === 'plan' || item === 'files' || item === 'terminal' || item === 'preview') &&
+        (item === 'plan' || item === 'files' || item === 'terminal' || item === 'preview' || item === 'git') &&
         !seen.has(item)
       ) {
         seen.add(item);
@@ -424,7 +433,8 @@ export function resolveInitialAgentSideTab(
     savedDesktopTab === 'plan' ||
     savedDesktopTab === 'files' ||
     savedDesktopTab === 'terminal' ||
-    savedDesktopTab === 'preview'
+    savedDesktopTab === 'preview' ||
+    savedDesktopTab === 'git'
   ) {
     return savedDesktopTab;
   }
@@ -441,21 +451,25 @@ export function resolveInitialDesktopPanels(
       files: Boolean(savedPanels.files),
       terminal: Boolean(savedPanels.terminal),
       preview: Boolean(savedPanels.preview),
+      git: Boolean(savedPanels.git),
     };
   }
   if (legacyTab === 'none') {
-    return { plan: false, files: false, terminal: false, preview: false };
+    return { plan: false, files: false, terminal: false, preview: false, git: false };
   }
   if (legacyTab === 'plan') {
-    return { plan: true, files: false, terminal: false, preview: false };
+    return { plan: true, files: false, terminal: false, preview: false, git: false };
   }
   if (legacyTab === 'terminal') {
-    return { plan: false, files: false, terminal: true, preview: false };
+    return { plan: false, files: false, terminal: true, preview: false, git: false };
   }
   if (legacyTab === 'preview') {
-    return { plan: false, files: false, terminal: false, preview: true };
+    return { plan: false, files: false, terminal: false, preview: true, git: false };
   }
-  return { plan: false, files: true, terminal: false, preview: false };
+  if (legacyTab === 'git') {
+    return { plan: false, files: false, terminal: false, preview: false, git: true };
+  }
+  return { plan: false, files: true, terminal: false, preview: false, git: false };
 }
 
 export function getActiveDesktopPanelTabs(
@@ -514,6 +528,7 @@ export function clampDesktopColumnWidths(
     files: sanitize(draft?.files, DEFAULT_DESKTOP_COLUMN_WIDTHS.files, minPanel, maxSinglePanel),
     terminal: sanitize(draft?.terminal, DEFAULT_DESKTOP_COLUMN_WIDTHS.terminal, minPanel, maxSinglePanel),
     preview: sanitize(draft?.preview, DEFAULT_DESKTOP_COLUMN_WIDTHS.preview, minPanel, maxSinglePanel),
+    git: sanitize(draft?.git, DEFAULT_DESKTOP_COLUMN_WIDTHS.git ?? 360, minPanel, maxSinglePanel),
   };
 
   if (openRightTabs && openRightTabs.length > 0) {
@@ -573,6 +588,7 @@ export const DEFAULT_COLUMN_WIDTHS_BY_TIER: Record<DesktopLayoutTier, DesktopCol
     files: 280,
     terminal: 320,
     preview: 340,
+    git: 320,
   },
   wide: {
     sidebar: 248,
@@ -580,6 +596,7 @@ export const DEFAULT_COLUMN_WIDTHS_BY_TIER: Record<DesktopLayoutTier, DesktopCol
     files: 300,
     terminal: 360,
     preview: 400,
+    git: 360,
   },
   ultrawide: {
     sidebar: 280,
@@ -587,6 +604,7 @@ export const DEFAULT_COLUMN_WIDTHS_BY_TIER: Record<DesktopLayoutTier, DesktopCol
     files: 380,
     terminal: 480,
     preview: 520,
+    git: 460,
   },
 };
 
@@ -823,6 +841,7 @@ export function parsePersistedDesktopColumnWidths(raw: string | null | undefined
       files: parsed.files ?? parsed.primaryPanel,
       terminal: parsed.terminal ?? parsed.secondaryPanel,
       preview: parsed.preview ?? parsed.secondaryPanel,
+      git: parsed.git ?? parsed.secondaryPanel,
     });
   } catch {
     return DEFAULT_DESKTOP_COLUMN_WIDTHS;
@@ -849,7 +868,8 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
       parsed.agentSideTabDesktop === 'plan' ||
       parsed.agentSideTabDesktop === 'files' ||
       parsed.agentSideTabDesktop === 'terminal' ||
-      parsed.agentSideTabDesktop === 'preview'
+      parsed.agentSideTabDesktop === 'preview' ||
+      parsed.agentSideTabDesktop === 'git'
     ) {
       out.agentSideTabDesktop = parsed.agentSideTabDesktop;
     }
@@ -867,7 +887,7 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
     }
     if (parsed.gridPanelRows && typeof parsed.gridPanelRows === 'object') {
       const cleaned: Partial<Record<AgentPanelKey, number>> = {};
-      for (const k of ['plan', 'files', 'terminal', 'preview'] as const) {
+      for (const k of ['plan', 'files', 'terminal', 'preview', 'git'] as const) {
         const val = (parsed.gridPanelRows as Record<string, unknown>)[k];
         if (typeof val === 'number' && Number.isInteger(val) && val >= 0 && val <= 2) {
           cleaned[k] = val;
@@ -907,7 +927,8 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
       parsed.grid2x2ExpandedPanel === 'plan' ||
       parsed.grid2x2ExpandedPanel === 'files' ||
       parsed.grid2x2ExpandedPanel === 'terminal' ||
-      parsed.grid2x2ExpandedPanel === 'preview'
+      parsed.grid2x2ExpandedPanel === 'preview' ||
+      parsed.grid2x2ExpandedPanel === 'git'
     ) {
       out.grid2x2ExpandedPanel = parsed.grid2x2ExpandedPanel;
     } else if (parsed.grid2x2ExpandedPanel === null) {
@@ -915,6 +936,9 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
     }
     if (parsed.workspaceSplitTree && typeof parsed.workspaceSplitTree === 'object') {
       out.workspaceSplitTree = sanitizeSplitTree(parsed.workspaceSplitTree, out.agentDesktopPanels);
+    }
+    if (parsed.layoutPresetsByTier && typeof parsed.layoutPresetsByTier === 'object') {
+      out.layoutPresetsByTier = sanitizeLayoutPresetsByTier(parsed.layoutPresetsByTier);
     }
     return out;
   } catch {
