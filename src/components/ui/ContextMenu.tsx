@@ -8,7 +8,12 @@ import React, {
   useState,
 } from 'react';
 import { createPortal } from 'react-dom';
-import { Clipboard, Copy, Scissors, TextSelect } from 'lucide-react';
+import { Clipboard, Copy, Scissors, Search, TextSelect, Trash2 } from 'lucide-react';
+import {
+  extractSearchZoneFromElement,
+  getSearchZoneLabel,
+  type SearchZone,
+} from '../../core/contextualSearch';
 
 export interface ContextMenuItem {
   id: string;
@@ -236,6 +241,11 @@ function isEditableElement(el: EventTarget | null): el is HTMLInputElement | HTM
   return false;
 }
 
+function isContentEditableElement(el: EventTarget | null): el is HTMLElement {
+  if (!(el instanceof HTMLElement)) return false;
+  return el.isContentEditable;
+}
+
 function setNativeEditableValue(el: HTMLInputElement | HTMLTextAreaElement, nextValue: string) {
   const proto =
     el instanceof HTMLTextAreaElement
@@ -250,7 +260,17 @@ function setNativeEditableValue(el: HTMLInputElement | HTMLTextAreaElement, next
   el.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-export function ContextMenuProvider({ children }: { children: React.ReactNode }) {
+export interface ContextMenuProviderProps {
+  children: React.ReactNode;
+  onOpenSearchForZone?: (zone: SearchZone, initialQuery?: string) => void;
+  isSearchZoneAvailable?: (zone: SearchZone) => boolean;
+}
+
+export function ContextMenuProvider({
+  children,
+  onOpenSearchForZone,
+  isSearchZoneAvailable,
+}: ContextMenuProviderProps) {
   const [menu, setMenu] = useState<ActiveContextMenu | null>(null);
   const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number }>({
     left: 0,
@@ -297,20 +317,228 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
     setPos({ left: Math.round(left), top: Math.round(top), maxHeight });
   }, [menu]);
 
-  // Global suppression of native browser context menu + native-styled text/input fallback
+  // Global suppression of native browser context menu + full custom text editing & search menu
   useEffect(() => {
+    const buildSearchItem = (
+      target: EventTarget | null,
+      selectedText: string,
+      hasPrevItems: boolean,
+    ): ContextMenuItem | null => {
+      if (!onOpenSearchForZone) return null;
+      const zone = extractSearchZoneFromElement(target);
+      if (!zone) return null;
+      if (isSearchZoneAvailable && !isSearchZoneAvailable(zone)) return null;
+      const trimmed = selectedText.trim();
+      const shortSel = trimmed.length > 22 ? `${trimmed.slice(0, 22)}…` : trimmed;
+      const label = trimmed
+        ? `Найти «${shortSel}»`
+        : getSearchZoneLabel(zone, false);
+      return {
+        id: 'sys-search-zone',
+        label,
+        icon: <Search className="h-3.5 w-3.5" />,
+        shortcut: 'Ctrl+F',
+        dividerBefore: hasPrevItems,
+        onSelect: () => {
+          onOpenSearchForZone(zone, trimmed || undefined);
+        },
+      };
+    };
+
+    const buildEditableItems = (
+      editable: HTMLInputElement | HTMLTextAreaElement,
+      target: EventTarget | null,
+    ): ContextMenuItem[] => {
+      const start = editable.selectionStart ?? 0;
+      const end = editable.selectionEnd ?? 0;
+      const selectedText = editable.value.slice(start, end);
+      const hasSelection = selectedText.length > 0;
+      const hasValue = editable.value.length > 0;
+      const items: ContextMenuItem[] = [];
+
+      items.push({
+        id: 'sys-cut',
+        label: 'Вырезать',
+        icon: <Scissors className="h-3.5 w-3.5" />,
+        shortcut: 'Ctrl+X',
+        disabled: !hasSelection,
+        onSelect: () => {
+          if (!hasSelection) return;
+          navigator.clipboard?.writeText(selectedText).catch(() => {});
+          const next = editable.value.slice(0, start) + editable.value.slice(end);
+          setNativeEditableValue(editable, next);
+          editable.focus();
+          editable.setSelectionRange(start, start);
+        },
+      });
+      items.push({
+        id: 'sys-copy',
+        label: 'Копировать',
+        icon: <Copy className="h-3.5 w-3.5" />,
+        shortcut: 'Ctrl+C',
+        disabled: !hasSelection,
+        onSelect: () => {
+          if (!hasSelection) return;
+          navigator.clipboard?.writeText(selectedText).catch(() => {});
+        },
+      });
+      items.push({
+        id: 'sys-paste',
+        label: 'Вставить',
+        icon: <Clipboard className="h-3.5 w-3.5" />,
+        shortcut: 'Ctrl+V',
+        onSelect: () => {
+          const insStart = editable.selectionStart ?? editable.value.length;
+          const insEnd = editable.selectionEnd ?? insStart;
+          navigator.clipboard
+            ?.readText()
+            .then((clip) => {
+              if (!clip) return;
+              const next =
+                editable.value.slice(0, insStart) + clip + editable.value.slice(insEnd);
+              setNativeEditableValue(editable, next);
+              editable.focus();
+              const caret = insStart + clip.length;
+              editable.setSelectionRange(caret, caret);
+            })
+            .catch(() => {
+              editable.focus();
+            });
+        },
+      });
+      items.push({
+        id: 'sys-select-all',
+        label: 'Выделить всё',
+        icon: <TextSelect className="h-3.5 w-3.5" />,
+        shortcut: 'Ctrl+A',
+        disabled: !hasValue,
+        dividerBefore: true,
+        onSelect: () => {
+          editable.focus();
+          editable.select();
+        },
+      });
+      items.push({
+        id: 'sys-clear',
+        label: 'Очистить',
+        icon: <Trash2 className="h-3.5 w-3.5" />,
+        danger: true,
+        disabled: !hasValue,
+        onSelect: () => {
+          setNativeEditableValue(editable, '');
+          editable.focus();
+        },
+      });
+
+      const searchItem = buildSearchItem(target, selectedText, true);
+      if (searchItem) items.push(searchItem);
+      return items;
+    };
+
+    // Capture phase ensures inputs/textareas ALWAYS get editing actions even inside containers with bindContextMenu
+    const onCaptureContextMenu = (e: MouseEvent) => {
+      const target = e.target;
+      if (menuRef.current && target instanceof Node && menuRef.current.contains(target)) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (isEditableElement(target)) {
+        e.preventDefault();
+        e.stopPropagation();
+        openContextMenu({ x: e.clientX, y: e.clientY }, buildEditableItems(target, target));
+        return;
+      }
+      if (isContentEditableElement(target)) {
+        e.preventDefault();
+        e.stopPropagation();
+        const sel = window.getSelection()?.toString() ?? '';
+        const hasSel = sel.length > 0;
+        const hasContent = (target.textContent ?? '').length > 0;
+        const items: ContextMenuItem[] = [
+          {
+            id: 'ce-cut',
+            label: 'Вырезать',
+            icon: <Scissors className="h-3.5 w-3.5" />,
+            shortcut: 'Ctrl+X',
+            disabled: !hasSel,
+            onSelect: () => {
+              navigator.clipboard?.writeText(sel).catch(() => {});
+              document.execCommand?.('delete');
+            },
+          },
+          {
+            id: 'ce-copy',
+            label: 'Копировать',
+            icon: <Copy className="h-3.5 w-3.5" />,
+            shortcut: 'Ctrl+C',
+            disabled: !hasSel,
+            onSelect: () => {
+              navigator.clipboard?.writeText(sel).catch(() => {});
+            },
+          },
+          {
+            id: 'ce-paste',
+            label: 'Вставить',
+            icon: <Clipboard className="h-3.5 w-3.5" />,
+            shortcut: 'Ctrl+V',
+            onSelect: () => {
+              navigator.clipboard
+                ?.readText()
+                .then((clip) => {
+                  if (!clip) return;
+                  target.focus();
+                  document.execCommand?.('insertText', false, clip);
+                })
+                .catch(() => {
+                  target.focus();
+                });
+            },
+          },
+          {
+            id: 'ce-select-all',
+            label: 'Выделить всё',
+            icon: <TextSelect className="h-3.5 w-3.5" />,
+            shortcut: 'Ctrl+A',
+            disabled: !hasContent,
+            dividerBefore: true,
+            onSelect: () => {
+              target.focus();
+              const range = document.createRange();
+              range.selectNodeContents(target);
+              const selection = window.getSelection();
+              selection?.removeAllRanges();
+              selection?.addRange(range);
+            },
+          },
+          {
+            id: 'ce-clear',
+            label: 'Очистить',
+            icon: <Trash2 className="h-3.5 w-3.5" />,
+            danger: true,
+            disabled: !hasContent,
+            onSelect: () => {
+              target.textContent = '';
+              target.dispatchEvent(new Event('input', { bubbles: true }));
+              target.focus();
+            },
+          },
+        ];
+        const searchItem = buildSearchItem(target, sel, true);
+        if (searchItem) items.push(searchItem);
+        openContextMenu({ x: e.clientX, y: e.clientY }, items);
+      }
+    };
+
     const onGlobalContextMenu = (e: MouseEvent) => {
       if (e.defaultPrevented) return;
       e.preventDefault();
 
       const target = e.target;
-      const editable = isEditableElement(target) ? target : null;
-      const selectedText = editable
-        ? editable.value.slice(editable.selectionStart ?? 0, editable.selectionEnd ?? 0)
-        : (window.getSelection()?.toString() ?? '');
+      const selectedText = window.getSelection()?.toString() ?? '';
       const hasSelection = selectedText.trim().length > 0;
-
       const items: ContextMenuItem[] = [];
+
       if (hasSelection) {
         items.push({
           id: 'sys-copy',
@@ -322,59 +550,9 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
           },
         });
       }
-      if (editable) {
-        if (hasSelection) {
-          items.push({
-            id: 'sys-cut',
-            label: 'Вырезать',
-            icon: <Scissors className="h-3.5 w-3.5" />,
-            shortcut: 'Ctrl+X',
-            onSelect: () => {
-              const start = editable.selectionStart ?? 0;
-              const end = editable.selectionEnd ?? 0;
-              navigator.clipboard?.writeText(selectedText).catch(() => {});
-              const next = editable.value.slice(0, start) + editable.value.slice(end);
-              setNativeEditableValue(editable, next);
-              editable.focus();
-              editable.setSelectionRange(start, start);
-            },
-          });
-        }
-        items.push({
-          id: 'sys-paste',
-          label: 'Вставить',
-          icon: <Clipboard className="h-3.5 w-3.5" />,
-          shortcut: 'Ctrl+V',
-          onSelect: () => {
-            navigator.clipboard
-              ?.readText()
-              .then((clip) => {
-                if (!clip) return;
-                const start = editable.selectionStart ?? editable.value.length;
-                const end = editable.selectionEnd ?? start;
-                const next = editable.value.slice(0, start) + clip + editable.value.slice(end);
-                setNativeEditableValue(editable, next);
-                editable.focus();
-                const caret = start + clip.length;
-                editable.setSelectionRange(caret, caret);
-              })
-              .catch(() => {});
-          },
-        });
-        if (editable.value.length > 0) {
-          items.push({
-            id: 'sys-select-all',
-            label: 'Выделить всё',
-            icon: <TextSelect className="h-3.5 w-3.5" />,
-            shortcut: 'Ctrl+A',
-            dividerBefore: items.length > 0,
-            onSelect: () => {
-              editable.focus();
-              editable.select();
-            },
-          });
-        }
-      }
+
+      const searchItem = buildSearchItem(target, selectedText, items.length > 0);
+      if (searchItem) items.push(searchItem);
 
       if (items.length > 0) {
         openContextMenu({ x: e.clientX, y: e.clientY }, items);
@@ -383,9 +561,13 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
       }
     };
 
+    window.addEventListener('contextmenu', onCaptureContextMenu, true);
     window.addEventListener('contextmenu', onGlobalContextMenu);
-    return () => window.removeEventListener('contextmenu', onGlobalContextMenu);
-  }, [openContextMenu, closeContextMenu]);
+    return () => {
+      window.removeEventListener('contextmenu', onCaptureContextMenu, true);
+      window.removeEventListener('contextmenu', onGlobalContextMenu);
+    };
+  }, [openContextMenu, closeContextMenu, onOpenSearchForZone, isSearchZoneAvailable]);
 
   // Dismiss on outside click, Escape, scroll, or blur
   useEffect(() => {

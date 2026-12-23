@@ -56,6 +56,7 @@ interface MessageFeedProps {
   onContinueAgentTask?: () => void;
   onReplaceSource?: (filename: string, code: string) => void;
   findOpen?: boolean;
+  findFocusNonce?: number;
   onFindOpenChange?: (open: boolean) => void;
   platform?: PlatformKind;
 }
@@ -133,6 +134,7 @@ export function MessageFeed({
   onContinueAgentTask,
   onReplaceSource,
   findOpen: controlledFindOpen,
+  findFocusNonce = 0,
   onFindOpenChange,
   platform = 'windows',
 }: MessageFeedProps) {
@@ -186,9 +188,12 @@ export function MessageFeed({
 
   useEffect(() => {
     if (findOpen) {
-      requestAnimationFrame(() => searchInputRef.current?.focus());
+      requestAnimationFrame(() => {
+        searchInputRef.current?.focus();
+        searchInputRef.current?.select();
+      });
     }
-  }, [findOpen]);
+  }, [findOpen, findFocusNonce]);
 
   useEffect(() => {
     if (onFindOpenChange) return;
@@ -196,7 +201,10 @@ export function MessageFeed({
       if (matchGlobalHotkey(e) === 'open_find') {
         e.preventDefault();
         setFindOpen(true);
-        requestAnimationFrame(() => searchInputRef.current?.focus());
+        requestAnimationFrame(() => {
+          searchInputRef.current?.focus();
+          searchInputRef.current?.select();
+        });
       } else if (e.key === 'Escape' && findOpen) {
         setFindOpen(false);
       }

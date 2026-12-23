@@ -74,7 +74,18 @@ import { HighlightedTokenList } from '../chat/MarkdownRenderer';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 import { PortalPopover } from '../ui/PortalPopover';
+import { PaneSearchBar } from '../ui/PaneSearchBar';
 import { filterProjectFileTree } from '../../core/contextualSearch';
+import { splitTextBySearchQuery, stepFeedSearchIndex } from '../../core/feedSearch';
+import {
+  buildLineMatchStartMap,
+  findLineSearchMatches,
+  injectPreviewSearchScript,
+} from '../../core/textSearch';
+import {
+  FILES_AUTO_SINGLE_HEIGHT_PX,
+  FILES_AUTO_SINGLE_WIDTH_PX,
+} from '../../core/splitLayout';
 import {
   findFileNodeByPath,
   loadProjectFileTreeState,
@@ -126,6 +137,7 @@ interface AgentWorkspaceBarProps {
   onOpenExternalUrl?: (url: string) => void;
   onOpenProjectSettings?: () => void;
   bannersOnly?: boolean;
+  hideWatchBannerWhenInTopBar?: boolean;
 }
 
 export function AgentWorkspaceBar({
@@ -153,6 +165,7 @@ export function AgentWorkspaceBar({
   onOpenExternalUrl,
   onOpenProjectSettings,
   bannersOnly = false,
+  hideWatchBannerWhenInTopBar = false,
 }: AgentWorkspaceBarProps) {
   const [draggedTab, setDraggedTab] = useState<AgentPanelKey | null>(null);
   const [dragOverTab, setDragOverTab] = useState<AgentPanelKey | null>(null);
@@ -552,8 +565,8 @@ export function AgentWorkspaceBar({
         </div>
       )}
 
-      {/* Watch / Слежение persistent read-only monitoring banner */}
-      {project.policy === 'watch' && (
+      {/* Watch / Слежение persistent read-only monitoring banner (hidden when already rendered inline in wide TopBar) */}
+      {project.policy === 'watch' && !hideWatchBannerWhenInTopBar && (
         <div
           data-testid="agent-watch-banner"
           className="flex flex-wrap items-center justify-between gap-1.5 border-t border-teal-300/80 bg-teal-50/90 px-2.5 py-1 text-[0.71875rem] text-teal-950 dark:border-teal-500/35 dark:bg-teal-950/35 dark:text-teal-100"
@@ -815,6 +828,12 @@ interface AgentSidePanelProps {
   fileTreeSearchOpen?: boolean;
   onFileTreeSearchOpenChange?: (open: boolean) => void;
   fileTreeSearchFocusNonce?: number;
+  terminalSearchOpen?: boolean;
+  onTerminalSearchOpenChange?: (open: boolean) => void;
+  terminalSearchFocusNonce?: number;
+  previewSearchOpen?: boolean;
+  onPreviewSearchOpenChange?: (open: boolean) => void;
+  previewSearchFocusNonce?: number;
   showGitignoredFiles?: boolean;
   onToggleShowGitignoredFiles?: () => void;
 }
@@ -1091,6 +1110,12 @@ export function AgentSidePanel({
   fileTreeSearchOpen,
   onFileTreeSearchOpenChange,
   fileTreeSearchFocusNonce = 0,
+  terminalSearchOpen,
+  onTerminalSearchOpenChange,
+  terminalSearchFocusNonce = 0,
+  previewSearchOpen,
+  onPreviewSearchOpenChange,
+  previewSearchFocusNonce = 0,
   showGitignoredFiles = false,
   onToggleShowGitignoredFiles,
 }: AgentSidePanelProps) {
@@ -1247,12 +1272,136 @@ export function AgentSidePanel({
   const [cmdHistory, setCmdHistory] = useState<string[]>([]);
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [showAddShellCmd, setShowAddShellCmd] = useState(false);
+  const [ptyCommandsOpen, setPtyCommandsOpen] = useState(false);
+  const ptyCommandsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const ptyInputRef = useRef<HTMLInputElement | null>(null);
   const [newCmdAlias, setNewCmdAlias] = useState('');
   const [newCmdShell, setNewCmdShell] = useState('');
   const [newCmdDesc, setNewCmdDesc] = useState('');
   const [newCmdStartup, setNewCmdStartup] = useState(false);
   const [newCmdError, setNewCmdError] = useState<string | null>(null);
   const terminalEndRef = useRef<HTMLDivElement | null>(null);
+
+  // In-place search state for PTY terminal
+  const [internalPtySearchOpen, setInternalPtySearchOpen] = useState(false);
+  const [ptySearchQuery, setPtySearchQuery] = useState('');
+  const [ptyActiveMatchIdx, setPtyActiveMatchIdx] = useState(-1);
+  const [ptyLocalSearchNonce, setPtyLocalSearchNonce] = useState(0);
+  const ptyActiveMarkRef = useRef<HTMLElement | null>(null);
+  const isPtySearchOpen =
+    terminalSearchOpen !== undefined ? terminalSearchOpen : internalPtySearchOpen;
+  const setPtySearchOpenSafe = (next: boolean) => {
+    if (onTerminalSearchOpenChange) onTerminalSearchOpenChange(next);
+    else setInternalPtySearchOpen(next);
+    if (!next) {
+      setPtySearchQuery('');
+      setPtyActiveMatchIdx(-1);
+    }
+  };
+  const ptyDisplayBodies = useMemo(
+    () => project.ptyLines.map((line) => parsePtyDisplayLine(line).body),
+    [project.ptyLines],
+  );
+  const ptySearchMatches = useMemo(
+    () => findLineSearchMatches(ptyDisplayBodies, ptySearchQuery),
+    [ptyDisplayBodies, ptySearchQuery],
+  );
+  const ptyLineMatchStartMap = useMemo(
+    () => buildLineMatchStartMap(ptySearchMatches),
+    [ptySearchMatches],
+  );
+  useEffect(() => {
+    if (!ptySearchQuery.trim() || ptySearchMatches.length === 0) {
+      setPtyActiveMatchIdx(-1);
+      return;
+    }
+    setPtyActiveMatchIdx((prev) =>
+      prev >= 0 && prev < ptySearchMatches.length ? prev : 0,
+    );
+  }, [ptySearchQuery, ptySearchMatches.length]);
+  useEffect(() => {
+    if (!isPtySearchOpen || ptyActiveMatchIdx < 0) return;
+    ptyActiveMarkRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [isPtySearchOpen, ptyActiveMatchIdx, ptySearchQuery]);
+
+  // In-place search state for HTML Demo preview
+  const [internalPreviewSearchOpen, setInternalPreviewSearchOpen] = useState(false);
+  const [previewSearchQuery, setPreviewSearchQuery] = useState('');
+  const [previewTotalMatches, setPreviewTotalMatches] = useState(0);
+  const [previewActiveMatchIdx, setPreviewActiveMatchIdx] = useState(-1);
+  const [previewLocalSearchNonce, setPreviewLocalSearchNonce] = useState(0);
+  const previewIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const isPreviewSearchOpen =
+    previewSearchOpen !== undefined ? previewSearchOpen : internalPreviewSearchOpen;
+  const setPreviewSearchOpenSafe = (next: boolean) => {
+    if (onPreviewSearchOpenChange) onPreviewSearchOpenChange(next);
+    else setInternalPreviewSearchOpen(next);
+    if (!next) {
+      setPreviewSearchQuery('');
+      setPreviewTotalMatches(0);
+      setPreviewActiveMatchIdx(-1);
+    }
+  };
+  const previewSrcDoc = useMemo(
+    () => injectPreviewSearchScript(project.previewHtml),
+    [project.previewHtml],
+  );
+  const isLiveExternalPreview = Boolean(project.previewRunning && project.previewUrl && isTauri);
+
+  useEffect(() => {
+    if (tab !== 'preview' || isLiveExternalPreview) return;
+    const onMessage = (ev: MessageEvent) => {
+      const d = ev.data;
+      if (!d || d.type !== 'mwai-preview-search-result') return;
+      if (typeof d.total === 'number') setPreviewTotalMatches(d.total);
+      if (typeof d.active === 'number') setPreviewActiveMatchIdx(d.active);
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [tab, isLiveExternalPreview]);
+
+  useEffect(() => {
+    if (tab !== 'preview' || isLiveExternalPreview) return;
+    const frameWin = previewIframeRef.current?.contentWindow;
+    if (!frameWin) return;
+    frameWin.postMessage(
+      {
+        type: 'mwai-preview-search',
+        query: isPreviewSearchOpen ? previewSearchQuery : '',
+        activeIndex: previewActiveMatchIdx >= 0 ? previewActiveMatchIdx : 0,
+      },
+      '*',
+    );
+  }, [tab, isLiveExternalPreview, isPreviewSearchOpen, previewSearchQuery, previewActiveMatchIdx, previewNonce]);
+
+  // In-place search state for Files text/code viewer
+  const [codeSearchOpen, setCodeSearchOpen] = useState(false);
+  const [codeSearchQuery, setCodeSearchQuery] = useState('');
+  const [codeActiveMatchIdx, setCodeActiveMatchIdx] = useState(-1);
+  const [codeSearchNonce, setCodeSearchNonce] = useState(0);
+  const codeActiveMarkRef = useRef<HTMLElement | null>(null);
+  const codeRawLines = useMemo(() => fileText.split('\n'), [fileText]);
+  const codeSearchMatches = useMemo(
+    () => (codeSearchOpen ? findLineSearchMatches(codeRawLines, codeSearchQuery) : []),
+    [codeSearchOpen, codeRawLines, codeSearchQuery],
+  );
+  const codeLineMatchStartMap = useMemo(
+    () => buildLineMatchStartMap(codeSearchMatches),
+    [codeSearchMatches],
+  );
+  useEffect(() => {
+    if (!codeSearchQuery.trim() || codeSearchMatches.length === 0) {
+      setCodeActiveMatchIdx(-1);
+      return;
+    }
+    setCodeActiveMatchIdx((prev) =>
+      prev >= 0 && prev < codeSearchMatches.length ? prev : 0,
+    );
+  }, [codeSearchQuery, codeSearchMatches.length]);
+  useEffect(() => {
+    if (!codeSearchOpen || codeActiveMatchIdx < 0) return;
+    codeActiveMarkRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  }, [codeSearchOpen, codeActiveMatchIdx, codeSearchQuery]);
 
   const customShellCommands = useMemo(() => {
     return slashCommands
@@ -1286,10 +1435,10 @@ export function AgentSidePanel({
   }, [tab]);
 
   useEffect(() => {
-    if (tab === 'terminal') {
+    if (tab === 'terminal' && !isPtySearchOpen) {
       terminalEndRef.current?.scrollIntoView({ block: 'end' });
     }
-  }, [tab, project.ptyLines.length]);
+  }, [tab, project.ptyLines.length, isPtySearchOpen]);
 
   const handleToggleDir = (dirPath: string) => {
     setExpandedDirs((prev) => {
@@ -1508,7 +1657,15 @@ export function AgentSidePanel({
       aria-label="Инструментальная панель агента"
       data-testid={isOverlay ? 'agent-side-panel-overlay' : `agent-side-panel-${activeTab}`}
       data-overlay={isOverlay ? 'true' : 'false'}
-      data-search-zone={activeTab === 'files' ? 'files' : undefined}
+      data-search-zone={
+        activeTab === 'files'
+          ? 'files'
+          : activeTab === 'terminal'
+            ? 'terminal'
+            : activeTab === 'preview'
+              ? 'preview'
+              : undefined
+      }
       style={
         gridCellStyle
           ? gridCellStyle
@@ -1709,6 +1866,345 @@ export function AgentSidePanel({
               className="rounded p-1 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
             >
               <RefreshCw className="h-3 w-3" />
+            </button>
+          )}
+          {activeTab === 'terminal' && (
+            <>
+              <span
+                title={
+                  !desktop
+                    ? 'Только на ПК'
+                    : ptyRunning
+                      ? `PTY запущен (${ptyShellName || (isTauri ? 'shell' : 'превью')})`
+                      : isTauri
+                        ? 'PTY остановлен'
+                        : 'Превью PTY'
+                }
+                className="inline-flex items-center gap-1 rounded px-1 py-0.5 text-[0.65625rem] font-normal text-slate-600 dark:text-slate-400"
+              >
+                <span
+                  className={`h-2 w-2 shrink-0 rounded-full ${
+                    ptyRunning ? 'bg-emerald-500 dark:bg-emerald-400' : 'bg-slate-400 dark:bg-slate-500'
+                  }`}
+                />
+                {panelWidth >= 460 && (
+                  <span className="truncate max-w-[90px]">
+                    {!desktop
+                      ? 'ПК'
+                      : ptyRunning
+                        ? ptyShellName || (isTauri ? 'shell' : 'превью')
+                        : 'стоп'}
+                  </span>
+                )}
+              </span>
+              {desktop && (
+                <>
+                  {(customShellCommands.length > 0 || onAddSlashCommand) && (
+                    <div className="relative">
+                      <button
+                        ref={ptyCommandsBtnRef}
+                        type="button"
+                        data-testid="pty-commands-dropdown-btn"
+                        aria-haspopup="menu"
+                        aria-expanded={ptyCommandsOpen}
+                        onClick={() => setPtyCommandsOpen((v) => !v)}
+                        title="Мои shell-команды (Ctrl+клик — вставить текст в ввод)"
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[0.65625rem] font-medium transition-colors ${
+                          ptyCommandsOpen
+                            ? 'mwai-accent-soft'
+                            : 'border-slate-300/80 bg-white/70 text-slate-700 hover:bg-white dark:border-slate-700/80 dark:bg-slate-800/75 dark:text-slate-200 dark:hover:bg-slate-700'
+                        }`}
+                      >
+                        <Terminal className="h-3 w-3 shrink-0" />
+                        {panelWidth >= 340 && <span>Команды</span>}
+                        {customShellCommands.length > 0 && (
+                          <span className="font-mono text-[0.625rem] opacity-75 tabular-nums">
+                            {customShellCommands.length}
+                          </span>
+                        )}
+                        <ChevronDown className="h-2.5 w-2.5 opacity-60" />
+                      </button>
+                      <PortalPopover
+                        open={ptyCommandsOpen}
+                        anchorEl={ptyCommandsBtnRef.current}
+                        onClose={() => {
+                          setPtyCommandsOpen(false);
+                          setShowAddShellCmd(false);
+                        }}
+                        align="right"
+                        role="menu"
+                        testId="pty-commands-dropdown-menu"
+                        minWidth={264}
+                        maxWidth={340}
+                        className="mwai-popover w-72 rounded-xl border border-slate-300/90 bg-white/98 p-2 text-[0.6875rem] font-normal shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+                      >
+                        <div className="mb-1.5 flex items-center justify-between gap-2 border-b border-slate-200/80 pb-1.5 dark:border-slate-800">
+                          <div className="min-w-0">
+                            <div className="font-semibold text-slate-800 dark:text-slate-100">
+                              Мои shell-команды ({customShellCommands.length})
+                            </div>
+                            <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                              Клик — запуск · Ctrl+клик — вставить в ввод
+                            </div>
+                          </div>
+                          {onAddSlashCommand && (
+                            <button
+                              type="button"
+                              data-testid="pty-toggle-add-command"
+                              onClick={() => {
+                                setShowAddShellCmd((v) => !v);
+                                setNewCmdError(null);
+                              }}
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-slate-300/80 bg-white px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                            >
+                              <Plus className="h-3 w-3" />
+                              {showAddShellCmd ? 'Скрыть' : 'Добавить'}
+                            </button>
+                          )}
+                        </div>
+
+                        {customShellCommands.length === 0 && !showAddShellCmd && (
+                          <div className="px-1 py-2 text-center text-slate-500 dark:text-slate-400">
+                            Сохранённых shell-команд пока нет.
+                          </div>
+                        )}
+
+                        {customShellCommands.length > 0 && (
+                          <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                            {customShellCommands.map((cmd) => (
+                              <div
+                                key={cmd.command}
+                                className="flex items-center gap-1 rounded-lg border border-slate-200/90 bg-slate-50/75 px-1.5 py-1 dark:border-slate-800 dark:bg-slate-950/60"
+                              >
+                                <button
+                                  type="button"
+                                  data-testid={`pty-cmd-item-${cmd.command.replace(/[^a-z0-9_-]/gi, '')}`}
+                                  onClick={(e) => {
+                                    if (e.ctrlKey || e.metaKey) {
+                                      setPtyInput(cmd.shellScript);
+                                      setPtyCommandsOpen(false);
+                                      setShowAddShellCmd(false);
+                                      window.requestAnimationFrame(() => {
+                                        ptyInputRef.current?.focus();
+                                        const len = cmd.shellScript.length;
+                                        ptyInputRef.current?.setSelectionRange(len, len);
+                                      });
+                                      return;
+                                    }
+                                    onRunPtyCommand(cmd.shellScript);
+                                    setPtyCommandsOpen(false);
+                                  }}
+                                  title={`${cmd.description} ($ ${cmd.shellScript})\nCtrl+клик — вставить в поле ввода`}
+                                  className="flex min-w-0 flex-1 flex-col items-start rounded px-1 py-0.5 text-left hover:bg-white dark:hover:bg-slate-800/80"
+                                >
+                                  <span className="flex w-full items-center gap-1">
+                                    <Play className="h-2.5 w-2.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                    <span className="truncate font-mono font-semibold mwai-accent-text">
+                                      {cmd.command}
+                                    </span>
+                                  </span>
+                                  <span className="w-full truncate font-mono text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                    $ {cmd.shellScript}
+                                  </span>
+                                </button>
+                                {onDeleteSlashCommand && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onDeleteSlashCommand(cmd.command)}
+                                    aria-label={`Удалить команду ${cmd.command}`}
+                                    title={`Удалить ${cmd.command}`}
+                                    className="shrink-0 rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300"
+                                  >
+                                    <X className="h-3 w-3" />
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {showAddShellCmd && onAddSlashCommand && (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const cleanShell = newCmdShell.trim().replace(/^(?:sh|shell|cmd):/i, '').trim();
+                              const draftAlias =
+                                newCmdAlias.trim() ||
+                                `/${cleanShell
+                                  .toLowerCase()
+                                  .replace(/[^a-z0-9]+/g, '-')
+                                  .replace(/^-+|-+$/g, '')
+                                  .slice(0, 20)}`;
+                              const scriptValue = cleanShell ? `sh:${cleanShell}` : '';
+                              const err = validateSlashCommandDraft(
+                                {
+                                  command: draftAlias,
+                                  description: newCmdDesc.trim() || cleanShell,
+                                  script: scriptValue,
+                                },
+                                slashCommands,
+                              );
+                              if (err) {
+                                setNewCmdError(err);
+                                return;
+                              }
+                              const normalized = normalizeSlashCommandName(draftAlias);
+                              onAddSlashCommand({
+                                command: normalized,
+                                description: newCmdDesc.trim() || cleanShell,
+                                category: 'custom',
+                                runOnStartup: newCmdStartup,
+                                script: scriptValue,
+                              });
+                              setNewCmdAlias('');
+                              setNewCmdShell('');
+                              setNewCmdDesc('');
+                              setNewCmdStartup(false);
+                              setNewCmdError(null);
+                              setShowAddShellCmd(false);
+                            }}
+                            className="mt-2 space-y-1.5 rounded-lg border border-slate-300/80 bg-white/90 p-2 dark:border-slate-700 dark:bg-slate-950/80"
+                          >
+                            <input
+                              type="text"
+                              value={newCmdAlias}
+                              onChange={(e) => setNewCmdAlias(e.target.value)}
+                              placeholder="/test (алиас команды)"
+                              aria-label="Алиас новой shell-команды"
+                              className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                            />
+                            <input
+                              type="text"
+                              value={newCmdShell}
+                              onChange={(e) => setNewCmdShell(e.target.value)}
+                              placeholder="cargo test  или  npm run build"
+                              aria-label="Shell-команда для выполнения"
+                              className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                            />
+                            <input
+                              type="text"
+                              value={newCmdDesc}
+                              onChange={(e) => setNewCmdDesc(e.target.value)}
+                              placeholder="Описание (опционально)"
+                              aria-label="Описание новой shell-команды"
+                              className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                            />
+                            <div className="flex items-center justify-between gap-2">
+                              <label className="flex items-center gap-1.5 text-[0.625rem] text-slate-700 dark:text-slate-300">
+                                <input
+                                  type="checkbox"
+                                  checked={newCmdStartup}
+                                  onChange={(e) => setNewCmdStartup(e.target.checked)}
+                                  className="h-3 w-3 mwai-accent-checkbox"
+                                />
+                                Автозапуск
+                              </label>
+                              <button
+                                type="submit"
+                                className="rounded mwai-accent-btn px-2 py-1 text-[0.65625rem] font-semibold"
+                              >
+                                Сохранить
+                              </button>
+                            </div>
+                            {newCmdError && (
+                              <div className="text-[0.625rem] text-rose-600 dark:text-rose-400">{newCmdError}</div>
+                            )}
+                          </form>
+                        )}
+                      </PortalPopover>
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="pty-search-toggle-btn"
+                    onClick={() => {
+                      if (isPtySearchOpen) {
+                        setPtyLocalSearchNonce((n) => n + 1);
+                      } else {
+                        setPtySearchOpenSafe(true);
+                        setPtyLocalSearchNonce((n) => n + 1);
+                      }
+                    }}
+                    aria-pressed={isPtySearchOpen}
+                    title="Поиск по терминалу (Ctrl+F)"
+                    aria-label="Поиск по терминалу"
+                    className={`rounded p-1 transition-colors ${
+                      isPtySearchOpen
+                        ? 'mwai-accent-soft'
+                        : 'text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    <Search className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onStartPty}
+                    title={ptyRunning ? 'Перезапустить PTY-сессию' : 'Запустить PTY-сессию'}
+                    aria-label={ptyRunning ? 'Перезапустить PTY' : 'Запустить PTY'}
+                    className="rounded p-1 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  >
+                    {ptyRunning ? (
+                      <RotateCcw className="h-3 w-3" />
+                    ) : (
+                      <Play className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                    )}
+                  </button>
+                  {ptyRunning && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={onSendCtrlC}
+                        title="Отправить сигнал прерывания (Ctrl+C)"
+                        className="rounded px-1 py-0.5 font-mono text-[0.625rem] font-semibold text-amber-700 hover:bg-amber-500/15 dark:text-amber-300"
+                      >
+                        ^C
+                      </button>
+                      <button
+                        type="button"
+                        onClick={onStopPty}
+                        title="Остановить PTY"
+                        aria-label="Остановить PTY"
+                        className="rounded p-1 text-rose-600 hover:bg-rose-500/15 dark:text-rose-400"
+                      >
+                        <Square className="h-3 w-3" />
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onClearPty}
+                    title="Очистить буфер вывода"
+                    aria-label="Очистить буфер вывода"
+                    className="rounded p-1 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </>
+              )}
+            </>
+          )}
+          {activeTab === 'preview' && (
+            <button
+              type="button"
+              data-testid="preview-search-toggle-btn"
+              onClick={() => {
+                if (isPreviewSearchOpen) {
+                  setPreviewLocalSearchNonce((n) => n + 1);
+                } else {
+                  setPreviewSearchOpenSafe(true);
+                  setPreviewLocalSearchNonce((n) => n + 1);
+                }
+              }}
+              aria-pressed={isPreviewSearchOpen}
+              title="Поиск по HTML-демо (Ctrl+F)"
+              aria-label="Поиск по HTML-демо"
+              className={`rounded p-1 transition-colors ${
+                isPreviewSearchOpen
+                  ? 'mwai-accent-soft'
+                  : 'text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+              }`}
+            >
+              <Search className="h-3 w-3" />
             </button>
           )}
           {onSplitPane && (
@@ -2046,14 +2542,15 @@ export function AgentSidePanel({
       {activeTab === 'files' && (() => {
         const isTightSpace =
           filesContainerSize.h > 0 &&
-          (filesContainerSize.h < 300 || filesContainerSize.w < 240);
+          (filesContainerSize.h < FILES_AUTO_SINGLE_HEIGHT_PX ||
+            filesContainerSize.w < FILES_AUTO_SINGLE_WIDTH_PX);
         const resolvedFilesLayout: 'horizontal' | 'vertical' | 'tree' | 'preview' =
           activeFilesLayoutMode === 'auto'
             ? isTightSpace
               ? tightPaneStage === 'preview' && selectedFile
                 ? 'preview'
                 : 'tree'
-              : filesContainerSize.w >= 430
+              : filesContainerSize.w >= 540
                 ? 'horizontal'
                 : 'vertical'
             : activeFilesLayoutMode;
@@ -2308,6 +2805,30 @@ export function AgentSidePanel({
                               </button>
                             </div>
                           )}
+                          {(!loadedPreview || loadedPreview.kind === 'text' || (loadedPreview.kind === 'svg' && svgViewMode === 'code')) && (
+                            <button
+                              type="button"
+                              data-testid="files-code-search-toggle"
+                              onClick={() => {
+                                if (codeSearchOpen) {
+                                  setCodeSearchNonce((n) => n + 1);
+                                } else {
+                                  setCodeSearchOpen(true);
+                                  setCodeSearchNonce((n) => n + 1);
+                                }
+                              }}
+                              aria-pressed={codeSearchOpen}
+                              title="Поиск в открытом файле"
+                              aria-label="Поиск в открытом файле"
+                              className={`rounded border p-0.5 transition-colors ${
+                                codeSearchOpen
+                                  ? 'mwai-accent-soft border-transparent'
+                                  : 'border-slate-300/80 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800'
+                              }`}
+                            >
+                              <Search className="h-3 w-3" />
+                            </button>
+                          )}
                           {desktop && onOpenProjectPathInSystem && (
                             <button
                               type="button"
@@ -2332,6 +2853,32 @@ export function AgentSidePanel({
                           )}
                         </div>
                       </div>
+                      {codeSearchOpen &&
+                        (!loadedPreview ||
+                          loadedPreview.kind === 'text' ||
+                          (loadedPreview.kind === 'svg' && svgViewMode === 'code')) && (
+                          <PaneSearchBar
+                            testIdPrefix="files-code"
+                            query={codeSearchQuery}
+                            onQueryChange={setCodeSearchQuery}
+                            totalMatches={codeSearchMatches.length}
+                            activeMatchIndex={codeActiveMatchIdx}
+                            onStep={(dir) =>
+                              setCodeActiveMatchIdx((prev) =>
+                                stepFeedSearchIndex(prev, codeSearchMatches.length, dir),
+                              )
+                            }
+                            onClose={() => {
+                              setCodeSearchOpen(false);
+                              setCodeSearchQuery('');
+                              setCodeActiveMatchIdx(-1);
+                            }}
+                            focusNonce={codeSearchNonce}
+                            placeholder="Найти в файле…"
+                            ariaLabel="Поиск в содержимом файла"
+                            className="mb-1.5 rounded-lg border"
+                          />
+                        )}
 
                       {loadingFile ? (
                         <p className="text-xs text-slate-500 dark:text-slate-400">Чтение файла…</p>
@@ -2410,16 +2957,60 @@ export function AgentSidePanel({
                             data-testid="asset-code-preview"
                             className="rounded-lg border border-slate-300/80 bg-[#edf2f7] py-2 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto"
                           >
-                            {highlightedFileLines.map((rowTokens, idx) => (
-                              <div key={idx} className="flex px-3">
-                                <span className="mr-3 w-7 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
-                                  {idx + 1}
-                                </span>
-                                <span className="whitespace-pre-wrap break-words flex-1 min-w-0">
-                                  <HighlightedTokenList tokens={rowTokens} />
-                                </span>
-                              </div>
-                            ))}
+                            {highlightedFileLines.map((rowTokens, idx) => {
+                              const rawLine = codeRawLines[idx] ?? '';
+                              const lineStartOrdinal = codeLineMatchStartMap.get(idx);
+                              const hasLineSearchHit =
+                                codeSearchOpen &&
+                                codeSearchQuery.trim().length > 0 &&
+                                lineStartOrdinal !== undefined;
+                              return (
+                                <div key={idx} className="flex px-3">
+                                  <span className="mr-3 w-7 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
+                                    {idx + 1}
+                                  </span>
+                                  <span className="whitespace-pre-wrap break-words flex-1 min-w-0">
+                                    {hasLineSearchHit ? (
+                                      splitTextBySearchQuery(
+                                        rawLine,
+                                        codeSearchQuery,
+                                        lineStartOrdinal,
+                                      ).segments.map((seg, si) =>
+                                        seg.isMatch ? (
+                                          <mark
+                                            key={si}
+                                            ref={
+                                              seg.matchOrdinal === codeActiveMatchIdx
+                                                ? (el) => {
+                                                    codeActiveMarkRef.current = el;
+                                                  }
+                                                : undefined
+                                            }
+                                            data-search-match="true"
+                                            data-search-match-active={
+                                              seg.matchOrdinal === codeActiveMatchIdx
+                                                ? 'true'
+                                                : 'false'
+                                            }
+                                            className={
+                                              seg.matchOrdinal === codeActiveMatchIdx
+                                                ? 'rounded-xs bg-orange-500 text-white px-0.5 ring-1 ring-orange-300'
+                                                : 'rounded-xs bg-amber-300/65 text-slate-950 px-0.5 dark:bg-amber-400/40 dark:text-amber-50'
+                                            }
+                                          >
+                                            {seg.text}
+                                          </mark>
+                                        ) : (
+                                          <React.Fragment key={si}>{seg.text}</React.Fragment>
+                                        ),
+                                      )
+                                    ) : (
+                                      <HighlightedTokenList tokens={rowTokens} />
+                                    )}
+                                  </span>
+                                </div>
+                              );
+                            })}
                           </pre>
                         </div>
                       )}
@@ -2458,227 +3049,26 @@ export function AgentSidePanel({
       {activeTab === 'terminal' && (
         <div
           data-testid="pty-terminal-root"
+          data-search-zone="terminal"
           className="flex flex-1 flex-col min-h-0 mwai-terminal-surface font-mono text-xs text-slate-800 dark:text-slate-200"
         >
-          {/* PTY controls toolbar */}
-          <div className="flex flex-nowrap items-center justify-between gap-1.5 border-b mwai-terminal-bar px-2 py-1 font-sans text-[0.65625rem]">
-            <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
-              <span
-                className={`h-2 w-2 shrink-0 rounded-full ${
-                  ptyRunning ? 'bg-emerald-500 dark:bg-emerald-400' : 'bg-slate-400 dark:bg-slate-500'
-                }`}
-              />
-              <span className="truncate font-medium text-slate-800 dark:text-slate-200">
-                {!desktop
-                  ? 'Только на ПК'
-                  : ptyRunning
-                    ? `PTY: ${ptyShellName || (isTauri ? 'shell' : 'превью')}`
-                    : isTauri
-                      ? 'Остановлен'
-                      : 'Превью'}
-              </span>
-            </div>
-
-            {desktop && (
-              <div className="flex shrink-0 flex-nowrap items-center gap-1">
-                <button
-                  type="button"
-                  onClick={onStartPty}
-                  title={ptyRunning ? 'Перезапустить PTY-сессию' : 'Запустить PTY-сессию'}
-                  className="inline-flex items-center gap-1 rounded border border-slate-300/90 bg-white/85 px-2 py-0.5 text-[0.6875rem] font-medium text-slate-800 hover:bg-white dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-slate-100 dark:hover:bg-slate-700"
-                >
-                  {ptyRunning ? (
-                    <>
-                      <RotateCcw className="h-3 w-3" />
-                      Рестарт
-                    </>
-                  ) : (
-                    <>
-                      <Play className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
-                      Старт
-                    </>
-                  )}
-                </button>
-                {ptyRunning && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={onSendCtrlC}
-                      title="Отправить сигнал прерывания (Ctrl+C)"
-                      className="rounded border border-slate-300/90 bg-white/85 px-1.5 py-0.5 font-mono text-[0.65625rem] font-semibold text-amber-700 hover:bg-white dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-amber-300 dark:hover:bg-slate-700"
-                    >
-                      ^C
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onStopPty}
-                      title="Остановить PTY"
-                      aria-label="Остановить PTY"
-                      className="rounded border border-slate-300/90 bg-white/85 p-1 text-rose-600 hover:bg-white dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-rose-400 dark:hover:bg-slate-700"
-                    >
-                      <Square className="h-3 w-3" />
-                    </button>
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={onClearPty}
-                  title="Очистить буфер вывода"
-                  aria-label="Очистить буфер вывода"
-                  className="rounded border border-slate-300/90 bg-white/85 p-1 text-slate-600 hover:bg-white hover:text-slate-900 dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
-                >
-                  <Trash2 className="h-3 w-3" />
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Custom quick shell commands bar ("как в Godot версии") */}
-          {desktop && (customShellCommands.length > 0 || onAddSlashCommand) && (
-            <div className="border-b mwai-terminal-bar px-3 py-2 font-sans">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[0.65625rem] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
-                  Мои shell-команды ({customShellCommands.length})
-                </span>
-                {onAddSlashCommand && (
-                  <button
-                    type="button"
-                    data-testid="pty-toggle-add-command"
-                    onClick={() => {
-                      setShowAddShellCmd((v) => !v);
-                      setNewCmdError(null);
-                    }}
-                    className="inline-flex items-center gap-1 rounded border border-slate-300/90 bg-white/85 px-2 py-0.5 text-[0.65625rem] font-medium text-slate-800 hover:bg-white dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-slate-200 dark:hover:bg-slate-700"
-                  >
-                    <Plus className="h-3 w-3" />
-                    {showAddShellCmd ? 'Скрыть' : 'Команда'}
-                  </button>
-                )}
-              </div>
-
-              {customShellCommands.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap gap-1.5">
-                  {customShellCommands.map((cmd) => (
-                    <div
-                      key={cmd.command}
-                      className="inline-flex items-center overflow-hidden rounded-md border border-slate-300/90 bg-white/85 text-[0.6875rem] dark:border-slate-700/85 dark:bg-slate-800/85"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onRunPtyCommand(cmd.shellScript)}
-                        title={`${cmd.description} ($ ${cmd.shellScript})`}
-                        className="inline-flex items-center gap-1 px-2 py-1 text-slate-800 hover:bg-white dark:text-slate-100 dark:hover:bg-slate-700"
-                      >
-                        <Play className="h-2.5 w-2.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                        <span className="font-mono font-semibold mwai-accent-text">{cmd.command}</span>
-                      </button>
-                      {onDeleteSlashCommand && (
-                        <button
-                          type="button"
-                          onClick={() => onDeleteSlashCommand(cmd.command)}
-                          aria-label={`Удалить команду ${cmd.command}`}
-                          title={`Удалить ${cmd.command}`}
-                          className="border-l border-slate-300/90 px-1.5 py-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-600 dark:border-slate-700/85 dark:text-slate-400 dark:hover:bg-rose-500/20 dark:hover:text-rose-300"
-                        >
-                          <X className="h-2.5 w-2.5" />
-                        </button>
-                      )}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {showAddShellCmd && onAddSlashCommand && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const cleanShell = newCmdShell.trim().replace(/^(?:sh|shell|cmd):/i, '').trim();
-                    const draftAlias =
-                      newCmdAlias.trim() ||
-                      `/${cleanShell
-                        .toLowerCase()
-                        .replace(/[^a-z0-9]+/g, '-')
-                        .replace(/^-+|-+$/g, '')
-                        .slice(0, 20)}`;
-                    const scriptValue = cleanShell ? `sh:${cleanShell}` : '';
-                    const err = validateSlashCommandDraft(
-                      {
-                        command: draftAlias,
-                        description: newCmdDesc.trim() || cleanShell,
-                        script: scriptValue,
-                      },
-                      slashCommands,
-                    );
-                    if (err) {
-                      setNewCmdError(err);
-                      return;
-                    }
-                    const normalized = normalizeSlashCommandName(draftAlias);
-                    onAddSlashCommand({
-                      command: normalized,
-                      description: newCmdDesc.trim() || cleanShell,
-                      category: 'custom',
-                      runOnStartup: newCmdStartup,
-                      script: scriptValue,
-                    });
-                    setNewCmdAlias('');
-                    setNewCmdShell('');
-                    setNewCmdDesc('');
-                    setNewCmdStartup(false);
-                    setNewCmdError(null);
-                    setShowAddShellCmd(false);
-                  }}
-                  className="mt-2 space-y-1.5 rounded-lg border border-slate-300/90 bg-white/80 p-2 text-[0.6875rem] dark:border-slate-700/80 dark:bg-slate-900/75"
-                >
-                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      value={newCmdAlias}
-                      onChange={(e) => setNewCmdAlias(e.target.value)}
-                      placeholder="/test (алиас команды)"
-                      aria-label="Алиас новой shell-команды"
-                      className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-950/75 dark:text-slate-100 dark:placeholder:text-slate-500"
-                    />
-                    <input
-                      type="text"
-                      value={newCmdDesc}
-                      onChange={(e) => setNewCmdDesc(e.target.value)}
-                      placeholder="Описание (опционально)"
-                      aria-label="Описание новой shell-команды"
-                      className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-950/75 dark:text-slate-100 dark:placeholder:text-slate-500"
-                    />
-                  </div>
-                  <input
-                    type="text"
-                    value={newCmdShell}
-                    onChange={(e) => setNewCmdShell(e.target.value)}
-                    placeholder="cargo test  или  npm run build"
-                    aria-label="Shell-команда для выполнения"
-                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-950/75 dark:text-slate-100 dark:placeholder:text-slate-500"
-                  />
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex items-center gap-1.5 text-[0.65625rem] text-slate-700 dark:text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={newCmdStartup}
-                        onChange={(e) => setNewCmdStartup(e.target.checked)}
-                        className="h-3.5 w-3.5 mwai-accent-checkbox"
-                      />
-                      Автозапуск при старте
-                    </label>
-                    <button
-                      type="submit"
-                      className="rounded mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold"
-                    >
-                      Сохранить команду
-                    </button>
-                  </div>
-                  {newCmdError && (
-                    <div className="text-[0.65625rem] text-rose-600 dark:text-rose-400">{newCmdError}</div>
-                  )}
-                </form>
-              )}
-            </div>
+          {desktop && isPtySearchOpen && (
+            <PaneSearchBar
+              testIdPrefix="pty"
+              query={ptySearchQuery}
+              onQueryChange={setPtySearchQuery}
+              totalMatches={ptySearchMatches.length}
+              activeMatchIndex={ptyActiveMatchIdx}
+              onStep={(dir) =>
+                setPtyActiveMatchIdx((prev) =>
+                  stepFeedSearchIndex(prev, ptySearchMatches.length, dir),
+                )
+              }
+              onClose={() => setPtySearchOpenSafe(false)}
+              focusNonce={terminalSearchFocusNonce + ptyLocalSearchNonce}
+              placeholder="Найти в выводе терминала…"
+              ariaLabel="Поиск по выводу терминала"
+            />
           )}
 
           {!desktop ? (
@@ -2721,10 +3111,24 @@ export function AgentSidePanel({
                     });
                   }
                   items.push({
+                    id: 'pty-search',
+                    label: sel.trim()
+                      ? `Найти «${sel.trim().slice(0, 20)}»`
+                      : 'Поиск по терминалу',
+                    icon: <Search className="h-3.5 w-3.5" />,
+                    shortcut: 'Ctrl+F',
+                    dividerBefore: items.length > 0,
+                    onSelect: () => {
+                      if (sel.trim()) setPtySearchQuery(sel.trim());
+                      setPtySearchOpenSafe(true);
+                      setPtyLocalSearchNonce((n) => n + 1);
+                    },
+                  });
+                  items.push({
                     id: 'pty-clear',
                     label: 'Очистить терминал',
                     icon: <Trash2 className="h-3.5 w-3.5" />,
-                    dividerBefore: items.length > 0,
+                    dividerBefore: true,
                     onSelect: onClearPty,
                   });
                   items.push({
@@ -2767,6 +3171,11 @@ export function AgentSidePanel({
                   project.ptyLines.map((line, i) => {
                     const parsed = parsePtyDisplayLine(line);
                     const body = parsed.body;
+                    const lineStartOrdinal = ptyLineMatchStartMap.get(i);
+                    const hasHit =
+                      isPtySearchOpen &&
+                      ptySearchQuery.trim().length > 0 &&
+                      lineStartOrdinal !== undefined;
                     const toneClass = body.startsWith('$')
                       ? 'mwai-accent-text font-semibold'
                       : body.startsWith('✓') || body.includes('Finished')
@@ -2783,7 +3192,41 @@ export function AgentSidePanel({
                             [{parsed.timestamp}]
                           </span>
                         )}
-                        <span>{body}</span>
+                        <span>
+                          {hasHit
+                            ? splitTextBySearchQuery(
+                                body,
+                                ptySearchQuery,
+                                lineStartOrdinal,
+                              ).segments.map((seg, si) =>
+                                seg.isMatch ? (
+                                  <mark
+                                    key={si}
+                                    ref={
+                                      seg.matchOrdinal === ptyActiveMatchIdx
+                                        ? (el) => {
+                                            ptyActiveMarkRef.current = el;
+                                          }
+                                        : undefined
+                                    }
+                                    data-search-match="true"
+                                    data-search-match-active={
+                                      seg.matchOrdinal === ptyActiveMatchIdx ? 'true' : 'false'
+                                    }
+                                    className={
+                                      seg.matchOrdinal === ptyActiveMatchIdx
+                                        ? 'rounded-xs bg-orange-500 text-white px-0.5 ring-1 ring-orange-300'
+                                        : 'rounded-xs bg-amber-300/65 text-slate-950 px-0.5 dark:bg-amber-400/40 dark:text-amber-50'
+                                    }
+                                  >
+                                    {seg.text}
+                                  </mark>
+                                ) : (
+                                  <React.Fragment key={si}>{seg.text}</React.Fragment>
+                                ),
+                              )
+                            : body}
+                        </span>
                       </div>
                     );
                   })
@@ -2804,7 +3247,9 @@ export function AgentSidePanel({
               >
                 <span className="mwai-accent-text font-semibold">$</span>
                 <input
+                  ref={ptyInputRef}
                   type="text"
+                  data-testid="pty-command-input"
                   value={ptyInput}
                   onChange={(e) => setPtyInput(e.target.value)}
                   onKeyDown={handlePtyKeyDown}
@@ -2819,10 +3264,46 @@ export function AgentSidePanel({
       )}
 
       {activeTab === 'preview' && (
-        <div className="flex flex-1 flex-col min-h-0">
+        <div
+          data-testid="preview-panel-root"
+          data-search-zone="preview"
+          className="flex flex-1 flex-col min-h-0"
+        >
+          {isPreviewSearchOpen && (
+            <PaneSearchBar
+              testIdPrefix="preview"
+              query={previewSearchQuery}
+              onQueryChange={(val) => {
+                setPreviewSearchQuery(val);
+                setPreviewActiveMatchIdx(0);
+              }}
+              totalMatches={isLiveExternalPreview ? 0 : previewTotalMatches}
+              activeMatchIndex={isLiveExternalPreview ? -1 : previewActiveMatchIdx}
+              onStep={(dir) =>
+                setPreviewActiveMatchIdx((prev) =>
+                  stepFeedSearchIndex(prev, previewTotalMatches, dir),
+                )
+              }
+              onClose={() => setPreviewSearchOpenSafe(false)}
+              focusNonce={previewSearchFocusNonce + previewLocalSearchNonce}
+              placeholder="Найти в HTML-демо…"
+              ariaLabel="Поиск по HTML-демо"
+              noticeText={isLiveExternalPreview ? 'Внешний URL' : undefined}
+            />
+          )}
           <div
             {...bindContextMenu(() => {
               const items: ContextMenuItem[] = [
+                {
+                  id: 'preview-search',
+                  label: 'Поиск по HTML-демо',
+                  icon: <Search className="h-3.5 w-3.5" />,
+                  shortcut: 'Ctrl+F',
+                  onSelect: () => {
+                    setPreviewSearchOpenSafe(true);
+                    setPreviewLocalSearchNonce((n) => n + 1);
+                  },
+                },
                 {
                   id: 'preview-refresh',
                   label: 'Обновить превью',
@@ -2960,10 +3441,22 @@ export function AgentSidePanel({
             />
           ) : (
             <iframe
+              ref={previewIframeRef}
               key={`srcdoc-${previewNonce}`}
               title="Live HTML Preview"
-              sandbox=""
-              srcDoc={project.previewHtml}
+              sandbox="allow-scripts"
+              srcDoc={previewSrcDoc}
+              onLoad={() => {
+                if (!isPreviewSearchOpen || !previewSearchQuery.trim()) return;
+                previewIframeRef.current?.contentWindow?.postMessage(
+                  {
+                    type: 'mwai-preview-search',
+                    query: previewSearchQuery,
+                    activeIndex: previewActiveMatchIdx >= 0 ? previewActiveMatchIdx : 0,
+                  },
+                  '*',
+                );
+              }}
               className={`w-full bg-slate-950 ${
                 isOverlay ? 'h-[48vh] min-h-[280px] max-h-[460px]' : 'flex-1'
               }`}

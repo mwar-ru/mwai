@@ -4,19 +4,23 @@ import {
   Bot,
   ChevronDown,
   ChevronUp,
+  Eye,
   FolderOpen,
   Globe,
   GripVertical,
   LayoutGrid,
   ListChecks,
+  Loader2,
   Menu,
   MessageSquare,
   MoveLeft,
   MoveRight,
   Pin,
+  Play,
   RefreshCw,
   Search,
   Settings,
+  Square,
   Sun,
   Terminal,
 } from 'lucide-react';
@@ -43,6 +47,11 @@ export interface TopBarAgentControls {
   onToggleDesktopPanel?: (panel: keyof AgentDesktopPanels) => void;
   onReorderPanel?: (from: AgentPanelKey, to: AgentPanelKey) => void;
   onTogglePinFiles: () => void;
+  onToggleWatchRunning?: (running: boolean) => void;
+  onRunWatchCheckNow?: () => void;
+  onOpenWatchDigest?: () => void;
+  onCheckCiWatchNow?: () => void;
+  onWatchInlineChange?: (inline: boolean) => void;
 }
 
 export interface TopBarChatInfo {
@@ -170,7 +179,16 @@ export function TopBar({
   const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
   const showPanelLabelsInline = headerWidth >= 1380;
   const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1260;
+  const watchActive = mode === 'agent' && agentControls?.project.policy === 'watch';
+  const ciWatchActive = mode === 'agent' && Boolean(agentControls?.project.ciWatch);
+  const showWatchInline = watchActive && headerWidth >= 1080;
+  const showWatchFull = watchActive && headerWidth >= 1340;
+  const showCiWatchInline = ciWatchActive && headerWidth >= 1120;
   const showAnalyticsInline = Boolean(analyticsSlot);
+
+  useEffect(() => {
+    agentControls?.onWatchInlineChange?.(showWatchInline);
+  }, [showWatchInline, agentControls?.onWatchInlineChange]);
 
   // Expand topbar drawer ONLY when there are genuinely collapsed controls/info not shown inline
   const hasCollapsedChatControls =
@@ -633,6 +651,84 @@ export function TopBar({
           )}
 
           {showAnalyticsInline && analyticsSlot}
+
+          {showWatchInline && agentControls && (() => {
+            const ws = agentControls.project.watchState;
+            const running = Boolean(ws?.running);
+            const checks = ws?.checkCount ?? 0;
+            const summaryTitle = `Watch (${running ? 'активен' : 'пауза'})${
+              ws?.lastSummary ? ` · ${ws.lastSummary}` : ''
+            } · проверок: ${checks}`;
+            return (
+              <div
+                data-testid="topbar-watch-inline"
+                title={summaryTitle}
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-400/50 bg-teal-500/10 px-1.5 py-0.5 text-[0.6875rem] text-teal-900 dark:border-teal-500/40 dark:bg-teal-950/50 dark:text-teal-100 whitespace-nowrap"
+              >
+                <Eye
+                  className={`h-3 w-3 shrink-0 ${
+                    running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
+                  }`}
+                />
+                {showWatchFull ? (
+                  <span className="font-semibold">
+                    Watch {running ? '●' : '⏸'} <span className="font-mono tabular-nums opacity-80">{checks}</span>
+                  </span>
+                ) : (
+                  <span className="font-mono tabular-nums font-semibold">{checks}</span>
+                )}
+                {showWatchFull && agentControls.onOpenWatchDigest && (
+                  <button
+                    type="button"
+                    onClick={agentControls.onOpenWatchDigest}
+                    title="Открыть сводку Watch"
+                    className="rounded px-1 py-0.5 text-[0.65625rem] font-medium hover:bg-teal-500/20"
+                  >
+                    Сводка
+                  </button>
+                )}
+                {agentControls.onRunWatchCheckNow && (
+                  <button
+                    type="button"
+                    onClick={agentControls.onRunWatchCheckNow}
+                    title="Проверить Watch сейчас"
+                    aria-label="Проверить Watch сейчас"
+                    className="rounded p-0.5 hover:bg-teal-500/20"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                  </button>
+                )}
+                {agentControls.onToggleWatchRunning && (
+                  <button
+                    type="button"
+                    onClick={() => agentControls.onToggleWatchRunning?.(!running)}
+                    title={running ? 'Поставить Watch на паузу' : 'Запустить Watch'}
+                    aria-label={running ? 'Поставить Watch на паузу' : 'Запустить Watch'}
+                    className={`rounded p-0.5 ${
+                      running
+                        ? 'text-rose-600 hover:bg-rose-500/15 dark:text-rose-400'
+                        : 'text-teal-700 hover:bg-teal-500/20 dark:text-teal-300'
+                    }`}
+                  >
+                    {running ? <Square className="h-2.5 w-2.5" /> : <Play className="h-2.5 w-2.5" />}
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+
+          {showCiWatchInline && agentControls?.project.ciWatch && (
+            <button
+              type="button"
+              data-testid="topbar-ci-watch-inline"
+              onClick={agentControls.onCheckCiWatchNow}
+              title={`Ожидание CI${agentControls.project.ciWatch.runId ? ` #${agentControls.project.ciWatch.runId}` : ''} · проверок: ${agentControls.project.ciWatch.pollCount}`}
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-400/50 bg-sky-500/10 px-1.5 py-0.5 text-[0.6875rem] font-medium text-sky-800 hover:bg-sky-500/20 dark:border-sky-500/40 dark:text-sky-200 whitespace-nowrap"
+            >
+              <Loader2 className="h-3 w-3 animate-spin text-sky-600 dark:text-sky-400" />
+              <span className="font-mono tabular-nums">CI:{agentControls.project.ciWatch.pollCount}</span>
+            </button>
+          )}
 
           {keepAwakeActive && (
             <span

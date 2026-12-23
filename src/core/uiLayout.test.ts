@@ -4,7 +4,9 @@ import {
   DEFAULT_AGENT_PANEL_ORDER,
   MAX_COMBINED_SIDE_WIDTH_RATIO,
   MIN_HEALTHY_FEED_WIDTH_PX,
+  MIN_SIDEBAR_WIDTH_PX,
   clampDesktopColumnWidths,
+  clampSidebarWidthForWorkspace,
   clampGrid2x2Ratio,
   clampGridRowRatios,
   getActiveDesktopPanelTabs,
@@ -325,5 +327,12 @@ test('multi-row grid distributes panels across 1, 2, or 3 rows and moves panels 
   );
 });
 
-
-
+test('clampSidebarWidthForWorkspace shrinks freely to MIN_SIDEBAR_WIDTH_PX and stops at workspace minimum', () => {
+  assert.equal(clampSidebarWidthForWorkspace(120, 1440, 606), MIN_SIDEBAR_WIDTH_PX);
+  assert.equal(clampSidebarWidthForWorkspace(260, 1440, 606), 260);
+  // 1440 - 606 = 834 max sidebar width (no artificial 440px / 28% lock)
+  assert.equal(clampSidebarWidthForWorkspace(950, 1440, 606), 834);
+  // Narrow viewport with wide minimum still allows shrinking down to 196px
+  assert.equal(clampSidebarWidthForWorkspace(196, 900, 800), MIN_SIDEBAR_WIDTH_PX);
+  assert.equal(clampSidebarWidthForWorkspace(400, 900, 800), MIN_SIDEBAR_WIDTH_PX);
+});

@@ -122,8 +122,10 @@ export function Sidebar({
     const raf = window.requestAnimationFrame(() => {
       if (openMobile && mobileSearchInputRef.current) {
         mobileSearchInputRef.current.focus();
-      } else {
-        desktopSearchInputRef.current?.focus();
+        mobileSearchInputRef.current.select();
+      } else if (desktopSearchInputRef.current) {
+        desktopSearchInputRef.current.focus();
+        desktopSearchInputRef.current.select();
       }
     });
     return () => window.cancelAnimationFrame(raf);
@@ -843,7 +845,7 @@ export function Sidebar({
 
   return (
     <>
-      {pinned && <div className="hidden lg:flex h-full">{renderSidebarBody(true)}</div>}
+      {pinned && <div className="hidden lg:flex h-full shrink-0">{renderSidebarBody(true)}</div>}
       {renderedMobile &&
         typeof document !== 'undefined' &&
         createPortal(

@@ -56,7 +56,34 @@ test('resolveContextualSearchZone prioritizes mobile drawer, focused element, la
   );
 
   assert.equal(getSearchZoneLabel('files', true), 'Поиск по файлам (Ctrl+F)');
+  assert.equal(getSearchZoneLabel('terminal', true), 'Поиск по терминалу (Ctrl+F)');
+  assert.equal(getSearchZoneLabel('preview', false), 'Поиск по HTML-демо');
   assert.equal(getSearchZoneLabel('sidebar', false), 'Поиск по чатам и проектам');
+
+  assert.equal(
+    resolveContextualSearchZone({
+      sidebarMobileOpen: false,
+      filesVisible: true,
+      terminalVisible: true,
+      previewVisible: true,
+      sidebarVisible: true,
+      activeElementZone: 'terminal',
+      lastPointerZone: 'feed',
+    }),
+    'terminal',
+  );
+  assert.equal(
+    resolveContextualSearchZone({
+      sidebarMobileOpen: false,
+      filesVisible: true,
+      terminalVisible: false,
+      previewVisible: true,
+      sidebarVisible: true,
+      activeElementZone: null,
+      lastPointerZone: 'preview',
+    }),
+    'preview',
+  );
 });
 
 test('filterProjectFileTree filters by name/path while retaining matching parent directories', () => {

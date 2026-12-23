@@ -35,6 +35,7 @@ import {
   UI_NAV_STATE_STORAGE_KEY,
   clampDesktopColumnWidths,
   clampFilesSplitRatio,
+  clampSidebarWidthForWorkspace,
   getActiveDesktopPanelTabs,
   getViewportLayoutTier,
   getWidthsForTier,
@@ -54,12 +55,14 @@ import {
   type FilesPanelLayoutMode,
 } from './core/uiLayout';
 import {
+  MIN_FEED_WIDTH_PX,
   canEnableSplitWorkspace,
   closePaneNode,
   computeAvailableWorkspaceWidth,
   countTreeLeaves,
   createDefaultSplitTree,
   deriveDesktopPanelsFromTree,
+  getMinSubtreeSize,
   sanitizeSplitTree,
   setPanePanel,
   splitPaneNode,
@@ -983,6 +986,7 @@ export default function App() {
   const [systemLogFocusSeq, setSystemLogFocusSeq] = useState(0);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
+  const [feedFindFocusNonce, setFeedFindFocusNonce] = useState(0);
   const [sidebarSearchOpen, setSidebarSearchOpen] = useState(false);
   const [sidebarSearchFocusNonce, setSidebarSearchFocusNonce] = useState(0);
   const [sidebarPinned, setSidebarPinned] = useState<boolean>(() => {
@@ -997,6 +1001,11 @@ export default function App() {
   });
   const [fileTreeSearchOpen, setFileTreeSearchOpen] = useState(false);
   const [fileTreeSearchFocusNonce, setFileTreeSearchFocusNonce] = useState(0);
+  const [terminalSearchOpen, setTerminalSearchOpen] = useState(false);
+  const [terminalSearchFocusNonce, setTerminalSearchFocusNonce] = useState(0);
+  const [previewSearchOpen, setPreviewSearchOpen] = useState(false);
+  const [previewSearchFocusNonce, setPreviewSearchFocusNonce] = useState(0);
+  const [watchInlineInTopBar, setWatchInlineInTopBar] = useState(false);
   const mainWorkspaceRef = useRef<HTMLElement | null>(null);
   const [measuredWorkspaceWidth, setMeasuredWorkspaceWidth] = useState<number>(0);
   const fallbackWorkspaceWidth = computeAvailableWorkspaceWidth(
@@ -1372,9 +1381,13 @@ export default function App() {
     const startX = e.clientX;
     const startWidth = columnWidths[which];
     const isRightSidePanel = which !== 'sidebar';
+    const minWorkspaceWidthForSidebar =
+      mode === 'agent' && canUseSplitWorkspace
+        ? getMinSubtreeSize(workspaceSplitTree).width
+        : MIN_FEED_WIDTH_PX;
     const openRightTabs =
       mode === 'agent' && !isVerticalLayout
-        ? getActiveDesktopPanelTabs(agentDesktopPanels, true, agentPanelOrder)
+        ? getActiveDesktopPanelTabs(desktopPanelsFromSplit, true, agentPanelOrder)
         : [];
 
     setIsResizingColumn(true);
@@ -1408,6 +1421,15 @@ export default function App() {
       }
       const deltaX = moveEvent.clientX - startX;
       const nextVal = isRightSidePanel ? startWidth - deltaX : startWidth + deltaX;
+      if (which === 'sidebar') {
+        const clampedSidebar = clampSidebarWidthForWorkspace(
+          nextVal,
+          window.innerWidth,
+          minWorkspaceWidthForSidebar,
+        );
+        setColumnWidths((prev) => ({ ...prev, sidebar: clampedSidebar }));
+        return;
+      }
       setColumnWidths((prev) =>
         clampDesktopColumnWidths(
           { ...prev, [which]: nextVal },
@@ -4613,15 +4635,39 @@ export default function App() {
         : null;
     const isFilesPanelVisible =
       mode === 'agent' &&
-      (!canUseSplitWorkspace ? agentSideTab === 'files' : Boolean(agentDesktopPanels.files));
+      (!canUseSplitWorkspace ? agentSideTab === 'files' : Boolean(desktopPanelsFromSplit.files));
+    const isTerminalPanelVisible =
+      mode === 'agent' &&
+      (!canUseSplitWorkspace ? agentSideTab === 'terminal' : Boolean(desktopPanelsFromSplit.terminal));
+    const isPreviewPanelVisible =
+      mode === 'agent' &&
+      (!canUseSplitWorkspace ? agentSideTab === 'preview' : Boolean(desktopPanelsFromSplit.preview));
     const isSidebarVisible = (!isVerticalLayout && sidebarPinned) || sidebarMobileOpen;
     return resolveContextualSearchZone({
       sidebarMobileOpen,
       filesVisible: isFilesPanelVisible,
+      terminalVisible: isTerminalPanelVisible,
+      previewVisible: isPreviewPanelVisible,
       sidebarVisible: isSidebarVisible,
       activeElementZone: extractSearchZoneFromElement(activeEl),
       lastPointerZone: lastPointerZoneRef.current,
     });
+  };
+
+  const isSearchZoneAvailable = (zone: SearchZone): boolean => {
+    if (zone === 'feed') return true;
+    if (zone === 'sidebar') return (!isVerticalLayout && sidebarPinned) || sidebarMobileOpen;
+    if (mode !== 'agent') return false;
+    if (zone === 'files') {
+      return !canUseSplitWorkspace ? agentSideTab === 'files' : Boolean(desktopPanelsFromSplit.files);
+    }
+    if (zone === 'terminal') {
+      return !canUseSplitWorkspace ? agentSideTab === 'terminal' : Boolean(desktopPanelsFromSplit.terminal);
+    }
+    if (zone === 'preview') {
+      return !canUseSplitWorkspace ? agentSideTab === 'preview' : Boolean(desktopPanelsFromSplit.preview);
+    }
+    return false;
   };
 
   const triggerContextualSearch = (explicitZone?: SearchZone) => {
@@ -4632,17 +4678,23 @@ export default function App() {
       setSidebarSearchFocusNonce((n) => n + 1);
       return;
     }
-    if (zone === 'files') {
-      const isFilesVisible =
-        mode === 'agent' &&
-        (!canUseSplitWorkspace ? agentSideTab === 'files' : Boolean(agentDesktopPanels.files));
-      if (isFilesVisible) {
-        setFileTreeSearchOpen(true);
-        setFileTreeSearchFocusNonce((n) => n + 1);
-        return;
-      }
+    if (zone === 'files' && isSearchZoneAvailable('files')) {
+      setFileTreeSearchOpen(true);
+      setFileTreeSearchFocusNonce((n) => n + 1);
+      return;
+    }
+    if (zone === 'terminal' && isSearchZoneAvailable('terminal')) {
+      setTerminalSearchOpen(true);
+      setTerminalSearchFocusNonce((n) => n + 1);
+      return;
+    }
+    if (zone === 'preview' && isSearchZoneAvailable('preview')) {
+      setPreviewSearchOpen(true);
+      setPreviewSearchFocusNonce((n) => n + 1);
+      return;
     }
     setFindOpen(true);
+    setFeedFindFocusNonce((n) => n + 1);
   };
 
   useEffect(() => {
@@ -12961,7 +13013,10 @@ export default function App() {
   const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
 
   return (
-    <ContextMenuProvider>
+    <ContextMenuProvider
+      isSearchZoneAvailable={isSearchZoneAvailable}
+      onOpenSearchForZone={(zone) => triggerContextualSearch(zone)}
+    >
     <div className="mwai-app-shell mwai-wallpaper-host flex mwai-vvh-shell w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
       <TopBar
         mode={mode}
@@ -13020,6 +13075,17 @@ export default function App() {
                   setAgentPanelOrder((prev) => reorderAgentPanelOrder(prev, fromKey, toKey));
                 },
                 onTogglePinFiles: () => setPinnedFiles((v) => !v),
+                onToggleWatchRunning: () => handleToggleWatchRunning(activeProject.id),
+                onRunWatchCheckNow: () => {
+                  void runWatchCheckForProject(activeProject.id, true);
+                },
+                onOpenWatchDigest: () => {
+                  void handleOpenWatchDigest(activeProject);
+                },
+                onCheckCiWatchNow: () => {
+                  void pollCiWatchForProject(activeProject.id, true);
+                },
+                onWatchInlineChange: setWatchInlineInTopBar,
               }
             : undefined
         }
@@ -13028,7 +13094,11 @@ export default function App() {
             ? sidebarSearchOpen
             : activeSearchZone === 'files'
               ? fileTreeSearchOpen
-              : findOpen
+              : activeSearchZone === 'terminal'
+                ? terminalSearchOpen
+                : activeSearchZone === 'preview'
+                  ? previewSearchOpen
+                  : findOpen
         }
         searchTitle={getSearchZoneLabel(activeSearchZone, isDesktopPlatform(settings.platform))}
         drawerOpen={topbarDrawerOpen}
@@ -13161,6 +13231,7 @@ export default function App() {
           {mode === 'agent' && (
             <AgentWorkspaceBar
               bannersOnly
+              hideWatchBannerWhenInTopBar={watchInlineInTopBar}
               project={activeProject}
               sideTab={agentSideTab}
               isWideMultiColumn={canUseSplitWorkspace}
@@ -13268,6 +13339,7 @@ export default function App() {
                           canContinueAgentTask={Boolean(agentLimitReachedByProject[activeProject.id])}
                           onContinueAgentTask={handleContinueAgentTask}
                           findOpen={findOpen}
+                          findFocusNonce={feedFindFocusNonce}
                           onFindOpenChange={setFindOpen}
                           platform={settings.platform}
                           onReplaceSource={(filename, code) => {
@@ -13392,6 +13464,12 @@ export default function App() {
                       fileTreeSearchOpen={fileTreeSearchOpen}
                       onFileTreeSearchOpenChange={setFileTreeSearchOpen}
                       fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
+                      terminalSearchOpen={terminalSearchOpen}
+                      onTerminalSearchOpenChange={setTerminalSearchOpen}
+                      terminalSearchFocusNonce={terminalSearchFocusNonce}
+                      previewSearchOpen={previewSearchOpen}
+                      onPreviewSearchOpenChange={setPreviewSearchOpen}
+                      previewSearchFocusNonce={previewSearchFocusNonce}
                       showGitignoredFiles={Boolean(settings.showGitignoredFiles)}
                       onToggleShowGitignoredFiles={() =>
                         setSettings((prev) => ({
@@ -13476,6 +13554,7 @@ export default function App() {
                     }
                     onContinueAgentTask={handleContinueAgentTask}
                     findOpen={findOpen}
+                    findFocusNonce={feedFindFocusNonce}
                     onFindOpenChange={setFindOpen}
                     platform={settings.platform}
                     onReplaceSource={(filename, code) => {
@@ -13600,6 +13679,12 @@ export default function App() {
                     fileTreeSearchOpen={fileTreeSearchOpen}
                     onFileTreeSearchOpenChange={setFileTreeSearchOpen}
                     fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
+                    terminalSearchOpen={terminalSearchOpen}
+                    onTerminalSearchOpenChange={setTerminalSearchOpen}
+                    terminalSearchFocusNonce={terminalSearchFocusNonce}
+                    previewSearchOpen={previewSearchOpen}
+                    onPreviewSearchOpenChange={setPreviewSearchOpen}
+                    previewSearchFocusNonce={previewSearchFocusNonce}
                     showGitignoredFiles={Boolean(settings.showGitignoredFiles)}
                     onToggleShowGitignoredFiles={() =>
                       setSettings((prev) => ({

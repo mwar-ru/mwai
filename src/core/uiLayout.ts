@@ -468,6 +468,26 @@ export function getActiveDesktopPanelTabs(
   return allowMultiColumn ? ordered : ordered.slice(0, 1);
 }
 
+export const MIN_SIDEBAR_WIDTH_PX = 196;
+
+/**
+ * Clamps the left desktop sidebar width using the exact same principle as right panels:
+ * always allow shrinking down to `MIN_SIDEBAR_WIDTH_PX` and expanding freely until
+ * the chat/workspace area reaches its minimum usable width threshold.
+ */
+export function clampSidebarWidthForWorkspace(
+  desiredWidth: number,
+  viewportWidth: number,
+  minWorkspaceWidthPx = 380,
+): number {
+  const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1680;
+  const safeMinWorkspace =
+    Number.isFinite(minWorkspaceWidthPx) && minWorkspaceWidthPx > 0 ? minWorkspaceWidthPx : 380;
+  const maxSidebar = Math.max(MIN_SIDEBAR_WIDTH_PX, Math.round(safeVw - safeMinWorkspace));
+  const safeDesired = Number.isFinite(desiredWidth) ? Math.round(desiredWidth) : DEFAULT_DESKTOP_COLUMN_WIDTHS.sidebar;
+  return Math.max(MIN_SIDEBAR_WIDTH_PX, Math.min(maxSidebar, safeDesired));
+}
+
 export function clampDesktopColumnWidths(
   draft: Partial<DesktopColumnWidths> | null | undefined,
   viewportWidth = 1680,
@@ -475,10 +495,13 @@ export function clampDesktopColumnWidths(
   openRightTabs?: Array<Exclude<AgentSidePanelTab, 'none'>>,
 ): DesktopColumnWidths {
   const safeVw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1680;
-  const maxSidebar = Math.min(440, Math.max(200, Math.round(safeVw * 0.28)));
   const maxSinglePanel = Math.max(280, Math.round(safeVw * 0.62));
-  const minSidebar = 196;
+  const minSidebar = MIN_SIDEBAR_WIDTH_PX;
   const minPanel = 220;
+  const maxSidebar =
+    activeColumn === 'sidebar'
+      ? Math.max(minSidebar, Math.round(safeVw - 380))
+      : Math.min(520, Math.max(minSidebar, Math.round(safeVw * 0.4)));
 
   const sanitize = (raw: unknown, fallback: number, min: number, max: number) => {
     const n = Number(raw);

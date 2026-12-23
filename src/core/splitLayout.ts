@@ -27,6 +27,9 @@ export const MIN_PANE_HEIGHT_PX = 150;
 export const MIN_FEED_HEIGHT_PX = 220;
 export const SPLITTER_SIZE_PX = 6;
 export const MAX_SPLIT_LEAVES = 8;
+/** Minimum width/height inside the Files pane required to show Tree + Preview side by side. */
+export const FILES_AUTO_SINGLE_WIDTH_PX = 480;
+export const FILES_AUTO_SINGLE_HEIGHT_PX = 280;
 /** Minimum width of the chat/workspace area required to add the first side column. */
 export const MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX =
   MIN_FEED_WIDTH_PX + MIN_PANE_WIDTH_PX + SPLITTER_SIZE_PX;

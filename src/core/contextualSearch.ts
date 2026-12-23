@@ -1,10 +1,12 @@
 import type { ChatSession, ProjectFileNode, ProjectSession } from '../types/mwai';
 
-export type SearchZone = 'feed' | 'files' | 'sidebar';
+export type SearchZone = 'feed' | 'files' | 'terminal' | 'preview' | 'sidebar';
 
 export interface ContextualSearchZoneInput {
   sidebarMobileOpen: boolean;
   filesVisible: boolean;
+  terminalVisible?: boolean;
+  previewVisible?: boolean;
   sidebarVisible: boolean;
   activeElementZone: SearchZone | null;
   lastPointerZone: SearchZone | null;
@@ -17,12 +19,22 @@ export interface ContextualSearchZoneInput {
 export function resolveContextualSearchZone(input: ContextualSearchZoneInput): SearchZone {
   if (input.sidebarMobileOpen) return 'sidebar';
 
-  if (input.activeElementZone === 'files' && input.filesVisible) return 'files';
-  if (input.activeElementZone === 'sidebar' && input.sidebarVisible) return 'sidebar';
-  if (input.activeElementZone === 'feed') return 'feed';
+  const isZoneVisible = (zone: SearchZone | null): boolean => {
+    if (!zone) return false;
+    if (zone === 'feed') return true;
+    if (zone === 'files') return input.filesVisible;
+    if (zone === 'terminal') return Boolean(input.terminalVisible);
+    if (zone === 'preview') return Boolean(input.previewVisible);
+    if (zone === 'sidebar') return input.sidebarVisible;
+    return false;
+  };
 
-  if (input.lastPointerZone === 'files' && input.filesVisible) return 'files';
-  if (input.lastPointerZone === 'sidebar' && input.sidebarVisible) return 'sidebar';
+  if (input.activeElementZone && isZoneVisible(input.activeElementZone)) {
+    return input.activeElementZone;
+  }
+  if (input.lastPointerZone && isZoneVisible(input.lastPointerZone)) {
+    return input.lastPointerZone;
+  }
 
   return 'feed';
 }
@@ -30,6 +42,8 @@ export function resolveContextualSearchZone(input: ContextualSearchZoneInput): S
 export function getSearchZoneLabel(zone: SearchZone, desktop: boolean): string {
   const hint = desktop ? ' (Ctrl+F)' : '';
   if (zone === 'files') return `Поиск по файлам${hint}`;
+  if (zone === 'terminal') return `Поиск по терминалу${hint}`;
+  if (zone === 'preview') return `Поиск по HTML-демо${hint}`;
   if (zone === 'sidebar') return `Поиск по чатам и проектам${hint}`;
   return `Поиск по сообщениям${hint}`;
 }
@@ -110,6 +124,14 @@ export function extractSearchZoneFromElement(target: EventTarget | null): Search
   if (!target || typeof (target as Element).closest !== 'function') return null;
   const host = (target as Element).closest('[data-search-zone]');
   const val = host?.getAttribute('data-search-zone');
-  if (val === 'feed' || val === 'files' || val === 'sidebar') return val;
+  if (
+    val === 'feed' ||
+    val === 'files' ||
+    val === 'terminal' ||
+    val === 'preview' ||
+    val === 'sidebar'
+  ) {
+    return val;
+  }
   return null;
 }
