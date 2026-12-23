@@ -1417,6 +1417,14 @@ export function SettingsDrawer({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-medium text-slate-700 dark:text-slate-300">
                             Окно контекста провайдера (n_ctx):
+                            {!prov.isOnline && (
+                              <span
+                                className="ml-1.5 font-normal text-[0.625rem] text-slate-500 dark:text-slate-400"
+                                title="Окно контекста, лимиты и уровни рассуждения локальных моделей хранятся отдельно на каждом устройстве и не перебиваются при синхронизации"
+                              >
+                                (только на этом устройстве)
+                              </span>
+                            )}
                           </span>
                           <div className="flex items-center gap-1.5">
                             <input
@@ -3600,10 +3608,11 @@ export function SettingsDrawer({
                 <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[0.6875rem] leading-relaxed text-emerald-800 dark:text-emerald-200">
                   <span className="inline-flex items-center gap-1 font-semibold">
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    Без секретов:
+                    Без секретов и локальных моделей:
                   </span>{' '}
-                  API-ключи провайдеров, Bearer-токены MCP и Git-токен <strong>никогда</strong> не
-                  записываются в файл синхронизации.
+                  API-ключи провайдеров, Bearer-токены MCP, Git-токен, а также списки моделей,
+                  окна контекста (<code className="font-mono">n_ctx</code>) и уровни рассуждения
+                  локальных провайдеров <strong>никогда</strong> не перезаписываются между устройствами.
                 </div>
 
                 <PathPickerInput

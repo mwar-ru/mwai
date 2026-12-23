@@ -7,6 +7,7 @@ import type {
   ProjectPlatformPathsConfig,
   ProjectSession,
   ProviderConfig,
+  ReasoningEffort,
   SelfLearningRule,
   SettingsState,
   SettingsSyncHistoryEntry,
@@ -499,10 +500,30 @@ export function computePortableSettingsDiff(
   if (stableJson(ps.generationParams) !== stableJson(ns.generationParams)) {
     changes.push('Параметры генерации');
   }
-  if (stableJson(ps.modelContextOverrides) !== stableJson(ns.modelContextOverrides)) {
+  const prevCtxOverrides = filterPortableModelOverrides(
+    ps.modelContextOverrides,
+    prev.providers,
+    next.providers,
+  );
+  const nextCtxOverrides = filterPortableModelOverrides(
+    ns.modelContextOverrides,
+    next.providers,
+    prev.providers,
+  );
+  if (stableJson(prevCtxOverrides) !== stableJson(nextCtxOverrides)) {
     changes.push('Контекст моделей (n_ctx)');
   }
-  if (stableJson(ps.modelReasoningOverrides) !== stableJson(ns.modelReasoningOverrides)) {
+  const prevReasOverrides = filterPortableModelOverrides(
+    ps.modelReasoningOverrides,
+    prev.providers,
+    next.providers,
+  );
+  const nextReasOverrides = filterPortableModelOverrides(
+    ns.modelReasoningOverrides,
+    next.providers,
+    prev.providers,
+  );
+  if (stableJson(prevReasOverrides) !== stableJson(nextReasOverrides)) {
     changes.push('Форсирование рассуждения моделей');
   }
 
@@ -605,11 +626,104 @@ export function ensurePollinationsProvider(providers: ProviderConfig[]): {
   return { providers: next, added: false, favorited: !hasFav };
 }
 
+const DEFAULT_LOCAL_PROVIDER_CONTEXT_LENGTH = 32768;
+const DEFAULT_LOCAL_PROVIDER_REASONING_EFFORTS: ReasoningEffort[] = ['none', 'low', 'medium'];
+
+const KNOWN_LOCAL_PROVIDER_ID_SET = new Set([
+  'llama-swap',
+  'ollama',
+  'lm-studio',
+  'lmstudio',
+  'vllm',
+  'koboldcpp',
+  'local',
+  'llamacpp',
+  'llama-cpp',
+  'text-generation-webui',
+]);
+
 /**
- * Strips all secret tokens and masked keys before writing portable settings
- * exports or cross-device sync files (e.g. OneDrive/Dropbox/Syncthing).
+ * Returns true if a per-model override key (`${providerId}::${modelId}`) belongs to a
+ * local provider (`!provider.isOnline`). Local model context windows and reasoning levels
+ * depend on each machine's GPU/VRAM and loaded model configs, so they must stay device-local.
  */
-export function stripSecretsFromSettings(settings: SettingsState): Partial<SettingsState> {
+export function isLocalProviderOverrideKey(
+  key: string,
+  ...providerLists: Array<readonly ProviderConfig[] | undefined | null>
+): boolean {
+  const sepIdx = key.indexOf('::');
+  if (sepIdx <= 0) return false;
+  const providerId = key.slice(0, sepIdx).trim();
+  if (!providerId) return false;
+
+  let matchedAnyProvider = false;
+  for (const list of providerLists) {
+    if (!Array.isArray(list)) continue;
+    const found = list.find((p) => p.id === providerId);
+    if (found) {
+      matchedAnyProvider = true;
+      if (!found.isOnline) return true;
+    }
+  }
+  if (matchedAnyProvider) return false;
+
+  const normalized = providerId.toLowerCase();
+  if (KNOWN_LOCAL_PROVIDER_ID_SET.has(normalized)) return true;
+  if (/^local[-_]/i.test(normalized)) return true;
+  return false;
+}
+
+/**
+ * Returns only portable (cloud/online) per-model overrides, stripping entries belonging
+ * to local providers so hardware-specific context windows and reasoning levels never sync.
+ */
+export function filterPortableModelOverrides<T>(
+  overrides: Record<string, T> | undefined,
+  ...providerLists: Array<readonly ProviderConfig[] | undefined | null>
+): Record<string, T> {
+  if (!overrides || typeof overrides !== 'object') return {};
+  const result: Record<string, T> = {};
+  for (const [key, val] of Object.entries(overrides)) {
+    if (isLocalProviderOverrideKey(key, ...providerLists)) continue;
+    result[key] = val;
+  }
+  return result;
+}
+
+/**
+ * Merges incoming portable per-model overrides into the current device's map while
+ * strictly preserving every local-provider override on this device and ignoring any
+ * local-provider overrides from incoming (or legacy) sync files.
+ */
+export function mergePortableModelOverrides<T>(
+  currentOverrides: Record<string, T> | undefined,
+  incomingOverrides: Record<string, T> | undefined,
+  currentProviders?: readonly ProviderConfig[] | null,
+  incomingProviders?: readonly ProviderConfig[] | null,
+): Record<string, T> {
+  const merged: Record<string, T> = {};
+  if (currentOverrides && typeof currentOverrides === 'object') {
+    for (const [key, val] of Object.entries(currentOverrides)) {
+      merged[key] = val;
+    }
+  }
+  if (incomingOverrides && typeof incomingOverrides === 'object') {
+    for (const [key, val] of Object.entries(incomingOverrides)) {
+      if (isLocalProviderOverrideKey(key, currentProviders, incomingProviders)) continue;
+      merged[key] = val;
+    }
+  }
+  return merged;
+}
+
+/**
+ * Strips all secret tokens, masked keys, and device-local model overrides before writing
+ * portable settings exports or cross-device sync files (e.g. OneDrive/Dropbox/Syncthing).
+ */
+export function stripSecretsFromSettings(
+  settings: SettingsState,
+  providers?: readonly ProviderConfig[],
+): Partial<SettingsState> {
   const copy: Partial<SettingsState> = { ...settings };
   delete copy.gitServiceToken;
   delete copy.settingsSyncFilePath;
@@ -626,6 +740,18 @@ export function stripSecretsFromSettings(settings: SettingsState): Partial<Setti
   delete copy.remoteClientDeviceName;
   delete copy.minimizeToTray;
   delete copy.autostartEnabled;
+  if (copy.modelContextOverrides) {
+    copy.modelContextOverrides = filterPortableModelOverrides(
+      copy.modelContextOverrides,
+      providers,
+    );
+  }
+  if (copy.modelReasoningOverrides) {
+    copy.modelReasoningOverrides = filterPortableModelOverrides(
+      copy.modelReasoningOverrides,
+      providers,
+    );
+  }
   if (copy.telegramConfig) {
     copy.telegramConfig = {
       ...copy.telegramConfig,
@@ -647,8 +773,9 @@ function normalizeProviderBaseUrl(baseUrl: string): string {
 }
 
 /**
- * Strips secrets, runtime status, per-device model lists, and favorites
- * so sync diffs and conflict detection ignore device-local model differences.
+ * Strips secrets, runtime status, per-device model lists, favorites, and (for local
+ * providers) hardware-dependent `contextLength` & `reasoningEfforts` so sync diffs
+ * and conflict detection ignore device-local model/VRAM differences.
  */
 export function stripProviderSyncMetadata(providers: ProviderConfig[]): Array<Partial<ProviderConfig>> {
   return providers.map((p) => ({
@@ -657,6 +784,12 @@ export function stripProviderSyncMetadata(providers: ProviderConfig[]): Array<Pa
     models: undefined,
     favoriteModels: undefined,
     status: undefined,
+    ...(p.isOnline
+      ? {}
+      : {
+          contextLength: undefined,
+          reasoningEfforts: undefined,
+        }),
   }));
 }
 
@@ -666,15 +799,22 @@ export function stripSecretsFromProviders(providers: ProviderConfig[]): Provider
     apiKeyMasked: undefined,
     favoriteModels: [],
     models: p.isOnline ? p.models : [],
+    ...(p.isOnline
+      ? {}
+      : {
+          contextLength: DEFAULT_LOCAL_PROVIDER_CONTEXT_LENGTH,
+          reasoningEfforts: [...DEFAULT_LOCAL_PROVIDER_REASONING_EFFORTS],
+        }),
   }));
 }
 
 /**
  * Merges synced providers into the current device's provider list while keeping
- * each device's `models`, `favoriteModels`, `apiKeyMasked`, and runtime `status` local.
+ * each device's `models`, `favoriteModels`, `apiKeyMasked`, runtime `status`, and
+ * (for local providers) `contextLength` and `reasoningEfforts` strictly local.
  * - Existing providers (matched by `id` or normalized `baseUrl`): update shared config only.
- * - New providers from sync: add with `favoriteModels: []` (online keeps incoming `models`
- *   as an initial seed; local starts with `models: []`).
+ * - New providers from sync: add with `favoriteModels: []` (online keeps incoming `models`,
+ *   `contextLength`, and `reasoningEfforts`; local starts with `models: []` and neutral defaults).
  * - Local-only providers missing from incoming: preserve unchanged.
  */
 export function mergeSyncedProviders(
@@ -709,6 +849,7 @@ export function mergeSyncedProviders(
 
     if (existing) {
       matchedLocalIds.add(existing.id);
+      const isLocal = !existing.isOnline;
       merged.push({
         ...incoming,
         id: existing.id,
@@ -716,6 +857,12 @@ export function mergeSyncedProviders(
         models: existing.models,
         favoriteModels: existing.favoriteModels,
         status: existing.status,
+        ...(isLocal
+          ? {
+              contextLength: existing.contextLength,
+              reasoningEfforts: existing.reasoningEfforts,
+            }
+          : {}),
       });
     } else {
       merged.push({
@@ -723,6 +870,12 @@ export function mergeSyncedProviders(
         apiKeyMasked: undefined,
         models: incoming.isOnline ? incoming.models : [],
         favoriteModels: [],
+        ...(!incoming.isOnline
+          ? {
+              contextLength: DEFAULT_LOCAL_PROVIDER_CONTEXT_LENGTH,
+              reasoningEfforts: [...DEFAULT_LOCAL_PROVIDER_REASONING_EFFORTS],
+            }
+          : {}),
       });
     }
   }
@@ -763,7 +916,7 @@ export function buildPortableSettingsJson(input: {
     input.settings.remoteClientDeviceName?.trim() ||
     `${sourcePlatform.toUpperCase()} устройство`;
 
-  const strippedSettings = stripSecretsFromSettings(input.settings);
+  const strippedSettings = stripSecretsFromSettings(input.settings, input.providers);
   const strippedProviders = stripSecretsFromProviders(input.providers);
   const strippedMcp = stripSecretsFromMcp(input.mcpServers);
   const clonedCommands = input.slashCommands.map((c) => ({ ...c }));
@@ -1025,18 +1178,22 @@ export function parseAndMergePortableSettings(
     remoteClientDeviceName: current.settings.remoteClientDeviceName,
     minimizeToTray: current.settings.minimizeToTray,
     autostartEnabled: current.settings.autostartEnabled,
-    modelContextOverrides: {
-      ...(current.settings.modelContextOverrides ?? {}),
-      ...(incomingSettings.modelContextOverrides ?? {}),
-    },
-    modelReasoningOverrides: {
-      ...(current.settings.modelReasoningOverrides ?? {}),
-      ...(incomingSettings.modelReasoningOverrides ?? {}),
-    },
+    modelContextOverrides: mergePortableModelOverrides(
+      current.settings.modelContextOverrides,
+      incomingSettings.modelContextOverrides,
+      current.providers,
+      obj.providers,
+    ),
+    modelReasoningOverrides: mergePortableModelOverrides(
+      current.settings.modelReasoningOverrides,
+      incomingSettings.modelReasoningOverrides,
+      current.providers,
+      obj.providers,
+    ),
     platform: targetPlatform,
   };
 
-  // Merge providers while keeping local keys, models, favorites, status, and local-only providers intact
+  // Merge providers while keeping local keys, models, favorites, status, local context/reasoning, and local-only providers intact
   const mergedProviders = Array.isArray(obj.providers) && obj.providers.length > 0
     ? mergeSyncedProviders(obj.providers, current.providers)
     : current.providers;
@@ -1085,7 +1242,27 @@ export function parseAndMergePortableSettings(
     exportedByDevice: obj.exportedByDevice,
     platformPaths: mergedPlatformPaths,
     changeHistory: mergedHistory,
-    settings: incomingSettings,
+    settings: {
+      ...incomingSettings,
+      ...(incomingSettings.modelContextOverrides
+        ? {
+            modelContextOverrides: filterPortableModelOverrides(
+              incomingSettings.modelContextOverrides,
+              current.providers,
+              obj.providers,
+            ),
+          }
+        : {}),
+      ...(incomingSettings.modelReasoningOverrides
+        ? {
+            modelReasoningOverrides: filterPortableModelOverrides(
+              incomingSettings.modelReasoningOverrides,
+              current.providers,
+              obj.providers,
+            ),
+          }
+        : {}),
+    },
     providers: mergedProviders,
     mcpServers: mergedMcp,
     slashCommands: mergedCommands,
@@ -1326,6 +1503,7 @@ export interface SyncConflictAnalysis {
 function extractSectionValue(
   payload: Partial<PortableSettingsPayload> | null | undefined,
   id: SyncConflictSectionId,
+  extraProviders?: readonly ProviderConfig[],
 ): unknown {
   const s = payload?.settings ?? {};
   switch (id) {
@@ -1378,8 +1556,16 @@ function extractSectionValue(
       return stripProviderSyncMetadata(payload?.providers ?? []);
     case 'overrides':
       return {
-        modelContextOverrides: s.modelContextOverrides ?? {},
-        modelReasoningOverrides: s.modelReasoningOverrides ?? {},
+        modelContextOverrides: filterPortableModelOverrides(
+          s.modelContextOverrides,
+          payload?.providers,
+          extraProviders,
+        ),
+        modelReasoningOverrides: filterPortableModelOverrides(
+          s.modelReasoningOverrides,
+          payload?.providers,
+          extraProviders,
+        ),
       };
     case 'mcp':
       return stripSecretsFromMcp(payload?.mcpServers ?? []);
@@ -1416,7 +1602,9 @@ export function haveSamePortableContent(
 ): boolean {
   if (!a || !b) return false;
   return ALL_SYNC_SECTION_IDS.every(
-    (id) => stableJson(extractSectionValue(a, id)) === stableJson(extractSectionValue(b, id)),
+    (id) =>
+      stableJson(extractSectionValue(a, id, b.providers)) ===
+      stableJson(extractSectionValue(b, id, a.providers)),
   );
 }
 
@@ -1459,8 +1647,12 @@ function summarizeConflictSection(
       return `Провайдеров: ${provs.length}`;
     }
     case 'overrides': {
-      const ctxN = Object.keys(s.modelContextOverrides ?? {}).length;
-      const reasN = Object.keys(s.modelReasoningOverrides ?? {}).length;
+      const ctxN = Object.keys(
+        filterPortableModelOverrides(s.modelContextOverrides, payload?.providers),
+      ).length;
+      const reasN = Object.keys(
+        filterPortableModelOverrides(s.modelReasoningOverrides, payload?.providers),
+      ).length;
       return `Лимитов n_ctx: ${ctxN}, рассуждений: ${reasN}`;
     }
     case 'mcp':
@@ -1511,21 +1703,27 @@ export function analyzeSyncConflict(input: {
 
   const sectionIds = ALL_SYNC_SECTION_IDS;
 
+  const allKnownProviders: ProviderConfig[] = [
+    ...(input.basePayload?.providers ?? []),
+    ...(input.localPayload.providers ?? []),
+    ...(input.incomingPayload.providers ?? []),
+  ];
+
   // If no base snapshot exists, treat as conflict ONLY when local has recorded user edits after setup
   const hasBase = Boolean(input.basePayload && input.basePayload.settings);
   const localHasLocalModifications = hasBase
     ? sectionIds.some(
         (id) =>
-          stableJson(extractSectionValue(input.basePayload, id)) !==
-          stableJson(extractSectionValue(input.localPayload, id)),
+          stableJson(extractSectionValue(input.basePayload, id, allKnownProviders)) !==
+          stableJson(extractSectionValue(input.localPayload, id, allKnownProviders)),
       )
     : Boolean(input.localUpdatedAt);
 
   const incomingHasChangesSinceBase = hasBase
     ? sectionIds.some(
         (id) =>
-          stableJson(extractSectionValue(input.basePayload, id)) !==
-          stableJson(extractSectionValue(input.incomingPayload, id)),
+          stableJson(extractSectionValue(input.basePayload, id, allKnownProviders)) !==
+          stableJson(extractSectionValue(input.incomingPayload, id, allKnownProviders)),
       ) || input.basePayload?.exportedAt !== input.incomingPayload.exportedAt
     : true;
 
@@ -1546,15 +1744,15 @@ export function analyzeSyncConflict(input: {
 
   const items: SyncConflictItem[] = [];
   for (const id of sectionIds) {
-    const localVal = extractSectionValue(input.localPayload, id);
-    const incomingVal = extractSectionValue(input.incomingPayload, id);
+    const localVal = extractSectionValue(input.localPayload, id, allKnownProviders);
+    const incomingVal = extractSectionValue(input.incomingPayload, id, allKnownProviders);
     if (stableJson(localVal) === stableJson(incomingVal)) continue;
 
     // If base exists and ONLY one side changed this specific section relative to base,
     // wait: include any section where both changed OR local modified while incoming differs,
     // so the user can quickly review any real divergence between 11:45 local and 11:55 incoming!
     if (hasBase) {
-      const baseVal = extractSectionValue(input.basePayload, id);
+      const baseVal = extractSectionValue(input.basePayload, id, allKnownProviders);
       const localChanged = stableJson(baseVal) !== stableJson(localVal);
       const incomingChanged = stableJson(baseVal) !== stableJson(incomingVal);
       if (!localChanged && !incomingChanged) continue;
@@ -1646,10 +1844,17 @@ export function resolveSyncConflictSelections(input: {
     mergedSettings.telegramConfig = ls.telegramConfig;
     mergedSettings.notificationChannels = ls.notificationChannels;
   }
-  if (pick('overrides') === 'local') {
-    mergedSettings.modelContextOverrides = ls.modelContextOverrides;
-    mergedSettings.modelReasoningOverrides = ls.modelReasoningOverrides;
-  }
+  const chosenOverrideSource = pick('overrides') === 'local' ? ls : is;
+  mergedSettings.modelContextOverrides = filterPortableModelOverrides(
+    chosenOverrideSource.modelContextOverrides,
+    input.localPayload.providers,
+    input.incomingPayload.providers,
+  );
+  mergedSettings.modelReasoningOverrides = filterPortableModelOverrides(
+    chosenOverrideSource.modelReasoningOverrides,
+    input.localPayload.providers,
+    input.incomingPayload.providers,
+  );
 
   // Merge platformPaths without dropping any OS
   const mergedPlatformPaths: Partial<Record<PlatformKind, PlatformPathsConfig>> = {
@@ -2167,15 +2372,21 @@ export function threeWayMergePortablePayloads(input: {
   ];
   const scalarChoices: Partial<Record<SyncConflictSectionId, 'local' | 'incoming'>> = {};
 
+  const allKnownProviders: ProviderConfig[] = [
+    ...(basePayload?.providers ?? []),
+    ...(input.localPayload.providers ?? []),
+    ...(input.incomingPayload.providers ?? []),
+  ];
+
   for (const id of scalarSections) {
-    const lVal = stableJson(extractSectionValue(input.localPayload, id));
-    const rVal = stableJson(extractSectionValue(input.incomingPayload, id));
+    const lVal = stableJson(extractSectionValue(input.localPayload, id, allKnownProviders));
+    const rVal = stableJson(extractSectionValue(input.incomingPayload, id, allKnownProviders));
     if (lVal === rVal) {
       scalarChoices[id] = 'incoming';
       continue;
     }
     if (hasBase) {
-      const bVal = stableJson(extractSectionValue(basePayload, id));
+      const bVal = stableJson(extractSectionValue(basePayload, id, allKnownProviders));
       const localChanged = lVal !== bVal;
       const incomingChanged = rVal !== bVal;
       if (localChanged && !incomingChanged) {
@@ -2272,6 +2483,11 @@ export function threeWayMergePortablePayloads(input: {
 
   const getProvKey = (p: ProviderConfig): string =>
     normalizeProviderBaseUrl(p.baseUrl || '') || p.id;
+  const localProvidersByKey = new Map<string, ProviderConfig>();
+  for (const lp of input.localPayload.providers ?? []) {
+    const k = getProvKey(lp);
+    if (k) localProvidersByKey.set(k, lp);
+  }
   const mergedProvidersRes = threeWayMergeKeyedItems<ProviderConfig>({
     baseItems: hasBase ? (basePayload?.providers ?? []) : null,
     localItems: input.localPayload.providers ?? [],
@@ -2284,15 +2500,35 @@ export function threeWayMergePortablePayloads(input: {
       models: undefined,
       favoriteModels: undefined,
       status: undefined,
+      contextLength: p.isOnline ? p.contextLength : undefined,
+      reasoningEfforts: p.isOnline ? p.reasoningEfforts : undefined,
     }),
-    mergeTwo: (preferred, secondary) => ({
-      ...preferred,
-      id: secondary.id || preferred.id,
-      apiKeyMasked: secondary.apiKeyMasked,
-      models: secondary.models?.length ? secondary.models : preferred.models,
-      favoriteModels: secondary.favoriteModels ?? [],
-      status: secondary.status ?? preferred.status,
-    }),
+    mergeTwo: (preferred, secondary) => {
+      const localMatch =
+        localProvidersByKey.get(getProvKey(preferred)) ??
+        localProvidersByKey.get(getProvKey(secondary));
+      const isLocalProv = !(localMatch?.isOnline ?? preferred.isOnline);
+      return {
+        ...preferred,
+        id: localMatch?.id || secondary.id || preferred.id,
+        apiKeyMasked: localMatch?.apiKeyMasked,
+        models: localMatch
+          ? localMatch.models
+          : preferred.isOnline
+            ? preferred.models
+            : [],
+        favoriteModels: localMatch?.favoriteModels ?? [],
+        status: localMatch?.status ?? preferred.status,
+        ...(isLocalProv
+          ? {
+              contextLength:
+                localMatch?.contextLength ?? DEFAULT_LOCAL_PROVIDER_CONTEXT_LENGTH,
+              reasoningEfforts:
+                localMatch?.reasoningEfforts ?? [...DEFAULT_LOCAL_PROVIDER_REASONING_EFFORTS],
+            }
+          : {}),
+      };
+    },
   });
   if (mergedProvidersRes.hasConflict) {
     conflictItems.push({

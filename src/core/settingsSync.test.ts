@@ -6,6 +6,7 @@ import {
   analyzeSyncConflict,
   analyzeSyncWriteGuard,
   buildPortableSettingsJson,
+  computePortableSettingsDiff,
   ensurePollinationsProvider,
   findMissingOsPathAliases,
   haveSamePortableContent,
@@ -1017,6 +1018,325 @@ test('mergePortableProjects replaces untouched SEED_PROJECTS cleanly with synced
   assert.equal(imported.projects?.[0].id, 'proj-real-work');
   assert.equal(imported.projects?.[0].name, 'mwai-prod');
 });
+
+test('local provider contextLength, reasoningEfforts, and local model overrides stay strictly device-local while online providers sync', () => {
+  const desktopProviders: ProviderConfig[] = [
+    {
+      id: 'llama-swap',
+      name: 'llama-swap (Desktop 5080)',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      isOnline: false,
+      allowParallel: true,
+      maxConcurrent: 2,
+      models: ['qwen4', 'gemma4-e4b'],
+      favoriteModels: ['qwen4'],
+      contextLength: 524288,
+      reasoningEfforts: ['none', 'low', 'medium', 'high'],
+      status: 'ok',
+      timeoutSec: 300,
+    },
+    {
+      id: 'custom-rtx-node',
+      name: 'Custom Local vLLM',
+      baseUrl: 'http://127.0.0.1:9000/v1',
+      isOnline: false,
+      allowParallel: true,
+      maxConcurrent: 2,
+      models: ['qwen4-awq'],
+      favoriteModels: ['qwen4-awq'],
+      contextLength: 262144,
+      reasoningEfforts: ['none', 'high'],
+      status: 'ok',
+      timeoutSec: 300,
+    },
+    {
+      id: 'gemini',
+      name: 'Google Gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      isOnline: true,
+      allowParallel: true,
+      maxConcurrent: 4,
+      models: ['gemini-2.5-pro'],
+      favoriteModels: ['gemini-2.5-pro'],
+      contextLength: 1048576,
+      reasoningEfforts: ['none', 'low', 'medium', 'high'],
+      status: 'ok',
+      timeoutSec: 180,
+    },
+  ];
+
+  const desktopSettings = {
+    ...SEED_SETTINGS,
+    platform: 'windows' as const,
+    modelContextOverrides: {
+      'llama-swap::qwen4': 524288,
+      'custom-rtx-node::qwen4-awq': 262144,
+      'gemini::gemini-2.5-pro': 1048576,
+    },
+    modelReasoningOverrides: {
+      'llama-swap::qwen4': 'high' as const,
+      'custom-rtx-node::qwen4-awq': 'high' as const,
+      'gemini::gemini-2.5-pro': 'medium' as const,
+    },
+  };
+
+  // 1. Export from Desktop MUST strip local model overrides and hardware-specific local context/reasoning
+  const exportedJson = buildPortableSettingsJson({
+    appVersion: '0.5.6',
+    deviceName: 'Desktop RTX 5080',
+    settings: desktopSettings,
+    providers: desktopProviders,
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+  const exportedPayload = JSON.parse(exportedJson);
+  assert.equal(exportedPayload.settings.modelContextOverrides['llama-swap::qwen4'], undefined);
+  assert.equal(exportedPayload.settings.modelContextOverrides['custom-rtx-node::qwen4-awq'], undefined);
+  assert.equal(exportedPayload.settings.modelContextOverrides['gemini::gemini-2.5-pro'], 1048576);
+  assert.equal(exportedPayload.settings.modelReasoningOverrides['llama-swap::qwen4'], undefined);
+  assert.equal(exportedPayload.settings.modelReasoningOverrides['custom-rtx-node::qwen4-awq'], undefined);
+  assert.equal(exportedPayload.settings.modelReasoningOverrides['gemini::gemini-2.5-pro'], 'medium');
+
+  const exportedLocalProv = exportedPayload.providers.find((p: ProviderConfig) => p.id === 'llama-swap');
+  const exportedOnlineProv = exportedPayload.providers.find((p: ProviderConfig) => p.id === 'gemini');
+  assert.notEqual(exportedLocalProv.contextLength, 524288);
+  assert.equal(exportedOnlineProv.contextLength, 1048576);
+  assert.deepEqual(exportedOnlineProv.reasoningEfforts, ['none', 'low', 'medium', 'high']);
+
+  // 2. Importing a LEGACY sync file from Laptop that STILL contains 64k overrides for qwen4
+  //    MUST NOT overwrite Desktop's 512k context or 'high' reasoning, while STILL syncing Gemini!
+  const legacyLaptopPayload = {
+    format: 'mwai-settings-v2',
+    exportedAt: '2026-12-23T15:30:00.000Z',
+    appVersion: '0.5.4',
+    sourcePlatform: 'windows',
+    exportedByDevice: 'Laptop 16GB',
+    settings: {
+      ...SEED_SETTINGS,
+      theme: 'light',
+      modelContextOverrides: {
+        'llama-swap::qwen4': 65536,
+        'custom-rtx-node::qwen4-awq': 32768,
+        'gemini::gemini-2.5-pro': 256000,
+      },
+      modelReasoningOverrides: {
+        'llama-swap::qwen4': 'low',
+        'custom-rtx-node::qwen4-awq': 'none',
+        'gemini::gemini-2.5-pro': 'high',
+      },
+    },
+    providers: [
+      {
+        id: 'llama-swap',
+        name: 'llama-swap (Shared Name)',
+        baseUrl: 'http://127.0.0.1:8080/v1',
+        isOnline: false,
+        allowParallel: false,
+        maxConcurrent: 1,
+        models: ['qwen4'],
+        favoriteModels: ['qwen4'],
+        contextLength: 65536,
+        reasoningEfforts: ['none', 'low'],
+        status: 'ok',
+        timeoutSec: 240,
+      },
+      {
+        id: 'custom-rtx-node',
+        name: 'Custom Local vLLM',
+        baseUrl: 'http://127.0.0.1:9000/v1',
+        isOnline: false,
+        allowParallel: true,
+        maxConcurrent: 2,
+        models: ['qwen4-awq'],
+        favoriteModels: [],
+        contextLength: 32768,
+        reasoningEfforts: ['none'],
+        status: 'ok',
+        timeoutSec: 300,
+      },
+      {
+        id: 'gemini',
+        name: 'Google Gemini',
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        isOnline: true,
+        allowParallel: true,
+        maxConcurrent: 6,
+        models: ['gemini-2.5-pro'],
+        favoriteModels: ['gemini-2.5-pro'],
+        contextLength: 2000000,
+        reasoningEfforts: ['none', 'medium', 'high'],
+        status: 'ok',
+        timeoutSec: 180,
+      },
+    ],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  };
+
+  const mergedOnDesktop = parseAndMergePortableSettings(JSON.stringify(legacyLaptopPayload), {
+    settings: desktopSettings,
+    providers: desktopProviders,
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+  });
+
+  // Desktop's RTX 5080 local provider & model limits MUST stay 512k / 256k / high!
+  const desktopLlama = mergedOnDesktop.providers.find((p) => p.id === 'llama-swap')!;
+  const desktopCustom = mergedOnDesktop.providers.find((p) => p.id === 'custom-rtx-node')!;
+  const desktopGemini = mergedOnDesktop.providers.find((p) => p.id === 'gemini')!;
+  assert.equal(desktopLlama.contextLength, 524288);
+  assert.deepEqual(desktopLlama.reasoningEfforts, ['none', 'low', 'medium', 'high']);
+  // Shared non-hardware provider fields still sync
+  assert.equal(desktopLlama.name, 'llama-swap (Shared Name)');
+  assert.equal(desktopLlama.timeoutSec, 240);
+  assert.equal(desktopCustom.contextLength, 262144);
+  assert.deepEqual(desktopCustom.reasoningEfforts, ['none', 'high']);
+
+  assert.equal(mergedOnDesktop.settings.modelContextOverrides?.['llama-swap::qwen4'], 524288);
+  assert.equal(mergedOnDesktop.settings.modelContextOverrides?.['custom-rtx-node::qwen4-awq'], 262144);
+  assert.equal(mergedOnDesktop.settings.modelReasoningOverrides?.['llama-swap::qwen4'], 'high');
+  assert.equal(mergedOnDesktop.settings.modelReasoningOverrides?.['custom-rtx-node::qwen4-awq'], 'high');
+
+  // Online provider settings & overrides MUST sync from laptop!
+  assert.equal(desktopGemini.contextLength, 2000000);
+  assert.deepEqual(desktopGemini.reasoningEfforts, ['none', 'medium', 'high']);
+  assert.equal(mergedOnDesktop.settings.modelContextOverrides?.['gemini::gemini-2.5-pro'], 256000);
+  assert.equal(mergedOnDesktop.settings.modelReasoningOverrides?.['gemini::gemini-2.5-pro'], 'high');
+  assert.equal(mergedOnDesktop.settings.theme, 'light');
+});
+
+test('changing local provider n_ctx / reasoningEfforts or local model overrides triggers zero sync diff, conflict, or disk writes', () => {
+  const makePayload = (
+    localCtx: number,
+    localEfforts: ProviderConfig['reasoningEfforts'],
+    qwenCtx: number,
+    qwenEffort: 'low' | 'high',
+    theme: 'dark' | 'light' = 'dark',
+    extraCmd?: SlashCommandConfig,
+  ) =>
+    JSON.parse(
+      buildPortableSettingsJson({
+        appVersion: '0.5.6',
+        deviceName: 'PC',
+        settings: {
+          ...SEED_SETTINGS,
+          platform: 'windows',
+          theme,
+          modelContextOverrides: {
+            'llama-swap::qwen4': qwenCtx,
+            'gemini::gemini-2.5-pro': 1048576,
+          },
+          modelReasoningOverrides: {
+            'llama-swap::qwen4': qwenEffort,
+            'gemini::gemini-2.5-pro': 'medium',
+          },
+        },
+        providers: [
+          {
+            id: 'llama-swap',
+            name: 'llama-swap',
+            baseUrl: 'http://127.0.0.1:8080/v1',
+            isOnline: false,
+            allowParallel: true,
+            maxConcurrent: 2,
+            models: ['qwen4'],
+            favoriteModels: ['qwen4'],
+            contextLength: localCtx,
+            reasoningEfforts: localEfforts,
+            status: 'ok',
+            timeoutSec: 300,
+          },
+        ],
+        mcpServers: [],
+        slashCommands: extraCmd ? [extraCmd] : [],
+        selfLearningRules: [],
+      }),
+    );
+
+  const laptopSnapshot = makePayload(65536, ['none', 'low'], 65536, 'low');
+  const desktopSnapshot = makePayload(524288, ['none', 'low', 'medium', 'high'], 524288, 'high');
+
+  assert.equal(haveSamePortableContent(laptopSnapshot, desktopSnapshot), true);
+  assert.deepEqual(
+    computePortableSettingsDiff(laptopSnapshot, {
+      settings: desktopSnapshot.settings,
+      providers: desktopSnapshot.providers,
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+      platform: 'windows',
+    }),
+    [],
+  );
+
+  const conflict = analyzeSyncConflict({
+    basePayload: laptopSnapshot,
+    localPayload: desktopSnapshot,
+    incomingPayload: laptopSnapshot,
+    localUpdatedAt: '2026-12-23T16:00:00.000Z',
+  });
+  assert.equal(conflict.hasConflict, false);
+
+  const guard = analyzeSyncWriteGuard({
+    basePayload: laptopSnapshot,
+    localPayload: desktopSnapshot,
+    diskPayload: laptopSnapshot,
+    localUpdatedAt: '2026-12-23T16:00:00.000Z',
+    currentDeviceName: 'Desktop 5080',
+    targetPlatform: 'windows',
+  });
+  assert.equal(guard.action, 'noop');
+
+  // Even against a LEGACY unstripped disk payload with 64k on llama-swap::qwen4,
+  // concurrent disjoint edits (Desktop changes theme, Laptop adds a slash command)
+  // auto-merge cleanly with ZERO conflict and strip local overrides from the merged output!
+  const legacyDiskWithCmd = {
+    ...makePayload(65536, ['none', 'low'], 65536, 'low', 'dark', {
+      command: '/deploy',
+      description: 'Run deploy checks',
+      category: 'custom',
+      script: 'Run deploy checks',
+    }),
+    settings: {
+      ...laptopSnapshot.settings,
+      modelContextOverrides: {
+        'llama-swap::qwen4': 65536,
+        'gemini::gemini-2.5-pro': 1048576,
+      },
+      modelReasoningOverrides: {
+        'llama-swap::qwen4': 'low',
+        'gemini::gemini-2.5-pro': 'medium',
+      },
+    },
+    providers: [
+      {
+        ...laptopSnapshot.providers[0],
+        contextLength: 65536,
+        reasoningEfforts: ['none', 'low'],
+      },
+    ],
+  };
+
+  const desktopLight = makePayload(524288, ['none', 'low', 'medium', 'high'], 524288, 'high', 'light');
+  const mergeRes = threeWayMergePortablePayloads({
+    basePayload: laptopSnapshot,
+    localPayload: desktopLight,
+    incomingPayload: legacyDiskWithCmd,
+    localUpdatedAt: '2026-12-23T16:05:00.000Z',
+    targetPlatform: 'windows',
+  });
+  assert.equal(mergeRes.status, 'merged');
+  assert.equal(mergeRes.analysis.hasConflict, false);
+  assert.equal(mergeRes.mergedPayload.settings.theme, 'light');
+  assert.equal(mergeRes.mergedPayload.slashCommands.length, 1);
+  assert.equal(mergeRes.mergedPayload.settings.modelContextOverrides?.['llama-swap::qwen4'], undefined);
+  assert.equal(mergeRes.mergedPayload.settings.modelReasoningOverrides?.['llama-swap::qwen4'], undefined);
+  assert.equal(mergeRes.mergedPayload.settings.modelContextOverrides?.['gemini::gemini-2.5-pro'], 1048576);
+});
+
 
 
 
