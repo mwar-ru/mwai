@@ -2456,16 +2456,19 @@ export function AgentSidePanel({
       })()}
 
       {activeTab === 'terminal' && (
-        <div className="flex flex-1 flex-col min-h-0 bg-slate-950 font-mono text-xs text-slate-200">
+        <div
+          data-testid="pty-terminal-root"
+          className="flex flex-1 flex-col min-h-0 mwai-terminal-surface font-mono text-xs text-slate-800 dark:text-slate-200"
+        >
           {/* PTY controls toolbar */}
-          <div className="flex flex-nowrap items-center justify-between gap-1.5 border-b border-slate-800 bg-slate-900/90 px-2 py-1 font-sans text-[0.65625rem]">
+          <div className="flex flex-nowrap items-center justify-between gap-1.5 border-b mwai-terminal-bar px-2 py-1 font-sans text-[0.65625rem]">
             <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
               <span
                 className={`h-2 w-2 shrink-0 rounded-full ${
-                  ptyRunning ? 'bg-emerald-400' : 'bg-slate-500'
+                  ptyRunning ? 'bg-emerald-500 dark:bg-emerald-400' : 'bg-slate-400 dark:bg-slate-500'
                 }`}
               />
-              <span className="truncate text-slate-200 font-medium">
+              <span className="truncate font-medium text-slate-800 dark:text-slate-200">
                 {!desktop
                   ? 'Только на ПК'
                   : ptyRunning
@@ -2482,7 +2485,7 @@ export function AgentSidePanel({
                   type="button"
                   onClick={onStartPty}
                   title={ptyRunning ? 'Перезапустить PTY-сессию' : 'Запустить PTY-сессию'}
-                  className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[0.6875rem] font-medium text-slate-100 hover:bg-slate-700"
+                  className="inline-flex items-center gap-1 rounded border border-slate-300/90 bg-white/85 px-2 py-0.5 text-[0.6875rem] font-medium text-slate-800 hover:bg-white dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-slate-100 dark:hover:bg-slate-700"
                 >
                   {ptyRunning ? (
                     <>
@@ -2491,7 +2494,7 @@ export function AgentSidePanel({
                     </>
                   ) : (
                     <>
-                      <Play className="h-3 w-3 text-emerald-400" />
+                      <Play className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
                       Старт
                     </>
                   )}
@@ -2502,7 +2505,7 @@ export function AgentSidePanel({
                       type="button"
                       onClick={onSendCtrlC}
                       title="Отправить сигнал прерывания (Ctrl+C)"
-                      className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 font-mono text-[0.65625rem] text-amber-300 hover:bg-slate-700"
+                      className="rounded border border-slate-300/90 bg-white/85 px-1.5 py-0.5 font-mono text-[0.65625rem] font-semibold text-amber-700 hover:bg-white dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-amber-300 dark:hover:bg-slate-700"
                     >
                       ^C
                     </button>
@@ -2511,7 +2514,7 @@ export function AgentSidePanel({
                       onClick={onStopPty}
                       title="Остановить PTY"
                       aria-label="Остановить PTY"
-                      className="rounded border border-slate-700 bg-slate-800 p-1 text-rose-400 hover:bg-slate-700"
+                      className="rounded border border-slate-300/90 bg-white/85 p-1 text-rose-600 hover:bg-white dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-rose-400 dark:hover:bg-slate-700"
                     >
                       <Square className="h-3 w-3" />
                     </button>
@@ -2522,7 +2525,7 @@ export function AgentSidePanel({
                   onClick={onClearPty}
                   title="Очистить буфер вывода"
                   aria-label="Очистить буфер вывода"
-                  className="rounded border border-slate-700 bg-slate-800 p-1 text-slate-400 hover:bg-slate-700 hover:text-slate-100"
+                  className="rounded border border-slate-300/90 bg-white/85 p-1 text-slate-600 hover:bg-white hover:text-slate-900 dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-slate-400 dark:hover:bg-slate-700 dark:hover:text-slate-100"
                 >
                   <Trash2 className="h-3 w-3" />
                 </button>
@@ -2532,9 +2535,9 @@ export function AgentSidePanel({
 
           {/* Custom quick shell commands bar ("как в Godot версии") */}
           {desktop && (customShellCommands.length > 0 || onAddSlashCommand) && (
-            <div className="border-b border-slate-800 bg-slate-900/60 px-3 py-2 font-sans">
+            <div className="border-b mwai-terminal-bar px-3 py-2 font-sans">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[0.65625rem] font-semibold uppercase tracking-wide text-slate-400">
+                <span className="text-[0.65625rem] font-semibold uppercase tracking-wide text-slate-600 dark:text-slate-400">
                   Мои shell-команды ({customShellCommands.length})
                 </span>
                 {onAddSlashCommand && (
@@ -2545,7 +2548,7 @@ export function AgentSidePanel({
                       setShowAddShellCmd((v) => !v);
                       setNewCmdError(null);
                     }}
-                    className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-800 px-2 py-0.5 text-[0.65625rem] font-medium text-slate-200 hover:bg-slate-700"
+                    className="inline-flex items-center gap-1 rounded border border-slate-300/90 bg-white/85 px-2 py-0.5 text-[0.65625rem] font-medium text-slate-800 hover:bg-white dark:border-slate-700/85 dark:bg-slate-800/85 dark:text-slate-200 dark:hover:bg-slate-700"
                   >
                     <Plus className="h-3 w-3" />
                     {showAddShellCmd ? 'Скрыть' : 'Команда'}
@@ -2558,16 +2561,16 @@ export function AgentSidePanel({
                   {customShellCommands.map((cmd) => (
                     <div
                       key={cmd.command}
-                      className="inline-flex items-center overflow-hidden rounded-md border border-slate-700 bg-slate-800/90 text-[0.6875rem]"
+                      className="inline-flex items-center overflow-hidden rounded-md border border-slate-300/90 bg-white/85 text-[0.6875rem] dark:border-slate-700/85 dark:bg-slate-800/85"
                     >
                       <button
                         type="button"
                         onClick={() => onRunPtyCommand(cmd.shellScript)}
                         title={`${cmd.description} ($ ${cmd.shellScript})`}
-                        className="inline-flex items-center gap-1 px-2 py-1 text-slate-100 hover:bg-slate-700"
+                        className="inline-flex items-center gap-1 px-2 py-1 text-slate-800 hover:bg-white dark:text-slate-100 dark:hover:bg-slate-700"
                       >
-                        <Play className="h-2.5 w-2.5 text-emerald-400 shrink-0" />
-                        <span className="font-mono font-semibold text-sky-300">{cmd.command}</span>
+                        <Play className="h-2.5 w-2.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        <span className="font-mono font-semibold mwai-accent-text">{cmd.command}</span>
                       </button>
                       {onDeleteSlashCommand && (
                         <button
@@ -2575,7 +2578,7 @@ export function AgentSidePanel({
                           onClick={() => onDeleteSlashCommand(cmd.command)}
                           aria-label={`Удалить команду ${cmd.command}`}
                           title={`Удалить ${cmd.command}`}
-                          className="border-l border-slate-700 px-1.5 py-1 text-slate-400 hover:bg-rose-500/20 hover:text-rose-300"
+                          className="border-l border-slate-300/90 px-1.5 py-1 text-slate-500 hover:bg-rose-500/15 hover:text-rose-600 dark:border-slate-700/85 dark:text-slate-400 dark:hover:bg-rose-500/20 dark:hover:text-rose-300"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -2625,7 +2628,7 @@ export function AgentSidePanel({
                     setNewCmdError(null);
                     setShowAddShellCmd(false);
                   }}
-                  className="mt-2 space-y-1.5 rounded-lg border border-slate-700/80 bg-slate-950/80 p-2 text-[0.6875rem]"
+                  className="mt-2 space-y-1.5 rounded-lg border border-slate-300/90 bg-white/80 p-2 text-[0.6875rem] dark:border-slate-700/80 dark:bg-slate-900/75"
                 >
                   <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                     <input
@@ -2634,7 +2637,7 @@ export function AgentSidePanel({
                       onChange={(e) => setNewCmdAlias(e.target.value)}
                       placeholder="/test (алиас команды)"
                       aria-label="Алиас новой shell-команды"
-                      className="rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-100 outline-none focus:border-sky-500"
+                      className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-950/75 dark:text-slate-100 dark:placeholder:text-slate-500"
                     />
                     <input
                       type="text"
@@ -2642,7 +2645,7 @@ export function AgentSidePanel({
                       onChange={(e) => setNewCmdDesc(e.target.value)}
                       placeholder="Описание (опционально)"
                       aria-label="Описание новой shell-команды"
-                      className="rounded border border-slate-700 bg-slate-900 px-2 py-1 text-slate-100 outline-none focus:border-sky-500"
+                      className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-950/75 dark:text-slate-100 dark:placeholder:text-slate-500"
                     />
                   </div>
                   <input
@@ -2651,10 +2654,10 @@ export function AgentSidePanel({
                     onChange={(e) => setNewCmdShell(e.target.value)}
                     placeholder="cargo test  или  npm run build"
                     aria-label="Shell-команда для выполнения"
-                    className="w-full rounded border border-slate-700 bg-slate-900 px-2 py-1 font-mono text-slate-100 outline-none focus:border-sky-500"
+                    className="w-full rounded border border-slate-300 bg-white px-2 py-1 font-mono text-slate-900 outline-none placeholder:text-slate-400 mwai-focus-ring dark:border-slate-700 dark:bg-slate-950/75 dark:text-slate-100 dark:placeholder:text-slate-500"
                   />
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex items-center gap-1.5 text-[0.65625rem] text-slate-300">
+                    <label className="flex items-center gap-1.5 text-[0.65625rem] text-slate-700 dark:text-slate-300">
                       <input
                         type="checkbox"
                         checked={newCmdStartup}
@@ -2671,7 +2674,7 @@ export function AgentSidePanel({
                     </button>
                   </div>
                   {newCmdError && (
-                    <div className="text-[0.65625rem] text-rose-400">{newCmdError}</div>
+                    <div className="text-[0.65625rem] text-rose-600 dark:text-rose-400">{newCmdError}</div>
                   )}
                 </form>
               )}
@@ -2679,12 +2682,12 @@ export function AgentSidePanel({
           )}
 
           {!desktop ? (
-            <div className="flex flex-1 flex-col items-center justify-center p-5 text-center font-sans text-xs text-slate-400">
-              <Terminal className="mb-2 h-6 w-6 text-slate-500" />
-              <p className="font-medium text-slate-200">
+            <div className="flex flex-1 flex-col items-center justify-center p-5 text-center font-sans text-xs text-slate-600 dark:text-slate-400">
+              <Terminal className="mb-2 h-6 w-6 text-slate-500 dark:text-slate-400" />
+              <p className="font-medium text-slate-800 dark:text-slate-200">
                 Интерактивный PTY-терминал доступен на ПК
               </p>
-              <p className="mt-1 max-w-[260px] text-[0.71875rem] leading-relaxed text-slate-400">
+              <p className="mt-1 max-w-[260px] text-[0.71875rem] leading-relaxed text-slate-600 dark:text-slate-400">
                 На Android локальный shell отключён ограничениями ОС. Вы можете управлять файлами
                 проекта или подключаться к ПК через Remote Host.
               </p>
@@ -2757,26 +2760,26 @@ export function AgentSidePanel({
                 className="flex-1 overflow-y-auto p-3 space-y-1"
               >
                 {project.ptyLines.length === 0 ? (
-                  <div className="text-slate-500">
-                    Буфер пуст. Введите команду ниже (например, <span className="text-slate-300">git status</span> или <span className="text-slate-300">help</span>).
+                  <div className="text-slate-600 dark:text-slate-400">
+                    Буфер пуст. Введите команду ниже (например, <span className="font-semibold text-slate-800 dark:text-slate-200">git status</span> или <span className="font-semibold text-slate-800 dark:text-slate-200">help</span>).
                   </div>
                 ) : (
                   project.ptyLines.map((line, i) => {
                     const parsed = parsePtyDisplayLine(line);
                     const body = parsed.body;
                     const toneClass = body.startsWith('$')
-                      ? 'mwai-accent-text font-medium'
+                      ? 'mwai-accent-text font-semibold'
                       : body.startsWith('✓') || body.includes('Finished')
-                        ? 'text-emerald-400'
+                        ? 'text-emerald-700 dark:text-emerald-400'
                         : body.startsWith('⚠') || body.startsWith('[PTY]')
-                          ? 'text-amber-300'
+                          ? 'text-amber-700 dark:text-amber-300'
                           : body.startsWith('Ошибка') || body.startsWith('✗')
-                            ? 'text-rose-400'
-                            : 'text-slate-300';
+                            ? 'text-rose-700 dark:text-rose-400'
+                            : 'text-slate-800 dark:text-slate-200';
                     return (
                       <div key={i} className={`whitespace-pre-wrap break-words ${toneClass}`}>
                         {parsed.timestamp && (
-                          <span className="mr-2 select-none text-[0.6875rem] text-slate-500 tabular-nums">
+                          <span className="mr-2 select-none text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
                             [{parsed.timestamp}]
                           </span>
                         )}
@@ -2797,7 +2800,7 @@ export function AgentSidePanel({
                   onRunPtyCommand(cmd);
                   setPtyInput('');
                 }}
-                className="flex items-center gap-2 border-t border-slate-800 bg-slate-900/60 px-3 py-2"
+                className="flex items-center gap-2 border-t mwai-terminal-bar px-3 py-2"
               >
                 <span className="mwai-accent-text font-semibold">$</span>
                 <input
@@ -2807,7 +2810,7 @@ export function AgentSidePanel({
                   onKeyDown={handlePtyKeyDown}
                   placeholder="git status, cargo check, ls, help, clear…"
                   aria-label="Команда PTY терминала"
-                  className="flex-1 bg-transparent text-slate-100 outline-none placeholder:text-slate-500"
+                  className="flex-1 bg-transparent text-slate-900 outline-none placeholder:text-slate-500 dark:text-slate-100 dark:placeholder:text-slate-400"
                 />
               </form>
             </>

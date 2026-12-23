@@ -7,6 +7,7 @@ import type {
   ProviderConfig,
   TriggerEventKind,
   WatchAiAnalysisConfig,
+  WatchAiBusyBehavior,
 } from '../types/mwai';
 import { isLocalProviderUrl } from './providerPresets';
 import { resolveDefaultModel, type DefaultModelRef } from './modelCapabilities';
@@ -15,6 +16,10 @@ export const DEFAULT_WATCH_KNOWLEDGE_FOLDER = '<AppData>/mwai/projects-knowledge
 
 export const DEFAULT_WATCH_AI_INSTRUCTIONS =
   'Подготовь краткую, релевантную и сразу готовую к пересылке другому ИИ или разработчику Markdown-выжимку: 1) суть события или главная причина сбоя, 2) точные файлы, строки, ошибки/замечания без лишнего шума, 3) что проверить или исправить в первую очередь.';
+
+export const DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC = 180;
+export const MIN_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC = 15;
+export const MAX_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC = 900;
 
 export function createDefaultWatchAiAnalysisConfig(): WatchAiAnalysisConfig {
   return {
@@ -31,7 +36,22 @@ export function createDefaultWatchAiAnalysisConfig(): WatchAiAnalysisConfig {
     providerId: '',
     model: '',
     customInstructions: '',
+    onProviderBusy: 'wait',
+    busyWaitTimeoutSec: DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
   };
+}
+
+export function normalizeWatchAiBusyBehavior(raw: unknown): WatchAiBusyBehavior {
+  return raw === 'skip' ? 'skip' : 'wait';
+}
+
+export function normalizeWatchAiBusyWaitTimeoutSec(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC;
+  return Math.max(
+    MIN_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
+    Math.min(MAX_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC, Math.round(num)),
+  );
 }
 
 export function normalizeWatchAiAnalysisConfig(
@@ -50,6 +70,8 @@ export function normalizeWatchAiAnalysisConfig(
     model: typeof raw.model === 'string' ? raw.model.trim() : '',
     customInstructions:
       typeof raw.customInstructions === 'string' ? raw.customInstructions : '',
+    onProviderBusy: normalizeWatchAiBusyBehavior(raw.onProviderBusy),
+    busyWaitTimeoutSec: normalizeWatchAiBusyWaitTimeoutSec(raw.busyWaitTimeoutSec),
   };
 }
 
@@ -59,6 +81,95 @@ export function shouldRunWatchAiAnalysis(
 ): boolean {
   const cfg = normalizeWatchAiAnalysisConfig(config);
   return cfg.enabled && Boolean(cfg.events[kind]);
+}
+
+const PROVIDER_BUSY_ERROR_RE =
+  /провайдер[^.\n]*занят|provider\s+busy|concurrency\s+limit|дождитесь\s+завершения\s+активного\s+ответа/i;
+
+export function isProviderBusyErrorMessage(rawError: string): boolean {
+  return PROVIDER_BUSY_ERROR_RE.test(rawError || '');
+}
+
+export interface WaitForProviderSlotResult {
+  acquired: boolean;
+  waitedMs: number;
+  timedOut: boolean;
+  aborted: boolean;
+}
+
+/**
+ * Waits until a provider concurrency slot becomes available, polling at `pollIntervalMs`,
+ * up to `maxWaitMs`. Pure and deterministic when custom `now`/`sleep` are supplied in tests.
+ */
+export async function waitForWatchAiProviderSlot(params: {
+  isSlotAvailable: () => boolean;
+  maxWaitMs: number;
+  pollIntervalMs?: number;
+  signal?: AbortSignal;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  onWaitTick?: (elapsedMs: number) => void;
+}): Promise<WaitForProviderSlotResult> {
+  const now = params.now ?? (() => Date.now());
+  const sleep =
+    params.sleep ??
+    ((ms: number) =>
+      new Promise<void>((resolve) => {
+        setTimeout(resolve, ms);
+      }));
+  const pollIntervalMs = Math.max(50, Math.floor(params.pollIntervalMs ?? 500));
+  const maxWaitMs = Math.max(0, Math.floor(params.maxWaitMs));
+
+  if (params.signal?.aborted) {
+    return { acquired: false, waitedMs: 0, timedOut: false, aborted: true };
+  }
+  if (params.isSlotAvailable()) {
+    return { acquired: true, waitedMs: 0, timedOut: false, aborted: false };
+  }
+  if (maxWaitMs === 0) {
+    return { acquired: false, waitedMs: 0, timedOut: true, aborted: false };
+  }
+
+  const startedAt = now();
+  while (true) {
+    if (params.signal?.aborted) {
+      return {
+        acquired: false,
+        waitedMs: Math.max(0, now() - startedAt),
+        timedOut: false,
+        aborted: true,
+      };
+    }
+    const elapsed = Math.max(0, now() - startedAt);
+    if (elapsed >= maxWaitMs) {
+      return {
+        acquired: false,
+        waitedMs: elapsed,
+        timedOut: true,
+        aborted: false,
+      };
+    }
+    const stepMs = Math.min(pollIntervalMs, maxWaitMs - elapsed);
+    await sleep(stepMs);
+    const nextElapsed = Math.max(0, now() - startedAt);
+    params.onWaitTick?.(nextElapsed);
+    if (params.signal?.aborted) {
+      return {
+        acquired: false,
+        waitedMs: nextElapsed,
+        timedOut: false,
+        aborted: true,
+      };
+    }
+    if (params.isSlotAvailable()) {
+      return {
+        acquired: true,
+        waitedMs: nextElapsed,
+        timedOut: false,
+        aborted: false,
+      };
+    }
+  }
 }
 
 export type WatchAiTargetResolution =

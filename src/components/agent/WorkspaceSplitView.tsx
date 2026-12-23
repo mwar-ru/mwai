@@ -158,6 +158,18 @@ function SplitBranchContainer({
 
   const firstMin = getMinSubtreeSize(node.first);
   const secondMin = getMinSubtreeSize(node.second);
+  const availablePx = Math.max(0, containerPx - SPLITTER_SIZE_PX);
+  const firstMinAxis = isHorizontal ? firstMin.width : firstMin.height;
+  const secondMinAxis = isHorizontal ? secondMin.width : secondMin.height;
+  const totalMinAxis = Math.max(1, firstMinAxis + secondMinAxis);
+  const resolvedFirstMinPx =
+    availablePx === 0 || availablePx >= totalMinAxis
+      ? firstMinAxis
+      : Math.max(120, Math.floor((availablePx * firstMinAxis) / totalMinAxis));
+  const resolvedSecondMinPx =
+    availablePx === 0 || availablePx >= totalMinAxis
+      ? secondMinAxis
+      : Math.max(100, Math.floor((availablePx * secondMinAxis) / totalMinAxis));
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
@@ -235,11 +247,11 @@ function SplitBranchContainer({
           isHorizontal
             ? {
                 flex: `0 0 ${firstBasis}`,
-                minWidth: `${Math.min(firstMin.width, Math.max(140, Math.floor(containerPx * 0.45) || firstMin.width))}px`,
+                minWidth: `${resolvedFirstMinPx}px`,
               }
             : {
                 flex: `0 0 ${firstBasis}`,
-                minHeight: `${Math.min(firstMin.height, Math.max(110, Math.floor(containerPx * 0.45) || firstMin.height))}px`,
+                minHeight: `${resolvedFirstMinPx}px`,
               }
         }
         className="flex min-h-0 min-w-0 overflow-hidden"
@@ -291,11 +303,11 @@ function SplitBranchContainer({
           isHorizontal
             ? {
                 flex: `1 1 ${secondBasis}`,
-                minWidth: `${Math.min(secondMin.width, Math.max(140, Math.floor(containerPx * 0.45) || secondMin.width))}px`,
+                minWidth: `${resolvedSecondMinPx}px`,
               }
             : {
                 flex: `1 1 ${secondBasis}`,
-                minHeight: `${Math.min(secondMin.height, Math.max(110, Math.floor(containerPx * 0.45) || secondMin.height))}px`,
+                minHeight: `${resolvedSecondMinPx}px`,
               }
         }
         className="flex min-h-0 min-w-0 overflow-hidden"

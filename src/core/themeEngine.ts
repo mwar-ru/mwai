@@ -561,6 +561,23 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
   const aiBase = isDark ? '#11192a' : '#eef3f9';
   const aiSolid = mixHex(aiBase, accent, aiBgMix);
 
+  // Terminal surface harmonizes with the app theme while keeping a subtle recessed console tone
+  // and high contrast with --mwai-accent-text in both Light and Dark themes.
+  const terminalBg = mixHex(
+    isDark ? '#0a101d' : '#e4ebf4',
+    accent,
+    surfaceTintAlpha * (isDark ? 0.55 : 0.6),
+  );
+  const terminalBarBg = mixHex(
+    isDark ? '#10182b' : '#d9e3f0',
+    accent,
+    surfaceTintAlpha * (isDark ? 0.72 : 0.78),
+  );
+  const terminalBorder = hexToRgba(
+    mixHex(isDark ? '#475569' : '#64748b', accent, 0.24 + aiFactor * 0.2),
+    isDark ? 0.42 : 0.34,
+  );
+
   const chromeBg = hexToRgba(chromeSolid, isDark ? 0.82 : 0.88);
   const sidebarBg = hexToRgba(sidebarSolid, isDark ? 0.84 : 0.9);
   const sidebarDrawerBg = hexToRgba(sidebarSolid, isDark ? 0.95 : 0.96);
@@ -623,6 +640,17 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
   );
 
   const accentHsl = rgbToHsl(hexToRgb(accent));
+  const initialAccentLightness = isDark
+    ? Math.max(70, Math.min(82, accentHsl.l + 18))
+    : Math.max(24, Math.min(36, accentHsl.l - 18));
+
+  const accentTextHex = ensureAccentContrast(
+    accentHsl,
+    initialAccentLightness,
+    terminalBg,
+    isDark,
+    4.6,
+  );
 
   return {
     '--mwai-accent': accent,
@@ -647,16 +675,50 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
     '--mwai-chrome-bg': chromeBg,
     '--mwai-sidebar-bg': sidebarBg,
     '--mwai-sidebar-drawer-bg': sidebarDrawerBg,
+    '--mwai-terminal-bg': terminalBg,
+    '--mwai-terminal-bar-bg': terminalBarBg,
+    '--mwai-terminal-border': terminalBorder,
     '--mwai-ai-msg-bg': aiMsgBg,
     '--mwai-ai-msg-border': aiMsgBorder,
     '--mwai-user-msg-bg': userMsgBg,
     '--mwai-user-msg-border': userMsgBorder,
     '--mwai-msg-backdrop': msgBackdrop,
-    '--mwai-accent-text': isDark
-      ? rgbToHex(hslToRgb({ ...accentHsl, l: Math.max(70, Math.min(82, accentHsl.l + 18)) }))
-      : rgbToHex(hslToRgb({ ...accentHsl, l: Math.max(24, Math.min(36, accentHsl.l - 18)) })),
+    '--mwai-accent-text': accentTextHex,
     '--mwai-aura-1': hexToRgba(accent, (isDark ? 0.24 : 0.26) * Math.max(0.25, wpFactor)),
     '--mwai-aura-2': hexToRgba(gradientEnd, (isDark ? 0.2 : 0.22) * Math.max(0.25, wpFactor)),
   };
+}
+
+export function relativeLuminance(hex: string): number {
+  const { r, g, b } = hexToRgb(hex);
+  const channels = [r, g, b].map((v) => {
+    const srgb = v / 255;
+    return srgb <= 0.03928 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+}
+
+export function contrastRatio(hexA: string, hexB: string): number {
+  const la = relativeLuminance(hexA);
+  const lb = relativeLuminance(hexB);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+function ensureAccentContrast(
+  accentHsl: HslColor,
+  startLightness: number,
+  surfaceHex: string,
+  isDark: boolean,
+  minRatio: number,
+): string {
+  let l = startLightness;
+  let candidate = rgbToHex(hslToRgb({ ...accentHsl, l }));
+  let step = 0;
+  while (contrastRatio(candidate, surfaceHex) < minRatio && step < 24) {
+    l = isDark ? Math.min(92, l + 2) : Math.max(12, l - 2);
+    candidate = rgbToHex(hslToRgb({ ...accentHsl, l }));
+    step += 1;
+  }
+  return candidate;
 }
 

@@ -21,10 +21,10 @@ export interface SplitBranchNode {
 
 export type SplitLayoutNode = SplitLeafNode | SplitBranchNode;
 
-export const MIN_PANE_WIDTH_PX = 180;
-export const MIN_FEED_WIDTH_PX = 250;
-export const MIN_PANE_HEIGHT_PX = 130;
-export const MIN_FEED_HEIGHT_PX = 180;
+export const MIN_PANE_WIDTH_PX = 220;
+export const MIN_FEED_WIDTH_PX = 380;
+export const MIN_PANE_HEIGHT_PX = 150;
+export const MIN_FEED_HEIGHT_PX = 220;
 export const SPLITTER_SIZE_PX = 6;
 export const MAX_SPLIT_LEAVES = 8;
 /** Minimum width of the chat/workspace area required to add the first side column. */

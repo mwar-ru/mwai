@@ -209,3 +209,84 @@ test('buildWatchAiAnalysisPrompt and composeWatchAiReportMarkdown strip <think> 
   const short = extractShortAiSummaryForChat('<think>hidden</think>\n## Краткий вывод\nВсё ок.');
   assert.equal(short, '## Краткий вывод\nВсё ок.');
 });
+
+test('Watch AI busy-provider policy defaults to wait, clamps timeout, and detects busy errors', async () => {
+  const {
+    DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
+    MAX_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
+    MIN_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
+    isProviderBusyErrorMessage,
+    normalizeWatchAiAnalysisConfig,
+    waitForWatchAiProviderSlot,
+  } = await import('./watchKnowledge');
+
+  const def = createDefaultWatchAiAnalysisConfig();
+  assert.equal(def.onProviderBusy, 'wait');
+  assert.equal(def.busyWaitTimeoutSec, DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC);
+
+  const normalizedSkip = normalizeWatchAiAnalysisConfig({
+    onProviderBusy: 'skip',
+    busyWaitTimeoutSec: 5,
+  });
+  assert.equal(normalizedSkip.onProviderBusy, 'skip');
+  assert.equal(normalizedSkip.busyWaitTimeoutSec, MIN_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC);
+
+  const normalizedMax = normalizeWatchAiAnalysisConfig({
+    onProviderBusy: 'wait',
+    busyWaitTimeoutSec: 99999,
+  });
+  assert.equal(normalizedMax.onProviderBusy, 'wait');
+  assert.equal(normalizedMax.busyWaitTimeoutSec, MAX_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC);
+
+  assert.equal(
+    isProviderBusyErrorMessage(
+      "Провайдер 'OpenRouter' занят (1/1) — дождитесь завершения активного ответа или выберите другого провайдера.",
+    ),
+    true,
+  );
+  assert.equal(isProviderBusyErrorMessage('Provider busy'), true);
+  assert.equal(isProviderBusyErrorMessage('401 Unauthorized'), false);
+
+  // Acquires immediately when free
+  const immediate = await waitForWatchAiProviderSlot({
+    isSlotAvailable: () => true,
+    maxWaitMs: 5000,
+  });
+  assert.equal(immediate.acquired, true);
+  assert.equal(immediate.waitedMs, 0);
+
+  // Waits until slot frees up after 3 ticks
+  let virtualNow = 1000;
+  let checks = 0;
+  const waited = await waitForWatchAiProviderSlot({
+    isSlotAvailable: () => {
+      checks += 1;
+      return checks >= 4;
+    },
+    maxWaitMs: 2000,
+    pollIntervalMs: 250,
+    now: () => virtualNow,
+    sleep: async (ms) => {
+      virtualNow += ms;
+    },
+  });
+  assert.equal(waited.acquired, true);
+  assert.equal(waited.timedOut, false);
+  assert.equal(waited.waitedMs, 750);
+
+  // Times out cleanly when provider stays busy
+  let tNow = 0;
+  const timedOut = await waitForWatchAiProviderSlot({
+    isSlotAvailable: () => false,
+    maxWaitMs: 600,
+    pollIntervalMs: 250,
+    now: () => tNow,
+    sleep: async (ms) => {
+      tNow += ms;
+    },
+  });
+  assert.equal(timedOut.acquired, false);
+  assert.equal(timedOut.timedOut, true);
+  assert.equal(timedOut.waitedMs, 600);
+});
+

@@ -95,30 +95,30 @@ describe('splitLayout recursive DevTools builder', () => {
   });
 
   it('checks whether a pane has enough bounds to split horizontally or vertically', () => {
-    assert.equal(canSplitPaneInBounds('feed', 'files', 'horizontal', 460, 500), true);
-    assert.equal(canSplitPaneInBounds('feed', 'files', 'horizontal', 400, 500), false);
-    assert.equal(canSplitPaneInBounds('files', 'terminal', 'vertical', 400, 280), true);
-    assert.equal(canSplitPaneInBounds('files', 'terminal', 'vertical', 400, 220), false);
+    assert.equal(canSplitPaneInBounds('feed', 'files', 'horizontal', 620, 500), true);
+    assert.equal(canSplitPaneInBounds('feed', 'files', 'horizontal', 560, 500), false);
+    assert.equal(canSplitPaneInBounds('files', 'terminal', 'vertical', 400, 320), true);
+    assert.equal(canSplitPaneInBounds('files', 'terminal', 'vertical', 400, 260), false);
   });
 
   it('computes first-column eligibility from chat workspace width subtracting pinned sidebar', () => {
-    // At 1040px viewport with a 620px pinned sidebar, remaining chat width is 420px (< 436px) -> disabled
-    const narrowChat = computeAvailableWorkspaceWidth(1040, true, 620);
-    assert.equal(narrowChat, 420);
+    // At 1040px viewport with a 460px pinned sidebar, remaining chat width is 580px (< 606px) -> disabled
+    const narrowChat = computeAvailableWorkspaceWidth(1040, true, 460);
+    assert.equal(narrowChat, 580);
     assert.equal(canEnableSplitWorkspace(narrowChat), false);
 
     // Same 1040px viewport with unpinned sidebar -> full 1040px available -> enabled
-    const unpinnedChat = computeAvailableWorkspaceWidth(1040, false, 620);
+    const unpinnedChat = computeAvailableWorkspaceWidth(1040, false, 460);
     assert.equal(unpinnedChat, 1040);
     assert.equal(canEnableSplitWorkspace(unpinnedChat), true);
 
-    // Compact 520px desktop window (below lg breakpoint, sidebar is drawer) -> 520px >= 436px -> enabled
-    const compactWindow = computeAvailableWorkspaceWidth(520, true, 248);
-    assert.equal(compactWindow, 520);
+    // Compact 640px desktop window (below lg breakpoint, sidebar is drawer) -> 640px >= 606px -> enabled
+    const compactWindow = computeAvailableWorkspaceWidth(640, true, 248);
+    assert.equal(compactWindow, 640);
     assert.equal(canEnableSplitWorkspace(compactWindow), true);
 
-    // Mobile phone 390px -> below MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX -> disabled
-    assert.equal(canEnableSplitWorkspace(390), false);
+    // Mobile phone 480px -> below MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX (606px) -> disabled
+    assert.equal(canEnableSplitWorkspace(480), false);
     assert.equal(
       MIN_FIRST_COLUMN_WORKSPACE_WIDTH_PX,
       MIN_FEED_WIDTH_PX + MIN_PANE_WIDTH_PX + SPLITTER_SIZE_PX,

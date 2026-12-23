@@ -25,6 +25,9 @@
     --mwai-chrome-bg: rgba(232, 239, 247, 0.88);
     --mwai-sidebar-bg: rgba(228, 236, 245, 0.90);
     --mwai-sidebar-drawer-bg: rgba(232, 239, 247, 0.96);
+    --mwai-terminal-bg: #e4ebf4;
+    --mwai-terminal-bar-bg: #d9e3f0;
+    --mwai-terminal-border: rgba(100, 116, 139, 0.34);
     --mwai-ai-msg-bg: rgba(238, 243, 249, 0.78);
     --mwai-ai-msg-border: rgba(15, 23, 42, 0.16);
     --mwai-user-msg-bg: linear-gradient(135deg, rgba(14, 165, 233, 0.24), rgba(99, 102, 241, 0.18));
@@ -42,6 +45,9 @@
     --mwai-chrome-bg: rgba(11, 17, 32, 0.82);
     --mwai-sidebar-bg: rgba(13, 20, 36, 0.84);
     --mwai-sidebar-drawer-bg: rgba(13, 20, 36, 0.95);
+    --mwai-terminal-bg: #0a101d;
+    --mwai-terminal-bar-bg: #10182b;
+    --mwai-terminal-border: rgba(71, 85, 105, 0.42);
     --mwai-ai-msg-bg: rgba(17, 25, 42, 0.72);
     --mwai-ai-msg-border: rgba(148, 163, 184, 0.22);
     --mwai-user-msg-bg: linear-gradient(135deg, rgba(14, 165, 233, 0.24), rgba(99, 102, 241, 0.18));
@@ -177,6 +183,18 @@
     backdrop-filter: var(--mwai-msg-backdrop, none);
     -webkit-backdrop-filter: var(--mwai-msg-backdrop, none);
     transition: background-color 180ms ease, border-color 180ms ease, backdrop-filter 180ms ease;
+  }
+
+  .mwai-terminal-surface {
+    background-color: var(--mwai-terminal-bg);
+    border-color: var(--mwai-terminal-border);
+    transition: background-color 180ms ease, border-color 180ms ease;
+  }
+
+  .mwai-terminal-bar {
+    background-color: var(--mwai-terminal-bar-bg);
+    border-color: var(--mwai-terminal-border);
+    transition: background-color 180ms ease, border-color 180ms ease;
   }
 }
 

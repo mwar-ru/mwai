@@ -209,3 +209,57 @@ test('floating sidebar drawer uses high opacity and light accent-soft stays legi
   assert.ok(extractAlpha(darkPurple['--mwai-sidebar-drawer-bg']) >= 0.94);
 });
 
+test('terminal theme tokens match light/dark theme with subtle distinction and >= 4.5 WCAG contrast for accent commands', () => {
+  const relativeLuminance = (hex: string): number => {
+    const clean = hex.replace('#', '');
+    const channels = [0, 2, 4].map((offset) => {
+      const srgb = parseInt(clean.slice(offset, offset + 2), 16) / 255;
+      return srgb <= 0.03928 ? srgb / 12.92 : Math.pow((srgb + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+  };
+  const contrastRatio = (a: string, b: string): number => {
+    const la = relativeLuminance(a);
+    const lb = relativeLuminance(b);
+    return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+  };
+
+  const accents = [...ACCENT_PRESETS.map((p) => p.hex), '#9333ea'];
+  for (const isDark of [false, true]) {
+    for (const accentColor of accents) {
+      for (const accentIntensity of [0, 65, 100]) {
+        const vars = buildThemeCssVars({
+          accentColor,
+          accentIntensity,
+          wallpaperIntensity: 60,
+          gradientEnabled: true,
+          isDark,
+        });
+        const termBg = vars['--mwai-terminal-bg'];
+        const termBarBg = vars['--mwai-terminal-bar-bg'];
+        const accentText = vars['--mwai-accent-text'];
+
+        assert.match(termBg, /^#[0-9a-f]{6}$/);
+        assert.match(termBarBg, /^#[0-9a-f]{6}$/);
+        assert.ok(vars['--mwai-terminal-border'].startsWith('rgba('));
+        assert.notEqual(termBg, termBarBg);
+        assert.notEqual(termBg, vars['--mwai-canvas-bg']);
+
+        const termLum = relativeLuminance(termBg);
+        if (isDark) {
+          assert.ok(termLum < 0.04, `dark terminal bg ${termBg} should stay dark`);
+        } else {
+          assert.ok(termLum > 0.65, `light terminal bg ${termBg} should stay light`);
+        }
+
+        const ratio = contrastRatio(accentText, termBg);
+        assert.ok(
+          ratio >= 4.5,
+          `Expected contrast >= 4.5 for ${isDark ? 'dark' : 'light'} accent ${accentColor} (intensity ${accentIntensity}): ${accentText} on ${termBg} was ${ratio.toFixed(2)}`,
+        );
+      }
+    }
+  }
+});
+
+

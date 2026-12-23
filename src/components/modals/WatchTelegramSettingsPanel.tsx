@@ -793,6 +793,83 @@ export function WatchTelegramSettingsPanel({
             </div>
           </div>
 
+          {/* Busy provider behavior */}
+          <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-3 space-y-2.5 dark:border-slate-800 dark:bg-slate-950/50">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="font-medium text-slate-800 dark:text-slate-100">
+                Если провайдер занят другой задачей
+              </div>
+              {(watchAi.onProviderBusy ?? 'wait') === 'wait' && (
+                <div className="inline-flex items-center gap-1.5 text-[0.6875rem] text-slate-600 dark:text-slate-300">
+                  <span>Ждать до:</span>
+                  <AnimatedSelect
+                    testId="watch-ai-busy-timeout-select"
+                    ariaLabel="Максимальное время ожидания свободного слота провайдера"
+                    className="min-w-[92px]"
+                    value={String(watchAi.busyWaitTimeoutSec ?? 180)}
+                    onChange={(val) =>
+                      patchWatchAi({ busyWaitTimeoutSec: Number(val) || 180 })
+                    }
+                    options={[
+                      { value: '60', label: '1 мин' },
+                      { value: '180', label: '3 мин' },
+                      { value: '300', label: '5 мин' },
+                      { value: '600', label: '10 мин' },
+                      { value: '900', label: '15 мин' },
+                    ]}
+                  />
+                </div>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <label
+                className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 transition ${
+                  (watchAi.onProviderBusy ?? 'wait') === 'wait'
+                    ? 'border-violet-500/60 bg-violet-500/10 text-slate-900 dark:text-slate-50'
+                    : 'border-slate-200/80 bg-white/70 text-slate-700 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="watch-ai-busy-policy"
+                  data-testid="watch-ai-busy-wait"
+                  checked={(watchAi.onProviderBusy ?? 'wait') === 'wait'}
+                  onChange={() => patchWatchAi({ onProviderBusy: 'wait' })}
+                  className="mt-0.5 accent-violet-600"
+                />
+                <div className="min-w-0">
+                  <div className="font-medium">Дождаться и прислать выжимку позже</div>
+                  <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    Сразу отправляется техническое уведомление, а ИИ-разбор ждёт завершения текущего запроса и приходит отдельным сообщением.
+                  </div>
+                </div>
+              </label>
+
+              <label
+                className={`flex cursor-pointer items-start gap-2 rounded-lg border px-2.5 py-2 transition ${
+                  watchAi.onProviderBusy === 'skip'
+                    ? 'border-violet-500/60 bg-violet-500/10 text-slate-900 dark:text-slate-50'
+                    : 'border-slate-200/80 bg-white/70 text-slate-700 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300'
+                }`}
+              >
+                <input
+                  type="radio"
+                  name="watch-ai-busy-policy"
+                  data-testid="watch-ai-busy-skip"
+                  checked={watchAi.onProviderBusy === 'skip'}
+                  onChange={() => patchWatchAi({ onProviderBusy: 'skip' })}
+                  className="mt-0.5 accent-violet-600"
+                />
+                <div className="min-w-0">
+                  <div className="font-medium">Не ждать — пропустить ИИ-разбор</div>
+                  <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    Если все слоты провайдера заняты, отправляется только обычная техническая сводка без ИИ-выжимки.
+                  </div>
+                </div>
+              </label>
+            </div>
+          </div>
+
           {/* Events matrix */}
           <div className="space-y-1.5">
             <div className="font-medium text-slate-700 dark:text-slate-300">

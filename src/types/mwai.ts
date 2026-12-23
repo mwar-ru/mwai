@@ -453,6 +453,8 @@ export interface SettingsSyncHistoryEntry {
 
 export type WatchAiModelMode = 'auto_local' | 'manual';
 
+export type WatchAiBusyBehavior = 'wait' | 'skip';
+
 export interface WatchAiAnalysisConfig {
   enabled: boolean;
   events: Partial<Record<TriggerEventKind, boolean>>;
@@ -460,6 +462,10 @@ export interface WatchAiAnalysisConfig {
   providerId?: string;
   model?: string;
   customInstructions?: string;
+  /** What Watch AI analysis should do when the target provider is currently busy with another request. */
+  onProviderBusy?: WatchAiBusyBehavior;
+  /** Maximum seconds to wait for a busy provider slot when onProviderBusy === 'wait' (15..900). */
+  busyWaitTimeoutSec?: number;
 }
 
 export interface SettingsState {

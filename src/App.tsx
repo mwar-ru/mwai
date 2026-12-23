@@ -331,6 +331,7 @@ import { SyncConflictModal } from './components/modals/SyncConflictModal';
 import { WatchDigestModal } from './components/modals/WatchDigestModal';
 import { buildFeedScopeKey } from './core/feedScrollMemory';
 import {
+  DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
   DEFAULT_WATCH_DIGEST_TEMPLATE,
   DEFAULT_WATCH_KNOWLEDGE_FOLDER,
   buildWatchAiAnalysisPrompt,
@@ -339,6 +340,7 @@ import {
   createDefaultWatchState,
   extractShortAiSummaryForChat,
   formatPlanMarkdown,
+  isProviderBusyErrorMessage,
   isReadOnlyAgentPolicy,
   normalizeRemoteRepoInput,
   normalizeWatchAiAnalysisConfig,
@@ -348,6 +350,7 @@ import {
   sanitizeProjectSlug,
   saveKnowledgeDocLocalMirror,
   shouldRunWatchAiAnalysis,
+  waitForWatchAiProviderSlot,
 } from './core/watchKnowledge';
 import {
   appendTelegramHookLog,
@@ -6301,6 +6304,11 @@ export default function App() {
     providerOverride?: ProviderConfig,
     modelOverride?: string,
     timeoutMs = 18000,
+    options?: {
+      waitForBusySlot?: boolean;
+      busyWaitTimeoutMs?: number;
+      onWaitingForSlot?: (providerName: string) => void;
+    },
   ): Promise<string | null> => {
     if (!isTauriRuntime()) return null;
     const allProviders = providersRef.current;
@@ -6320,10 +6328,40 @@ export default function App() {
       provider?.models?.[0];
     if (!provider || !model) return null;
 
+    const waitForBusySlot = Boolean(options?.waitForBusySlot);
+    const busyWaitTimeoutMs = Math.max(
+      1000,
+      options?.busyWaitTimeoutMs ?? DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC * 1000,
+    );
+    const waitDeadline = Date.now() + busyWaitTimeoutMs;
+    let notifiedWaiting = false;
+
+    const checkCurrentSlotAvailable = () => {
+      const liveProv = providersRef.current.find((p) => p.id === provider.id) || provider;
+      return canAcquireProviderSlot(liveProv, activeSlotsRef.current).allowed;
+    };
+
+    if (!checkCurrentSlotAvailable()) {
+      if (!waitForBusySlot) {
+        return null;
+      }
+      notifiedWaiting = true;
+      options?.onWaitingForSlot?.(provider.name);
+      const waitRes = await waitForWatchAiProviderSlot({
+        isSlotAvailable: checkCurrentSlotAvailable,
+        maxWaitMs: Math.max(0, waitDeadline - Date.now()),
+        pollIntervalMs: 500,
+      });
+      if (!waitRes.acquired) {
+        return null;
+      }
+    }
+
     const cap = resolveModelCapability(capabilityCacheRef.current, provider, model);
     let effort: ReasoningEffort = clampReasoningEffortForModel('none', cap);
 
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    let effortAttempts = 0;
+    while (effortAttempts < 2) {
       try {
         const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
           providerId: provider.id,
@@ -6335,6 +6373,7 @@ export default function App() {
         });
         if (!started?.request_id) return null;
         const deadline = Date.now() + timeoutMs;
+        let retryWithAdaptedEffort = false;
         while (Date.now() < deadline) {
           await new Promise((r) => window.setTimeout(r, 250));
           const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
@@ -6346,10 +6385,11 @@ export default function App() {
             return text || null;
           }
           if (snap.status === 'error') {
-            if (attempt === 0 && snap.error) {
+            if (effortAttempts === 0 && snap.error) {
               const adapted = handleReasoningEffortError(provider.id, model, snap.error);
               if (adapted) {
                 effort = adapted.levels[0] ?? adapted.fallbackEffort;
+                retryWithAdaptedEffort = true;
                 break;
               }
             }
@@ -6359,19 +6399,30 @@ export default function App() {
             return null;
           }
         }
+        if (retryWithAdaptedEffort) {
+          effortAttempts += 1;
+          continue;
+        }
         if (Date.now() >= deadline) {
           void invokeBackend('stop_llm_request', { requestId: started.request_id }).catch(() => {});
           return null;
         }
+        return null;
       } catch (err) {
-        if (attempt === 0) {
-          const adapted = handleReasoningEffortError(
-            provider.id,
-            model,
-            formatError(err, ''),
-          );
+        const errMsg = formatError(err, '');
+        if (waitForBusySlot && isProviderBusyErrorMessage(errMsg) && Date.now() < waitDeadline) {
+          if (!notifiedWaiting) {
+            notifiedWaiting = true;
+            options?.onWaitingForSlot?.(provider.name);
+          }
+          await new Promise((r) => window.setTimeout(r, 600));
+          continue;
+        }
+        if (effortAttempts === 0) {
+          const adapted = handleReasoningEffortError(provider.id, model, errMsg);
           if (adapted) {
             effort = adapted.levels[0] ?? adapted.fallbackEffort;
+            effortAttempts += 1;
             continue;
           }
         }
@@ -6379,6 +6430,17 @@ export default function App() {
       }
     }
     return null;
+  };
+
+  type WatchAiReportResult = {
+    reportMarkdown: string;
+    rawMarkdown: string;
+    chatSummary: string;
+    modelLabel: string;
+    savedPath: string;
+    rawSavedPath: string;
+    filename: string;
+    rawFilename: string;
   };
 
   const runWatchAiAnalysisForEvent = async (params: {
@@ -6391,16 +6453,9 @@ export default function App() {
     branch?: string | null;
     runId?: number | string | null;
     webUrl?: string | null;
-  }): Promise<{
-    reportMarkdown: string;
-    rawMarkdown: string;
-    chatSummary: string;
-    modelLabel: string;
-    savedPath: string;
-    rawSavedPath: string;
-    filename: string;
-    rawFilename: string;
-  } | null> => {
+    onDeferredScheduled?: (providerName: string) => void;
+    onDeferredResult?: (result: WatchAiReportResult) => void;
+  }): Promise<WatchAiReportResult | null> => {
     const cfg = normalizeWatchAiAnalysisConfig(settingsRef.current.watchAiAnalysis);
     if (!shouldRunWatchAiAnalysis(cfg, params.eventKind)) return null;
 
@@ -6426,11 +6481,18 @@ export default function App() {
       return null;
     }
 
-    appendLog(
-      'info',
-      'watch::ai',
-      `Запускаю первичный ИИ-разбор [${params.eventKind}] для «${params.projectName}» через ${target.label}…`,
-    );
+    const busyPolicy = cfg.onProviderBusy ?? 'wait';
+    const busyWaitTimeoutSec = cfg.busyWaitTimeoutSec ?? DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC;
+    const slotCheck = canAcquireProviderSlot(target.provider, activeSlotsRef.current);
+
+    if (!slotCheck.allowed && busyPolicy === 'skip') {
+      appendLog(
+        'info',
+        'watch::ai',
+        `ИИ-разбор [${params.eventKind}] для «${params.projectName}» пропущен: провайдер «${target.provider.name}» занят (настройка Watch: не ждать).`,
+      );
+      return null;
+    }
 
     const prompt = buildWatchAiAnalysisPrompt({
       projectName: params.projectName,
@@ -6444,87 +6506,115 @@ export default function App() {
       customInstructions: cfg.customInstructions,
     });
 
-    const aiText = await runQuickLlmTextCompletion(
-      prompt,
-      target.provider,
-      target.model,
-      60000,
-    );
+    const executeAndSave = async (waitForSlot: boolean): Promise<WatchAiReportResult | null> => {
+      if (!waitForSlot) {
+        appendLog(
+          'info',
+          'watch::ai',
+          `Запускаю первичный ИИ-разбор [${params.eventKind}] для «${params.projectName}» через ${target.label}…`,
+        );
+      }
+      const aiText = await runQuickLlmTextCompletion(prompt, target.provider, target.model, 60000, {
+        waitForBusySlot: waitForSlot,
+        busyWaitTimeoutMs: busyWaitTimeoutSec * 1000,
+        onWaitingForSlot: (provName) => {
+          appendLog(
+            'info',
+            'watch::ai',
+            `Провайдер «${provName}» занят — Watch ждёт завершения текущего запроса (до ${busyWaitTimeoutSec} с) для ИИ-разбора [${params.eventKind}] проекта «${params.projectName}»…`,
+          );
+        },
+      });
 
-    if (!aiText) {
+      if (!aiText) {
+        appendLog(
+          'warn',
+          'watch::ai',
+          waitForSlot
+            ? `Не удалось дождаться или получить отложенный ИИ-разбор [${params.eventKind}] от ${target.label}.`
+            : `Не удалось получить ИИ-разбор [${params.eventKind}] от ${target.label} — использую обычную техническую выжимку.`,
+        );
+        return null;
+      }
+
+      const rawMarkdown = params.rawDetails?.trim() || '';
+      const reportMarkdown = composeWatchAiReportMarkdown({
+        projectName: params.projectName,
+        eventKind: params.eventKind,
+        eventTitle: params.eventTitle,
+        modelLabel: target.label,
+        branch: params.branch ?? params.project?.gitBranch,
+        runId: params.runId,
+        webUrl: params.webUrl,
+        aiAnalysisMarkdown: aiText,
+      });
+
+      const chatSummary = extractShortAiSummaryForChat(aiText, 950);
+      const slug = sanitizeProjectSlug(params.projectName || params.project?.id || 'project');
+      const isCiEvent = params.eventKind === 'ci_failed' || params.eventKind === 'ci_passed';
+      const relFile = isCiEvent ? 'LAST-CI-REPORT.md' : 'LAST-EVENT-REPORT.md';
+      const rawRelFile = isCiEvent ? 'LAST-CI-RAW.md' : 'LAST-EVENT-RAW.md';
+      const baseDir = settingsRef.current.watchKnowledgeFolder || DEFAULT_WATCH_KNOWLEDGE_FOLDER;
+      saveKnowledgeDocLocalMirror(slug, relFile, reportMarkdown);
+      if (rawMarkdown) {
+        saveKnowledgeDocLocalMirror(slug, rawRelFile, rawMarkdown);
+      }
+      let savedPath = `${baseDir}/${slug}/${relFile}`;
+      let rawSavedPath = `${baseDir}/${slug}/${rawRelFile}`;
+      try {
+        const p = await invokeBackend<string>('save_project_knowledge_doc', {
+          baseFolder: baseDir,
+          projectSlug: slug,
+          relativeFile: relFile,
+          content: reportMarkdown,
+        });
+        if (p) savedPath = p;
+      } catch (err) {
+        appendLog('warn', 'watch::ai', formatError(err, `Не удалось сохранить ${relFile}`));
+      }
+      if (rawMarkdown) {
+        try {
+          const rp = await invokeBackend<string>('save_project_knowledge_doc', {
+            baseFolder: baseDir,
+            projectSlug: slug,
+            relativeFile: rawRelFile,
+            content: rawMarkdown,
+          });
+          if (rp) rawSavedPath = rp;
+        } catch (err) {
+          appendLog('warn', 'watch::ai', formatError(err, `Не удалось сохранить ${rawRelFile}`));
+        }
+      }
+
       appendLog(
-        'warn',
+        'info',
         'watch::ai',
-        `Не удалось получить ИИ-разбор [${params.eventKind}] от ${target.label} — использую обычную техническую выжимку.`,
+        `Готов${waitForSlot ? ' отложенный' : ''} ИИ-отчёт [${params.eventKind}] для «${params.projectName}» (${target.label}) → ${savedPath}${rawMarkdown ? ` + сырой ${rawSavedPath}` : ''}`,
       );
+
+      return {
+        reportMarkdown,
+        rawMarkdown,
+        chatSummary,
+        modelLabel: target.label,
+        savedPath,
+        rawSavedPath,
+        filename: `${slug}-${params.eventKind}-ai.md`,
+        rawFilename: `${slug}-${params.eventKind}-raw.md`,
+      };
+    };
+
+    if (!slotCheck.allowed && busyPolicy === 'wait' && params.onDeferredResult) {
+      params.onDeferredScheduled?.(target.provider.name);
+      void executeAndSave(true).then((res) => {
+        if (res) {
+          params.onDeferredResult?.(res);
+        }
+      });
       return null;
     }
 
-    const rawMarkdown = params.rawDetails?.trim() || '';
-    const reportMarkdown = composeWatchAiReportMarkdown({
-      projectName: params.projectName,
-      eventKind: params.eventKind,
-      eventTitle: params.eventTitle,
-      modelLabel: target.label,
-      branch: params.branch ?? params.project?.gitBranch,
-      runId: params.runId,
-      webUrl: params.webUrl,
-      aiAnalysisMarkdown: aiText,
-    });
-
-    const chatSummary = extractShortAiSummaryForChat(aiText, 950);
-    const slug = sanitizeProjectSlug(params.projectName || params.project?.id || 'project');
-    const isCiEvent = params.eventKind === 'ci_failed' || params.eventKind === 'ci_passed';
-    const relFile = isCiEvent ? 'LAST-CI-REPORT.md' : 'LAST-EVENT-REPORT.md';
-    const rawRelFile = isCiEvent ? 'LAST-CI-RAW.md' : 'LAST-EVENT-RAW.md';
-    const baseDir = settingsRef.current.watchKnowledgeFolder || DEFAULT_WATCH_KNOWLEDGE_FOLDER;
-    saveKnowledgeDocLocalMirror(slug, relFile, reportMarkdown);
-    if (rawMarkdown) {
-      saveKnowledgeDocLocalMirror(slug, rawRelFile, rawMarkdown);
-    }
-    let savedPath = `${baseDir}/${slug}/${relFile}`;
-    let rawSavedPath = `${baseDir}/${slug}/${rawRelFile}`;
-    try {
-      const p = await invokeBackend<string>('save_project_knowledge_doc', {
-        baseFolder: baseDir,
-        projectSlug: slug,
-        relativeFile: relFile,
-        content: reportMarkdown,
-      });
-      if (p) savedPath = p;
-    } catch (err) {
-      appendLog('warn', 'watch::ai', formatError(err, `Не удалось сохранить ${relFile}`));
-    }
-    if (rawMarkdown) {
-      try {
-        const rp = await invokeBackend<string>('save_project_knowledge_doc', {
-          baseFolder: baseDir,
-          projectSlug: slug,
-          relativeFile: rawRelFile,
-          content: rawMarkdown,
-        });
-        if (rp) rawSavedPath = rp;
-      } catch (err) {
-        appendLog('warn', 'watch::ai', formatError(err, `Не удалось сохранить ${rawRelFile}`));
-      }
-    }
-
-    appendLog(
-      'info',
-      'watch::ai',
-      `Готов ИИ-отчёт [${params.eventKind}] для «${params.projectName}» (${target.label}) → ${savedPath}${rawMarkdown ? ` + сырой ${rawSavedPath}` : ''}`,
-    );
-
-    return {
-      reportMarkdown,
-      rawMarkdown,
-      chatSummary,
-      modelLabel: target.label,
-      savedPath,
-      rawSavedPath,
-      filename: `${slug}-${params.eventKind}-ai.md`,
-      rawFilename: `${slug}-${params.eventKind}-raw.md`,
-    };
+    return executeAndSave(busyPolicy === 'wait');
   };
 
   const buildFreshAgentSystemPrompt = (proj: ProjectSession) => {
@@ -8567,6 +8657,7 @@ export default function App() {
       const targetProj = payload.projectId
         ? projectsRef.current.find((p) => p.id === payload.projectId) ?? null
         : null;
+      let deferredProviderName: string | null = null;
       const aiRes = await runWatchAiAnalysisForEvent({
         project: targetProj,
         projectName: payload.projectName,
@@ -8576,6 +8667,21 @@ export default function App() {
         rawDetails: payload.detailsMarkdown || payload.summary,
         branch: targetProj?.gitBranch,
         webUrl: payload.url,
+        onDeferredScheduled: (provName) => {
+          deferredProviderName = provName;
+        },
+        onDeferredResult: (deferredAi) => {
+          void dispatchTriggerEvent({
+            ...payload,
+            title: `${payload.title} · ИИ-выжимка`,
+            summary: `ИИ-разбор (${deferredAi.modelLabel}):\n${deferredAi.chatSummary.slice(0, 750)}`,
+            detailsMarkdown: deferredAi.reportMarkdown,
+            attachmentFilename: payload.attachmentFilename || deferredAi.filename,
+            rawDetailsMarkdown: deferredAi.rawMarkdown || payload.rawDetailsMarkdown,
+            rawAttachmentFilename: payload.rawAttachmentFilename || deferredAi.rawFilename,
+            aiAnalyzed: true,
+          });
+        },
       });
       if (aiRes) {
         effectivePayload = {
@@ -8586,6 +8692,11 @@ export default function App() {
           attachmentFilename: payload.attachmentFilename || aiRes.filename,
           rawDetailsMarkdown: aiRes.rawMarkdown || payload.rawDetailsMarkdown,
           rawAttachmentFilename: payload.rawAttachmentFilename || aiRes.rawFilename,
+        };
+      } else if (deferredProviderName) {
+        effectivePayload = {
+          ...effectivePayload,
+          summary: `${payload.summary}\n\n⏳ Провайдер «${deferredProviderName}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`,
         };
       }
     }
@@ -9242,18 +9353,7 @@ export default function App() {
           notifyModelOutcome('error', { scopeType: 'agent', scopeId: proj.id });
         }
         if (manual || (hadBaseline && isNewFailure)) {
-          const aiFailReport = await runWatchAiAnalysisForEvent({
-            project: proj,
-            projectName: proj.name,
-            eventKind: 'ci_failed',
-            eventTitle: 'Watch обнаружил падение CI',
-            summary: ciSummary,
-            rawDetails: ciErrorDigestMd || alertsText,
-            branch: proj.gitBranch,
-            runId: ciRunId,
-            webUrl: ciAlertUrl,
-          });
-          if (aiFailReport) {
+          const applyFailOverview = (aiReport: WatchAiReportResult) => {
             const enrichedOverview = renderWatchDigestMarkdown({
               template: settingsRef.current.watchDigestTemplate || DEFAULT_WATCH_DIGEST_TEMPLATE,
               project: proj,
@@ -9263,7 +9363,7 @@ export default function App() {
                 ? `Наблюдение в режиме «Только чтение» за ${proj.remoteRepo} (ветка ${proj.gitBranch}).`
                 : `Наблюдение в режиме «Только чтение» за проектом ${proj.name} (ветка ${proj.gitBranch}).`,
               recentChanges: gitSummary,
-              alerts: `${aiFailReport.chatSummary}\n\n_Полный готовый отчёт (${aiFailReport.modelLabel}): \`${aiFailReport.savedPath}\`_`,
+              alerts: `${aiReport.chatSummary}\n\n_Полный готовый отчёт (${aiReport.modelLabel}): \`${aiReport.savedPath}\`_`,
             });
             saveKnowledgeDocLocalMirror(slug, 'OVERVIEW.md', enrichedOverview);
             if (isTauriRuntime()) {
@@ -9279,11 +9379,65 @@ export default function App() {
                 ? { ...prev, markdown: enrichedOverview }
                 : prev,
             );
+          };
+
+          let deferredFailProvider: string | null = null;
+          const aiFailReport = await runWatchAiAnalysisForEvent({
+            project: proj,
+            projectName: proj.name,
+            eventKind: 'ci_failed',
+            eventTitle: 'Watch обнаружил падение CI',
+            summary: ciSummary,
+            rawDetails: ciErrorDigestMd || alertsText,
+            branch: proj.gitBranch,
+            runId: ciRunId,
+            webUrl: ciAlertUrl,
+            onDeferredScheduled: (provName) => {
+              deferredFailProvider = provName;
+            },
+            onDeferredResult: (deferredReport) => {
+              applyFailOverview(deferredReport);
+              if (shouldPostToChat) {
+                updateMessagesForScope('agent', proj.id, (prev) => [
+                  ...prev,
+                  {
+                    id: `watch-alert-ai-${Date.now()}`,
+                    role: 'assistant',
+                    isSystemTrigger: true,
+                    systemTriggerSummary: `Watch: отложенная ИИ-выжимка по сбою CI (${deferredReport.modelLabel})`,
+                    content: `**ИИ-выжимка Watch [${proj.name}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}\n\n_Отчёты .md сохранены: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
+                    createdAt: formatTime(),
+                    inContext: false,
+                    temporaryContext: false,
+                  },
+                ]);
+              }
+              void dispatchTriggerEvent({
+                kind: 'ci_failed',
+                projectId: proj.id,
+                projectName: proj.name,
+                title: 'Watch: ИИ-разбор падения CI',
+                summary: `ИИ-разбор (${deferredReport.modelLabel}):\n${deferredReport.chatSummary.slice(0, 750)}`,
+                actionRequired:
+                  'перешлите готовые вложенные .md-файлы (сырой и ИИ-отчёт) агенту или отправьте команду на исправление.',
+                detailsMarkdown: deferredReport.reportMarkdown,
+                attachmentFilename: deferredReport.filename,
+                rawDetailsMarkdown: deferredReport.rawMarkdown || undefined,
+                rawAttachmentFilename: deferredReport.rawFilename,
+                url: ciAlertUrl,
+                aiAnalyzed: true,
+              });
+            },
+          });
+          if (aiFailReport) {
+            applyFailOverview(aiFailReport);
           }
           if (shouldPostToChat) {
             const aiChatBlock = aiFailReport
               ? `\n\n---\n**Первичный ИИ-разбор** (\`${aiFailReport.modelLabel}\`):\n\n${aiFailReport.chatSummary}\n\n_Отчёты .md сохранены: ИИ \`${aiFailReport.savedPath}\`${aiFailReport.rawMarkdown ? ` · сырой \`${aiFailReport.rawSavedPath}\`` : ''}_`
-              : '';
+              : deferredFailProvider
+                ? `\n\n_⏳ Провайдер «${deferredFailProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса._`
+                : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
               {
@@ -9305,7 +9459,9 @@ export default function App() {
             title: 'Watch обнаружил падение CI',
             summary: aiFailReport
               ? `${ciSummary}\n\nИИ-разбор (${aiFailReport.modelLabel}):\n${aiFailReport.chatSummary.slice(0, 650)}`
-              : ciSummary,
+              : deferredFailProvider
+                ? `${ciSummary}\n\n⏳ Провайдер «${deferredFailProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`
+                : ciSummary,
             actionRequired: 'перешлите готовые вложенные .md-файлы (сырой и ИИ-отчёт) агенту или отправьте команду на исправление.',
             detailsMarkdown: aiFailReport?.reportMarkdown || ciErrorDigestMd || digestMd,
             attachmentFilename: aiFailReport?.filename,
@@ -9323,6 +9479,7 @@ export default function App() {
         });
         persistWatchCiStateMap();
         if (manual || (hadBaseline && (hasNewRunId || phaseChanged))) {
+          let deferredPendingProvider: string | null = null;
           const aiPendingReport = await runWatchAiAnalysisForEvent({
             project: proj,
             projectName: proj.name,
@@ -9333,11 +9490,46 @@ export default function App() {
             branch: proj.gitBranch,
             runId: ciRunId,
             webUrl: ciAlertUrl,
+            onDeferredScheduled: (provName) => {
+              deferredPendingProvider = provName;
+            },
+            onDeferredResult: (deferredReport) => {
+              if (shouldPostToChat) {
+                updateMessagesForScope('agent', proj.id, (prev) => [
+                  ...prev,
+                  {
+                    id: `watch-pending-ai-${Date.now()}`,
+                    role: 'assistant',
+                    isSystemTrigger: true,
+                    systemTriggerSummary: `Watch: отложенные замечания наблюдателя (${deferredReport.modelLabel})`,
+                    content: `**Замечания наблюдателя [${proj.name}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}\n\n_Отчёты .md: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
+                    createdAt: formatTime(),
+                    inContext: false,
+                    temporaryContext: false,
+                  },
+                ]);
+              }
+              void dispatchTriggerEvent({
+                kind: 'watch_alert',
+                projectId: proj.id,
+                projectName: proj.name,
+                title: 'Watch: ИИ-выжимка по запуску CI',
+                summary: `ИИ-разбор (${deferredReport.modelLabel}):\n${deferredReport.chatSummary.slice(0, 750)}`,
+                detailsMarkdown: deferredReport.reportMarkdown,
+                attachmentFilename: deferredReport.filename,
+                rawDetailsMarkdown: deferredReport.rawMarkdown || undefined,
+                rawAttachmentFilename: deferredReport.rawFilename,
+                url: ciAlertUrl,
+                aiAnalyzed: true,
+              });
+            },
           });
           if (shouldPostToChat) {
             const aiChatBlock = aiPendingReport
               ? `\n\n---\n**Замечания наблюдателя** (\`${aiPendingReport.modelLabel}\`):\n\n${aiPendingReport.chatSummary}\n\n_Отчёты .md: ИИ \`${aiPendingReport.savedPath}\`${aiPendingReport.rawMarkdown ? ` · сырой \`${aiPendingReport.rawSavedPath}\`` : ''}_`
-              : '';
+              : deferredPendingProvider
+                ? `\n\n_⏳ Провайдер «${deferredPendingProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса._`
+                : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
               {
@@ -9359,7 +9551,9 @@ export default function App() {
             title: 'Watch: запущен новый CI',
             summary: aiPendingReport
               ? `${ciSummary}\n\nИИ-разбор (${aiPendingReport.modelLabel}):\n${aiPendingReport.chatSummary.slice(0, 650)}`
-              : ciSummary,
+              : deferredPendingProvider
+                ? `${ciSummary}\n\n⏳ Провайдер «${deferredPendingProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`
+                : ciSummary,
             detailsMarkdown: aiPendingReport?.reportMarkdown,
             attachmentFilename: aiPendingReport?.filename,
             rawDetailsMarkdown: aiPendingReport?.rawMarkdown || undefined,
@@ -9388,6 +9582,7 @@ export default function App() {
           const title = recoveredFromFailure
             ? 'Watch: сборка восстановлена'
             : 'Watch: сборка успешно завершена';
+          let deferredSuccessProvider: string | null = null;
           const aiSuccessReport = await runWatchAiAnalysisForEvent({
             project: proj,
             projectName: proj.name,
@@ -9398,11 +9593,46 @@ export default function App() {
             branch: proj.gitBranch,
             runId: ciRunId,
             webUrl: ciAlertUrl,
+            onDeferredScheduled: (provName) => {
+              deferredSuccessProvider = provName;
+            },
+            onDeferredResult: (deferredReport) => {
+              if (shouldPostToChat) {
+                updateMessagesForScope('agent', proj.id, (prev) => [
+                  ...prev,
+                  {
+                    id: `watch-ok-ai-${Date.now()}`,
+                    role: 'assistant',
+                    isSystemTrigger: true,
+                    systemTriggerSummary: `Watch: отложенный ИИ-отчёт по сборке (${deferredReport.modelLabel})`,
+                    content: `**Отчёт наблюдателя [${proj.name}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}\n\n_Отчёты .md: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
+                    createdAt: formatTime(),
+                    inContext: false,
+                    temporaryContext: false,
+                  },
+                ]);
+              }
+              void dispatchTriggerEvent({
+                kind: 'ci_passed',
+                projectId: proj.id,
+                projectName: proj.name,
+                title: `${title} · ИИ-выжимка`,
+                summary: `ИИ-разбор (${deferredReport.modelLabel}):\n${deferredReport.chatSummary.slice(0, 750)}`,
+                detailsMarkdown: deferredReport.reportMarkdown,
+                attachmentFilename: deferredReport.filename,
+                rawDetailsMarkdown: deferredReport.rawMarkdown || undefined,
+                rawAttachmentFilename: deferredReport.rawFilename,
+                url: ciAlertUrl,
+                aiAnalyzed: true,
+              });
+            },
           });
           if (shouldPostToChat) {
             const aiChatBlock = aiSuccessReport
               ? `\n\n---\n**Отчёт наблюдателя** (\`${aiSuccessReport.modelLabel}\`):\n\n${aiSuccessReport.chatSummary}\n\n_Отчёты .md: ИИ \`${aiSuccessReport.savedPath}\`${aiSuccessReport.rawMarkdown ? ` · сырой \`${aiSuccessReport.rawSavedPath}\`` : ''}_`
-              : '';
+              : deferredSuccessProvider
+                ? `\n\n_⏳ Провайдер «${deferredSuccessProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса._`
+                : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
               {
@@ -9424,7 +9654,9 @@ export default function App() {
             title,
             summary: aiSuccessReport
               ? `${ciSummary}\n\nИИ-разбор (${aiSuccessReport.modelLabel}):\n${aiSuccessReport.chatSummary.slice(0, 650)}`
-              : ciSummary,
+              : deferredSuccessProvider
+                ? `${ciSummary}\n\n⏳ Провайдер «${deferredSuccessProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`
+                : ciSummary,
             detailsMarkdown: aiSuccessReport?.reportMarkdown,
             attachmentFilename: aiSuccessReport?.filename,
             rawDetailsMarkdown: aiSuccessReport?.rawMarkdown || undefined,
