@@ -361,16 +361,19 @@ export function detectTruncatedToolCall(rawText: string): boolean {
   }
   cleaned = withoutCompleteFences;
 
-  // Strip complete self-closing <function=.../> and <invoke .../> tags so they are not treated as unclosed
+  // Strip complete self-closing <function=.../> and <atem:invoke .../> tags so they are not treated as unclosed
   cleaned = cleaned.replace(
-    /<(?:function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*\/>/gi,
+    /<(?:[a-z][a-z0-9_-]*:)?(?:function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*\/>/gi,
     '',
   );
 
-  // Strip complete paired <tool_call>...</tool_call> blocks first (so omitted </function> inside closed </tool_call> isn't flagged)
-  cleaned = cleaned.replace(/<(?:tool_call|mcp_call|api_call)\b[^>]*>[\s\S]*?<\/(?:tool_call|mcp_call|api_call)>/gi, '');
+  // Strip complete paired <tool_call>...</tool_call> / <atem:function_calls>...</atem:function_calls> blocks first
   cleaned = cleaned.replace(
-    /<(function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*>[\s\S]*?<\/\1>/gi,
+    /<((?:[a-z][a-z0-9_-]*:)?(?:tool_call|mcp_call|api_call|function_calls|function_call))\b[^>]*>[\s\S]*?<\/\1>/gi,
+    '',
+  );
+  cleaned = cleaned.replace(
+    /<((?:[a-z][a-z0-9_-]*:)?(?:function|invoke))(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*>[\s\S]*?<\/\1>/gi,
     '',
   );
 
@@ -386,7 +389,7 @@ export function detectTruncatedToolCall(rawText: string): boolean {
   }
 
   // Any remaining opening tool/function/invoke tag means a genuinely truncated call!
-  return /<(?:tool_call|mcp_call|api_call)\b[^>]*>|<(?:function|invoke)(?:\s*=|\s+name\s*=)[^>]*>/i.test(
+  return /<(?:[a-z][a-z0-9_-]*:)?(?:tool_call|mcp_call|api_call|function_calls|function_call)\b[^>]*>|<(?:[a-z][a-z0-9_-]*:)?(?:function|invoke)(?:\s*=|\s+name\s*=)[^>]*>/i.test(
     cleaned,
   );
 }

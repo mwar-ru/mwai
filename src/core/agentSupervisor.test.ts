@@ -6,6 +6,7 @@ import {
   detectReasoningTextLoop,
   detectRepeatedToolLoop,
   evaluateNoToolResponse,
+  hasUnparsedToolMarkup,
   isRetryableStreamError,
 } from './agentSupervisor';
 import { createProjectPlan, updatePlanStep } from './agentPlan';
@@ -164,5 +165,41 @@ test('Plan mode enforces unfinished_plan_guard once agent starts closing steps (
   assert.equal(stuckStep1.shouldContinue, true);
   assert.equal(stuckStep1.guardrail, 'unfinished_plan_guard');
 });
+
+test('unparsed_tool_markup guardrail and present-tense intent_nudge catch stalled steps (glimmer15 step 1051)', () => {
+  assert.equal(
+    hasUnparsedToolMarkup('Читаю файл.<atem:function_calls><atem:invoke name="tool_call"></atem:invoke></atem:function_calls>'),
+    true,
+  );
+  assert.equal(
+    hasUnparsedToolMarkup('Пример в прозе: `<atem:function_calls>` и ```xml\n<invoke name="x"></invoke>\n```'),
+    false,
+  );
+
+  const markupDecision = evaluateNoToolResponse({
+    visibleText: 'Проверяю код.',
+    rawContent: 'Проверяю код.<foo:function_calls><foo:invoke name="bar"></foo:invoke></foo:function_calls>',
+    policy: 'plan',
+    plan: null,
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(markupDecision.shouldContinue, true);
+  assert.equal(markupDecision.guardrail, 'unparsed_tool_markup');
+
+  const presentIntent = evaluateNoToolResponse({
+    visibleText:
+      'Нашёл подозрительный участок в `main.dart` (строки 583–596). Читаю `_checkForUpdate` полностью и проверяю, как `_checker` создаётся и не перезаписывается ли `lastError`.',
+    policy: 'plan',
+    plan: null,
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(presentIntent.shouldContinue, true);
+  assert.equal(presentIntent.guardrail, 'intent_nudge');
+});
+
 
 

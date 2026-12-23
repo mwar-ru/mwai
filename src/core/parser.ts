@@ -118,10 +118,44 @@ function coerceXmlParameterValue(rawValue: string): unknown {
   return unwrapped.includes('\n') ? unwrapped : unwrapped.trim();
 }
 
+const XML_NS_PREFIX_SOURCE = '(?:[a-z][a-z0-9_-]*:)?';
+const XML_WRAPPER_NAMES_SOURCE = '(?:mcp_call|tool_call|api_call|function_calls|function_call)';
+const XML_ENVELOPE_TOOL_NAMES = new Set([
+  'tool_call',
+  'mcp_call',
+  'api_call',
+  'function_call',
+  'call_tool',
+]);
+
+function unwrapXmlToolEnvelope(
+  rawName: string,
+  rawArgs: Record<string, unknown>,
+): { name: string; arguments: Record<string, unknown> } {
+  const name = rawName.trim();
+  if (
+    XML_ENVELOPE_TOOL_NAMES.has(name.toLowerCase()) &&
+    typeof rawArgs.name === 'string' &&
+    VALID_BARE_TOOL_NAME_RE.test(rawArgs.name.trim())
+  ) {
+    const keys = Object.keys(rawArgs);
+    if (keys.every((k) => ALLOWED_BARE_TOOL_KEYS.has(k))) {
+      const innerRawArgs = 'arguments' in rawArgs ? rawArgs.arguments : rawArgs.args;
+      const parsedInnerArgs = parseToolArgumentsField(innerRawArgs);
+      if (parsedInnerArgs) {
+        return { name: rawArgs.name.trim(), arguments: parsedInnerArgs };
+      }
+    }
+  }
+  return { name, arguments: rawArgs };
+}
+
 function parseXmlParameters(body: string): Record<string, unknown> {
   const args: Record<string, unknown> = {};
-  const paramRe =
-    /<parameter(?:\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))|\s+name\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+)))[^>]*>([\s\S]*?)<\/parameter>/gi;
+  const paramRe = new RegExp(
+    `<${XML_NS_PREFIX_SOURCE}parameter(?:\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s>]+))|\\s+name\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s>]+)))[^>]*>([\\s\\S]*?)<\\/${XML_NS_PREFIX_SOURCE}parameter>`,
+    'gi',
+  );
   let m: RegExpExecArray | null;
   while ((m = paramRe.exec(body)) !== null) {
     const key = (m[1] || m[2] || m[3] || m[4] || m[5] || m[6] || '').trim();
@@ -136,31 +170,37 @@ function extractXmlFunctionCalls(
   allowUnclosedInsideWrapper = false,
 ): { calls: ExtractedToolCall[]; remaining: string } {
   const calls: ExtractedToolCall[] = [];
-  // 1. Standard paired <function=name>...</function> and <invoke name="...">...</invoke>
-  const fnRe =
-    /<(function|invoke)(?:\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+))|\s+name\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+)))[^>]*?(?:\/>|>([\s\S]*?)<\/\1>)/gi;
+  // 1. Standard & namespaced paired <function=name>...</function> and <atem:invoke name="...">...</atem:invoke>
+  const fnRe = new RegExp(
+    `<(${XML_NS_PREFIX_SOURCE}(?:function|invoke))(?:\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s/>]+))|\\s+name\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s/>]+)))[^>]*?(?:\\/>|>([\\s\\S]*?)<\\/\\1>)`,
+    'gi',
+  );
   let remaining = raw.replace(fnRe, (_m, _tag, a1, a2, a3, b1, b2, b3, body?: string) => {
-    const name = String(a1 || a2 || a3 || b1 || b2 || b3 || '').trim();
-    if (!name) return '';
+    const rawName = String(a1 || a2 || a3 || b1 || b2 || b3 || '').trim();
+    if (!rawName) return '';
+    const unwrapped = unwrapXmlToolEnvelope(rawName, body ? parseXmlParameters(body) : {});
     calls.push({
-      name,
-      arguments: body ? parseXmlParameters(body) : {},
+      name: unwrapped.name,
+      arguments: unwrapped.arguments,
       rawFormat: 'xml',
     });
     return '';
   });
 
-  // 2. Inside an already-closed <tool_call>...</tool_call>, tolerate omitted </function>
+  // 2. Inside an already-closed <tool_call> / <atem:function_calls>, tolerate omitted </function> / </invoke>
   if (allowUnclosedInsideWrapper && calls.length === 0) {
-    const unclosedFnRe =
-      /<(function|invoke)(?:\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+))|\s+name\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s/>]+)))[^>]*>([\s\S]*)$/i;
+    const unclosedFnRe = new RegExp(
+      `<${XML_NS_PREFIX_SOURCE}(?:function|invoke)(?:\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s/>]+))|\\s+name\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s/>]+)))[^>]*>([\\s\\S]*)$`,
+      'i',
+    );
     const m = unclosedFnRe.exec(remaining);
     if (m) {
-      const name = String(m[2] || m[3] || m[4] || m[5] || m[6] || m[7] || '').trim();
-      if (name) {
+      const rawName = String(m[1] || m[2] || m[3] || m[4] || m[5] || m[6] || '').trim();
+      if (rawName) {
+        const unwrapped = unwrapXmlToolEnvelope(rawName, parseXmlParameters(m[7] ?? ''));
         calls.push({
-          name,
-          arguments: parseXmlParameters(m[8] ?? ''),
+          name: unwrapped.name,
+          arguments: unwrapped.arguments,
           rawFormat: 'xml',
         });
         remaining = remaining.slice(0, m.index);
@@ -211,28 +251,53 @@ export function stripToolCallMarkup(raw: string): string {
   const { masked, restore } = maskNonToolCodeSpans(text);
   text = masked;
 
-  // Strip complete XML/BBCode tool blocks (including self-closing <function=.../>)
-  text = text.replace(/<(?:mcp_call|tool_call|api_call)\b[^>]*>[\s\S]*?<\/(?:mcp_call|tool_call|api_call)>/gi, '');
+  // Strip complete XML/BBCode tool blocks (including namespaced <atem:function_calls> and self-closing <function=.../>)
   text = text.replace(
-    /<(function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*?(?:\/>|>[\s\S]*?<\/\1>)/gi,
+    new RegExp(`<(${XML_NS_PREFIX_SOURCE}${XML_WRAPPER_NAMES_SOURCE})\\b[^>]*>[\\s\\S]*?<\\/\\1>`, 'gi'),
+    '',
+  );
+  text = text.replace(
+    new RegExp(
+      `<(${XML_NS_PREFIX_SOURCE}(?:function|invoke))(?:\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+)|\\s+name\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+))[^>]*?(?:\\/>|>[\\s\\S]*?<\\/\\1>)`,
+      'gi',
+    ),
     '',
   );
   text = text.replace(/\[(?:mcp_call|tool_call)\][\s\S]*?\[\/(?:mcp_call|tool_call)\]/gi, '');
 
   // Strip unclosed trailing tool blocks (truncated streams/history, e.g. ...<parameter=limit>\n3\n</par)
-  text = text.replace(/<(?:mcp_call|tool_call|api_call)\b[^>]*>[\s\S]*$/i, '');
   text = text.replace(
-    /<(?:function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*>[\s\S]*$/i,
+    new RegExp(`<${XML_NS_PREFIX_SOURCE}${XML_WRAPPER_NAMES_SOURCE}\\b[^>]*>[\\s\\S]*$`, 'i'),
+    '',
+  );
+  text = text.replace(
+    new RegExp(
+      `<${XML_NS_PREFIX_SOURCE}(?:function|invoke)(?:\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+)|\\s+name\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+))[^>]*>[\\s\\S]*$`,
+      'i',
+    ),
     '',
   );
   text = text.replace(/\[(?:mcp_call|tool_call)\][\s\S]*$/i, '');
 
   // Strip partial incomplete opening/closing tool tags right at the tail during streaming
-  text = text.replace(/<\/?(?:tool_call|mcp_call|api_call)\b[^\n<>]*$/i, '');
-  text = text.replace(/<(?:function|invoke)(?:\s*=|\s+name\s*=)[^\n<>]*$/i, '');
+  text = text.replace(
+    new RegExp(`<\\/?${XML_NS_PREFIX_SOURCE}(?:tool_call|mcp_call|api_call|function_calls|function_call)\\b[^\\n<>]*$`, 'i'),
+    '',
+  );
+  text = text.replace(
+    new RegExp(`<${XML_NS_PREFIX_SOURCE}(?:function|invoke)(?:\\s*=|\\s+name\\s*=)[^\\n<>]*$`, 'i'),
+    '',
+  );
+  text = text.replace(
+    new RegExp(`<\\/?${XML_NS_PREFIX_SOURCE}(?:function_ca|invok|paramet)[^\\n<>]*$`, 'i'),
+    '',
+  );
 
   // Strip stray closing tags & empty <details> wrappers
-  text = text.replace(/<\/(?:mcp_call|tool_call|api_call|function|invoke|parameter)>/gi, '');
+  text = text.replace(
+    new RegExp(`<\\/${XML_NS_PREFIX_SOURCE}(?:mcp_call|tool_call|api_call|function_calls|function_call|function|invoke|parameter)>`, 'gi'),
+    '',
+  );
   text = text.replace(/<details>\s*(?:<summary>[\s\S]*?<\/summary>)?\s*<\/details>/gi, '');
 
   // Strip standalone ► / ▶ / ▸ bullet tool-call blocks (complete or truncated mid-JSON)
@@ -648,8 +713,8 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
   };
 
   text = text.replace(
-    /<(?:mcp_call|tool_call|api_call)\b[^>]*>([\s\S]*?)<\/(?:mcp_call|tool_call|api_call)>/gi,
-    (_m, inner: string) => extractCall(inner, 'xml', true),
+    new RegExp(`<(${XML_NS_PREFIX_SOURCE}${XML_WRAPPER_NAMES_SOURCE})\\b[^>]*>([\\s\\S]*?)<\\/\\1>`, 'gi'),
+    (_m, _tag: string, inner: string) => extractCall(inner, 'xml', true),
   );
   text = text.replace(/\[(?:mcp_call|tool_call)\]([\s\S]*?)\[\/(?:mcp_call|tool_call)\]/gi, (_m, inner: string) =>
     extractCall(inner, 'bbcode', true),

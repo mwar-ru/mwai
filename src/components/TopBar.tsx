@@ -2,8 +2,6 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   Bot,
-  ChevronDown,
-  ChevronUp,
   Eye,
   FolderOpen,
   GitCommitHorizontal,
@@ -33,6 +31,11 @@ import {
   type AgentPanelKey,
   type AgentSidePanelTab,
 } from '../core/uiLayout';
+import {
+  evaluateHeaderSwipeEnd,
+  evaluateHeaderSwipeMove,
+  type HeaderSwipeSource,
+} from '../core/headerSwipe';
 import { useContextMenuBinder, type ContextMenuItem } from './ui/ContextMenu';
 
 export interface TopBarAgentControls {
@@ -117,11 +120,27 @@ export function TopBar({
 }: TopBarProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
-  const swipeStartYRef = useRef<number | null>(null);
-  const swipeStartXRef = useRef<number | null>(null);
+  const drawerRef = useRef<HTMLDivElement | null>(null);
+  const swipeStateRef = useRef<{
+    source: HeaderSwipeSource;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+    isTouch: boolean;
+    startedOnInteractive: boolean;
+    startedOnHandle: boolean;
+    drawerCanScroll: boolean;
+    drawerAtBottom: boolean;
+    lockedVertical: boolean;
+  } | null>(null);
   const justSwipedRef = useRef(false);
+  const isDrawerOpenRef = useRef(false);
+  const hasDrawerContentRef = useRef(false);
+  const setDrawerOpenSafeRef = useRef<(next: boolean) => void>(() => {});
   const [headerWidth, setHeaderWidth] = useState(1280);
   const [internalDrawerOpen, setInternalDrawerOpen] = useState(false);
+  const [drawerDragOffsetY, setDrawerDragOffsetY] = useState(0);
 
   const [draggedTab, setDraggedTab] = useState<AgentPanelKey | null>(null);
   const [dragOverTab, setDragOverTab] = useState<AgentPanelKey | null>(null);
@@ -131,9 +150,12 @@ export function TopBar({
 
   const isDrawerOpen = drawerOpen !== undefined ? drawerOpen : internalDrawerOpen;
   const setDrawerOpenSafe = (next: boolean) => {
+    setDrawerDragOffsetY(0);
     if (onDrawerOpenChange) onDrawerOpenChange(next);
     else setInternalDrawerOpen(next);
   };
+  isDrawerOpenRef.current = isDrawerOpen;
+  setDrawerOpenSafeRef.current = setDrawerOpenSafe;
 
   useEffect(() => {
     const el = headerRef.current;
@@ -189,12 +211,18 @@ export function TopBar({
   const planActive = mode === 'agent' && agentControls?.project.policy === 'plan';
   const watchActive = mode === 'agent' && agentControls?.project.policy === 'watch';
   const ciWatchActive = mode === 'agent' && Boolean(agentControls?.project.ciWatch);
-  const showPlanInline = planActive && headerWidth >= 980;
+  const showPlanInline = planActive && headerWidth >= 860;
   const showPlanFull = planActive && headerWidth >= 1320;
-  const showWatchInline = watchActive && headerWidth >= 1080;
+  const showWatchInline = watchActive && headerWidth >= 1040;
   const showWatchFull = watchActive && headerWidth >= 1340;
-  const showCiWatchInline = ciWatchActive && headerWidth >= 1120;
+  const showCiWatchInline = ciWatchActive && headerWidth >= 1080;
   const showAnalyticsInline = Boolean(analyticsSlot);
+  const hasInlineStatuses =
+    showPlanInline ||
+    showWatchInline ||
+    (showCiWatchInline && Boolean(agentControls?.project.ciWatch)) ||
+    keepAwakeActive ||
+    activeRequestCount > 0;
 
   useEffect(() => {
     agentControls?.onWatchInlineChange?.(showWatchInline);
@@ -217,6 +245,7 @@ export function TopBar({
       (filesActive && !showPinInline) ||
       (!showAnalyticsInline && Boolean(analyticsSlot)));
   const hasDrawerContent = hasCollapsedChatControls || hasCollapsedAgentControls;
+  hasDrawerContentRef.current = hasDrawerContent;
 
   useEffect(() => {
     if (!hasDrawerContent && isDrawerOpen) {
@@ -326,27 +355,203 @@ export function TopBar({
     window.addEventListener('pointercancel', onCancel);
   };
 
+  const markJustSwiped = () => {
+    justSwipedRef.current = true;
+    window.setTimeout(() => {
+      justSwipedRef.current = false;
+    }, 260);
+  };
+
+  const beginSwipe = (
+    source: HeaderSwipeSource,
+    startX: number,
+    startY: number,
+    isTouch: boolean,
+    target: EventTarget | null,
+  ) => {
+    const el = target instanceof Element ? target : null;
+    const startedOnInteractive = Boolean(el?.closest(INTERACTIVE_SELECTOR));
+    const startedOnHandle = Boolean(el?.closest('[data-testid="topbar-drawer-handle"]'));
+    if (!isTouch && startedOnInteractive && !startedOnHandle) return;
+    if (source === 'header' && !hasDrawerContentRef.current) return;
+    const drawerEl = drawerRef.current;
+    const drawerCanScroll = Boolean(drawerEl && drawerEl.scrollHeight > drawerEl.clientHeight + 2);
+    const drawerAtBottom = Boolean(
+      drawerEl && drawerEl.scrollTop + drawerEl.clientHeight >= drawerEl.scrollHeight - 2,
+    );
+    swipeStateRef.current = {
+      source,
+      startX,
+      startY,
+      lastX: startX,
+      lastY: startY,
+      isTouch,
+      startedOnInteractive,
+      startedOnHandle,
+      drawerCanScroll,
+      drawerAtBottom,
+      lockedVertical: false,
+    };
+  };
+
+  const moveSwipe = (
+    currentX: number,
+    currentY: number,
+    preventDefault: () => void,
+  ) => {
+    const s = swipeStateRef.current;
+    if (!s) return;
+    s.lastX = currentX;
+    s.lastY = currentY;
+    const res = evaluateHeaderSwipeMove({
+      source: s.source,
+      startX: s.startX,
+      startY: s.startY,
+      currentX,
+      currentY,
+      drawerOpen: isDrawerOpenRef.current,
+      canOpen: hasDrawerContentRef.current,
+      isTouch: s.isTouch,
+      startedOnInteractive: s.startedOnInteractive,
+      startedOnHandle: s.startedOnHandle,
+      drawerCanScroll: s.drawerCanScroll,
+      drawerAtBottom: s.drawerAtBottom,
+    });
+    if (res.intent === 'horizontal') {
+      swipeStateRef.current = null;
+      setDrawerDragOffsetY(0);
+      return;
+    }
+    if (res.intent === 'vertical') {
+      s.lockedVertical = true;
+      if (res.shouldPreventDefault) preventDefault();
+      if (isDrawerOpenRef.current && res.offsetY < 0) {
+        setDrawerDragOffsetY(res.offsetY);
+      } else {
+        setDrawerDragOffsetY(0);
+      }
+    }
+  };
+
+  const finishSwipe = (endX?: number, endY?: number) => {
+    const s = swipeStateRef.current;
+    swipeStateRef.current = null;
+    if (!s) {
+      setDrawerDragOffsetY(0);
+      return;
+    }
+    const res = evaluateHeaderSwipeEnd({
+      source: s.source,
+      startX: s.startX,
+      startY: s.startY,
+      currentX: endX ?? s.lastX,
+      currentY: endY ?? s.lastY,
+      drawerOpen: isDrawerOpenRef.current,
+      canOpen: hasDrawerContentRef.current,
+      isTouch: s.isTouch,
+      startedOnInteractive: s.startedOnInteractive,
+      startedOnHandle: s.startedOnHandle,
+      drawerCanScroll: s.drawerCanScroll,
+      drawerAtBottom: s.drawerAtBottom,
+    });
+    setDrawerDragOffsetY(0);
+    if (res.suppressClick) markJustSwiped();
+    if (res.action === 'open' && !isDrawerOpenRef.current) {
+      setDrawerOpenSafeRef.current(true);
+    } else if (res.action === 'close' && isDrawerOpenRef.current) {
+      setDrawerOpenSafeRef.current(false);
+    }
+  };
+
+  const cancelSwipe = () => {
+    swipeStateRef.current = null;
+    setDrawerDragOffsetY(0);
+  };
+
+  // Native non-passive touch listeners so mobile browsers/WebView cannot cancel vertical swipes
+  useEffect(() => {
+    const headerEl = headerRef.current;
+    if (!headerEl) return;
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      beginSwipe('header', t.clientX, t.clientY, true, e.target);
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      moveSwipe(t.clientX, t.clientY, () => {
+        if (e.cancelable) e.preventDefault();
+      });
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      const t = e.changedTouches[0];
+      finishSwipe(t?.clientX, t?.clientY);
+    };
+    headerEl.addEventListener('touchstart', onTouchStart, { passive: true });
+    headerEl.addEventListener('touchmove', onTouchMove, { passive: false });
+    headerEl.addEventListener('touchend', onTouchEnd, { passive: true });
+    headerEl.addEventListener('touchcancel', cancelSwipe, { passive: true });
+    return () => {
+      headerEl.removeEventListener('touchstart', onTouchStart);
+      headerEl.removeEventListener('touchmove', onTouchMove);
+      headerEl.removeEventListener('touchend', onTouchEnd);
+      headerEl.removeEventListener('touchcancel', cancelSwipe);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    const drawerEl = drawerRef.current;
+    if (!drawerEl || !isDrawerOpen) return;
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      beginSwipe('drawer', t.clientX, t.clientY, true, e.target);
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 1) return;
+      const t = e.touches[0];
+      moveSwipe(t.clientX, t.clientY, () => {
+        if (e.cancelable) e.preventDefault();
+      });
+    };
+    const onTouchEnd = (e: TouchEvent) => {
+      const t = e.changedTouches[0];
+      finishSwipe(t?.clientX, t?.clientY);
+    };
+    drawerEl.addEventListener('touchstart', onTouchStart, { passive: true });
+    drawerEl.addEventListener('touchmove', onTouchMove, { passive: false });
+    drawerEl.addEventListener('touchend', onTouchEnd, { passive: true });
+    drawerEl.addEventListener('touchcancel', cancelSwipe, { passive: true });
+    return () => {
+      drawerEl.removeEventListener('touchstart', onTouchStart);
+      drawerEl.removeEventListener('touchmove', onTouchMove);
+      drawerEl.removeEventListener('touchend', onTouchEnd);
+      drawerEl.removeEventListener('touchcancel', cancelSwipe);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDrawerOpen]);
+
   const handleHeaderPointerDown = (e: React.PointerEvent<HTMLElement>) => {
-    if (!hasDrawerContent) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest(INTERACTIVE_SELECTOR)) return;
-    swipeStartYRef.current = e.clientY;
-    swipeStartXRef.current = e.clientX;
+    if (e.pointerType === 'touch' || e.button !== 0) return;
+    beginSwipe('header', e.clientX, e.clientY, false, e.target);
+  };
+
+  const handleHeaderPointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.pointerType === 'touch') return;
+    moveSwipe(e.clientX, e.clientY, () => {});
   };
 
   const handleHeaderPointerUp = (e: React.PointerEvent<HTMLElement>) => {
-    if (swipeStartYRef.current === null || swipeStartXRef.current === null) return;
-    const dy = e.clientY - swipeStartYRef.current;
-    const dx = Math.abs(e.clientX - swipeStartXRef.current);
-    swipeStartYRef.current = null;
-    swipeStartXRef.current = null;
-    if (Math.abs(dy) >= 24 && Math.abs(dy) > dx) {
-      justSwipedRef.current = true;
-      window.setTimeout(() => {
-        justSwipedRef.current = false;
-      }, 120);
-      if (dy >= 24 && !isDrawerOpen) setDrawerOpenSafe(true);
-      if (dy <= -24 && isDrawerOpen) setDrawerOpenSafe(false);
+    if (e.pointerType === 'touch') return;
+    finishSwipe(e.clientX, e.clientY);
+  };
+
+  const handleHeaderClickCapture = (e: React.MouseEvent<HTMLElement>) => {
+    if (justSwipedRef.current) {
+      e.preventDefault();
+      e.stopPropagation();
     }
   };
 
@@ -358,21 +563,18 @@ export function TopBar({
   };
 
   const handleDrawerSwipeStart = (e: React.PointerEvent<HTMLDivElement>) => {
-    const target = e.target as HTMLElement | null;
-    if (target?.closest(INTERACTIVE_SELECTOR)) return;
-    swipeStartYRef.current = e.clientY;
-    swipeStartXRef.current = e.clientX;
+    if (e.pointerType === 'touch' || e.button !== 0) return;
+    beginSwipe('drawer', e.clientX, e.clientY, false, e.target);
+  };
+
+  const handleDrawerSwipeMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'touch') return;
+    moveSwipe(e.clientX, e.clientY, () => {});
   };
 
   const handleDrawerSwipeEnd = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (swipeStartYRef.current === null || swipeStartXRef.current === null) return;
-    const dy = e.clientY - swipeStartYRef.current;
-    const dx = Math.abs(e.clientX - swipeStartXRef.current);
-    swipeStartYRef.current = null;
-    swipeStartXRef.current = null;
-    if (dy <= -28 && Math.abs(dy) > dx) {
-      setDrawerOpenSafe(false);
-    }
+    if (e.pointerType === 'touch') return;
+    finishSwipe(e.clientX, e.clientY);
   };
 
   const renderPolicyControl = (compact: boolean) => {
@@ -571,14 +773,25 @@ export function TopBar({
         ref={headerRef}
         data-testid="unified-topbar"
         onPointerDown={handleHeaderPointerDown}
+        onPointerMove={handleHeaderPointerMove}
         onPointerUp={handleHeaderPointerUp}
+        onPointerCancel={cancelSwipe}
+        onClickCapture={handleHeaderClickCapture}
         onClick={handleHeaderClick}
-        className={`relative z-40 flex h-10 min-h-10 flex-nowrap items-center justify-between gap-1.5 sm:gap-2 border-b mwai-chrome px-1.5 sm:px-3 ${
-          hasDrawerContent ? 'cursor-pointer select-none sm:cursor-default' : ''
+        aria-expanded={hasDrawerContent ? isDrawerOpen : undefined}
+        title={
+          hasDrawerContent
+            ? isDrawerOpen
+              ? 'Свернуть панель шапки (клик по пустому месту или свайп вверх)'
+              : 'Раскрыть дополнительные кнопки (клик по пустому месту или свайп вниз)'
+            : undefined
+        }
+        className={`group/topbar relative z-40 flex h-10 min-h-10 flex-nowrap items-center justify-between gap-1.5 sm:gap-2 border-b mwai-chrome px-1.5 sm:px-3 ${
+          hasDrawerContent ? 'cursor-pointer select-none touch-pan-x sm:cursor-default' : ''
         }`}
       >
-        {/* Left: menu, wordmark, mode switcher, active scope title */}
-        <div className="flex flex-1 items-center gap-1 sm:gap-2.5 min-w-0 overflow-hidden">
+        {/* Left: menu, wordmark, mode switcher, active scope title (shrinks cleanly so middle gap stays real empty space) */}
+        <div className="flex min-w-0 shrink items-center gap-1 sm:gap-2.5 overflow-hidden">
           <button
             type="button"
             data-testid="sidebar-toggle-button"
@@ -663,7 +876,146 @@ export function TopBar({
           )}
         </div>
 
-        {/* Right: inline agent controls (on wide desktop) + analytics + single unified Search + Settings + drawer toggle */}
+        {/* Middle gap: flattened drawn drawer chevron centered in remaining free space + right-aligned live statuses */}
+        <div className="flex min-w-4 flex-1 items-center gap-1.5 px-1">
+          <div className="flex min-w-0 flex-1 items-center justify-center overflow-hidden">
+            {hasDrawerContent && (
+              <svg
+                data-testid="topbar-drawer-indicator"
+                aria-hidden="true"
+                viewBox="0 0 32 10"
+                fill="none"
+                className={`pointer-events-none h-2.5 w-8 max-w-full shrink-0 text-slate-500/70 transition-all duration-200 group-hover/topbar:text-slate-700 dark:text-slate-400/70 dark:group-hover/topbar:text-slate-200 ${
+                  isDrawerOpen ? 'rotate-180' : ''
+                }`}
+              >
+                <path
+                  d="M3 2.5L16 7.5L29 2.5"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+            )}
+          </div>
+
+          {hasInlineStatuses && (
+            <div
+              data-testid="topbar-middle-statuses"
+              className="flex shrink-0 items-center justify-end gap-1 sm:gap-1.5"
+            >
+              {showPlanInline && (
+                <span
+                  data-testid="topbar-plan-inline"
+                  title="Режим Plan: мутирующие операции с файлами, Git-запись и локальный shell заблокированы."
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-500/15 px-1.5 py-0.5 text-[0.6875rem] font-semibold text-amber-900 dark:border-amber-500/45 dark:bg-amber-950/50 dark:text-amber-200 whitespace-nowrap"
+                >
+                  <ListChecks className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>{showPlanFull ? 'Plan · только чтение' : 'RO'}</span>
+                </span>
+              )}
+
+              {showWatchInline && agentControls && (() => {
+                const ws = agentControls.project.watchState;
+                const running = Boolean(ws?.running);
+                const checks = ws?.checkCount ?? 0;
+                const summaryTitle = `Watch (${running ? 'активен' : 'пауза'})${
+                  ws?.lastSummary ? ` · ${ws.lastSummary}` : ''
+                } · проверок: ${checks}`;
+                return (
+                  <div
+                    data-testid="topbar-watch-inline"
+                    title={summaryTitle}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-400/50 bg-teal-500/10 px-1.5 py-0.5 text-[0.6875rem] text-teal-900 dark:border-teal-500/40 dark:bg-teal-950/50 dark:text-teal-100 whitespace-nowrap"
+                  >
+                    <Eye
+                      className={`h-3 w-3 shrink-0 ${
+                        running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    />
+                    {showWatchFull ? (
+                      <span className="font-semibold">
+                        Watch {running ? '●' : '⏸'} <span className="font-mono tabular-nums opacity-80">{checks}</span>
+                      </span>
+                    ) : (
+                      <span className="font-mono tabular-nums font-semibold">{checks}</span>
+                    )}
+                    {showWatchFull && agentControls.onOpenWatchDigest && (
+                      <button
+                        type="button"
+                        onClick={agentControls.onOpenWatchDigest}
+                        title="Открыть сводку Watch"
+                        className="rounded px-1 py-0.5 text-[0.65625rem] font-medium hover:bg-teal-500/20"
+                      >
+                        Сводка
+                      </button>
+                    )}
+                    {agentControls.onRunWatchCheckNow && (
+                      <button
+                        type="button"
+                        onClick={agentControls.onRunWatchCheckNow}
+                        title="Проверить Watch сейчас"
+                        aria-label="Проверить Watch сейчас"
+                        className="rounded p-0.5 hover:bg-teal-500/20"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                      </button>
+                    )}
+                    {agentControls.onToggleWatchRunning && (
+                      <button
+                        type="button"
+                        onClick={() => agentControls.onToggleWatchRunning?.(!running)}
+                        title={running ? 'Поставить Watch на паузу' : 'Запустить Watch'}
+                        aria-label={running ? 'Поставить Watch на паузу' : 'Запустить Watch'}
+                        className={`rounded p-0.5 ${
+                          running
+                            ? 'text-rose-600 hover:bg-rose-500/15 dark:text-rose-400'
+                            : 'text-teal-700 hover:bg-teal-500/20 dark:text-teal-300'
+                        }`}
+                      >
+                        {running ? <Square className="h-2.5 w-2.5" /> : <Play className="h-2.5 w-2.5" />}
+                      </button>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {showCiWatchInline && agentControls?.project.ciWatch && (
+                <button
+                  type="button"
+                  data-testid="topbar-ci-watch-inline"
+                  onClick={agentControls.onCheckCiWatchNow}
+                  title={`Ожидание CI${agentControls.project.ciWatch.runId ? ` #${agentControls.project.ciWatch.runId}` : ''} · проверок: ${agentControls.project.ciWatch.pollCount}`}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-400/50 bg-sky-500/10 px-1.5 py-0.5 text-[0.6875rem] font-medium text-sky-800 hover:bg-sky-500/20 dark:border-sky-500/40 dark:text-sky-200 whitespace-nowrap"
+                >
+                  <Loader2 className="h-3 w-3 animate-spin text-sky-600 dark:text-sky-400" />
+                  <span className="font-mono tabular-nums">CI:{agentControls.project.ciWatch.pollCount}</span>
+                </button>
+              )}
+
+              {keepAwakeActive && (
+                <span
+                  title="Экран ПК удерживается от сна во время активного ответа"
+                  className="hidden xl:inline-flex items-center gap-1 text-[0.71875rem] font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap"
+                >
+                  <Sun className="h-3.5 w-3.5" />
+                </span>
+              )}
+              {activeRequestCount > 0 && (
+                <span
+                  className="hidden lg:inline-flex items-center gap-1 text-[0.71875rem] font-mono tabular-nums mwai-accent-text whitespace-nowrap"
+                  title="Активные параллельные запросы"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full mwai-accent-dot animate-pulse" />
+                  {activeRequestCount}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Right: inline agent controls (on wide desktop) + analytics + Search + Updates + Settings */}
         <div className="flex shrink-0 flex-nowrap items-center gap-1 sm:gap-1.5">
           {showPolicyInline && renderPolicyControl(true)}
           {showPanelsInline && renderPanelToggles(false)}
@@ -685,113 +1037,6 @@ export function TopBar({
           )}
 
           {showAnalyticsInline && analyticsSlot}
-
-          {showPlanInline && (
-            <span
-              data-testid="topbar-plan-inline"
-              title="Режим Plan: мутирующие операции с файлами, Git-запись и локальный shell заблокированы."
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-500/15 px-1.5 py-0.5 text-[0.6875rem] font-semibold text-amber-900 dark:border-amber-500/45 dark:bg-amber-950/50 dark:text-amber-200 whitespace-nowrap"
-            >
-              <ListChecks className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span>{showPlanFull ? 'Plan · только чтение' : 'RO'}</span>
-            </span>
-          )}
-
-          {showWatchInline && agentControls && (() => {
-            const ws = agentControls.project.watchState;
-            const running = Boolean(ws?.running);
-            const checks = ws?.checkCount ?? 0;
-            const summaryTitle = `Watch (${running ? 'активен' : 'пауза'})${
-              ws?.lastSummary ? ` · ${ws.lastSummary}` : ''
-            } · проверок: ${checks}`;
-            return (
-              <div
-                data-testid="topbar-watch-inline"
-                title={summaryTitle}
-                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-400/50 bg-teal-500/10 px-1.5 py-0.5 text-[0.6875rem] text-teal-900 dark:border-teal-500/40 dark:bg-teal-950/50 dark:text-teal-100 whitespace-nowrap"
-              >
-                <Eye
-                  className={`h-3 w-3 shrink-0 ${
-                    running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
-                  }`}
-                />
-                {showWatchFull ? (
-                  <span className="font-semibold">
-                    Watch {running ? '●' : '⏸'} <span className="font-mono tabular-nums opacity-80">{checks}</span>
-                  </span>
-                ) : (
-                  <span className="font-mono tabular-nums font-semibold">{checks}</span>
-                )}
-                {showWatchFull && agentControls.onOpenWatchDigest && (
-                  <button
-                    type="button"
-                    onClick={agentControls.onOpenWatchDigest}
-                    title="Открыть сводку Watch"
-                    className="rounded px-1 py-0.5 text-[0.65625rem] font-medium hover:bg-teal-500/20"
-                  >
-                    Сводка
-                  </button>
-                )}
-                {agentControls.onRunWatchCheckNow && (
-                  <button
-                    type="button"
-                    onClick={agentControls.onRunWatchCheckNow}
-                    title="Проверить Watch сейчас"
-                    aria-label="Проверить Watch сейчас"
-                    className="rounded p-0.5 hover:bg-teal-500/20"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                  </button>
-                )}
-                {agentControls.onToggleWatchRunning && (
-                  <button
-                    type="button"
-                    onClick={() => agentControls.onToggleWatchRunning?.(!running)}
-                    title={running ? 'Поставить Watch на паузу' : 'Запустить Watch'}
-                    aria-label={running ? 'Поставить Watch на паузу' : 'Запустить Watch'}
-                    className={`rounded p-0.5 ${
-                      running
-                        ? 'text-rose-600 hover:bg-rose-500/15 dark:text-rose-400'
-                        : 'text-teal-700 hover:bg-teal-500/20 dark:text-teal-300'
-                    }`}
-                  >
-                    {running ? <Square className="h-2.5 w-2.5" /> : <Play className="h-2.5 w-2.5" />}
-                  </button>
-                )}
-              </div>
-            );
-          })()}
-
-          {showCiWatchInline && agentControls?.project.ciWatch && (
-            <button
-              type="button"
-              data-testid="topbar-ci-watch-inline"
-              onClick={agentControls.onCheckCiWatchNow}
-              title={`Ожидание CI${agentControls.project.ciWatch.runId ? ` #${agentControls.project.ciWatch.runId}` : ''} · проверок: ${agentControls.project.ciWatch.pollCount}`}
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-sky-400/50 bg-sky-500/10 px-1.5 py-0.5 text-[0.6875rem] font-medium text-sky-800 hover:bg-sky-500/20 dark:border-sky-500/40 dark:text-sky-200 whitespace-nowrap"
-            >
-              <Loader2 className="h-3 w-3 animate-spin text-sky-600 dark:text-sky-400" />
-              <span className="font-mono tabular-nums">CI:{agentControls.project.ciWatch.pollCount}</span>
-            </button>
-          )}
-
-          {keepAwakeActive && (
-            <span
-              title="Экран ПК удерживается от сна во время активного ответа"
-              className="hidden xl:inline-flex items-center gap-1 text-[0.71875rem] font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap"
-            >
-              <Sun className="h-3.5 w-3.5" />
-            </span>
-          )}
-          {activeRequestCount > 0 && (
-            <span
-              className="hidden lg:inline-flex items-center gap-1 text-[0.71875rem] font-mono tabular-nums mwai-accent-text whitespace-nowrap"
-              title="Активные параллельные запросы"
-            >
-              <span className="h-1.5 w-1.5 rounded-full mwai-accent-dot animate-pulse" />
-              {activeRequestCount}
-            </span>
-          )}
 
           {onTriggerSearch && (
             <button
@@ -823,32 +1068,6 @@ export function TopBar({
             </button>
           )}
 
-          {hasDrawerContent && (
-            <button
-              type="button"
-              data-testid="topbar-drawer-toggle"
-              onClick={() => setDrawerOpenSafe(!isDrawerOpen)}
-              aria-expanded={isDrawerOpen}
-              aria-label={isDrawerOpen ? 'Свернуть панель шапки' : 'Раскрыть панель шапки'}
-              title={
-                isDrawerOpen
-                  ? 'Свернуть дополнительные кнопки'
-                  : 'Раскрыть дополнительные кнопки (также клик по пустому месту шапки или свайп вниз)'
-              }
-              className={`inline-flex h-8 w-8 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
-                isDrawerOpen
-                  ? 'mwai-accent-soft'
-                  : 'border-slate-300/80 bg-white/35 text-slate-700 hover:bg-slate-200/70 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-300 dark:hover:bg-slate-800/80'
-              }`}
-            >
-              {isDrawerOpen ? (
-                <ChevronUp className="h-3.5 w-3.5" />
-              ) : (
-                <ChevronDown className="h-3.5 w-3.5" />
-              )}
-            </button>
-          )}
-
           <button
             type="button"
             onClick={onOpenSettings}
@@ -864,10 +1083,19 @@ export function TopBar({
       {/* Expandable pull-down header drawer (шторка шапки) */}
       {isDrawerOpen && hasDrawerContent && (
         <div
+          ref={drawerRef}
           data-testid="topbar-drawer"
           onPointerDown={handleDrawerSwipeStart}
+          onPointerMove={handleDrawerSwipeMove}
           onPointerUp={handleDrawerSwipeEnd}
-          className="absolute inset-x-0 top-full z-40 max-h-[calc(var(--mwai-vvh,100dvh)-3.5rem)] overflow-y-auto overscroll-contain border-b border-slate-300/90 bg-white/95 px-3 py-2.5 shadow-lg backdrop-blur-xl dark:border-slate-800 dark:bg-slate-950/95"
+          onPointerCancel={cancelSwipe}
+          onClickCapture={handleHeaderClickCapture}
+          style={
+            drawerDragOffsetY !== 0
+              ? { transform: `translateY(${drawerDragOffsetY}px)`, transition: 'none' }
+              : undefined
+          }
+          className="absolute inset-x-0 top-full z-40 max-h-[calc(var(--mwai-vvh,100dvh)-3.5rem)] overflow-y-auto overscroll-contain border-b border-slate-300/90 bg-white/95 px-3 py-2.5 shadow-lg backdrop-blur-xl transition-transform duration-150 dark:border-slate-800 dark:bg-slate-950/95"
         >
           <div className="mx-auto flex flex-col gap-2">
             {/* Scope summary line */}
@@ -967,8 +1195,12 @@ export function TopBar({
               </>
             )}
 
-            <div className="flex justify-center pt-0.5 sm:hidden" aria-hidden="true">
-              <span className="h-1 w-10 rounded-full bg-slate-300 dark:bg-slate-700" />
+            <div
+              data-testid="topbar-drawer-handle"
+              className="flex touch-none justify-center py-1.5 -mb-1 sm:py-1"
+              aria-hidden="true"
+            >
+              <span className="h-1 w-12 rounded-full bg-slate-300 dark:bg-slate-700" />
             </div>
           </div>
         </div>

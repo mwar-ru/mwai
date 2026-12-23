@@ -7501,6 +7501,7 @@ export default function App() {
           projectsRef.current.find((p) => p.id === scopeId) || freshProj;
         const nudge = evaluateNoToolResponse({
           visibleText: cleanVisible,
+          rawContent: snap.content,
           reasoning: parsed.thinking || snap.reasoning,
           policy: currentProjForGuard.policy,
           plan: currentProjForGuard.plan,
@@ -7555,7 +7556,13 @@ export default function App() {
               temporaryContext: false,
             },
           ]);
-          conversation.push({ role: 'assistant', content: snap.content });
+          conversation.push({
+            role: 'assistant',
+            content:
+              nudge.guardrail === 'unparsed_tool_markup'
+                ? cleanVisible || '(попытка вызова инструмента в неверной разметке)'
+                : snap.content,
+          });
           conversation.push({ role: 'user', content: nudge.nudgePrompt });
           continue;
         }

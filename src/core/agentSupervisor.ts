@@ -4,6 +4,7 @@ import { renderPromptTemplate, resolvePromptTemplate } from './promptMemory';
 
 export type GuardrailId =
   | 'truncated_tool_call'
+  | 'unparsed_tool_markup'
   | 'intent_nudge'
   | 'unfinished_plan_guard'
   | 'self_check_guard'
@@ -30,7 +31,19 @@ export interface SupervisorNudgeDecision {
 }
 
 const INTENT_PROMISE_RE =
-  /(?:сейчас|далее|теперь|приступаю|начну с|прочитаю|проверю|исправлю|обновлю|создам|запущу|открою|изучу|let me|i will now|next i'll|i'll check|going to inspect)/i;
+  /(?:сейчас|далее|теперь|приступаю|начну с|прочитаю|проверю|исправлю|обновлю|создам|запущу|открою|изучу|let me|i will now|next i'll|i'll check|going to inspect)|(?:^|[\s.,;:!?—–(«\[])(?:читаю|проверяю|изучаю|смотрю|открываю|ищу|запускаю|исправляю|обновляю|создаю|выполняю|продолжаю|перехожу|reading|checking|inspecting|searching|opening|running|updating|editing|analyzing)(?=$|[\s.,;:!?—–)»\]])/i;
+
+const UNPARSED_TOOL_MARKUP_RE =
+  /(?:<(?:[a-z][a-z0-9_-]*:)?(?:function_calls|function_call|tool_call|mcp_call|api_call|invoke|function\s*=)\b|\[(?:tool_call|mcp_call)\])/i;
+
+export function hasUnparsedToolMarkup(rawContent?: string | null): boolean {
+  if (!rawContent) return false;
+  const withoutCode = rawContent
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/`[^`\n]+`/g, '');
+  return UNPARSED_TOOL_MARKUP_RE.test(withoutCode);
+}
 
 const CLAIMED_MUTATION_RE =
   /(?:файл[а-я]*\s+(?:изменён|обновлён|исправлен|создан|перезаписан)|внёс\s+правки|изменения\s+внесены|коммит\s+создан|релиз\s+отправлен|пуш\s+выполнен|updated the file|fixed the bug in)/i;
@@ -200,6 +213,7 @@ export function evaluateStreamCompleteness(params: {
 
 export function evaluateNoToolResponse(params: {
   visibleText: string;
+  rawContent?: string | null;
   reasoning?: string | null;
   policy: AgentPolicy;
   plan?: ProjectTaskPlan | null;
@@ -213,6 +227,7 @@ export function evaluateNoToolResponse(params: {
 }): SupervisorNudgeDecision {
   const {
     visibleText,
+    rawContent,
     reasoning,
     policy,
     plan,
@@ -256,6 +271,19 @@ export function evaluateNoToolResponse(params: {
       issueLabel: 'hallucination guard — правки не применены',
       summary: '⚙️ Система: Заявлены изменения файлов, но ни один инструмент записи не вызывался',
       nudgePrompt: resolvePromptTemplate(promptTemplates, 'hallucinationGuardPrompt'),
+    };
+  }
+
+  // Guardrail #1b: Unparsed tool-call markup — model emitted tool XML/BBCode in an unknown format
+  if (hasUnparsedToolMarkup(rawContent)) {
+    return {
+      shouldContinue: true,
+      guardrail: 'unparsed_tool_markup',
+      issueLabel: 'неподдерживаемый формат tool_call — повтор',
+      summary:
+        '⚙️ Система: Обнаружен вызов инструмента в неподдерживаемой разметке — запрошен повтор в <tool_call>',
+      nudgePrompt:
+        'В твоём предыдущем ответе был вызов инструмента в неподдерживаемой разметке — он НЕ выполнился. Повтори нужный вызов строго в формате <tool_call>{"name": "имя_инструмента", "args": {...}}</tool_call> без других XML-обёрток и префиксов.',
     };
   }
 

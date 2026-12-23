@@ -130,5 +130,21 @@ test('formatCanonicalAssistantToolTurn preserves XML turns verbatim and canonica
     ]),
     'Читаю оба файла.\n\n<tool_call>{"name":"git_status","args":{}}</tool_call>\n<tool_call>{"name":"project_read_file","args":{"path":"a.ts"}}</tool_call>',
   );
+
+  // Namespaced <atem:function_calls> is also canonicalized back to <tool_call> and checked for truncation
+  const atemRaw =
+    'Читаю файл.<atem:function_calls><atem:invoke name="tool_call"><atem:parameter name="name">project_read_file</atem:parameter><atem:parameter name="args">{"path":"lib/main.dart"}</atem:parameter></atem:invoke></atem:function_calls>';
+  assert.equal(detectTruncatedToolCall(atemRaw), false);
+  assert.equal(
+    detectTruncatedToolCall('Читаю файл.<atem:function_calls><atem:invoke name="tool_call">'),
+    true,
+  );
+  assert.equal(
+    formatCanonicalAssistantToolTurn('Читаю файл.', atemRaw, [
+      { name: 'project_read_file', args: { path: 'lib/main.dart' } },
+    ]),
+    'Читаю файл.\n\n<tool_call>{"name":"project_read_file","args":{"path":"lib/main.dart"}}</tool_call>',
+  );
 });
+
 

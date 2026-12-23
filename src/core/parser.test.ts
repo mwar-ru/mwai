@@ -379,4 +379,52 @@ test('stripToolCallMarkup strips streaming bare JSON tail while preserving norma
   assert.equal(stripToolCallMarkup(normalJson), normalJson);
 });
 
+test('parseAssistantPayload extracts and unwraps namespaced <atem:function_calls> (glimmer15 step 1051)', () => {
+  const step1051 = [
+    '<think>Need read full _checkForUpdate.</think>',
+    'Нашёл подозрительный участок в `main.dart` (строки 583–596). Читаю `_checkForUpdate` полностью и проверяю, как `_checker` создаётся и не перезаписывается ли `lastError`.<atem:function_calls>',
+    '<atem:invoke name="tool_call">',
+    '<atem:parameter name="name">project_read_file</atem:parameter>',
+    '<atem:parameter name="args">{"path": "lib/main.dart", "offset": 550, "limit": 90}</atem:parameter>',
+    '</atem:invoke>',
+    '</atem:function_calls>',
+  ].join('\n');
+
+  const parsed = parseAssistantPayload(step1051);
+  assert.equal(parsed.thinking, 'Need read full _checkForUpdate.');
+  assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].name, 'project_read_file');
+  assert.deepEqual(parsed.toolCalls[0].arguments, {
+    path: 'lib/main.dart',
+    offset: 550,
+    limit: 90,
+  });
+  assert.equal(
+    parsed.visibleText,
+    'Нашёл подозрительный участок в `main.dart` (строки 583–596). Читаю `_checkForUpdate` полностью и проверяю, как `_checker` создаётся и не перезаписывается ли `lastError`.',
+  );
+
+  // Direct namespaced invoke without double wrapper + multi-call batch
+  const direct = [
+    'Смотрю:',
+    '<atem:function_calls>',
+    '<atem:invoke name="git_status"></atem:invoke>',
+    '<atem:invoke name="project_read_file"><atem:parameter name="path">pubspec.yaml</atem:parameter></atem:invoke>',
+    '</atem:function_calls>',
+  ].join('\n');
+  const directParsed = parseAssistantPayload(direct);
+  assert.equal(directParsed.toolCalls.length, 2);
+  assert.equal(directParsed.toolCalls[0].name, 'git_status');
+  assert.deepEqual(directParsed.toolCalls[0].arguments, {});
+  assert.equal(directParsed.toolCalls[1].name, 'project_read_file');
+  assert.deepEqual(directParsed.toolCalls[1].arguments, { path: 'pubspec.yaml' });
+
+  // Truncated streaming tail is stripped cleanly while inline code mentions remain intact
+  assert.equal(
+    stripToolCallMarkup('Проверяю `<atem:function_calls>`:\n<atem:function_calls>\n<atem:invoke name="tool_call">'),
+    'Проверяю `<atem:function_calls>`:',
+  );
+});
+
+
 
