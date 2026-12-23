@@ -65,7 +65,13 @@ import {
 import { AgentPlanPanel } from './AgentPlanPanel';
 import { AssetImageViewport } from './AssetImageViewport';
 import { GitHistoryPanel } from './GitHistoryPanel';
-import type { GitHistoryCommit } from '../../core/gitHistory';
+import { FileGitPreviewPane } from './FileGitPreviewPane';
+import {
+  filterSearchableListItems,
+  stepDropdownActiveIndex,
+  type GitExternalPreviewRequest,
+  type GitHistoryCommit,
+} from '../../core/gitHistory';
 import {
   normalizeSlashCommandName,
   resolveCustomSlashCommand,
@@ -850,6 +856,12 @@ interface AgentSidePanelProps {
   gitSearchOpen?: boolean;
   onGitSearchOpenChange?: (open: boolean) => void;
   gitSearchFocusNonce?: number;
+  filesPaneVisible?: boolean;
+  externalFilePreviewRequest?: GitExternalPreviewRequest | null;
+  activePreviewFile?: string | null;
+  activePreviewCommitHash?: string | null;
+  onActivePreviewChange?: (filePath: string | null, commitHash: string | null) => void;
+  onOpenDiffInFilesPreview?: (relPath: string, commitHash: string | null) => void;
 }
 
 function FileTreeItem({
@@ -862,6 +874,7 @@ function FileTreeItem({
   desktop,
   bindContextMenu,
   onSelect,
+  onOpenGitPreview,
   onOpenInSystem,
   onRevealInExplorer,
   onMentionPath,
@@ -877,6 +890,7 @@ function FileTreeItem({
   desktop: boolean;
   bindContextMenu: ReturnType<typeof useContextMenuBinder>;
   onSelect: (node: ProjectFileNode) => void;
+  onOpenGitPreview?: (node: ProjectFileNode) => void;
   onOpenInSystem?: (relativePath: string) => void;
   onRevealInExplorer?: (relativePath: string) => void;
   onMentionPath?: (relativePath: string) => void;
@@ -973,6 +987,7 @@ function FileTreeItem({
               desktop={desktop}
               bindContextMenu={bindContextMenu}
               onSelect={onSelect}
+              onOpenGitPreview={onOpenGitPreview}
               onOpenInSystem={onOpenInSystem}
               onRevealInExplorer={onRevealInExplorer}
               onMentionPath={onMentionPath}
@@ -995,6 +1010,14 @@ function FileTreeItem({
         onSelect: () => onSelect(node),
       },
     ];
+    if (onOpenGitPreview) {
+      items.push({
+        id: 'file-preview-git',
+        label: 'История Git файла (в превью)',
+        icon: <GitCommitHorizontal className="h-3.5 w-3.5" />,
+        onSelect: () => onOpenGitPreview(node),
+      });
+    }
     if (desktop && onOpenInSystem) {
       items.push({
         id: 'file-open-os',
@@ -1140,6 +1163,12 @@ export function AgentSidePanel({
   gitSearchOpen,
   onGitSearchOpenChange,
   gitSearchFocusNonce = 0,
+  filesPaneVisible = false,
+  externalFilePreviewRequest = null,
+  activePreviewFile = null,
+  activePreviewCommitHash = null,
+  onActivePreviewChange,
+  onOpenDiffInFilesPreview,
 }: AgentSidePanelProps) {
   const bindContextMenu = useContextMenuBinder();
   const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
@@ -1156,6 +1185,9 @@ export function AgentSidePanel({
     const saved = loadProjectFileTreeState(fileTreeProjectKey);
     return findFileNodeByPath(project.files, saved.selectedFilePath);
   });
+  const [previewMode, setPreviewMode] = useState<'file' | 'git'>('file');
+  const [previewGitCommitHash, setPreviewGitCommitHash] = useState<string | null>(null);
+  const lastHandledPreviewReqRef = useRef<number>(0);
   const [loadedPreview, setLoadedPreview] = useState<ProjectFilePreviewData | null>(null);
   const [svgViewMode, setSvgViewMode] = useState<'visual' | 'code'>('visual');
   const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
@@ -1295,7 +1327,11 @@ export function AgentSidePanel({
   const [historyIdx, setHistoryIdx] = useState<number>(-1);
   const [showAddShellCmd, setShowAddShellCmd] = useState(false);
   const [ptyCommandsOpen, setPtyCommandsOpen] = useState(false);
+  const [ptyCmdSearchQuery, setPtyCmdSearchQuery] = useState('');
+  const [ptyCmdActiveIdx, setPtyCmdActiveIdx] = useState(0);
   const ptyCommandsBtnRef = useRef<HTMLButtonElement | null>(null);
+  const ptyCmdSearchInputRef = useRef<HTMLInputElement | null>(null);
+  const ptyCmdListRef = useRef<HTMLDivElement | null>(null);
   const ptyInputRef = useRef<HTMLInputElement | null>(null);
   const [newCmdAlias, setNewCmdAlias] = useState('');
   const [newCmdShell, setNewCmdShell] = useState('');
@@ -1441,6 +1477,46 @@ export function AgentSidePanel({
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [slashCommands]);
 
+  const filteredShellCommands = useMemo(
+    () =>
+      filterSearchableListItems(
+        customShellCommands,
+        ptyCmdSearchQuery,
+        (c) => `${c.command} ${c.description} ${c.shellScript}`,
+      ),
+    [customShellCommands, ptyCmdSearchQuery],
+  );
+
+  useEffect(() => {
+    if (!ptyCommandsOpen) {
+      setPtyCmdSearchQuery('');
+      setPtyCmdActiveIdx(0);
+      return;
+    }
+    setPtyCmdActiveIdx(0);
+    const raf = window.requestAnimationFrame(() => {
+      ptyCmdSearchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [ptyCommandsOpen]);
+
+  useEffect(() => {
+    if (!ptyCommandsOpen) return;
+    if (filteredShellCommands.length === 0) {
+      setPtyCmdActiveIdx(-1);
+    } else if (ptyCmdActiveIdx < 0 || ptyCmdActiveIdx >= filteredShellCommands.length) {
+      setPtyCmdActiveIdx(0);
+    }
+  }, [ptyCommandsOpen, filteredShellCommands.length, ptyCmdActiveIdx]);
+
+  useEffect(() => {
+    if (!ptyCommandsOpen || ptyCmdActiveIdx < 0) return;
+    const el = ptyCmdListRef.current?.querySelector(`[data-pty-cmd-idx="${ptyCmdActiveIdx}"]`);
+    if (el && typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'nearest' });
+    }
+  }, [ptyCommandsOpen, ptyCmdActiveIdx]);
+
   const desktop = isDesktopPlatform(platform);
 
   useEffect(() => {
@@ -1584,6 +1660,35 @@ export function AgentSidePanel({
     } finally {
       setLoadingFile(false);
     }
+  };
+
+  useEffect(() => {
+    if (tab !== 'files' || !externalFilePreviewRequest) return;
+    if (lastHandledPreviewReqRef.current === externalFilePreviewRequest.nonce) return;
+    lastHandledPreviewReqRef.current = externalFilePreviewRequest.nonce;
+
+    const existing = findFileNodeByPath(project.files, externalFilePreviewRequest.relPath);
+    const parts = externalFilePreviewRequest.relPath.split(/[\\/]/);
+    const fallbackNode: ProjectFileNode = {
+      name: parts[parts.length - 1] || externalFilePreviewRequest.relPath,
+      path: externalFilePreviewRequest.relPath,
+      kind: 'file',
+    };
+    const node = existing ?? fallbackNode;
+    setPreviewMode(externalFilePreviewRequest.mode);
+    setPreviewGitCommitHash(externalFilePreviewRequest.commitHash ?? null);
+    if (activeFilesLayoutMode === 'tree') {
+      handleSetFilesLayoutMode('preview');
+    }
+    void handleSelectFile(node);
+    onActivePreviewChange?.(node.path, externalFilePreviewRequest.commitHash ?? null);
+  }, [tab, externalFilePreviewRequest, project.files, activeFilesLayoutMode]);
+
+  const handleOpenFileGitPreviewFromTree = (node: ProjectFileNode) => {
+    setPreviewMode('git');
+    setPreviewGitCommitHash(null);
+    void handleSelectFile(node);
+    onActivePreviewChange?.(node.path, null);
   };
 
   const handlePtyKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -2000,56 +2105,147 @@ export function AgentSidePanel({
                         )}
 
                         {customShellCommands.length > 0 && (
-                          <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
-                            {customShellCommands.map((cmd) => (
-                              <div
-                                key={cmd.command}
-                                className="flex items-center gap-1 rounded-lg border border-slate-200/90 bg-slate-50/75 px-1.5 py-1 dark:border-slate-800 dark:bg-slate-950/60"
-                              >
+                          <div
+                            onKeyDown={(e) => {
+                              if (
+                                e.key === 'ArrowDown' ||
+                                e.key === 'ArrowUp' ||
+                                e.key === 'Home' ||
+                                e.key === 'End'
+                              ) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setPtyCmdActiveIdx((prev) =>
+                                  stepDropdownActiveIndex(
+                                    prev,
+                                    filteredShellCommands.length,
+                                    e.key as 'ArrowDown' | 'ArrowUp' | 'Home' | 'End',
+                                  ),
+                                );
+                                return;
+                              }
+                              if (
+                                e.key === 'Enter' &&
+                                ptyCmdActiveIdx >= 0 &&
+                                ptyCmdActiveIdx < filteredShellCommands.length
+                              ) {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                const picked = filteredShellCommands[ptyCmdActiveIdx];
+                                if (e.ctrlKey || e.metaKey) {
+                                  setPtyInput(picked.shellScript);
+                                  setPtyCommandsOpen(false);
+                                  setShowAddShellCmd(false);
+                                  window.requestAnimationFrame(() => {
+                                    ptyInputRef.current?.focus();
+                                    const len = picked.shellScript.length;
+                                    ptyInputRef.current?.setSelectionRange(len, len);
+                                  });
+                                  return;
+                                }
+                                onRunPtyCommand(picked.shellScript);
+                                setPtyCommandsOpen(false);
+                              }
+                            }}
+                            className="space-y-1.5"
+                          >
+                            <div className="relative flex items-center">
+                              <Search className="pointer-events-none absolute left-2 h-3 w-3 text-slate-400" />
+                              <input
+                                ref={ptyCmdSearchInputRef}
+                                type="text"
+                                data-testid="pty-commands-search-input"
+                                value={ptyCmdSearchQuery}
+                                onChange={(e) => {
+                                  setPtyCmdSearchQuery(e.target.value);
+                                  setPtyCmdActiveIdx(0);
+                                }}
+                                placeholder="Поиск команды… (↑↓, Enter)"
+                                aria-label="Поиск shell-команды"
+                                className="w-full rounded-md border border-slate-300/80 bg-slate-50/90 py-1 pl-6 pr-6 text-[0.6875rem] text-slate-900 outline-none placeholder:text-slate-400 focus:border-sky-500/70 dark:border-slate-700/80 dark:bg-slate-950/80 dark:text-slate-100"
+                              />
+                              {ptyCmdSearchQuery && (
                                 <button
                                   type="button"
-                                  data-testid={`pty-cmd-item-${cmd.command.replace(/[^a-z0-9_-]/gi, '')}`}
-                                  onClick={(e) => {
-                                    if (e.ctrlKey || e.metaKey) {
-                                      setPtyInput(cmd.shellScript);
-                                      setPtyCommandsOpen(false);
-                                      setShowAddShellCmd(false);
-                                      window.requestAnimationFrame(() => {
-                                        ptyInputRef.current?.focus();
-                                        const len = cmd.shellScript.length;
-                                        ptyInputRef.current?.setSelectionRange(len, len);
-                                      });
-                                      return;
-                                    }
-                                    onRunPtyCommand(cmd.shellScript);
-                                    setPtyCommandsOpen(false);
+                                  onClick={() => {
+                                    setPtyCmdSearchQuery('');
+                                    ptyCmdSearchInputRef.current?.focus();
                                   }}
-                                  title={`${cmd.description} ($ ${cmd.shellScript})\nCtrl+клик — вставить в поле ввода`}
-                                  className="flex min-w-0 flex-1 flex-col items-start rounded px-1 py-0.5 text-left hover:bg-white dark:hover:bg-slate-800/80"
+                                  aria-label="Очистить поиск команд"
+                                  className="absolute right-1.5 rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                                 >
-                                  <span className="flex w-full items-center gap-1">
-                                    <Play className="h-2.5 w-2.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                                    <span className="truncate font-mono font-semibold mwai-accent-text">
-                                      {cmd.command}
-                                    </span>
-                                  </span>
-                                  <span className="w-full truncate font-mono text-[0.625rem] text-slate-500 dark:text-slate-400">
-                                    $ {cmd.shellScript}
-                                  </span>
+                                  <X className="h-3 w-3" />
                                 </button>
-                                {onDeleteSlashCommand && (
-                                  <button
-                                    type="button"
-                                    onClick={() => onDeleteSlashCommand(cmd.command)}
-                                    aria-label={`Удалить команду ${cmd.command}`}
-                                    title={`Удалить ${cmd.command}`}
-                                    className="shrink-0 rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300"
-                                  >
-                                    <X className="h-3 w-3" />
-                                  </button>
-                                )}
-                              </div>
-                            ))}
+                              )}
+                            </div>
+
+                            <div ref={ptyCmdListRef} className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                              {filteredShellCommands.length === 0 ? (
+                                <div className="px-1 py-2 text-center text-slate-500 dark:text-slate-400">
+                                  Команды не найдены
+                                </div>
+                              ) : (
+                                filteredShellCommands.map((cmd, idx) => {
+                                  const isActiveCmd = idx === ptyCmdActiveIdx;
+                                  return (
+                                    <div
+                                      key={cmd.command}
+                                      data-pty-cmd-idx={idx}
+                                      data-active-option={isActiveCmd ? 'true' : undefined}
+                                      onMouseEnter={() => setPtyCmdActiveIdx(idx)}
+                                      className={`flex items-center gap-1 rounded-lg border px-1.5 py-1 transition-colors ${
+                                        isActiveCmd
+                                          ? 'border-sky-500/55 bg-sky-500/12 dark:border-sky-400/50 dark:bg-sky-500/15'
+                                          : 'border-slate-200/90 bg-slate-50/75 dark:border-slate-800 dark:bg-slate-950/60'
+                                      }`}
+                                    >
+                                      <button
+                                        type="button"
+                                        data-testid={`pty-cmd-item-${cmd.command.replace(/[^a-z0-9_-]/gi, '')}`}
+                                        onClick={(e) => {
+                                          if (e.ctrlKey || e.metaKey) {
+                                            setPtyInput(cmd.shellScript);
+                                            setPtyCommandsOpen(false);
+                                            setShowAddShellCmd(false);
+                                            window.requestAnimationFrame(() => {
+                                              ptyInputRef.current?.focus();
+                                              const len = cmd.shellScript.length;
+                                              ptyInputRef.current?.setSelectionRange(len, len);
+                                            });
+                                            return;
+                                          }
+                                          onRunPtyCommand(cmd.shellScript);
+                                          setPtyCommandsOpen(false);
+                                        }}
+                                        title={`${cmd.description} ($ ${cmd.shellScript})\nCtrl+клик — вставить в поле ввода`}
+                                        className="flex min-w-0 flex-1 flex-col items-start rounded px-1 py-0.5 text-left hover:bg-white/60 dark:hover:bg-slate-800/60"
+                                      >
+                                        <span className="flex w-full items-center gap-1">
+                                          <Play className="h-2.5 w-2.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                          <span className="truncate font-mono font-semibold mwai-accent-text">
+                                            {cmd.command}
+                                          </span>
+                                        </span>
+                                        <span className="w-full truncate font-mono text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                          $ {cmd.shellScript}
+                                        </span>
+                                      </button>
+                                      {onDeleteSlashCommand && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onDeleteSlashCommand(cmd.command)}
+                                          aria-label={`Удалить команду ${cmd.command}`}
+                                          title={`Удалить ${cmd.command}`}
+                                          className="shrink-0 rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-600 dark:hover:bg-rose-500/20 dark:hover:text-rose-300"
+                                        >
+                                          <X className="h-3 w-3" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  );
+                                })
+                              )}
+                            </div>
                           </div>
                         )}
 
@@ -2705,8 +2901,12 @@ export function AgentSidePanel({
                         desktop={desktop}
                         bindContextMenu={bindContextMenu}
                         onSelect={(n) => {
+                          setPreviewMode('file');
+                          setPreviewGitCommitHash(null);
                           void handleSelectFile(n);
+                          onActivePreviewChange?.(n.path, null);
                         }}
+                        onOpenGitPreview={handleOpenFileGitPreviewFromTree}
                         onOpenInSystem={onOpenProjectPathInSystem}
                         onRevealInExplorer={onRevealProjectPathInExplorer}
                         onMentionPath={onMentionProjectPath}
@@ -2835,19 +3035,36 @@ export function AgentSidePanel({
                               </button>
                             </div>
                           )}
-                          {onOpenFileGitHistory && (
-                            <button
-                              type="button"
-                              data-testid="files-open-git-history-btn"
-                              onClick={() => onOpenFileGitHistory(selectedFile.path)}
-                              title="Открыть историю Git и diff для этого файла"
-                              className="inline-flex h-5 items-center gap-1 rounded px-1 text-[0.65625rem] font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-teal-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-teal-300"
-                            >
-                              <GitCommitHorizontal className="h-3 w-3" />
-                              <span className="hidden sm:inline">Git</span>
-                            </button>
-                          )}
-                          {(!loadedPreview || loadedPreview.kind === 'text' || (loadedPreview.kind === 'svg' && svgViewMode === 'code')) && (
+                          <button
+                            type="button"
+                            data-testid="files-preview-git-mode-btn"
+                            aria-pressed={previewMode === 'git'}
+                            onClick={() => {
+                              setPreviewMode((prev) => {
+                                const next = prev === 'git' ? 'file' : 'git';
+                                onActivePreviewChange?.(
+                                  selectedFile.path,
+                                  next === 'git' ? previewGitCommitHash : null,
+                                );
+                                return next;
+                              });
+                            }}
+                            title={
+                              previewMode === 'git'
+                                ? 'Вернуться к обычному просмотру файла'
+                                : 'Переключить превью в режим Git (версии и diff файла)'
+                            }
+                            className={`inline-flex h-5 items-center gap-1 rounded border px-1.5 text-[0.65625rem] font-medium transition-colors ${
+                              previewMode === 'git'
+                                ? 'border-teal-500/45 bg-teal-500/15 text-teal-800 dark:text-teal-200'
+                                : 'border-slate-300/80 text-slate-600 hover:bg-slate-200/80 hover:text-teal-700 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-teal-300'
+                            }`}
+                          >
+                            <GitCommitHorizontal className="h-3 w-3" />
+                            <span className="hidden sm:inline">Git</span>
+                          </button>
+                          {previewMode === 'file' &&
+                            (!loadedPreview || loadedPreview.kind === 'text' || (loadedPreview.kind === 'svg' && svgViewMode === 'code')) && (
                             <button
                               type="button"
                               data-testid="files-code-search-toggle"
@@ -2895,7 +3112,8 @@ export function AgentSidePanel({
                           )}
                         </div>
                       </div>
-                      {codeSearchOpen &&
+                      {previewMode === 'file' &&
+                        codeSearchOpen &&
                         (!loadedPreview ||
                           loadedPreview.kind === 'text' ||
                           (loadedPreview.kind === 'svg' && svgViewMode === 'code')) && (
@@ -2922,7 +3140,20 @@ export function AgentSidePanel({
                           />
                         )}
 
-                      {loadingFile ? (
+                      {previewMode === 'git' ? (
+                        <FileGitPreviewPane
+                          project={project}
+                          filePath={selectedFile.path}
+                          selectedCommitHash={previewGitCommitHash}
+                          onSelectCommitHash={(hash) => {
+                            setPreviewGitCommitHash(hash);
+                            onActivePreviewChange?.(selectedFile.path, hash);
+                          }}
+                          onLoadHistory={onLoadGitHistory}
+                          onLoadCommitDiff={onLoadGitCommitDiff}
+                          onOpenFullGitHistory={onOpenFileGitHistory}
+                        />
+                      ) : loadingFile ? (
                         <p className="text-xs text-slate-500 dark:text-slate-400">Чтение файла…</p>
                       ) : fileError ? (
                         <p className="text-xs text-rose-600 dark:text-rose-400">{fileError}</p>
@@ -3518,7 +3749,15 @@ export function AgentSidePanel({
             searchOpen={gitSearchOpen}
             onToggleSearch={onGitSearchOpenChange}
             searchFocusNonce={gitSearchFocusNonce}
+            filesPaneVisible={filesPaneVisible}
+            activePreviewFile={activePreviewFile}
+            activePreviewCommitHash={activePreviewCommitHash}
+            onOpenDiffInFilesPreview={onOpenDiffInFilesPreview}
             onOpenFileInTree={(relPath) => {
+              if (onOpenDiffInFilesPreview) {
+                onOpenDiffInFilesPreview(relPath, null);
+                return;
+              }
               const targetNode = findFileNodeByPath(project.files, relPath);
               if (targetNode) {
                 void handleSelectFile(targetNode);

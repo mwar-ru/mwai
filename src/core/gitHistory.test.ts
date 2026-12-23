@@ -3,10 +3,16 @@ import assert from 'node:assert/strict';
 import type { ProjectSession } from '../types/mwai';
 import {
   buildDemoGitHistory,
+  clampGitDescriptionHeight,
   collectUniqueCommitPaths,
+  computeSingleLineFitCount,
   extractDiffForFile,
   filterGitHistoryByFile,
+  filterSearchableListItems,
+  MIN_GIT_DESC_HEIGHT_PX,
+  MIN_GIT_DIFF_AREA_HEIGHT_PX,
   parseUnifiedDiff,
+  stepDropdownActiveIndex,
 } from './gitHistory';
 
 test('parseUnifiedDiff extracts files, hunks, line numbers, and stats accurately', () => {
@@ -70,4 +76,32 @@ test('filterGitHistoryByFile and extractDiffForFile narrow commits and diff to o
   const onlyReadmeDiff = extractDiffForFile(commits[0].diff ?? '', 'README.md');
   assert.ok(onlyReadmeDiff.includes('diff --git a/README.md b/README.md'));
   assert.ok(!onlyReadmeDiff.includes('diff --git a/src/App.tsx b/src/App.tsx'));
+});
+
+test('filterSearchableListItems and stepDropdownActiveIndex support case-insensitive search and wrap-around navigation', () => {
+  const cmds = [
+    { name: '/build', script: 'npm run build' },
+    { name: '/test', script: 'npm test' },
+    { name: '/lint', script: 'tsc --noEmit' },
+  ];
+  const filtered = filterSearchableListItems(cmds, 'NPM', (c) => `${c.name} ${c.script}`);
+  assert.deepEqual(filtered.map((c) => c.name), ['/build', '/test']);
+
+  assert.equal(stepDropdownActiveIndex(-1, 3, 'ArrowDown'), 0);
+  assert.equal(stepDropdownActiveIndex(0, 3, 'ArrowUp'), 2);
+  assert.equal(stepDropdownActiveIndex(2, 3, 'ArrowDown'), 0);
+  assert.equal(stepDropdownActiveIndex(1, 3, 'Home'), 0);
+  assert.equal(stepDropdownActiveIndex(0, 3, 'End'), 2);
+  assert.equal(stepDropdownActiveIndex(0, 0, 'ArrowDown'), -1);
+});
+
+test('clampGitDescriptionHeight always keeps diff area visible and computeSingleLineFitCount collapses overflow', () => {
+  assert.equal(clampGitDescriptionHeight(20, 500), MIN_GIT_DESC_HEIGHT_PX);
+  const maxFor500 = clampGitDescriptionHeight(999, 500);
+  assert.ok(500 - maxFor500 >= MIN_GIT_DIFF_AREA_HEIGHT_PX);
+  assert.ok(maxFor500 <= Math.round(500 * 0.55));
+
+  assert.equal(computeSingleLineFitCount([80, 90, 100], 300, 4, 88), 3);
+  assert.equal(computeSingleLineFitCount([80, 90, 100], 270, 4, 88), 2);
+  assert.equal(computeSingleLineFitCount([120, 120, 120], 200, 4, 88), 0);
 });

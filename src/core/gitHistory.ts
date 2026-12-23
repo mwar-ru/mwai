@@ -236,6 +236,94 @@ export function formatGitChangeBadgeLabel(status: GitFileChangeStatus): string {
   }
 }
 
+export interface GitExternalPreviewRequest {
+  relPath: string;
+  commitHash?: string | null;
+  mode: 'git' | 'file';
+  nonce: number;
+}
+
+/**
+ * Case-insensitive filter for dropdown menus (Git files, commits, Terminal shell commands).
+ */
+export function filterSearchableListItems<T>(
+  items: readonly T[],
+  query: string,
+  getText: (item: T) => string,
+): T[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return items.slice();
+  return items.filter((item) => getText(item).toLowerCase().includes(needle));
+}
+
+/**
+ * Moves the keyboard-selected index inside a dropdown menu, wrapping cleanly at edges.
+ */
+export function stepDropdownActiveIndex(
+  current: number,
+  total: number,
+  key: 'ArrowDown' | 'ArrowUp' | 'Home' | 'End',
+): number {
+  if (total <= 0) return -1;
+  if (key === 'Home') return 0;
+  if (key === 'End') return total - 1;
+  const safe = current >= 0 && current < total ? current : key === 'ArrowDown' ? -1 : 0;
+  if (key === 'ArrowDown') return (safe + 1) % total;
+  return (safe - 1 + total) % total;
+}
+
+export const MIN_GIT_DESC_HEIGHT_PX = 68;
+export const MIN_GIT_DIFF_AREA_HEIGHT_PX = 140;
+
+/**
+ * Clamps the commit description area height so the changed-files bar and diff viewer
+ * always remain clearly visible regardless of how long the commit message is.
+ */
+export function clampGitDescriptionHeight(
+  requestedHeightPx: number,
+  containerHeightPx: number,
+): number {
+  const safeReq = Number.isFinite(requestedHeightPx) ? requestedHeightPx : 128;
+  const safeContainer = Number.isFinite(containerHeightPx) && containerHeightPx > 0 ? containerHeightPx : 420;
+  const maxAllowed = Math.max(
+    MIN_GIT_DESC_HEIGHT_PX,
+    Math.min(Math.round(safeContainer * 0.55), Math.round(safeContainer - MIN_GIT_DIFF_AREA_HEIGHT_PX)),
+  );
+  return Math.max(MIN_GIT_DESC_HEIGHT_PX, Math.min(maxAllowed, Math.round(safeReq)));
+}
+
+/**
+ * Calculates how many chips fit on a single horizontal line before overflowing items
+ * should move into a dropdown button.
+ */
+export function computeSingleLineFitCount(
+  itemWidths: readonly number[],
+  availableWidthPx: number,
+  gapPx = 4,
+  reservedOverflowWidthPx = 88,
+): number {
+  if (itemWidths.length === 0) return 0;
+  const safeAvail = Number.isFinite(availableWidthPx) ? availableWidthPx : 0;
+  if (safeAvail <= 0) return 0;
+
+  let totalAll = 0;
+  for (let i = 0; i < itemWidths.length; i += 1) {
+    totalAll += Math.max(0, itemWidths[i]) + (i > 0 ? gapPx : 0);
+  }
+  if (totalAll <= safeAvail) return itemWidths.length;
+
+  const budget = Math.max(0, safeAvail - reservedOverflowWidthPx - gapPx);
+  let used = 0;
+  let fit = 0;
+  for (let i = 0; i < itemWidths.length; i += 1) {
+    const nextW = Math.max(0, itemWidths[i]) + (i > 0 ? gapPx : 0);
+    if (used + nextW > budget) break;
+    used += nextW;
+    fit += 1;
+  }
+  return fit;
+}
+
 /**
  * Generates realistic fallback Git history and unified diffs for browser preview mode
  * when the desktop Tauri Rust backend is unavailable.
@@ -259,7 +347,7 @@ export function buildDemoGitHistory(project: ProjectSession | undefined): GitHis
   const secondaryFile = allPaths[1] || 'src/main.ts';
   const tertiaryFile = allPaths[2] || 'README.md';
 
-  const sampleRefsHead = ['HEAD -> ' + branch, 'tag: v0.5.3'];
+  const sampleRefsHead = ['HEAD -> ' + branch, 'tag: v0.5.4'];
 
   const commits: GitHistoryCommit[] = [
     {
@@ -307,8 +395,8 @@ export function buildDemoGitHistory(project: ProjectSession | undefined): GitHis
         `@@ -1,6 +1,11 @@`,
         ` # ${name}`,
         ` `,
-        `-Версия: 0.5.2`,
-        `+Версия: 0.5.3`,
+        `-Версия: 0.5.3`,
+        `+Версия: 0.5.4`,
         `+`,
         `+## История изменений`,
         `+- Универсальный переключатель блоков (включая Диалог)`,

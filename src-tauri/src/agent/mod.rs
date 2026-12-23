@@ -1257,66 +1257,201 @@ fn strip_ci_timestamp_prefix(line: &str) -> &str {
     line
 }
 
+fn is_ci_noise_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("post job cleanup")
+        || low.starts_with("cleaning up orphan processes")
+        || low.starts_with("stop and remove container:")
+        || low.starts_with("remove container network:")
+        || low.starts_with("temporarily overriding home=")
+        || low.starts_with("adding repository directory to the temporary git global config")
+        || low.starts_with("sha256 digest of uploaded artifact")
+        || low.starts_with("finalizing artifact upload")
+        || (low.starts_with("artifact ") && low.contains("successfully uploaded"))
+        || (low.starts_with("artifact ") && low.contains("successfully finalized"))
+        || low.starts_with("artifact download url:")
+        || low.starts_with("##[command]/usr/bin/docker ")
+        || low.starts_with("[command]/usr/bin/git config ")
+        || low.starts_with("[command]/usr/bin/git submodule foreach")
+        || low.starts_with("[command]/usr/bin/git version")
+        || low.starts_with("git version ")
+        || low.starts_with("github_network_")
+}
+
+fn is_ci_post_failure_group(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("actions/upload-artifact")
+        || low.contains("post run ")
+        || low.contains("post job cleanup")
+        || low.contains("complete job")
+        || low.contains("run actions/cache") && low.contains("post")
+}
+
+fn is_ci_step_header(line: &str) -> bool {
+    let trimmed = strip_ci_timestamp_prefix(line).trim_start();
+    trimmed.starts_with("##[group]Run ") || trimmed.starts_with("Run ")
+}
+
+fn is_ci_diagnostic_anchor(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("##[error]")
+        || low.contains("traceback (most recent call last)")
+        || low.contains("assertionerror")
+        || low.contains("typeerror:")
+        || low.contains("referenceerror:")
+        || low.contains("syntaxerror:")
+        || low.contains("valueerror:")
+        || low.contains("keyerror:")
+        || low.contains("attributeerror:")
+        || low.contains("runtimeerror:")
+        || low.contains("nameerror:")
+        || low.contains("modulenotfounderror:")
+        || low.contains("importerror:")
+        || low.contains("timeouterror:")
+        || low.contains("call log:")
+        || low.contains("waiting for locator(")
+        || low.contains("waiting for ")
+        || low.contains("locatorassertions")
+        || low.contains("actual value:")
+        || low.contains("expected:")
+        || low.contains("received:")
+        || low.contains("error:")
+        || low.contains("error[")
+        || low.contains("error •")
+        || low.contains("warning •")
+        || low.contains("info •")
+        || low.contains("fatal:")
+        || low.contains("failed:")
+        || low.contains("failed to ")
+        || low.contains("panicked at")
+        || low.contains("process completed with exit code")
+        || low.contains("exited with code")
+        || low.contains("issues found")
+        || low.contains("analyze failed")
+        || low.contains("test failed")
+}
+
 pub fn extract_ci_log_excerpt(raw: &str, max_chars: usize) -> String {
-    let lines: Vec<&str> = raw.lines().collect();
-    if lines.is_empty() {
+    let cleaned_lines: Vec<&str> = raw.lines().map(strip_ci_timestamp_prefix).collect();
+    if cleaned_lines.is_empty() {
         return String::new();
     }
 
-    let mut error_indices: Vec<usize> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
+    // Track where post-failure boilerplate sections (upload-artifact / Post job cleanup) start.
+    let mut in_noise_group = vec![false; cleaned_lines.len()];
+    let mut skipping_group = false;
+    let mut seen_any_failure = false;
+    for (i, line) in cleaned_lines.iter().enumerate() {
         let low = line.to_ascii_lowercase();
         if low.contains("##[error]")
-            || low.contains("error:")
-            || low.contains("error[")
-            || low.contains("error •")
-            || low.contains("warning •")
-            || low.contains("info •")
-            || low.contains("fatal:")
-            || low.contains("failed:")
-            || low.contains("failed to ")
+            || low.contains("traceback (most recent call last)")
+            || low.contains("assertionerror")
             || low.contains("panicked at")
             || low.contains("process completed with exit code")
-            || low.contains("exited with code")
-            || low.contains("issues found")
-            || low.contains("analyze failed")
-            || low.contains("test failed")
         {
-            error_indices.push(idx);
+            seen_any_failure = true;
+        }
+        if low.trim_start().starts_with("##[group]") {
+            skipping_group = is_ci_post_failure_group(line);
+        } else if low.trim_start().starts_with("##[endgroup]") {
+            in_noise_group[i] = skipping_group;
+            skipping_group = false;
+            continue;
+        } else if seen_any_failure && line.trim_start().to_ascii_lowercase().starts_with("post job cleanup") {
+            skipping_group = true;
+        }
+        if skipping_group || is_ci_noise_line(line) {
+            in_noise_group[i] = true;
+        }
+    }
+
+    let mut anchor_indices: Vec<usize> = Vec::new();
+    for (idx, line) in cleaned_lines.iter().enumerate() {
+        if in_noise_group[idx] {
+            continue;
+        }
+        if is_ci_diagnostic_anchor(line) {
+            anchor_indices.push(idx);
         }
     }
 
     let mut picked: Vec<String> = Vec::new();
-    if !error_indices.is_empty() {
-        // Pick tight windows around the first few & last few diagnostic lines
-        let mut include = vec![false; lines.len()];
-        let tail_start = lines.len().saturating_sub(25);
-        for flag in &mut include[tail_start..] {
-            *flag = true;
-        }
-        for &ei in error_indices.iter().take(40) {
-            let from = ei.saturating_sub(1);
-            let to = (ei + 2).min(lines.len());
-            for flag in &mut include[from..to] {
-                *flag = true;
+    if !anchor_indices.is_empty() {
+        let mut include = vec![false; cleaned_lines.len()];
+        let mut last_step_included: Option<usize> = None;
+
+        for &ai in anchor_indices.iter().take(48) {
+            let low = cleaned_lines[ai].to_ascii_lowercase();
+
+            // Preserve the nearest preceding `Run ...` command so the developer knows which step failed.
+            for back in (0..ai).rev() {
+                if in_noise_group[back] {
+                    continue;
+                }
+                if is_ci_step_header(cleaned_lines[back]) {
+                    if last_step_included != Some(back) {
+                        include[back] = true;
+                        last_step_included = Some(back);
+                    }
+                    break;
+                }
+                if ai.saturating_sub(back) > 120 {
+                    break;
+                }
+            }
+
+            // Expand generous context for tracebacks, Playwright Call logs, and assertion failures.
+            let (before, after) = if low.contains("traceback (most recent call last)") {
+                (2usize, 36usize)
+            } else if low.contains("call log:") || low.contains("waiting for locator") {
+                (6usize, 10usize)
+            } else if low.contains("assertionerror") || low.contains("actual value:") || low.contains("expected:") {
+                (10usize, 10usize)
+            } else if low.contains("panicked at") {
+                (3usize, 14usize)
+            } else if low.contains("process completed with exit code") {
+                (8usize, 1usize)
+            } else {
+                (2usize, 4usize)
+            };
+
+            let from = ai.saturating_sub(before);
+            let to = (ai + after + 1).min(cleaned_lines.len());
+            for j in from..to {
+                if in_noise_group[j] {
+                    // Stop forward expansion when entering upload-artifact / Post job cleanup.
+                    if j > ai {
+                        break;
+                    }
+                    continue;
+                }
+                include[j] = true;
             }
         }
+
         let mut prev_included = true;
-        for (i, line) in lines.iter().enumerate() {
-            if include[i] {
+        for (i, line) in cleaned_lines.iter().enumerate() {
+            if include[i] && !in_noise_group[i] {
                 if !prev_included && !picked.is_empty() {
                     picked.push("…".to_string());
                 }
-                picked.push(strip_ci_timestamp_prefix(line).trim_end().to_string());
+                picked.push(line.trim_end().to_string());
                 prev_included = true;
-            } else {
+            } else if !in_noise_group[i] {
                 prev_included = false;
             }
         }
     } else {
-        let start = lines.len().saturating_sub(60);
-        for line in &lines[start..] {
-            picked.push(strip_ci_timestamp_prefix(line).trim_end().to_string());
+        let non_noise: Vec<&str> = cleaned_lines
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !in_noise_group[*i])
+            .map(|(_, l)| l.trim_end())
+            .collect();
+        let start = non_noise.len().saturating_sub(60);
+        for line in &non_noise[start..] {
+            picked.push((*line).to_string());
         }
     }
 
@@ -1324,8 +1459,8 @@ pub fn extract_ci_log_excerpt(raw: &str, max_chars: usize) -> String {
     if joined.chars().count() <= max_chars {
         return joined;
     }
-    let truncated: String = joined.chars().rev().take(max_chars).collect::<Vec<char>>().into_iter().rev().collect();
-    format!("…(обрезано сверху)…\n{truncated}")
+    let truncated: String = joined.chars().take(max_chars).collect();
+    format!("{truncated}\n…(обрезано снизу)…")
 }
 
 async fn fetch_github_failed_job_details(
@@ -1368,7 +1503,7 @@ async fn fetch_github_failed_job_details(
     match lreq.send().await {
         Ok(lresp) if lresp.status().is_success() => {
             if let Ok(raw_text) = lresp.text().await {
-                let excerpt = extract_ci_log_excerpt(&raw_text, 4200);
+                let excerpt = extract_ci_log_excerpt(&raw_text, 6500);
                 if !excerpt.trim().is_empty() {
                     details.push("    Лог упавшей джобы:".to_string());
                     for line in excerpt.lines() {
@@ -3878,5 +4013,38 @@ mod tests {
         assert!(excerpt.contains("unused_local_variable"));
         assert!(excerpt.contains("Process completed with exit code 1."));
         assert!(!excerpt.contains("2026-12-21T10:00:02.000Z "));
+    }
+
+    #[test]
+    fn test_extract_ci_log_excerpt_keeps_full_playwright_traceback_and_drops_cleanup() {
+        let sample = [
+            "2026-12-23T15:10:00.000Z ##[group]Run python tests/ui_navigation.py",
+            "2026-12-23T15:10:01.000Z Traceback (most recent call last):",
+            "2026-12-23T15:10:01.001Z   File \"/__w/mwTasky/mwTasky/tests/ui_navigation.py\", line 524, in <module>",
+            "2026-12-23T15:10:01.002Z     expect(actions).to_be_visible()",
+            "2026-12-23T15:10:01.003Z   File \"/usr/local/lib/python3.12/dist-packages/playwright/_impl/_assertions.py\", line 74, in _expect_impl",
+            "2026-12-23T15:10:01.004Z     raise AssertionError(",
+            "2026-12-23T15:10:01.005Z AssertionError: Locator expected to be visible",
+            "2026-12-23T15:10:01.006Z Actual value: <element(s) not found>",
+            "2026-12-23T15:10:01.007Z Call log:",
+            "2026-12-23T15:10:01.008Z   - LocatorAssertions.to_be_visible with timeout 5000ms",
+            "2026-12-23T15:10:01.009Z   -   - waiting for locator(\".entity-actions\")",
+            "2026-12-23T15:10:01.010Z ##[error]Process completed with exit code 1.",
+            "2026-12-23T15:10:02.000Z ##[group]Run actions/upload-artifact@v6",
+            "2026-12-23T15:10:03.000Z Artifact mwTasky-ui has been successfully uploaded!",
+            "2026-12-23T15:10:04.000Z ##[endgroup]",
+            "2026-12-23T15:10:05.000Z Post job cleanup.",
+            "2026-12-23T15:10:06.000Z ##[command]/usr/bin/docker rm --force bf13194723",
+            "2026-12-23T15:10:07.000Z Cleaning up orphan processes",
+        ]
+        .join("\n");
+        let excerpt = extract_ci_log_excerpt(&sample, 4000);
+        assert!(excerpt.contains("Run python tests/ui_navigation.py"));
+        assert!(excerpt.contains("tests/ui_navigation.py\", line 524"));
+        assert!(excerpt.contains("expect(actions).to_be_visible()"));
+        assert!(excerpt.contains("waiting for locator(\".entity-actions\")"));
+        assert!(!excerpt.contains("upload-artifact"));
+        assert!(!excerpt.contains("Post job cleanup"));
+        assert!(!excerpt.contains("docker rm"));
     }
 }

@@ -5,6 +5,7 @@ import {
   buildWatchAiAnalysisPrompt,
   composeWatchAiReportMarkdown,
   createDefaultWatchAiAnalysisConfig,
+  extractRelevantCiLogExcerpt,
   extractShortAiSummaryForChat,
   formatPlanMarkdown,
   isReadOnlyAgentPolicy,
@@ -290,3 +291,60 @@ test('Watch AI busy-provider policy defaults to wait, clamps timeout, and detect
   assert.equal(timedOut.waitedMs, 600);
 });
 
+test('extractRelevantCiLogExcerpt preserves Playwright traceback and Call log while stripping cleanup boilerplate', () => {
+  const sampleRawLog = [
+    '##[group]Run python tests/ui_navigation.py',
+    'Traceback (most recent call last):',
+    '  File "/workspace/tests/ui_navigation.py", line 524, in test_entity_actions_visible',
+    '    expect(actions).to_be_visible(timeout=5000)',
+    'AssertionError: Locator expected to be visible',
+    'Actual value: <element(s) not found>',
+    'Call log:',
+    '  - waiting for locator(".entity-actions") to be visible',
+    '##[error]Process completed with exit code 1.',
+    '##[group]Run actions/upload-artifact@v6',
+    'Finalizing artifact upload',
+    'SHA256 digest of uploaded artifact e94012c33833ddc0d9fe934bc141316738acda3eb9bb87a59daedad758fc3512',
+    'Artifact mobile-ui-trace.zip successfully uploaded',
+    '##[endgroup]',
+    '##[group]Post job cleanup',
+    '[command]/usr/bin/git config --local --name-only --get-regexp core\\.sshCommand',
+    '##[command]/usr/bin/docker rm --force container123',
+    'Cleaning up orphan processes',
+    '##[endgroup]',
+  ].join('\n');
+
+  const cleaned = extractRelevantCiLogExcerpt(sampleRawLog, 6500);
+  assert.match(cleaned, /Run python tests\/ui_navigation\.py/);
+  assert.match(cleaned, /tests\/ui_navigation\.py", line 524/);
+  assert.match(cleaned, /expect\(actions\)\.to_be_visible/);
+  assert.match(cleaned, /AssertionError: Locator expected to be visible/);
+  assert.match(cleaned, /Actual value: <element\(s\) not found>/);
+  assert.match(cleaned, /waiting for locator\("\.entity-actions"\)/);
+
+  assert.doesNotMatch(cleaned, /upload-artifact/);
+  assert.doesNotMatch(cleaned, /SHA256 digest of uploaded artifact/);
+  assert.doesNotMatch(cleaned, /Post job cleanup/);
+  assert.doesNotMatch(cleaned, /docker rm/);
+  assert.doesNotMatch(cleaned, /git config/);
+  assert.doesNotMatch(cleaned, /Cleaning up orphan processes/);
+
+  const prompt = buildWatchAiAnalysisPrompt({
+    projectName: 'mwTasky',
+    remoteRepo: 'mwar-ru/mwTasky',
+    branch: 'main',
+    eventKind: 'ci_failed',
+    eventTitle: 'Watch обнаружил падение CI',
+    summary: 'mobile-ui failed',
+    rawDetails: sampleRawLog,
+  });
+
+  assert.match(prompt, /tests\/ui_navigation\.py", line 524/);
+  assert.match(prompt, /waiting for locator\("\.entity-actions"\)/);
+  assert.doesNotMatch(prompt, /SHA256 digest of uploaded artifact/);
+  assert.doesNotMatch(prompt, /docker rm --force container123/);
+  assert.match(prompt, /Обязательные правила точности/);
+  assert.match(prompt, /селектор\/локатор/);
+  assert.match(prompt, /Expected` vs `Actual/);
+  assert.match(prompt, /Не выдумывай факты/);
+});

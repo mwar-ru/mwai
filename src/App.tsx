@@ -80,7 +80,7 @@ import {
   type WorkspacePaneKind,
   type WorkspaceWidthTier,
 } from './core/splitLayout';
-import type { GitHistoryCommit } from './core/gitHistory';
+import type { GitExternalPreviewRequest, GitHistoryCommit } from './core/gitHistory';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
   SEED_CHATS,
@@ -1028,6 +1028,11 @@ export default function App() {
   const [gitSearchOpen, setGitSearchOpen] = useState(false);
   const [gitSearchFocusNonce, setGitSearchFocusNonce] = useState(0);
   const [gitFileFilter, setGitFileFilter] = useState<string | null>(null);
+  const [externalFilePreviewRequest, setExternalFilePreviewRequest] =
+    useState<GitExternalPreviewRequest | null>(null);
+  const [activePreviewFile, setActivePreviewFile] = useState<string | null>(null);
+  const [activePreviewCommitHash, setActivePreviewCommitHash] = useState<string | null>(null);
+  const previewReqNonceRef = useRef(0);
   const [watchInlineInTopBar, setWatchInlineInTopBar] = useState(false);
   const mainWorkspaceRef = useRef<HTMLElement | null>(null);
   const [measuredWorkspaceWidth, setMeasuredWorkspaceWidth] = useState<number>(0);
@@ -4723,6 +4728,21 @@ export default function App() {
       syncDerivedPanelsFromSplitTree(next);
       return next;
     });
+  };
+
+  const handleOpenDiffInFilesPreview = (relPath: string, commitHash: string | null) => {
+    previewReqNonceRef.current += 1;
+    setActivePreviewFile(relPath);
+    setActivePreviewCommitHash(commitHash);
+    setExternalFilePreviewRequest({
+      relPath,
+      commitHash,
+      mode: 'git',
+      nonce: previewReqNonceRef.current,
+    });
+    if (!canUseSplitWorkspace) {
+      handleChangeAgentSideTab('files');
+    }
   };
 
   const handleLoadGitHistory = async (
@@ -13643,6 +13663,15 @@ export default function App() {
                       gitSearchOpen={gitSearchOpen}
                       onGitSearchOpenChange={setGitSearchOpen}
                       gitSearchFocusNonce={gitSearchFocusNonce}
+                      filesPaneVisible={collectTreePanels(workspaceSplitTree).includes('files')}
+                      externalFilePreviewRequest={externalFilePreviewRequest}
+                      activePreviewFile={activePreviewFile}
+                      activePreviewCommitHash={activePreviewCommitHash}
+                      onActivePreviewChange={(f, h) => {
+                        setActivePreviewFile(f);
+                        setActivePreviewCommitHash(h);
+                      }}
+                      onOpenDiffInFilesPreview={handleOpenDiffInFilesPreview}
                       platform={settings.platform}
                       isTauri={isTauriRuntime()}
                       isAgentRunning={isCurrentScopeBusy}
@@ -13866,6 +13895,15 @@ export default function App() {
                     gitSearchOpen={gitSearchOpen}
                     onGitSearchOpenChange={setGitSearchOpen}
                     gitSearchFocusNonce={gitSearchFocusNonce}
+                    filesPaneVisible={false}
+                    externalFilePreviewRequest={externalFilePreviewRequest}
+                    activePreviewFile={activePreviewFile}
+                    activePreviewCommitHash={activePreviewCommitHash}
+                    onActivePreviewChange={(f, h) => {
+                      setActivePreviewFile(f);
+                      setActivePreviewCommitHash(h);
+                    }}
+                    onOpenDiffInFilesPreview={handleOpenDiffInFilesPreview}
                     onAddSlashCommand={handleAddSlashCommand}
                     onDeleteSlashCommand={handleDeleteSlashCommand}
                     onClose={() => handleChangeAgentSideTab('none')}

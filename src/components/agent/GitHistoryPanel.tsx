@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  ChevronDown,
   FileCode2,
+  FolderOpen,
   GitBranch,
   GitCommitHorizontal,
   History,
@@ -12,18 +14,20 @@ import {
 } from 'lucide-react';
 import {
   buildDemoGitHistory,
+  clampGitDescriptionHeight,
   collectUniqueCommitPaths,
   extractDiffForFile,
   filterGitHistoryByFile,
-  formatGitChangeBadgeLabel,
   normalizeGitRelativePath,
   parseUnifiedDiff,
   type GitHistoryCommit,
 } from '../../core/gitHistory';
 import { findLineSearchMatches } from '../../core/textSearch';
-import { splitTextBySearchQuery } from '../../core/feedSearch';
 import type { ProjectSession } from '../../types/mwai';
 import { PaneSearchBar } from '../ui/PaneSearchBar';
+import { SearchableListPopover, type SearchableListItem } from '../ui/SearchableListPopover';
+import { GitCommitFilesBar } from './GitCommitFilesBar';
+import { GitDiffSectionView, renderGitHighlightedLine } from './GitDiffSectionView';
 
 interface GitHistoryPanelProps {
   project: ProjectSession;
@@ -37,40 +41,24 @@ interface GitHistoryPanelProps {
   onToggleSearch?: (open: boolean) => void;
   onSearchQueryChange?: (q: string) => void;
   onOpenFileInTree?: (relPath: string) => void;
+  filesPaneVisible?: boolean;
+  activePreviewFile?: string | null;
+  activePreviewCommitHash?: string | null;
+  onOpenDiffInFilesPreview?: (relPath: string, commitHash: string | null) => void;
   isDesktop?: boolean;
 }
 
-const STATUS_BADGE_CLASS: Record<string, string> = {
-  A: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30',
-  D: 'bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30',
-  R: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30',
-  C: 'bg-sky-500/15 text-sky-700 dark:text-sky-300 border-sky-500/30',
-  M: 'bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30',
-};
+const DESC_HEIGHT_STORAGE_KEY = 'mwai_git_desc_height_px';
 
-function renderHighlightedLine(text: string, query: string, activeOffset?: number) {
-  if (!query.trim()) return text;
-  const { segments: parts } = splitTextBySearchQuery(text, query);
-  let cursor = 0;
-  return parts.map((part, idx) => {
-    const start = cursor;
-    cursor += part.text.length;
-    if (!part.isMatch) return <React.Fragment key={idx}>{part.text}</React.Fragment>;
-    const isActive = activeOffset !== undefined && start === activeOffset;
-    return (
-      <mark
-        key={idx}
-        data-active-match={isActive ? 'true' : undefined}
-        className={
-          isActive
-            ? 'rounded-[2px] bg-amber-400 px-0.5 text-slate-950 ring-1 ring-amber-600/60'
-            : 'rounded-[2px] bg-amber-300/60 px-0.5 text-slate-950 dark:bg-amber-400/35 dark:text-amber-50'
-        }
-      >
-        {part.text}
-      </mark>
-    );
-  });
+function loadSavedDescHeight(): number {
+  try {
+    const raw = window.localStorage.getItem(DESC_HEIGHT_STORAGE_KEY);
+    const num = raw ? Number.parseInt(raw, 10) : NaN;
+    if (Number.isFinite(num) && num >= 68 && num <= 600) return num;
+  } catch {
+    // ignore storage errors
+  }
+  return 116;
 }
 
 export function GitHistoryPanel({
@@ -85,16 +73,29 @@ export function GitHistoryPanel({
   onToggleSearch,
   onSearchQueryChange,
   onOpenFileInTree,
+  filesPaneVisible = false,
+  activePreviewFile = null,
+  activePreviewCommitHash = null,
+  onOpenDiffInFilesPreview,
   isDesktop = true,
 }: GitHistoryPanelProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const diffScrollRef = useRef<HTMLDivElement | null>(null);
+  const detailColRef = useRef<HTMLDivElement | null>(null);
+  const fileFilterBtnRef = useRef<HTMLButtonElement | null>(null);
   const [containerWidth, setContainerWidth] = useState(640);
+  const [detailHeight, setDetailHeight] = useState(460);
+  const [descHeightPx, setDescHeightPx] = useState<number>(loadSavedDescHeight);
+  const [fileFilterOpen, setFileFilterOpen] = useState(false);
+
   const [commits, setCommits] = useState<GitHistoryCommit[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [usingDemoData, setUsingDemoData] = useState(false);
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
+  const [newCommitHashes, setNewCommitHashes] = useState<ReadonlySet<string>>(() => new Set());
+  const seenCommitScopeRef = useRef<string>('');
+  const knownCommitHashesRef = useRef<Set<string>>(new Set());
+  const newCommitFlashTimerRef = useRef<number | null>(null);
   const [selectedDiffFile, setSelectedDiffFile] = useState<string | null>(null);
   const [diffText, setDiffText] = useState('');
   const [diffLoading, setDiffLoading] = useState(false);
@@ -134,26 +135,95 @@ export function GitHistoryPanel({
     return () => ro.disconnect();
   }, []);
 
-  const isAutoSingle = containerWidth < 520;
+  useEffect(() => {
+    const el = detailColRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const sync = () => {
+      const h = Math.round(el.getBoundingClientRect().height);
+      if (h > 0) setDetailHeight(h);
+    };
+    sync();
+    const ro = new ResizeObserver((entries) => {
+      const h = Math.round(entries[0]?.contentRect?.height ?? 0);
+      if (h > 0) setDetailHeight(h);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [filesPaneVisible, narrowView, containerWidth]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DESC_HEIGHT_STORAGE_KEY, String(Math.round(descHeightPx)));
+    } catch {
+      // ignore storage errors
+    }
+  }, [descHeightPx]);
+
+  const routePreviewToFiles = Boolean(filesPaneVisible && onOpenDiffInFilesPreview);
+  const isAutoSingle = !routePreviewToFiles && containerWidth < 520;
   const normalizedFilter = fileFilter ? normalizeGitRelativePath(fileFilter) : null;
 
   const [refreshTick, setRefreshTick] = useState(0);
+  const projectRef = useRef(project);
+  projectRef.current = project;
+  const onLoadHistoryRef = useRef(onLoadHistory);
+  onLoadHistoryRef.current = onLoadHistory;
+  const onLoadCommitDiffRef = useRef(onLoadCommitDiff);
+  onLoadCommitDiffRef.current = onLoadCommitDiff;
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
 
+    const scopeKey = `${project.id}::${project.gitBranch ?? ''}::${normalizedFilter ?? ''}`;
+    const applyLoadedCommits = (rows: GitHistoryCommit[], isDemo: boolean) => {
+      if (cancelled) return;
+      const scopeChanged = seenCommitScopeRef.current !== scopeKey;
+      const prevKnown = knownCommitHashesRef.current;
+
+      if (!scopeChanged && prevKnown.size > 0) {
+        const added = rows.filter((r) => !prevKnown.has(r.hash)).map((r) => r.hash);
+        if (added.length > 0) {
+          setNewCommitHashes(new Set(added));
+          if (newCommitFlashTimerRef.current !== null) {
+            window.clearTimeout(newCommitFlashTimerRef.current);
+          }
+          newCommitFlashTimerRef.current = window.setTimeout(() => {
+            setNewCommitHashes(new Set());
+            newCommitFlashTimerRef.current = null;
+          }, 1800);
+        }
+      } else {
+        setNewCommitHashes(new Set());
+      }
+
+      seenCommitScopeRef.current = scopeKey;
+      knownCommitHashesRef.current = new Set(rows.map((r) => r.hash));
+
+      setCommits((prev) => {
+        if (
+          !scopeChanged &&
+          prev.length === rows.length &&
+          prev.every((p, idx) => p.hash === rows[idx]?.hash && p.subject === rows[idx]?.subject)
+        ) {
+          return prev;
+        }
+        return rows;
+      });
+      setUsingDemoData(isDemo);
+      setSelectedHash((prev) =>
+        prev && rows.some((r) => r.hash === prev) ? prev : (rows[0]?.hash ?? null),
+      );
+    };
+
     const load = async () => {
+      const currentProject = projectRef.current;
+      const loader = onLoadHistoryRef.current;
       try {
-        if (onLoadHistory && project.rootPath?.trim()) {
-          const rows = await onLoadHistory(project.id, normalizedFilter);
-          if (cancelled) return;
-          setCommits(rows);
-          setUsingDemoData(false);
-          setSelectedHash((prev) =>
-            prev && rows.some((r) => r.hash === prev) ? prev : (rows[0]?.hash ?? null),
-          );
+        if (loader && currentProject.rootPath?.trim()) {
+          const rows = await loader(currentProject.id, normalizedFilter);
+          applyLoadedCommits(rows, false);
           return;
         }
       } catch (err) {
@@ -162,14 +232,9 @@ export function GitHistoryPanel({
         }
       }
 
-      const demoAll = buildDemoGitHistory(project);
+      const demoAll = buildDemoGitHistory(currentProject);
       const filtered = filterGitHistoryByFile(demoAll, normalizedFilter);
-      if (cancelled) return;
-      setCommits(filtered);
-      setUsingDemoData(true);
-      setSelectedHash((prev) =>
-        prev && filtered.some((r) => r.hash === prev) ? prev : (filtered[0]?.hash ?? null),
-      );
+      applyLoadedCommits(filtered, true);
     };
 
     void load().finally(() => {
@@ -179,7 +244,22 @@ export function GitHistoryPanel({
     return () => {
       cancelled = true;
     };
-  }, [project.id, project.rootPath, project.gitBranch, project.gitDirOverride, normalizedFilter, onLoadHistory, refreshTick]);
+  }, [
+    project.id,
+    project.rootPath,
+    project.gitBranch,
+    project.gitDirOverride,
+    normalizedFilter,
+    refreshTick,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (newCommitFlashTimerRef.current !== null) {
+        window.clearTimeout(newCommitFlashTimerRef.current);
+      }
+    };
+  }, []);
 
   const selectedCommit = useMemo(
     () => commits.find((c) => c.hash === selectedHash) ?? commits[0] ?? null,
@@ -191,6 +271,12 @@ export function GitHistoryPanel({
   }, [normalizedFilter, selectedCommit?.hash]);
 
   useEffect(() => {
+    if (routePreviewToFiles) {
+      setDiffText('');
+      setDiffLoading(false);
+      return;
+    }
+
     let cancelled = false;
     if (!selectedCommit) {
       setDiffText('');
@@ -207,18 +293,21 @@ export function GitHistoryPanel({
       return;
     }
 
-    if (!onLoadCommitDiff) {
+    const diffLoader = onLoadCommitDiffRef.current;
+    if (!diffLoader) {
       setDiffText('');
       return;
     }
 
     setDiffLoading(true);
-    void onLoadCommitDiff(project.id, selectedCommit.hash, activeFile)
+    void diffLoader(project.id, selectedCommit.hash, activeFile)
       .then((raw) => {
         if (!cancelled) setDiffText(raw);
       })
       .catch((err) => {
-        if (!cancelled) setDiffText(`Ошибка загрузки diff: ${err instanceof Error ? err.message : String(err)}`);
+        if (!cancelled) {
+          setDiffText(`Ошибка загрузки diff: ${err instanceof Error ? err.message : String(err)}`);
+        }
       })
       .finally(() => {
         if (!cancelled) setDiffLoading(false);
@@ -227,22 +316,34 @@ export function GitHistoryPanel({
     return () => {
       cancelled = true;
     };
-  }, [project.id, selectedCommit, selectedDiffFile, onLoadCommitDiff]);
+  }, [project.id, selectedCommit?.hash, selectedCommit?.diff, selectedDiffFile, routePreviewToFiles]);
 
   const parsedDiff = useMemo(() => parseUnifiedDiff(diffText), [diffText]);
   const allFilePaths = useMemo(() => collectUniqueCommitPaths(commits), [commits]);
+
+  const fileFilterItems = useMemo<SearchableListItem<string | null>[]>(() => {
+    return allFilePaths.map((p) => ({
+      id: p,
+      value: p,
+      searchText: p,
+      active: normalizedFilter === p,
+      label: <span className="font-mono text-[0.6875rem]">{p}</span>,
+    }));
+  }, [allFilePaths, normalizedFilter]);
 
   const flatSearchableLines = useMemo(() => {
     const out: string[] = [];
     for (const c of commits) {
       out.push(`${c.shortHash} ${c.subject} ${c.author}`);
     }
-    for (const f of parsedDiff.files) {
-      out.push(f.path);
-      for (const l of f.lines) out.push(l.text);
+    if (!routePreviewToFiles) {
+      for (const f of parsedDiff.files) {
+        out.push(f.path);
+        for (const l of f.lines) out.push(l.text);
+      }
     }
     return out;
-  }, [commits, parsedDiff]);
+  }, [commits, parsedDiff, routePreviewToFiles]);
 
   const matches = useMemo(
     () => findLineSearchMatches(flatSearchableLines, searchQuery),
@@ -268,7 +369,6 @@ export function GitHistoryPanel({
     setActiveMatchIdx((prev) => (prev + delta + matches.length) % matches.length);
   };
 
-  const commitOffsetBase = 0;
   const diffFileOffsets = useMemo(() => {
     const offsets: number[] = [];
     let cursor = commits.length;
@@ -279,12 +379,55 @@ export function GitHistoryPanel({
     return offsets;
   }, [commits.length, parsedDiff.files]);
 
-  const showList = !isAutoSingle || narrowView === 'list';
-  const showDetail = !isAutoSingle || narrowView === 'detail';
+  const showList = routePreviewToFiles || !isAutoSingle || narrowView === 'list';
+  const showDetail = !routePreviewToFiles && (!isAutoSingle || narrowView === 'detail');
+  const clampedDescHeight = clampGitDescriptionHeight(descHeightPx, detailHeight);
 
   const handleSelectCommit = (hash: string) => {
     setSelectedHash(hash);
+    if (routePreviewToFiles && onOpenDiffInFilesPreview) {
+      const target = commits.find((c) => c.hash === hash);
+      if (target) {
+        const preferredFile =
+          (normalizedFilter &&
+            target.files.some(
+              (f) => normalizeGitRelativePath(f.path).toLowerCase() === normalizedFilter.toLowerCase(),
+            ) &&
+            normalizedFilter) ||
+          (activePreviewFile &&
+            target.files.some(
+              (f) => normalizeGitRelativePath(f.path).toLowerCase() === activePreviewFile.toLowerCase(),
+            ) &&
+            activePreviewFile) ||
+          target.files[0]?.path ||
+          null;
+        if (preferredFile) {
+          onOpenDiffInFilesPreview(preferredFile, hash);
+        }
+      }
+      return;
+    }
     if (isAutoSingle) setNarrowView('detail');
+  };
+
+  const handleStartDescResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = clampedDescHeight;
+
+    const onMove = (ev: PointerEvent) => {
+      const next = clampGitDescriptionHeight(startH + (ev.clientY - startY), detailHeight);
+      setDescHeightPx(next);
+    };
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    const onUp = () => cleanup();
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   return (
@@ -292,6 +435,7 @@ export function GitHistoryPanel({
       ref={rootRef}
       data-testid="git-history-panel"
       data-search-zone="git"
+      data-git-preview-mode={routePreviewToFiles ? 'linked-files' : 'standalone'}
       className="flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-white/50 text-slate-800 dark:bg-slate-950/35 dark:text-slate-100"
     >
       {/* Compact single toolbar */}
@@ -329,6 +473,16 @@ export function GitHistoryPanel({
               Вся история ({commits.length})
             </span>
           )}
+          {routePreviewToFiles && (
+            <span
+              data-testid="git-linked-files-badge"
+              title="Панель «Файлы» открыта — diff и версии отображаются прямо в ней"
+              className="inline-flex items-center gap-1 rounded border border-teal-500/35 bg-teal-500/10 px-1.5 py-0.5 text-[0.625rem] font-medium text-teal-800 dark:text-teal-300"
+            >
+              <FolderOpen className="h-2.5 w-2.5" />
+              <span>Diff → Файлы</span>
+            </span>
+          )}
           {usingDemoData && (
             <span
               title="Отображается демо-история для браузерного предпросмотра"
@@ -341,30 +495,41 @@ export function GitHistoryPanel({
 
         <div className="flex shrink-0 items-center gap-1">
           {!normalizedFilter && allFilePaths.length > 0 && onChangeFileFilter && (
-            <select
-              aria-label="Фильтр истории по файлу"
-              data-testid="git-file-filter-select"
-              value=""
-              onChange={(e) => {
-                if (e.target.value) onChangeFileFilter(e.target.value);
-              }}
-              className="h-6 max-w-[128px] rounded border border-slate-300/80 bg-white/80 px-1 text-[0.65625rem] text-slate-700 outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-            >
-              <option value="">По файлу...</option>
-              {allFilePaths.map((p) => (
-                <option key={p} value={p}>
-                  {p}
-                </option>
-              ))}
-            </select>
+            <>
+              <button
+                ref={fileFilterBtnRef}
+                type="button"
+                data-testid="git-file-filter-btn"
+                aria-haspopup="listbox"
+                aria-expanded={fileFilterOpen}
+                onClick={() => setFileFilterOpen((v) => !v)}
+                className="inline-flex h-6 items-center gap-1 rounded border border-slate-300/80 bg-white/80 px-1.5 text-[0.65625rem] text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <span>По файлу</span>
+                <ChevronDown className="h-2.5 w-2.5 opacity-65" />
+              </button>
+              <SearchableListPopover
+                open={fileFilterOpen}
+                anchorEl={fileFilterBtnRef.current}
+                onClose={() => setFileFilterOpen(false)}
+                items={fileFilterItems}
+                onSelect={(item) => {
+                  onChangeFileFilter(item.value);
+                  setFileFilterOpen(false);
+                }}
+                placeholder="Найти файл… (↑↓, Enter)"
+                emptyText="Файлы не найдены"
+                align="right"
+                testId="git-file-filter-menu"
+                searchInputTestId="git-file-filter-search"
+              />
+            </>
           )}
           <button
             type="button"
             data-testid="git-search-toggle-btn"
             onClick={() => {
-              if (!searchOpen) {
-                setSearchOpen(true);
-              }
+              if (!searchOpen) setSearchOpen(true);
               setLocalFocusNonce((n) => n + 1);
             }}
             title={isDesktop ? 'Поиск по коммитам и diff (Ctrl+F)' : 'Поиск по коммитам и diff'}
@@ -416,7 +581,9 @@ export function GitHistoryPanel({
           <div
             data-testid="git-commit-list"
             className={`${
-              isAutoSingle ? 'w-full' : 'w-[38%] min-w-[210px] max-w-[340px] border-r border-slate-300/60 dark:border-slate-800'
+              routePreviewToFiles || isAutoSingle
+                ? 'w-full'
+                : 'w-[38%] min-w-[210px] max-w-[340px] border-r border-slate-300/60 dark:border-slate-800'
             } flex min-h-0 flex-col overflow-y-auto`}
           >
             {commits.length === 0 && !loading ? (
@@ -427,29 +594,39 @@ export function GitHistoryPanel({
             ) : (
               commits.map((commit, cIdx) => {
                 const isSelected = selectedCommit?.hash === commit.hash;
-                const lineIndex = commitOffsetBase + cIdx;
+                const isNewCommit = newCommitHashes.has(commit.hash);
                 const activeOff =
-                  activeMatch && activeMatch.lineIndex === lineIndex ? activeMatch.startIndex : undefined;
+                  activeMatch && activeMatch.lineIndex === cIdx ? activeMatch.startIndex : undefined;
                 const totalAdd = commit.files.reduce((s, f) => s + f.additions, 0);
                 const totalDel = commit.files.reduce((s, f) => s + f.deletions, 0);
                 return (
-                  <button
+                  <div
                     key={commit.hash}
-                    type="button"
                     data-testid={`git-commit-item-${commit.shortHash}`}
-                    onClick={() => handleSelectCommit(commit.hash)}
-                    className={`w-full border-b border-slate-200/75 px-2.5 py-2 text-left transition-colors dark:border-slate-800/80 ${
-                      isSelected
-                        ? 'bg-sky-500/12 text-slate-950 dark:bg-sky-500/15 dark:text-slate-50'
-                        : 'hover:bg-slate-200/45 dark:hover:bg-slate-800/45'
+                    data-new-commit={isNewCommit ? 'true' : undefined}
+                    className={`w-full border-b border-slate-200/75 px-2.5 py-2 text-left transition-colors duration-700 dark:border-slate-800/80 ${
+                      isNewCommit
+                        ? 'bg-emerald-500/20 text-slate-950 ring-1 ring-inset ring-emerald-500/40 dark:bg-emerald-500/20 dark:text-emerald-50'
+                        : isSelected
+                          ? 'bg-sky-500/12 text-slate-950 dark:bg-sky-500/15 dark:text-slate-50'
+                          : 'hover:bg-slate-200/45 dark:hover:bg-slate-800/45'
                     }`}
                   >
-                    <div className="flex items-start gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleSelectCommit(commit.hash)}
+                      className="flex w-full items-start gap-1.5 text-left"
+                    >
                       <GitCommitHorizontal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
                       <div className="min-w-0 flex-1">
                         <div className="line-clamp-2 text-[0.75rem] font-medium leading-snug">
-                          {renderHighlightedLine(commit.subject, searchQuery, activeOff)}
+                          {renderGitHighlightedLine(commit.subject, searchQuery, activeOff)}
                         </div>
+                        {routePreviewToFiles && isSelected && commit.body && (
+                          <div className="mt-1 line-clamp-2 text-[0.6875rem] text-slate-600 dark:text-slate-300">
+                            {commit.body}
+                          </div>
+                        )}
                         {commit.refs.length > 0 && (
                           <div className="mt-1 flex flex-wrap gap-1">
                             {commit.refs.map((ref) => (
@@ -479,15 +656,36 @@ export function GitHistoryPanel({
                           <span>{commit.relativeDate}</span>
                           {(totalAdd > 0 || totalDel > 0) && (
                             <span className="ml-auto font-mono text-[0.625rem]">
-                              <span className="text-emerald-600 dark:text-emerald-400">+{totalAdd}</span>
+                              <span className="text-emerald-600 dark:text-emerald-400">
+                                +{totalAdd}
+                              </span>
                               {' / '}
                               <span className="text-rose-600 dark:text-rose-400">-{totalDel}</span>
                             </span>
                           )}
                         </div>
                       </div>
-                    </div>
-                  </button>
+                    </button>
+
+                    {routePreviewToFiles && commit.files.length > 0 && (
+                      <div className="mt-1.5 pl-5">
+                        <GitCommitFilesBar
+                          files={commit.files}
+                          showAllOption={false}
+                          selectedFile={
+                            activePreviewCommitHash === commit.hash ? activePreviewFile : null
+                          }
+                          onSelectFile={(path) => {
+                            if (path && onOpenDiffInFilesPreview) {
+                              setSelectedHash(commit.hash);
+                              onOpenDiffInFilesPreview(path, commit.hash);
+                            }
+                          }}
+                          testIdPrefix={`git-linked-files-${commit.shortHash}`}
+                        />
+                      </div>
+                    )}
+                  </div>
                 );
               })
             )}
@@ -496,9 +694,9 @@ export function GitHistoryPanel({
 
         {showDetail && (
           <div
-            ref={diffScrollRef}
+            ref={detailColRef}
             data-testid="git-diff-viewer"
-            className="flex min-h-0 flex-1 flex-col overflow-y-auto"
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
           >
             {!selectedCommit ? (
               <div className="flex flex-1 items-center justify-center p-4 text-xs text-slate-500 dark:text-slate-400">
@@ -506,83 +704,79 @@ export function GitHistoryPanel({
               </div>
             ) : (
               <>
-                <div className="shrink-0 space-y-2 border-b border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-900/40">
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <h3 className="text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
-                      {selectedCommit.subject}
-                    </h3>
-                    <span className="font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400">
-                      {selectedCommit.shortHash}
-                    </span>
-                  </div>
-                  {selectedCommit.body && (
-                    <p className="text-[0.71875rem] text-slate-600 dark:text-slate-300">
-                      {selectedCommit.body}
-                    </p>
-                  )}
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.65625rem] text-slate-500 dark:text-slate-400">
-                    <span>{selectedCommit.author}</span>
-                    <span>{selectedCommit.date}</span>
-                    <span className="font-mono">
-                      <span className="text-emerald-600 dark:text-emerald-400">
-                        +{parsedDiff.totalAdditions}
-                      </span>{' '}
-                      <span className="text-rose-600 dark:text-rose-400">
-                        -{parsedDiff.totalDeletions}
+                {/* 1. Resizable commit description zone */}
+                <div
+                  data-testid="git-commit-description-zone"
+                  style={{ height: `${clampedDescHeight}px` }}
+                  className="shrink-0 overflow-y-auto bg-slate-50/70 p-2.5 dark:bg-slate-900/40"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <h3 className="text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
+                        {selectedCommit.subject}
+                      </h3>
+                      <span className="font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                        {selectedCommit.shortHash}
                       </span>
-                    </span>
-                  </div>
-
-                  {selectedCommit.files.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => setSelectedDiffFile(null)}
-                        className={`rounded border px-1.5 py-0.5 text-[0.65625rem] font-medium transition-colors ${
-                          !selectedDiffFile
-                            ? 'border-sky-500/40 bg-sky-500/15 text-sky-800 dark:text-sky-200'
-                            : 'border-slate-300/70 bg-white/70 text-slate-600 hover:bg-slate-200/60 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-300'
-                        }`}
-                      >
-                        Все файлы ({selectedCommit.files.length})
-                      </button>
-                      {selectedCommit.files.map((f) => {
-                        const active = selectedDiffFile === f.path;
-                        return (
-                          <button
-                            key={f.path}
-                            type="button"
-                            data-testid={`git-diff-file-chip-${f.path}`}
-                            onClick={() => setSelectedDiffFile(active ? null : f.path)}
-                            title={`${formatGitChangeBadgeLabel(f.status)}: ${f.path}`}
-                            className={`inline-flex max-w-full items-center gap-1 rounded border px-1.5 py-0.5 text-[0.65625rem] transition-colors ${
-                              active
-                                ? 'border-sky-500/40 bg-sky-500/15 text-sky-900 dark:text-sky-100'
-                                : 'border-slate-300/70 bg-white/70 text-slate-700 hover:bg-slate-200/60 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-300'
-                            }`}
-                          >
-                            <span
-                              className={`rounded border px-1 font-mono text-[0.5625rem] leading-tight ${
-                                STATUS_BADGE_CLASS[f.status] ?? STATUS_BADGE_CLASS.M
-                              }`}
-                            >
-                              {f.status}
-                            </span>
-                            <span className="truncate">{f.path}</span>
-                            <span className="font-mono text-[0.59375rem] text-emerald-600 dark:text-emerald-400">
-                              +{f.additions}
-                            </span>
-                            <span className="font-mono text-[0.59375rem] text-rose-600 dark:text-rose-400">
-                              -{f.deletions}
-                            </span>
-                          </button>
-                        );
-                      })}
                     </div>
-                  )}
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      <span>{selectedCommit.author}</span>
+                      <span>{selectedCommit.date}</span>
+                      <span className="font-mono">
+                        <span className="text-emerald-600 dark:text-emerald-400">
+                          +{parsedDiff.totalAdditions}
+                        </span>{' '}
+                        <span className="text-rose-600 dark:text-rose-400">
+                          -{parsedDiff.totalDeletions}
+                        </span>
+                      </span>
+                    </div>
+                    {selectedCommit.body && (
+                      <p className="whitespace-pre-wrap text-[0.71875rem] leading-relaxed text-slate-600 dark:text-slate-300">
+                        {selectedCommit.body}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
-                <div className="min-h-0 flex-1 space-y-3 p-2 font-mono text-[0.71875rem]">
+                {/* 2. Height splitter handle */}
+                <div
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label="Изменить высоту описания коммита"
+                  tabIndex={0}
+                  data-testid="git-desc-resize-handle"
+                  onPointerDown={handleStartDescResize}
+                  onKeyDown={(e) => {
+                    if (e.key === 'ArrowUp') {
+                      e.preventDefault();
+                      setDescHeightPx((prev) => clampGitDescriptionHeight(prev - 18, detailHeight));
+                    } else if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setDescHeightPx((prev) => clampGitDescriptionHeight(prev + 18, detailHeight));
+                    }
+                  }}
+                  title="Потяните, чтобы изменить высоту описания коммита"
+                  className="group relative flex h-1.5 shrink-0 cursor-row-resize items-center justify-center border-y border-slate-300/70 bg-slate-200/60 transition-colors hover:bg-sky-500/25 focus:outline-none dark:border-slate-800 dark:bg-slate-900/80 dark:hover:bg-sky-500/25"
+                >
+                  <span className="h-0.5 w-10 rounded-full bg-slate-400/70 transition-colors group-hover:bg-sky-500 dark:bg-slate-600" />
+                </div>
+
+                {/* 3. Single-line changed-files selector with searchable dropdown */}
+                {selectedCommit.files.length > 0 && (
+                  <div className="shrink-0 border-b border-slate-200/80 bg-slate-100/50 px-2 py-1.5 dark:border-slate-800 dark:bg-slate-900/50">
+                    <GitCommitFilesBar
+                      files={selectedCommit.files}
+                      selectedFile={selectedDiffFile}
+                      showAllOption
+                      onSelectFile={setSelectedDiffFile}
+                      testIdPrefix="git-files"
+                    />
+                  </div>
+                )}
+
+                {/* 4. Guaranteed-visible diff area */}
+                <div className="min-h-[120px] flex-1 space-y-3 overflow-y-auto p-2 font-mono text-[0.71875rem]">
                   {diffLoading ? (
                     <div className="p-4 text-center font-sans text-xs text-slate-500">
                       Загрузка diff...
@@ -592,124 +786,21 @@ export function GitHistoryPanel({
                       Нет текстовых изменений для отображения.
                     </div>
                   ) : (
-                    parsedDiff.files.map((file, fIdx) => {
-                      const baseOffset = diffFileOffsets[fIdx] ?? commits.length;
-                      const headerActiveOff =
-                        activeMatch && activeMatch.lineIndex === baseOffset
-                          ? activeMatch.startIndex
-                          : undefined;
-                      return (
-                        <div
-                          key={`${file.path}-${fIdx}`}
-                          data-testid={`git-diff-section-${file.path}`}
-                          className="overflow-hidden rounded-lg border border-slate-300/75 bg-white/80 dark:border-slate-800 dark:bg-slate-950/70"
-                        >
-                          <div className="flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-100/80 px-2.5 py-1.5 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-900/90">
-                            <div className="flex min-w-0 items-center gap-1.5 font-sans font-medium text-slate-800 dark:text-slate-200">
-                              <FileCode2 className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
-                              <span className="truncate">
-                                {renderHighlightedLine(file.path, searchQuery, headerActiveOff)}
-                              </span>
-                            </div>
-                            <div className="flex shrink-0 items-center gap-2">
-                              <span className="font-mono text-[0.625rem]">
-                                <span className="text-emerald-600 dark:text-emerald-400">
-                                  +{file.additions}
-                                </span>{' '}
-                                <span className="text-rose-600 dark:text-rose-400">
-                                  -{file.deletions}
-                                </span>
-                              </span>
-                              {onChangeFileFilter && normalizedFilter !== file.path && (
-                                <button
-                                  type="button"
-                                  onClick={() => onChangeFileFilter(file.path)}
-                                  title="Показать историю только этого файла"
-                                  className="rounded border border-slate-300/80 px-1.5 py-0.5 font-sans text-[0.625rem] text-slate-600 hover:bg-slate-200/80 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                                >
-                                  История
-                                </button>
-                              )}
-                              {onOpenFileInTree && (
-                                <button
-                                  type="button"
-                                  onClick={() => onOpenFileInTree(file.path)}
-                                  title="Открыть файл в дереве проекта"
-                                  className="rounded border border-slate-300/80 px-1.5 py-0.5 font-sans text-[0.625rem] text-slate-600 hover:bg-slate-200/80 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                                >
-                                  Открыть
-                                </button>
-                              )}
-                            </div>
-                          </div>
-
-                          <div className="overflow-x-auto">
-                            <table className="w-full border-collapse text-[0.6875rem] leading-[1.45]">
-                              <tbody>
-                                {file.lines.map((line, lIdx) => {
-                                  if (line.kind === 'meta') return null;
-                                  const globalLineIdx = baseOffset + 1 + lIdx;
-                                  const lineActiveOff =
-                                    activeMatch && activeMatch.lineIndex === globalLineIdx
-                                      ? activeMatch.startIndex
-                                      : undefined;
-
-                                  if (line.kind === 'hunk') {
-                                    return (
-                                      <tr
-                                        key={lIdx}
-                                        className="bg-sky-500/10 text-sky-800 dark:bg-sky-500/12 dark:text-sky-300"
-                                      >
-                                        <td
-                                          colSpan={3}
-                                          className="whitespace-pre px-2 py-0.5 font-mono text-[0.65625rem]"
-                                        >
-                                          {renderHighlightedLine(
-                                            line.text,
-                                            searchQuery,
-                                            lineActiveOff,
-                                          )}
-                                        </td>
-                                      </tr>
-                                    );
-                                  }
-
-                                  const rowBg =
-                                    line.kind === 'add'
-                                      ? 'bg-emerald-500/12 text-emerald-950 dark:bg-emerald-500/15 dark:text-emerald-100'
-                                      : line.kind === 'del'
-                                        ? 'bg-rose-500/12 text-rose-950 dark:bg-rose-500/15 dark:text-rose-100'
-                                        : 'text-slate-700 dark:text-slate-300';
-                                  const gutterChar =
-                                    line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' ';
-
-                                  return (
-                                    <tr key={lIdx} className={rowBg}>
-                                      <td className="w-9 select-none border-r border-slate-200/60 px-1.5 text-right text-[0.625rem] text-slate-400 dark:border-slate-800/80 dark:text-slate-500">
-                                        {line.oldLine ?? ''}
-                                      </td>
-                                      <td className="w-9 select-none border-r border-slate-200/60 px-1.5 text-right text-[0.625rem] text-slate-400 dark:border-slate-800/80 dark:text-slate-500">
-                                        {line.newLine ?? ''}
-                                      </td>
-                                      <td className="whitespace-pre px-2 py-0">
-                                        <span className="mr-1.5 inline-block w-2 select-none opacity-65">
-                                          {gutterChar}
-                                        </span>
-                                        {renderHighlightedLine(
-                                          line.text,
-                                          searchQuery,
-                                          lineActiveOff,
-                                        )}
-                                      </td>
-                                    </tr>
-                                  );
-                                })}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-                      );
-                    })
+                    parsedDiff.files.map((file, fIdx) => (
+                      <GitDiffSectionView
+                        key={`${file.path}-${fIdx}`}
+                        file={file}
+                        searchQuery={searchQuery}
+                        baseOffset={diffFileOffsets[fIdx] ?? commits.length}
+                        activeMatch={activeMatch}
+                        onFilterByFile={
+                          onChangeFileFilter && normalizedFilter !== file.path
+                            ? onChangeFileFilter
+                            : undefined
+                        }
+                        onOpenInTree={onOpenFileInTree}
+                      />
+                    ))
                   )}
                 </div>
               </>

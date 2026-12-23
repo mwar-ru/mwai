@@ -324,6 +324,86 @@ export function resolveWatchAiTarget(params: {
   };
 }
 
+function isCiNoiseLineTs(line: string): boolean {
+  const low = line.trim().toLowerCase();
+  return (
+    low.startsWith('post job cleanup') ||
+    low.startsWith('cleaning up orphan processes') ||
+    low.startsWith('stop and remove container:') ||
+    low.startsWith('remove container network:') ||
+    low.startsWith('temporarily overriding home=') ||
+    low.startsWith('adding repository directory to the temporary git global config') ||
+    low.startsWith('sha256 digest of uploaded artifact') ||
+    low.startsWith('finalizing artifact upload') ||
+    (low.startsWith('artifact ') && low.includes('successfully uploaded')) ||
+    (low.startsWith('artifact ') && low.includes('successfully finalized')) ||
+    low.startsWith('artifact download url:') ||
+    low.startsWith('##[command]/usr/bin/docker ') ||
+    low.startsWith('[command]/usr/bin/git config ') ||
+    low.startsWith('[command]/usr/bin/git submodule foreach') ||
+    low.startsWith('[command]/usr/bin/git version') ||
+    low.startsWith('git version ') ||
+    low.startsWith('github_network_')
+  );
+}
+
+/**
+ * Strips GitHub Actions upload-artifact / Post job cleanup noise while keeping failing
+ * `Run ...` commands, full tracebacks, `file:line`, assertions, and Playwright `Call log:` selectors.
+ */
+export function extractRelevantCiLogExcerpt(raw: string, maxChars = 6500): string {
+  const lines = raw.split(/\r?\n/);
+  if (lines.length === 0) return '';
+
+  const skip = new Array<boolean>(lines.length).fill(false);
+  let skippingGroup = false;
+  let seenFailure = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const low = lines[i].toLowerCase();
+    const trimmedLow = low.trimStart();
+    if (
+      low.includes('##[error]') ||
+      low.includes('traceback (most recent call last)') ||
+      low.includes('assertionerror') ||
+      low.includes('panicked at') ||
+      low.includes('process completed with exit code')
+    ) {
+      seenFailure = true;
+    }
+    if (trimmedLow.startsWith('##[group]')) {
+      skippingGroup =
+        trimmedLow.includes('actions/upload-artifact') ||
+        trimmedLow.includes('post job cleanup') ||
+        trimmedLow.includes('complete job') ||
+        trimmedLow.includes('post run ');
+    } else if (trimmedLow.startsWith('##[endgroup]')) {
+      skip[i] = skippingGroup;
+      skippingGroup = false;
+      continue;
+    } else if (seenFailure && trimmedLow.startsWith('post job cleanup')) {
+      skippingGroup = true;
+    }
+    if (skippingGroup || isCiNoiseLineTs(lines[i])) {
+      skip[i] = true;
+    }
+  }
+
+  const kept = lines.filter((_, i) => !skip[i]);
+  const collapsed: string[] = [];
+  let prevEllipsis = false;
+  for (const line of kept) {
+    const isEllipsis = line.trim() === '…';
+    if (isEllipsis && prevEllipsis) continue;
+    collapsed.push(line);
+    prevEllipsis = isEllipsis;
+  }
+
+  const joined = collapsed.join('\n').trim();
+  if (joined.length <= maxChars) return joined;
+  return `${joined.slice(0, maxChars)}\n…(обрезано снизу)…`;
+}
+
 export function buildWatchAiAnalysisPrompt(params: {
   projectName: string;
   remoteRepo?: string;
@@ -340,10 +420,10 @@ export function buildWatchAiAnalysisPrompt(params: {
   const focusBlock = params.customFocus?.trim()
     ? `\nФокус наблюдения по проекту: ${params.customFocus.trim()}`
     : '';
-  const rawClipped = params.rawDetails.trim().slice(0, 14000);
+  const cleanedRaw = extractRelevantCiLogExcerpt(params.rawDetails.trim(), 14000);
 
   return [
-    'Ты — агент-наблюдатель (Watch) системы mwai. Твоя задача — сделать первичный разбор события и подготовить готовую Markdown-выжимку, которую пользователь сможет сразу переслать другому ИИ-агенту или разработчику без ручного разбора сырых логов.',
+    'Ты — агент-наблюдатель (Watch) системы mwai. Твоя задача — сделать точный технический разбор события и подготовить готовую Markdown-выжимку, от которой разработчик или другой ИИ-агент сможет сразу перейти к исправлению без чтения сырых логов.',
     '',
     `Проект: ${params.projectName}`,
     ...(params.remoteRepo ? [`Репозиторий: ${params.remoteRepo}`] : []),
@@ -354,19 +434,27 @@ export function buildWatchAiAnalysisPrompt(params: {
     '',
     `Требования к отчёту: ${instructions}`,
     '',
+    'Обязательные правила точности (НЕ давай общих советов вместо фактов):',
+    '- Всегда сохраняй из лога точную упавшую команду/шаг (`Run ...`), путь к файлу и номер строки (`file:line`), имя упавшей функции/теста, текст исключения и стектрейс.',
+    '- Для UI/E2E/unit-тестов обязательно выписывай селектор/локатор, таймаут, `Expected` vs `Actual`, `Call log` и конкретную проверяемую строку кода.',
+    '- Не пересказывай служебный шум CI (`upload-artifact`, `Post job cleanup`, `docker rm`, `git config`).',
+    '- Не выдумывай факты. Если во входном логе отсутствует файл, строка или локатор — прямо напиши, каких данных не хватило в выжимке.',
+    '',
     'Строгий формат ответа (чистый Markdown на русском языке, БЕЗ обёртки ```markdown и БЕЗ лишних вступлений):',
     '## Краткий вывод',
-    '(2–3 конкретных предложения: что произошло и в чём суть/первопричина)',
+    '(2–3 конкретных предложения: какая джоба/команда упала, в каком файле и строке, и точная причина)',
     '',
     '## Ключевые ошибки и замечания',
-    '- (конкретные файлы, строки, шаги CI, коды ошибок или важные наблюдения по билду/изменениям; не выдумывай факты, которых нет во входных данных)',
+    '- **Джоба / шаг / команда:** ...',
+    '- **Место сбоя:** `путь:строка` и упавшая строка кода (если есть в логе)',
+    '- **Причина / детали:** текст ошибки, `Expected` / `Actual`, селектор или `Call log` (дословно из лога)',
     '',
     '## Что делать дальше',
-    '1. (конкретный шаг для исправления или проверки)',
+    '1. (конкретное действие с указанием файла/строки/селектора из лога)',
     '',
     'Входные данные события / логи:',
     '```text',
-    rawClipped || params.summary,
+    cleanedRaw || params.summary,
     '```',
   ]
     .filter((line) => line !== undefined)
