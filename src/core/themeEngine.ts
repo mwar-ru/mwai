@@ -216,90 +216,91 @@ export function generateWallpaperSeed(): number {
   return Math.floor(100000 + Math.random() * 899999999);
 }
 
-// Individual motif libraries centered around (0, 0) in ~32x32 local space
+// Refined multi-detail motif libraries centered around (0, 0) in ~36x36 local space
 const MOTIFS_CLASSIC: string[] = [
-  `<path d='M-12 0c0-5 5-9 12-9s12 4 12 9-5 9-12 9c-2 0-4-.4-6-1l-6 3 1.4-5.5C-11 4-12 2-12 0z'/>`,
-  `<path d='M-10-4l20-8-8 20-4-8-8-4z'/><path d='M-2 2l5-5'/>`,
-  `<path d='M-7-6l-6 6 6 6M7-6l6 6-6 6M2-9l-4 18'/>`,
-  `<path d='M0-10l2.5 7.5 7.5 2.5-7.5 2.5-2.5 7.5-2.5-7.5-7.5-2.5 7.5-2.5z'/>`,
-  `<rect x='-12' y='-9' width='24' height='18' rx='3'/><path d='M-7-2l4 3-4 3M0 4h6'/>`,
-  `<path d='M-8-6h14v9a5 5 0 0 1-5 5h-4a5 5 0 0 1-5-5V-6zM6-3h3a3 3 0 0 1 0 6H6'/>`,
-  `<path d='M-10 8c0-9 5-16 10-20 5 4 10 11 10 20l-5 3H-5l-5-3z'/><circle cx='0' cy='-1' r='2.5'/>`,
-  `<path d='M2-9a9 9 0 1 0 6 15 7 7 0 1 1-6-15z'/>`,
-  `<path d='M0-11a8 8 0 0 0-5 14v3h10v-3a8 8 0 0 0-5-14zM-3 9h6'/>`,
-  `<path d='M-10 4h18a5.5 5.5 0 0 0 1-11 7 7 0 0 0-13-1 5 5 0 0 0-6 12z'/>`,
-  `<path d='M-9 7c0-9 8-15 18-15 0 9-6 17-18 15z'/><path d='M-9 7L2-3'/>`,
-  `<path d='M1-11l-7 11h6l-3 11 9-12h-6z'/>`,
-  `<circle cx='0' cy='0' r='9'/><path d='M4-4l-2 6-6 2 2-6z'/>`,
-  `<path d='M0-10l2.8 6 6.2.9-4.5 4.3 1.1 6.2L0 14.5l-5.6 2.9 1.1-6.2-4.5-4.3 6.2-.9z'/>`,
-  `<path d='M0 8s-8-5-8-10a4.5 4.5 0 0 1 8-2.4A4.5 4.5 0 0 1 8-2c0 5-8 10-8 10z'/>`,
+  `<path d='M-13-1c0-5.5 5.8-9.8 13-9.8S13-6.5 13-1 7.2 8.8 0 8.8c-2.2 0-4.2-.4-6-1.2l-6.6 3.2 1.6-5.8C-12 3.2-13 1.2-13-1z'/><circle cx='-4.5' cy='-1' r='1.1'/><circle cx='0' cy='-1' r='1.1'/><circle cx='4.5' cy='-1' r='1.1'/>`,
+  `<path d='M-12-4.5l24-8.5-9.5 23-4-8.8-10.5-5.7z'/><path d='M-1.5 1.2l11.5-14.2' opacity='.65'/><path d='M-1.5 1.2l-1 6.5' opacity='.5'/>`,
+  `<path d='M-7-7l-6.5 7L-7 7M7-7l6.5 7L7 7M2.2-10l-4.4 20'/><circle cx='0' cy='-11.5' r='1' opacity='.6'/>`,
+  `<path d='M0-12l2.6 8.2L10.8-1l-8.2 2.8L0 10l-2.6-8.2L-10.8-1l8.2-2.8z'/><circle cx='0' cy='-1' r='2.1' opacity='.55'/>`,
+  `<rect x='-13' y='-9.5' width='26' height='19' rx='3.2'/><path d='M-13-4.5h26' opacity='.45'/><circle cx='-9.5' cy='-7' r='.8'/><circle cx='-6.5' cy='-7' r='.8'/><path d='M-8 0.5l3.8 2.8L-8 6.1M-1 5.8h7.5'/>`,
+  `<path d='M-9-6h14.5v9.5a5.5 5.5 0 0 1-5.5 5.5h-3.5a5.5 5.5 0 0 1-5.5-5.5V-6zM5.5-3.2h3.2a3.2 3.2 0 0 1 0 6.4H5.5'/><path d='M-4-9.5c-.6-1.8 1.2-2.4.6-4.2M1-9.5c-.6-1.8 1.2-2.4.6-4.2' opacity='.65'/>`,
+  `<path d='M-6.5 8c0-9 3.5-15.5 6.5-19 3 3.5 6.5 10 6.5 19l-3.2 2.8h-6.6z'/><path d='M-6.5 3.5l-3.5 4.2 3.5 1.3M6.5 3.5l3.5 4.2-3.5 1.3'/><circle cx='0' cy='-1.5' r='2.4'/><path d='M-2.2 12.2l2.2 3 2.2-3' opacity='.6'/>`,
+  `<path d='M2-10.5a9.8 9.8 0 1 0 7.2 16 7.8 7.8 0 1 1-7.2-16z'/><path d='M6.5-6.5l1 2.2 2.2 1-2.2 1-1 2.2-1-2.2-2.2-1 2.2-1z' opacity='.7'/>`,
+  `<path d='M0-11.5a8.5 8.5 0 0 0-5.2 15.2v2.8h10.4v-2.8a8.5 8.5 0 0 0-5.2-15.2z'/><path d='M-3.5 9.5h7M-2.5 12h5'/><path d='M-2.2-2l2.2 2.5L2.2-2' opacity='.6'/>`,
+  `<path d='M-10 5h18.5a5.5 5.5 0 0 0 .8-10.9A7.2 7.2 0 0 0-4.4-7.2 5 5 0 0 0-10 5z'/><path d='M-6 8.5l-.8 2.2M0 8.5l-.8 2.2M6 8.5l-.8 2.2' opacity='.5'/>`,
+  `<path d='M-10 8c0-9.5 8.8-16.5 20-16.5 0 9.5-7 18-20 16.5z'/><path d='M-10 8L4.5-4.5'/><path d='M-3 2.2l-1-4.8M1-1.2l4.8-.6' opacity='.55'/>`,
+  `<path d='M1.5-12L-7 0h6.2l-2.7 12L7.5-1.5H1.2z'/>`,
+  `<circle cx='0' cy='0' r='10'/><path d='M4.8-4.8l-2.4 7.2-7.2 2.4 2.4-7.2z'/><circle cx='0' cy='0' r='1.3'/>`,
+  `<path d='M-8 10V-6l16-4V6'/><circle cx='-10.8' cy='10' r='2.8'/><circle cx='5.2' cy='6' r='2.8'/><path d='M-8-1l16-4' opacity='.5'/>`,
+  `<path d='M0-11l3 6.2 6.8 1-5 4.7 1.2 6.8L0 14.5l-6 3.2 1.2-6.8-5-4.7 6.8-1z'/><circle cx='0' cy='1' r='2.2' opacity='.45'/>`,
+  `<path d='M0 9.2S-9 3.6-9-2.2a4.8 4.8 0 0 1 9-2.3A4.8 4.8 0 0 1 9-2.2C9 3.6 0 9.2 0 9.2z'/>`,
 ];
 
 const MOTIFS_SPACE: string[] = [
-  `<circle cx='0' cy='0' r='9'/><ellipse cx='0' cy='0' rx='16' ry='4.5' transform='rotate(-22)'/>`,
-  `<path d='M0-10l2.2 6.8 6.8 2.2-6.8 2.2-2.2 6.8-2.2-6.8-6.8-2.2 6.8-2.2z'/>`,
-  `<path d='M-8 9c0-10 5-17 8-20 3 3 8 10 8 20l-4 3h-8l-4-3z'/><circle cx='0' cy='-1' r='2.5'/>`,
-  `<path d='M-4-9a9.5 9.5 0 1 0 8.5 13 8 8 0 1 1-8.5-13z'/>`,
-  `<rect x='-5' y='-5' width='10' height='10'/><path d='M-13-2h8v4h-8zM5-2h8v4H5zM0 5v6M-4 11h8'/>`,
-  `<circle cx='0' cy='0' r='8'/><circle cx='-3' cy='-2' r='1.8'/><circle cx='3' cy='2.5' r='1.3'/>`,
-  `<path d='M-12 4l6-6 6 3 6-6 6 4'/><circle cx='-12' cy='4' r='1.6'/><circle cx='-6' cy='-2' r='1.6'/><circle cx='0' cy='1' r='1.6'/><circle cx='6' cy='-5' r='1.6'/>`,
-  `<path d='M-10 0c0-5 12-8 20-3 4 3 1 11-10 11S-10 5-10 0z'/><circle cx='-1' cy='1' r='2'/>`,
-  `<circle cx='0' cy='0' r='10'/><path d='M-8-3c5 3 11-3 16 1M-8 4c5-2 11 3 16 0'/>`,
-  `<circle cx='0' cy='0' r='5'/><circle cx='0' cy='0' r='11' stroke-dasharray='3 4'/>`,
-  `<path d='M-10 6l8-6-3 7 8 2'/><circle cx='-12' cy='8' r='1.3'/>`,
+  `<circle cx='0' cy='0' r='8.5'/><ellipse cx='0' cy='0' rx='17.5' ry='4.6' transform='rotate(-22)'/><ellipse cx='0' cy='0' rx='13.5' ry='3.4' transform='rotate(-22)' opacity='.4'/><path d='M-5.5-2.5c3.5 1.8 7.5-.8 11 1' opacity='.55'/>`,
+  `<path d='M0-12l2.3 7.6L9.9-2.2 2.3 0.1 0 7.7-2.3.1-9.9-2.2l7.6-2.2z'/><circle cx='0' cy='-2.2' r='1.6'/>`,
+  `<path d='M-6.5 9c0-9.5 3.6-16 6.5-19.5C2.9-7 6.5-.5 6.5 9l-3.2 2.8h-6.6z'/><path d='M-6.5 4.2L-11 8.6l4.5 1.2M6.5 4.2L11 8.6l-4.5 1.2'/><circle cx='0' cy='-2' r='2.7'/><path d='M-2.2 13l2.2 4.2L2.2 13' opacity='.65'/>`,
+  `<path d='M-3-10.5a10.2 10.2 0 1 0 9 14.2 8.2 8.2 0 1 1-9-14.2z'/><circle cx='5.5' cy='-5.5' r='1' opacity='.7'/>`,
+  `<rect x='-4.8' y='-4.8' width='9.6' height='9.6' rx='1'/><path d='M-15-2.8h8.5v5.6H-15zM6.5-2.8H15v5.6H6.5zM-10.7-2.8v5.6M10.7-2.8v5.6' opacity='.85'/><path d='M0 4.8v5.2M-3.5 10h7'/>`,
+  `<circle cx='0' cy='0' r='9'/><circle cx='-3.2' cy='-2.4' r='2.1'/><circle cx='3.4' cy='2.6' r='1.5'/><circle cx='1.6' cy='-4.6' r='1.1' opacity='.65'/>`,
+  `<path d='M-14 5l6.5-7.5 6.8 3.2 6.7-7.2 7.5 4.8' stroke-dasharray='2.5 2.5' opacity='.65'/><circle cx='-14' cy='5' r='1.9'/><circle cx='-7.5' cy='-2.5' r='1.6'/><circle cx='-0.7' cy='0.7' r='2.2'/><circle cx='6' cy='-6.5' r='1.5'/><circle cx='13.5' cy='-1.7' r='1.9'/>`,
+  `<ellipse cx='0' cy='1' rx='13' ry='4.6'/><path d='M-5.5 0a5.5 5.5 0 0 1 11 0'/><path d='M-7 5.2l-2.8 4.8M7 5.2l2.8 4.8M0 5.6v4.6' opacity='.55'/>`,
+  `<circle cx='0' cy='0' r='10.8'/><path d='M-8.8-3.4c5.5 3.4 11.5-2.8 17.6 1M-9.2 3.2c5.4-2.4 11.6 3.2 18.2 0' opacity='.7'/><circle cx='4.2' cy='-1.2' r='1.7' opacity='.5'/>`,
+  `<circle cx='0' cy='0' r='4.2'/><circle cx='0' cy='0' r='9.5' stroke-dasharray='2.5 3.8' opacity='.7'/><circle cx='0' cy='0' r='14.5' stroke-dasharray='1.5 5' opacity='.45'/><circle cx='9.5' cy='0' r='1.5'/><circle cx='-10.2' cy='10.2' r='1.2'/>`,
+  `<path d='M-12 6.5l10-6.5-3.8 7.5 10.2 2.2'/><path d='M-12 6.5l-4 3.5M-12 6.5l-3.2.4' opacity='.45'/><circle cx='4.4' cy='9.7' r='1.6'/>`,
 ];
 
 const MOTIFS_NATURE: string[] = [
-  `<path d='M-11 9c0-11 10-18 22-18 0 11-8 20-22 18z'/><path d='M-11 9L2-2'/>`,
-  `<path d='M-14 8l9-13 6 8 5-6 8 11z'/>`,
-  `<circle cx='0' cy='0' r='6'/><path d='M0-12v3M0 9v3M-12 0h3M9 0h3M-8.5-8.5l2 2M6.5 6.5l2 2M-8.5 8.5l2-2M6.5-6.5l2-2'/>`,
-  `<path d='M-10 4a7 7 0 0 1 12-2 5 5 0 0 1-1 9h-11a4.5 4.5 0 0 1 0-7z'/>`,
-  `<path d='M0-12l-9 12H9zM0-4l-11 14h22zM0 10v5'/>`,
-  `<path d='M-13 0c5-5 8 5 13 0s8 5 13 0M-13 6c5-5 8 5 13 0s8 5 13 0'/>`,
-  `<circle cx='0' cy='0' r='3'/><path d='M0-10c4 3 4 7 0 7s-4-4 0-7zM0 10c4-3 4-7 0-7s-4 4 0 7zM-10 0c3-4 7-4 7 0s-4 4-7 0zM10 0c-3-4-7-4-7 0s4 4 7 0z'/>`,
-  `<path d='M0 11V-9M0 1c-5-3-7-7-7-7s5 0 7 6M0-2c5-3 7-7 7-7s-5 0-7 6'/>`,
-  `<path d='M0-11c4 6 8 11 8 16a8 8 0 0 1-16 0c0-5 4-10 8-16z'/>`,
-  `<path d='M-11-2c5-5 11-2 11 4 0-6 6-9 11-4-4 5-8 4-11 8-3-4-7-3-11-8z'/>`,
-  `<path d='M0-9l7 9-7 9-7-9z'/><path d='M0-9v18'/>`,
+  `<path d='M-12 10c0-11.5 10.8-19 24-19 0 11.5-8.8 21-24 19z'/><path d='M-12 10L5.5-5.2'/><path d='M-4.5 3.5l-1.2-6M-4.5 3.5l5.8 1M1-1.2l-1-4.8M1-1.2l5 .6' opacity='.55'/>`,
+  `<path d='M-15 9l8.2-14.5 6.4 9.5 5.4-7.2L15 9z'/><path d='M-9.8-0.2l3 1.4 3-2' opacity='.55'/><path d='M-16 9h32' opacity='.4'/>`,
+  `<circle cx='0' cy='0' r='6.2'/><circle cx='0' cy='0' r='3.5' opacity='.4'/><path d='M0-13.5v3.5M0 10v3.5M-13.5 0h3.5M10 0h3.5M-9.6-9.6l2.5 2.5M7.1 7.1l2.5 2.5M-9.6 9.6l2.5-2.5M7.1-7.1l2.5-2.5'/>`,
+  `<path d='M-10.5 4.8a7.4 7.4 0 0 1 12.6-2.4A5.4 5.4 0 0 1 1 12h-11.5a4.6 4.6 0 0 1 0-7.2z'/><path d='M-6.5-5.2c1.2-3 4.8-3.8 7.5-2' opacity='.45'/>`,
+  `<path d='M0-13.5l-8.5 11.2h17zM0-5.8l-11.2 13.5h22.4zM0 7.7v6.2'/><path d='M-3.5 13.9h7' opacity='.5'/>`,
+  `<path d='M-15-2c5.5-5.5 9.5 5.5 15 0s9.5 5.5 15 0M-15 4.5c5.5-5.5 9.5 5.5 15 0s9.5 5.5 15 0'/><path d='M-11 10.2c4-3.6 7.5 3.6 11.5 0s7.5 3.6 11.5 0' opacity='.5'/>`,
+  `<circle cx='0' cy='0' r='2.8'/><path d='M0-11c4.5 3.2 4.5 7.8 0 7.8S-4.5-7.8 0-11zM0 11c4.5-3.2 4.5-7.8 0-7.8s-4.5 4.6 0 7.8zM-11 0c3.2-4.5 7.8-4.5 7.8 0s-4.6 4.5-7.8 0zM11 0c-3.2-4.5-7.8-4.5-7.8 0s4.6 4.5 7.8 0z'/><circle cx='0' cy='0' r='13' stroke-dasharray='1 4.5' opacity='.35'/>`,
+  `<path d='M0 12.5V-10M0 1.5c-5.8-3.4-7.8-7.6-7.8-7.6s5.6 0 7.8 6.4M0-2c5.8-3.4 7.8-7.6 7.8-7.6s-5.6 0-7.8 6.4M-4.5 12.5h9'/>`,
+  `<path d='M0-12.5c4.5 6.8 8.8 11.8 8.8 17.2a8.8 8.8 0 0 1-17.6 0c0-5.4 4.3-10.4 8.8-17.2z'/><path d='M-4.2 5.2a4.8 4.8 0 0 0 4.5 4.4' opacity='.55'/>`,
+  `<path d='M-12.5-3c5.8-5.8 12.5-2.2 12.5 4.4 0-6.6 6.7-10.2 12.5-4.4-4.5 5.4-8.8 4.2-12.5 8.8-3.7-4.6-8-3.4-12.5-8.8z'/><path d='M-8.5 7.5c2.2 2.8 5.2 2.5 8.5-.8 3.3 3.3 6.3 3.6 8.5.8' opacity='.6'/>`,
+  `<path d='M0-11.5l8 11.5-8 11.5-8-11.5z'/><path d='M0-11.5v23M-8 0h16' opacity='.5'/><circle cx='0' cy='0' r='2.2'/>`,
 ];
 
 const MOTIFS_DEV: string[] = [
-  `<rect x='-12' y='-9' width='24' height='18' rx='3'/><path d='M-7-2l4 3-4 3M0 4h6'/>`,
-  `<path d='M-7-7l-5 7 5 7M7-7l5 7-5 7M2-9l-4 18'/>`,
-  `<circle cx='-6' cy='-8' r='3'/><circle cx='-6' cy='8' r='3'/><circle cx='8' cy='0' r='3'/><path d='M-6-5v10M-3-8c6 0 9 3 9 5'/>`,
-  `<rect x='-7' y='-7' width='14' height='14' rx='2'/><path d='M-3-11v4M3-11v4M-3 7v4M3 7v4M-11-3h4M-11 3h4M7-3h4M7 3h4'/>`,
-  `<path d='M-6-11c-3 0-4 2-4 5v2c0 2-3 4-3 4s3 2 3 4v2c0 3 1 5 4 5M6-11c3 0 4 2 4 5v2c0 2 3 4 3 4s-3 2-3 4v2c0 3-1 5-4 5'/>`,
-  `<circle cx='0' cy='0' r='7'/><circle cx='0' cy='0' r='2.8'/><path d='M0-11v4M0 7v4M-11 0h4M7 0h4M-7.5-7.5l2.5 2.5M5 5l2.5 2.5'/>`,
-  `<path d='M0-10l9 5v10l-9 5-9-5V-5z'/><circle cx='0' cy='0' r='2.5'/>`,
-  `<path d='M-11 6l5-10 5 6 5-8 5 12'/>`,
-  `<path d='M-9-5l9-5 9 5-9 5zM-9 2l9 5 9-5'/>`,
-  `<circle cx='-7' cy='0' r='3'/><circle cx='7' cy='-6' r='3'/><circle cx='7' cy='6' r='3'/><path d='M-4-1l8-4M-4 1l8 4'/>`,
+  `<rect x='-13' y='-9.5' width='26' height='19' rx='3'/><path d='M-13-4.5h26' opacity='.45'/><path d='M-8 0.5l4 3-4 3M-1.5 6.5h7.5'/><circle cx='-9.5' cy='-7' r='.8'/>`,
+  `<path d='M-8-7.5l-5.5 7.5 5.5 7.5M8-7.5L13.5 0 8 7.5M2.4-10.5l-4.8 21'/>`,
+  `<circle cx='-6.5' cy='-8.5' r='3.2'/><circle cx='-6.5' cy='8.5' r='3.2'/><circle cx='8.5' cy='0' r='3.2'/><path d='M-6.5-5.3V5.3M-3.3-8.5c6.5 0 9.5 3.2 11.8 5.3'/><circle cx='-6.5' cy='-8.5' r='1'/>`,
+  `<rect x='-7.5' y='-7.5' width='15' height='15' rx='2.2'/><rect x='-3.2' y='-3.2' width='6.4' height='6.4' rx='1' opacity='.55'/><path d='M-3.5-12v4.5M3.5-12v4.5M-3.5 7.5V12M3.5 7.5V12M-12-3.5h4.5M-12 3.5h4.5M7.5-3.5H12M7.5 3.5H12'/>`,
+  `<path d='M-6.5-12c-3.2 0-4.2 2.2-4.2 5.4v2.2c0 2.2-3.2 4.4-3.2 4.4s3.2 2.2 3.2 4.4v2.2c0 3.2 1 5.4 4.2 5.4M6.5-12c3.2 0 4.2 2.2 4.2 5.4v2.2c0 2.2 3.2 4.4 3.2 4.4s-3.2 2.2-3.2 4.4v2.2c0 3.2-1 5.4-4.2 5.4'/><circle cx='-2' cy='0' r='.9' opacity='.6'/><circle cx='2' cy='0' r='.9' opacity='.6'/>`,
+  `<circle cx='0' cy='0' r='7.8'/><circle cx='0' cy='0' r='3.1'/><path d='M0-12v4.2M0 7.8V12M-12 0h4.2M7.8 0H12M-8.5-8.5l3 3M5.5 5.5l3 3M-8.5 8.5l3-3M5.5-5.5l3-3'/>`,
+  `<path d='M0-11.5l10 5.8v11.4l-10 5.8-10-5.8V-5.7z'/><path d='M0-11.5L10-5.7 0 0-10-5.7zM0 0v11.5' opacity='.55'/>`,
+  `<path d='M-13 6.5l5.5-11 5.5 6.8 5.5-9.2L13 10'/><path d='M-14 10h28' opacity='.4'/>`,
+  `<path d='M-10.5-6l10.5-5.6L10.5-6 0-.4zM-10.5 0.5L0 6.1l10.5-5.6M-10.5 6.8L0 12.4l10.5-5.6'/>`,
+  `<circle cx='-8' cy='0' r='3.2'/><circle cx='8' cy='-6.5' r='3.2'/><circle cx='8' cy='6.5' r='3.2'/><path d='M-4.9-1.2L5.1-5.2M-4.9 1.2L5.1 5.2'/><path d='M8-3.3v6.6' stroke-dasharray='2 2' opacity='.5'/>`,
 ];
 
 const MOTIFS_COZY: string[] = [
-  `<path d='M-9-4h15v10a6 6 0 0 1-6 6h-3a6 6 0 0 1-6-6V-4zM6-1h3a2.5 2.5 0 0 1 0 5H6'/><path d='M-4-9c0-2 2-2 2-4M2-9c0-2 2-2 2-4'/>`,
-  `<path d='M-12-7h10a3 3 0 0 1 3 3v12a3 3 0 0 0-3-3h-10zM12-7H2a3 3 0 0 0-3 3v12a3 3 0 0 1 3-3h10z'/>`,
-  `<path d='M-9 5v-6a9 9 0 0 1 18 0v6'/><rect x='-11' y='2' width='4' height='8' rx='1.5'/><rect x='7' y='2' width='4' height='8' rx='1.5'/>`,
-  `<path d='M0 8s-8-5-8-10a4.5 4.5 0 0 1 8-2.4A4.5 4.5 0 0 1 8-2c0 5-8 10-8 10z'/>`,
-  `<circle cx='-6' cy='-4' r='2.3'/><circle cx='0' cy='-7' r='2.3'/><circle cx='6' cy='-4' r='2.3'/><path d='M-6 4c0-4.5 12-4.5 12 0s-3 6-6 6-6-1.5-6-6z'/>`,
-  `<path d='M-6-9H6l4 12h-20zM0 3v9M-5 12H5'/>`,
-  `<path d='M-7 1h14v10H-7z'/><path d='M0 1v-9M0-4c-4-1.5-6-5-6-5s5-1 6 4M0-6c4-1.5 6-5 6-5s-5-1-6 4'/>`,
-  `<path d='M-9 2a9 9 0 1 0 9-9'/><circle cx='0' cy='2' r='3.5'/>`,
-  `<circle cx='0' cy='0' r='9'/><path d='M0-5v5l3.5 2.5'/>`,
-  `<path d='M-9 4c3-7 15-7 18 0l-3 5H-6l-3-5z'/><circle cx='-4' cy='4' r='1'/><circle cx='4' cy='4' r='1'/>`,
+  `<path d='M-9.5-4.5h15.5v10.5a6.2 6.2 0 0 1-6.2 6.2h-3.1a6.2 6.2 0 0 1-6.2-6.2V-4.5zM6-1.2h3.4a2.8 2.8 0 0 1 0 5.6H6'/><path d='M-4.5-9.5c-.6-2 1.6-2.4 1-4.5M1.5-9.5c-.6-2 1.6-2.4 1-4.5' opacity='.65'/><path d='M-12 14.2h21' opacity='.4'/>`,
+  `<path d='M-13.5-7.5h10.8A3.2 3.2 0 0 1 .5-4.3V9a3.2 3.2 0 0 0-3.2-3.2h-10.8zM13.5-7.5H2.7A3.2 3.2 0 0 0-.5-4.3V9A3.2 3.2 0 0 1 2.7 5.8h10.8z'/><path d='M-10-3h6M-10 0.5h6M4-3h6M4 0.5h6' opacity='.45'/>`,
+  `<path d='M-9.8 5.2v-6.5a9.8 9.8 0 0 1 19.6 0v6.5'/><rect x='-12' y='2' width='4.4' height='8.6' rx='1.8'/><rect x='7.6' y='2' width='4.4' height='8.6' rx='1.8'/><path d='M-5 5.2c1.4 3 8.6 3 10 0' opacity='.4'/>`,
+  `<path d='M0 9.5S-9.5 3.6-9.5-2.4a5 5 0 0 1 9.5-2.3A5 5 0 0 1 9.5-2.4C9.5 3.6 0 9.5 0 9.5z'/><path d='M-4.8-3.8a2.6 2.6 0 0 1 2.6-1.4' opacity='.55'/>`,
+  `<circle cx='-6.8' cy='-4.6' r='2.5'/><circle cx='0' cy='-7.8' r='2.5'/><circle cx='6.8' cy='-4.6' r='2.5'/><path d='M-6.6 4.4c0-5 13.2-5 13.2 0s-3.3 6.6-6.6 6.6-6.6-1.6-6.6-6.6z'/>`,
+  `<path d='M-6.5-10h13l4.6 13H-11.1zM0 3v9.8M-5.5 12.8H5.5'/><path d='M-3 6.5l.8 2.2' opacity='.5'/>`,
+  `<path d='M-7.5 1h15v10.5h-15z'/><path d='M0 1v-9.5M0-4.2c-4.5-1.6-6.5-5.5-6.5-5.5s5.4-1 6.5 4.2M0-6.2c4.5-1.6 6.5-5.5 6.5-5.5s-5.4-1-6.5 4.2'/><path d='M-9.5 1h19' opacity='.6'/>`,
+  `<path d='M-9.8 2.2a9.8 9.8 0 1 0 9.8-9.8'/><circle cx='0' cy='2.2' r='3.8'/><path d='M0-4.2l5.8-5.8' opacity='.6'/>`,
+  `<circle cx='0' cy='0' r='10.2'/><circle cx='0' cy='0' r='7.4' stroke-dasharray='1 3.6' opacity='.45'/><path d='M0-5.4V0l4 2.8'/>`,
+  `<path d='M-10.2 4.2c3.4-7.6 17-7.6 20.4 0L6.8 9.6h-13.6z'/><circle cx='-4.4' cy='4.2' r='1.1'/><circle cx='0' cy='2.8' r='1.1'/><circle cx='4.4' cy='4.2' r='1.1'/>`,
 ];
 
 const MOTIFS_GEOMETRY: string[] = [
-  `<polygon points='0,-12 10,-6 10,6 0,12 -10,6 -10,-6'/>`,
-  `<polygon points='0,-11 11,9 -11,9'/><circle cx='0' cy='2' r='3.5'/>`,
-  `<rect x='-9' y='-9' width='18' height='18' transform='rotate(45)'/>`,
-  `<circle cx='0' cy='0' r='11'/><circle cx='0' cy='0' r='5.5'/>`,
-  `<polygon points='0,-12 9,0 0,12 -9,0'/><path d='M0-12v24M-9 0h18'/>`,
-  `<path d='M-12 0c4-8 8 8 12 0s8 8 12 0'/>`,
-  `<rect x='-8' y='-8' width='16' height='16' rx='2'/><line x1='-8' y1='-8' x2='8' y2='8'/><line x1='8' y1='-8' x2='-8' y2='8'/>`,
-  `<circle cx='0' cy='0' r='2.5'/><circle cx='0' cy='0' r='9' stroke-dasharray='3 3'/>`,
-  `<polygon points='0,-11 11,-3 7,10 -7,10 -11,-3'/>`,
-  `<circle cx='-3' cy='-3' r='7'/><circle cx='3' cy='3' r='7'/>`,
+  `<polygon points='0,-13 11.2,-6.5 11.2,6.5 0,13 -11.2,6.5 -11.2,-6.5'/><polygon points='0,-7.5 6.5,-3.7 6.5,3.7 0,7.5 -6.5,3.7 -6.5,-3.7' opacity='.5'/>`,
+  `<polygon points='0,-12 12,9.8 -12,9.8'/><circle cx='0' cy='2.6' r='3.8'/><path d='M0-12v10.8' opacity='.45'/>`,
+  `<rect x='-9.5' y='-9.5' width='19' height='19' rx='1.5' transform='rotate(45)'/><rect x='-5' y='-5' width='10' height='10' opacity='.55'/>`,
+  `<circle cx='0' cy='0' r='12'/><circle cx='0' cy='0' r='7.2' stroke-dasharray='2.5 2.5' opacity='.65'/><circle cx='0' cy='0' r='2.8'/>`,
+  `<polygon points='0,-13 9.8,0 0,13 -9.8,0'/><path d='M0-13v26M-9.8 0h19.6' opacity='.55'/>`,
+  `<path d='M-14-3c4.6-7.5 9.2 7.5 14 0s9.4 7.5 14 0M-14 3.5c4.6-7.5 9.2 7.5 14 0s9.4 7.5 14 0' opacity='.8'/>`,
+  `<rect x='-9' y='-9' width='18' height='18' rx='2.2'/><line x1='-9' y1='-9' x2='9' y2='9' opacity='.55'/><line x1='9' y1='-9' x2='-9' y2='9' opacity='.55'/>`,
+  `<circle cx='0' cy='0' r='2.8'/><circle cx='0' cy='0' r='9.8' stroke-dasharray='3.5 3.5'/><circle cx='0' cy='0' r='14' opacity='.3'/>`,
+  `<polygon points='0,-12.5 12,-3.6 7.4,10.5 -7.4,10.5 -12,-3.6'/><polygon points='0,-6 5.8,-1.8 3.6,5 -3.6,5 -5.8,-1.8' opacity='.45'/>`,
+  `<circle cx='-4' cy='-3.2' r='7.8'/><circle cx='4' cy='3.2' r='7.8' opacity='.7'/><line x1='-4' y1='-3.2' x2='4' y2='3.2' opacity='.4'/>`,
 ];
 
 const MOTIFS_MAP: Partial<Record<WallpaperStyle, string[]>> = {
@@ -316,124 +317,239 @@ export function isDoodleWallpaper(style: WallpaperStyle): boolean {
 }
 
 export function isRandomizedWallpaper(style: WallpaperStyle): boolean {
-  return Boolean(MOTIFS_MAP[style]) || style === 'circuit';
+  return Boolean(MOTIFS_MAP[style]) || style === 'circuit' || style === 'topo';
 }
 
 function buildRandomizedDoodleSvg(
   motifs: string[],
   seed: number,
   strokeColor: string,
+  accentHex: string,
   strokeWidth: string,
   strokeOpacity: string,
 ): string {
   const rand = mulberry32(seed);
-  const size = 512;
-  const cols = 6;
-  const rows = 6;
-  const cellW = size / cols;
-  const cellH = size / rows;
+  // Large viewport-scale non-repeating canvas so there is ZERO grid tiling even on ultrawide displays
+  const width = 1920;
+  const height = 1080;
   const parts: string[] = [];
 
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      // Occasionally skip a cell to create organic breathing space
-      if (rand() < 0.16) continue;
+  // Organic collision-avoided placement (hero layer + medium layer)
+  const placed: Array<{ x: number; y: number; r: number }> = [];
+  const tryPlace = (targetCount: number, minScale: number, maxScale: number, minDist: number, opBase: number, opRange: number) => {
+    let attempts = 0;
+    let added = 0;
+    const maxAttempts = targetCount * 14;
+    while (added < targetCount && attempts < maxAttempts) {
+      attempts += 1;
+      const cx = 36 + rand() * (width - 72);
+      const cy = 36 + rand() * (height - 72);
+      const scale = minScale + rand() * (maxScale - minScale);
+      const radius = minDist * scale;
+      let overlaps = false;
+      for (let j = 0; j < placed.length; j += 1) {
+        const dx = placed[j].x - cx;
+        const dy = placed[j].y - cy;
+        const minSep = (placed[j].r + radius) * 0.72;
+        if (dx * dx + dy * dy < minSep * minSep) {
+          overlaps = true;
+          break;
+        }
+      }
+      if (overlaps) continue;
+      placed.push({ x: cx, y: cy, r: radius });
+      added += 1;
+
       const motif = motifs[Math.floor(rand() * motifs.length)];
-      const jitterX = (rand() - 0.5) * cellW * 0.62;
-      const jitterY = (rand() - 0.5) * cellH * 0.62;
-      const cx = (c + 0.5) * cellW + jitterX;
-      const cy = (r + 0.5) * cellH + jitterY;
-      const scale = 0.56 + rand() * 0.88;
-      const rotate = Math.floor(rand() * 360);
+      const rotate = Math.floor((rand() - 0.5) * 320);
       const flip = rand() > 0.72 ? -1 : 1;
-      const op = (0.48 + rand() * 0.52).toFixed(2);
+      const op = (opBase + rand() * opRange).toFixed(2);
+      const useAccent = rand() < 0.24;
+      const strokeAttr = useAccent ? ` stroke='${accentHex}'` : '';
       const tx = cx.toFixed(1);
       const ty = cy.toFixed(1);
       const sx = (scale * flip).toFixed(2);
       const sy = scale.toFixed(2);
-      parts.push(`<g transform='translate(${tx} ${ty}) rotate(${rotate}) scale(${sx} ${sy})' opacity='${op}'>${motif}</g>`);
-    }
-  }
 
-  // Scatter subtle random accent specks/pluses so spacing feels truly chaotic
-  for (let i = 0; i < 28; i++) {
-    const x = (rand() * size).toFixed(1);
-    const y = (rand() * size).toFixed(1);
-    const op = (0.35 + rand() * 0.55).toFixed(2);
-    if (rand() > 0.42) {
-      const radius = (0.9 + rand() * 1.9).toFixed(1);
-      parts.push(`<circle cx='${x}' cy='${y}' r='${radius}' opacity='${op}'/>`);
+      // Subtle halo dot behind selected hero doodles for layered depth
+      if (maxScale >= 1.25 && rand() < 0.32) {
+        const haloR = (14 + rand() * 14).toFixed(1);
+        parts.push(`<circle cx='${tx}' cy='${ty}' r='${haloR}' fill='${accentHex}' fill-opacity='0.06' stroke='none'/>`);
+      }
+
+      parts.push(`<g transform='translate(${tx} ${ty}) rotate(${rotate}) scale(${sx} ${sy})' opacity='${op}'${strokeAttr}>${motif}</g>`);
+    }
+  };
+
+  // Layer 1: Larger hero doodles organically spread across the full 1920x1080 canvas
+  tryPlace(58, 0.92, 1.56, 86, 0.56, 0.42);
+  // Layer 2: Smaller supporting doodles tucked neatly into open negative space
+  tryPlace(52, 0.48, 0.86, 56, 0.34, 0.36);
+
+  // Layer 3: Subtle floating dust, diamond sparkles, pluses, and tiny rings across the whole viewport
+  for (let i = 0; i < 120; i += 1) {
+    const x = rand() * width;
+    const y = rand() * height;
+    const op = (0.26 + rand() * 0.5).toFixed(2);
+    const kind = rand();
+    const useAccent = rand() < 0.32;
+    const strokeAttr = useAccent ? ` stroke='${accentHex}'` : '';
+    const fillAttr = useAccent ? accentHex : strokeColor;
+    if (kind < 0.42) {
+      const r = (1.1 + rand() * 2.2).toFixed(1);
+      parts.push(`<circle cx='${x.toFixed(1)}' cy='${y.toFixed(1)}' r='${r}' fill='${fillAttr}' fill-opacity='${(Number(op) * 0.65).toFixed(2)}' stroke='none'/>`);
+    } else if (kind < 0.72) {
+      const arm = 2.4 + rand() * 3.8;
+      parts.push(`<path d='M${(x - arm).toFixed(1)} ${y.toFixed(1)}h${(arm * 2).toFixed(1)}M${x.toFixed(1)} ${(y - arm).toFixed(1)}v${(arm * 2).toFixed(1)}' opacity='${op}'${strokeAttr}/>`);
+    } else if (kind < 0.9) {
+      const r = (2.6 + rand() * 4.2).toFixed(1);
+      parts.push(`<circle cx='${x.toFixed(1)}' cy='${y.toFixed(1)}' r='${r}' opacity='${(Number(op) * 0.75).toFixed(2)}'${strokeAttr}/>`);
     } else {
-      const arm = (2 + rand() * 3).toFixed(1);
-      const xn = Number(x);
-      const yn = Number(y);
-      const an = Number(arm);
-      parts.push(`<path d='M${(xn - an).toFixed(1)} ${y}h${(an * 2).toFixed(1)}M${x} ${(yn - an).toFixed(1)}v${(an * 2).toFixed(1)}' opacity='${op}'/>`);
+      const s = 3.2 + rand() * 3.2;
+      parts.push(`<path d='M${x.toFixed(1)} ${(y - s).toFixed(1)}l${(s * 0.42).toFixed(1)} ${(s * 0.58).toFixed(1)} ${(s * 0.58).toFixed(1)} ${(s * 0.42).toFixed(1)}-${(s * 0.58).toFixed(1)} ${(s * 0.42).toFixed(1)}L${x.toFixed(1)} ${(y + s).toFixed(1)}l-${(s * 0.42).toFixed(1)}-${(s * 0.58).toFixed(1)}L${(x - s).toFixed(1)} ${y.toFixed(1)}l${(s * 0.58).toFixed(1)}-${(s * 0.42).toFixed(1)}z' opacity='${op}'${strokeAttr}/>`);
     }
   }
 
-  return `<svg xmlns='http://www.w3.org/2000/svg' width='${size}' height='${size}' viewBox='0 0 ${size} ${size}' fill='none' stroke='${strokeColor}' stroke-width='${strokeWidth}' stroke-linecap='round' stroke-linejoin='round' stroke-opacity='${strokeOpacity}'>${parts.join('')}</svg>`;
+  return `<svg xmlns='http://www.w3.org/2000/svg' width='${width}' height='${height}' viewBox='0 0 ${width} ${height}' preserveAspectRatio='xMidYMid slice' fill='none' stroke='${strokeColor}' stroke-width='${strokeWidth}' stroke-linecap='round' stroke-linejoin='round' stroke-opacity='${strokeOpacity}'>${parts.join('')}</svg>`;
 }
 
 function buildRandomizedCircuitSvg(
   seed: number,
   strokeColor: string,
+  accentHex: string,
   strokeWidth: string,
   strokeOpacity: string,
 ): string {
   const rand = mulberry32(seed);
-  const size = 480;
+  const width = 1920;
+  const height = 1080;
+  const step = 24;
+  const cols = Math.floor(width / step);
+  const rows = Math.floor(height / step);
   const parts: string[] = [];
 
-  for (let i = 0; i < 24; i++) {
-    const startX = Math.floor(rand() * 24) * 20;
-    const startY = Math.floor(rand() * 24) * 20;
-    const seg1 = (1 + Math.floor(rand() * 5)) * 20;
-    const seg2 = (1 + Math.floor(rand() * 3)) * 20;
-    const diag = rand() > 0.5 ? 20 : -20;
-    const horiz = rand() > 0.5;
-    const op = (0.4 + rand() * 0.6).toFixed(2);
-    let d = '';
-    let endX = startX;
-    let endY = startY;
-    if (horiz) {
-      const x1 = startX + seg1 * (rand() > 0.5 ? 1 : -1);
-      const x2 = x1 + Math.abs(diag) * (x1 >= startX ? 1 : -1);
-      const y2 = startY + diag;
-      endX = x2 + seg2 * (x1 >= startX ? 1 : -1);
-      endY = y2;
-      d = `M${startX} ${startY}H${x1}L${x2} ${y2}H${endX}`;
-    } else {
-      const y1 = startY + seg1 * (rand() > 0.5 ? 1 : -1);
-      const x2 = startX + diag;
-      const y2 = y1 + Math.abs(diag) * (y1 >= startY ? 1 : -1);
-      endX = x2;
-      endY = y2 + seg2 * (y1 >= startY ? 1 : -1);
-      d = `M${startX} ${startY}V${y1}L${x2} ${y2}V${endY}`;
+  for (let i = 0; i < 86; i += 1) {
+    let x = Math.floor(rand() * cols) * step;
+    let y = Math.floor(rand() * rows) * step;
+    const op = (0.28 + rand() * 0.58).toFixed(2);
+    const useAccent = rand() < 0.25;
+    const strokeAttr = useAccent ? ` stroke='${accentHex}'` : '';
+    const segments = 2 + Math.floor(rand() * 3);
+    let d = `M${x} ${y}`;
+    const startX = x;
+    const startY = y;
+
+    for (let s = 0; s < segments; s += 1) {
+      const len = (2 + Math.floor(rand() * 6)) * step;
+      const mode = rand();
+      if (mode < 0.42) {
+        const nx = Math.max(24, Math.min(width - 24, x + len * (rand() > 0.5 ? 1 : -1)));
+        d += `H${nx}`;
+        x = nx;
+      } else if (mode < 0.84) {
+        const ny = Math.max(24, Math.min(height - 24, y + len * (rand() > 0.5 ? 1 : -1)));
+        d += `V${ny}`;
+        y = ny;
+      } else {
+        const diag = (1 + Math.floor(rand() * 3)) * step;
+        const nx = Math.max(24, Math.min(width - 24, x + diag * (rand() > 0.5 ? 1 : -1)));
+        const ny = Math.max(24, Math.min(height - 24, y + diag * (rand() > 0.5 ? 1 : -1)));
+        d += `L${nx} ${ny}`;
+        x = nx;
+        y = ny;
+      }
     }
-    const r = (2.2 + rand() * 2).toFixed(1);
-    parts.push(`<g opacity='${op}'><path d='${d}'/><circle cx='${endX}' cy='${endY}' r='${r}'/></g>`);
-    if (rand() > 0.68) {
-      const cw = 12 + Math.floor(rand() * 14);
-      const ch = 10 + Math.floor(rand() * 10);
-      parts.push(`<rect x='${startX - Math.round(cw / 2)}' y='${startY - Math.round(ch / 2)}' width='${cw}' height='${ch}' rx='2' opacity='${op}'/>`);
+
+    const r = (2.8 + rand() * 2.4).toFixed(1);
+    parts.push(`<g opacity='${op}'${strokeAttr}><path d='${d}'/><circle cx='${x}' cy='${y}' r='${r}'/><circle cx='${startX}' cy='${startY}' r='2' fill='${useAccent ? accentHex : strokeColor}' stroke='none' opacity='0.7'/></g>`);
+
+    if (rand() > 0.7) {
+      const cw = 20 + Math.floor(rand() * 24);
+      const ch = 14 + Math.floor(rand() * 14);
+      parts.push(`<rect x='${startX - Math.round(cw / 2)}' y='${startY - Math.round(ch / 2)}' width='${cw}' height='${ch}' rx='3' opacity='${op}'${strokeAttr}/>`);
     }
   }
 
-  return `<svg xmlns='http://www.w3.org/2000/svg' width='${size}' height='${size}' viewBox='0 0 ${size} ${size}' fill='none' stroke='${strokeColor}' stroke-width='${strokeWidth}' stroke-linecap='round' stroke-linejoin='round' stroke-opacity='${strokeOpacity}'>${parts.join('')}</svg>`;
+  return `<svg xmlns='http://www.w3.org/2000/svg' width='${width}' height='${height}' viewBox='0 0 ${width} ${height}' preserveAspectRatio='xMidYMid slice' fill='none' stroke='${strokeColor}' stroke-width='${strokeWidth}' stroke-linecap='round' stroke-linejoin='round' stroke-opacity='${strokeOpacity}'>${parts.join('')}</svg>`;
+}
+
+function buildOrganicTopoSvg(
+  seed: number,
+  strokeColor: string,
+  accentHex: string,
+  strokeWidth: string,
+  strokeOpacity: string,
+): string {
+  const rand = mulberry32(seed);
+  const width = 1920;
+  const height = 1080;
+  const parts: string[] = [];
+
+  const peakCount = 5 + Math.floor(rand() * 3);
+  for (let p = 0; p < peakCount; p += 1) {
+    const cx = width * (0.1 + rand() * 0.8);
+    const cy = height * (0.12 + rand() * 0.76);
+    const rings = 6 + Math.floor(rand() * 4);
+    const baseRx = 48 + rand() * 56;
+    const baseRy = baseRx * (0.55 + rand() * 0.45);
+    const phaseA = rand() * Math.PI * 2;
+    const phaseB = rand() * Math.PI * 2;
+    const rot = rand() * Math.PI;
+    const cosR = Math.cos(rot);
+    const sinR = Math.sin(rot);
+    const useAccent = p % 2 === 0;
+
+    for (let rIdx = 0; rIdx < rings; rIdx += 1) {
+      const k = 1 + rIdx * 0.62;
+      const pts: Array<[number, number]> = [];
+      const steps = 20;
+      for (let i = 0; i < steps; i += 1) {
+        const theta = (i / steps) * Math.PI * 2;
+        const wobble =
+          1 +
+          0.16 * Math.sin(theta * 2 + phaseA + rIdx * 0.24) +
+          0.1 * Math.cos(theta * 3 + phaseB - rIdx * 0.18);
+        const lx = Math.cos(theta) * baseRx * k * wobble;
+        const ly = Math.sin(theta) * baseRy * k * wobble;
+        const gx = cx + lx * cosR - ly * sinR;
+        const gy = cy + lx * sinR + ly * cosR;
+        pts.push([gx, gy]);
+      }
+      let d = '';
+      for (let i = 0; i < pts.length; i += 1) {
+        const curr = pts[i];
+        const next = pts[(i + 1) % pts.length];
+        const midX = ((curr[0] + next[0]) / 2).toFixed(1);
+        const midY = ((curr[1] + next[1]) / 2).toFixed(1);
+        if (i === 0) {
+          const prev = pts[pts.length - 1];
+          d += `M${((prev[0] + curr[0]) / 2).toFixed(1)} ${((prev[1] + curr[1]) / 2).toFixed(1)}`;
+        }
+        d += `Q${curr[0].toFixed(1)} ${curr[1].toFixed(1)} ${midX} ${midY}`;
+      }
+      d += 'Z';
+      const op = (0.28 + (1 - rIdx / rings) * 0.52).toFixed(2);
+      const strokeAttr = useAccent && rIdx === 1 ? ` stroke='${accentHex}'` : '';
+      parts.push(`<path d='${d}' opacity='${op}'${strokeAttr}/>`);
+    }
+  }
+
+  return `<svg xmlns='http://www.w3.org/2000/svg' width='${width}' height='${height}' viewBox='0 0 ${width} ${height}' preserveAspectRatio='xMidYMid slice' fill='none' stroke='${strokeColor}' stroke-width='${strokeWidth}' stroke-linecap='round' stroke-linejoin='round' stroke-opacity='${strokeOpacity}'>${parts.join('')}</svg>`;
 }
 
 export interface WallpaperStyleTokens {
   backgroundImage: string;
   backgroundSize: string;
+  backgroundRepeat: string;
   opacity: string;
 }
 
 /**
- * Dynamically generates crisp SVG wallpaper layers whose stroke thickness,
- * stroke opacity, and subtle accent tint all scale with wallpaperIntensity (0..100).
- * Illustrated wallpapers use a seeded PRNG over a large tile so placement,
- * rotation, size, and motif selection feel organic and non-repetitive.
+ * Dynamically generates crisp, non-repeating viewport-scale SVG wallpaper layers
+ * whose stroke thickness, stroke opacity, and subtle accent tint scale with
+ * wallpaperIntensity (0..100). Illustrated, circuit, and topo wallpapers use a
+ * seeded PRNG across a 1920x1080 canvas with no-repeat/cover so there is never
+ * a visible repeating tile grid on any screen size.
  */
 export function buildWallpaperCss(
   style: WallpaperStyle,
@@ -448,6 +564,7 @@ export function buildWallpaperCss(
     return {
       backgroundImage: 'none',
       backgroundSize: 'auto',
+      backgroundRepeat: 'no-repeat',
       opacity: '0',
     };
   }
@@ -464,19 +581,21 @@ export function buildWallpaperCss(
 
   const motifs = MOTIFS_MAP[style];
   if (motifs) {
-    const svg = buildRandomizedDoodleSvg(motifs, seed, strokeColor, strokeWidth, strokeOpacity);
+    const svg = buildRandomizedDoodleSvg(motifs, seed, strokeColor, accent, strokeWidth, strokeOpacity);
     return {
-      backgroundImage: `radial-gradient(circle at 16% 18%, ${aura1} 0, transparent 50%), radial-gradient(circle at 84% 80%, ${aura2} 0, transparent 50%), ${encodeSvgDataUri(svg)}`,
-      backgroundSize: '100% 100%, 100% 100%, 512px 512px',
+      backgroundImage: `radial-gradient(circle at 16% 18%, ${aura1} 0, transparent 52%), radial-gradient(circle at 84% 80%, ${aura2} 0, transparent 52%), ${encodeSvgDataUri(svg)}`,
+      backgroundSize: '100% 100%, 100% 100%, cover',
+      backgroundRepeat: 'no-repeat, no-repeat, no-repeat',
       opacity: Math.max(0.18, Math.min(1, 0.22 + wpFactor * 0.78)).toFixed(2),
     };
   }
 
   if (style === 'circuit') {
-    const svg = buildRandomizedCircuitSvg(seed, strokeColor, strokeWidth, strokeOpacity);
+    const svg = buildRandomizedCircuitSvg(seed, strokeColor, accent, strokeWidth, strokeOpacity);
     return {
-      backgroundImage: `radial-gradient(circle at 18% 20%, ${aura1} 0, transparent 50%), radial-gradient(circle at 82% 80%, ${aura2} 0, transparent 50%), ${encodeSvgDataUri(svg)}`,
-      backgroundSize: '100% 100%, 100% 100%, 480px 480px',
+      backgroundImage: `radial-gradient(circle at 18% 20%, ${aura1} 0, transparent 52%), radial-gradient(circle at 82% 80%, ${aura2} 0, transparent 52%), ${encodeSvgDataUri(svg)}`,
+      backgroundSize: '100% 100%, 100% 100%, cover',
+      backgroundRepeat: 'no-repeat, no-repeat, no-repeat',
       opacity: Math.max(0.2, Math.min(1, 0.24 + wpFactor * 0.76)).toFixed(2),
     };
   }
@@ -487,6 +606,7 @@ export function buildWallpaperCss(
     return {
       backgroundImage: `linear-gradient(to right, ${lineColor} ${thickness}, transparent ${thickness}), linear-gradient(to bottom, ${lineColor} ${thickness}, transparent ${thickness})`,
       backgroundSize: '28px 28px',
+      backgroundRepeat: 'repeat',
       opacity: Math.max(0.25, wpFactor).toFixed(2),
     };
   }
@@ -497,16 +617,17 @@ export function buildWallpaperCss(
     return {
       backgroundImage: `radial-gradient(${dotColor} ${dotRadius}px, transparent ${dotRadius}px)`,
       backgroundSize: '20px 20px',
+      backgroundRepeat: 'repeat',
       opacity: Math.max(0.25, wpFactor).toFixed(2),
     };
   }
 
   if (style === 'topo') {
-    const ringColor = hexToRgba(strokeColor, isDark ? 0.1 + wpFactor * 0.24 : 0.09 + wpFactor * 0.24);
-    const ringWidth = wpFactor > 0.65 ? '1.6px' : '1px';
+    const svg = buildOrganicTopoSvg(seed, strokeColor, accent, strokeWidth, strokeOpacity);
     return {
-      backgroundImage: `radial-gradient(circle at 20% 20%, ${aura1} 0, transparent 48%), radial-gradient(circle at 80% 76%, ${aura2} 0, transparent 50%), repeating-radial-gradient(circle at 22% 72%, ${ringColor} 0 ${ringWidth}, transparent ${ringWidth} 26px)`,
-      backgroundSize: '100% 100%',
+      backgroundImage: `radial-gradient(circle at 20% 20%, ${aura1} 0, transparent 50%), radial-gradient(circle at 80% 76%, ${aura2} 0, transparent 52%), ${encodeSvgDataUri(svg)}`,
+      backgroundSize: '100% 100%, 100% 100%, cover',
+      backgroundRepeat: 'no-repeat, no-repeat, no-repeat',
       opacity: Math.max(0.25, wpFactor).toFixed(2),
     };
   }
@@ -515,6 +636,7 @@ export function buildWallpaperCss(
   return {
     backgroundImage: `radial-gradient(ellipse 68% 58% at 14% 12%, ${aura1}, transparent 70%), radial-gradient(ellipse 60% 54% at 88% 82%, ${aura2}, transparent 68%), radial-gradient(ellipse 46% 42% at 62% 28%, ${aura1}, transparent 72%)`,
     backgroundSize: '100% 100%',
+    backgroundRepeat: 'no-repeat',
     opacity: Math.max(0.3, Math.min(1, 0.35 + wpFactor * 0.65)).toFixed(2),
   };
 }
@@ -667,6 +789,7 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
     '--mwai-pattern-opacity': wpFactor.toFixed(2),
     '--mwai-wp-image': wp.backgroundImage,
     '--mwai-wp-size': wp.backgroundSize,
+    '--mwai-wp-repeat': wp.backgroundRepeat,
     '--mwai-wp-layer-opacity': wp.opacity,
     '--mwai-accent-btn': buttonBg,
     '--mwai-accent-soft': hexToRgba(accent, activeBgAlpha),

@@ -18,6 +18,7 @@ import {
   collectUniqueCommitPaths,
   extractDiffForFile,
   filterGitHistoryByFile,
+  isNotGitRepositoryError,
   normalizeGitRelativePath,
   parseUnifiedDiff,
   type GitHistoryCommit,
@@ -90,6 +91,7 @@ export function GitHistoryPanel({
   const [commits, setCommits] = useState<GitHistoryCommit[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [repoMissing, setRepoMissing] = useState(false);
   const [usingDemoData, setUsingDemoData] = useState(false);
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
   const [newCommitHashes, setNewCommitHashes] = useState<ReadonlySet<string>>(() => new Set());
@@ -175,6 +177,7 @@ export function GitHistoryPanel({
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setRepoMissing(false);
 
     const scopeKey = `${project.id}::${project.gitBranch ?? ''}::${normalizedFilter ?? ''}`;
     const applyLoadedCommits = (rows: GitHistoryCommit[], isDemo: boolean) => {
@@ -228,8 +231,18 @@ export function GitHistoryPanel({
         }
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : String(err));
+          if (isNotGitRepositoryError(err)) {
+            setRepoMissing(true);
+            setError(null);
+          } else {
+            setRepoMissing(false);
+            setError(err instanceof Error ? err.message : String(err));
+          }
+          setCommits([]);
+          setSelectedHash(null);
+          setUsingDemoData(false);
         }
+        return;
       }
 
       const demoAll = buildDemoGitHistory(currentProject);
@@ -468,6 +481,10 @@ export function GitHistoryPanel({
               <span className="truncate">{normalizedFilter}</span>
               <X className="h-3 w-3 shrink-0" />
             </button>
+          ) : repoMissing ? (
+            <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+              Репозиторий не найден
+            </span>
           ) : (
             <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
               Вся история ({commits.length})
@@ -576,6 +593,38 @@ export function GitHistoryPanel({
         </div>
       )}
 
+      {repoMissing && !loading ? (
+        <div
+          data-testid="git-not-repo-placeholder"
+          className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 p-6 text-center"
+        >
+          <div className="flex h-11 w-11 items-center justify-center rounded-full border border-slate-300/70 bg-slate-100/80 text-slate-500 dark:border-slate-700/80 dark:bg-slate-900/70 dark:text-slate-400">
+            <GitBranch className="h-5 w-5" />
+          </div>
+          <div className="space-y-1 max-w-sm">
+            <div className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+              Git-репозиторий не подключён
+            </div>
+            <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              Для этого проекта пока нет инициализированного Git-репозитория.
+            </p>
+            {project.gitDirOverride?.trim() && (
+              <p className="break-all rounded-md border border-slate-200/80 bg-slate-100/70 px-2 py-1 font-mono text-[0.65625rem] text-slate-600 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+                {project.gitDirOverride.trim()}
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            data-testid="git-not-repo-retry-btn"
+            onClick={() => setRefreshTick((n) => n + 1)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300/80 bg-white/85 px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Проверить снова
+          </button>
+        </div>
+      ) : (
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {showList && (
           <div
@@ -808,6 +857,7 @@ export function GitHistoryPanel({
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }

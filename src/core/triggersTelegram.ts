@@ -3,6 +3,10 @@ import type {
   TelegramTriggerConfig,
   TriggerEventKind,
 } from '../types/mwai';
+import {
+  DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE,
+  renderTemplateString,
+} from './templateVariables';
 
 export interface TriggerEventPayload {
   kind: TriggerEventKind;
@@ -1027,7 +1031,10 @@ const DEFAULT_EXPECTED_ACTION: Partial<Record<TriggerEventKind, string>> = {
   agent_error: 'уточните задачу или проверьте провайдера/доступ.',
 };
 
-export function formatTelegramTriggerMessage(payload: TriggerEventPayload): string {
+export function formatTelegramTriggerMessage(
+  payload: TriggerEventPayload,
+  customTemplate?: string | null,
+): string {
   const emoji = KIND_EMOJI[payload.kind] || '🔔';
   const shortSummary = summarizeForTelegramMessage(payload.summary, 420);
   const expected =
@@ -1035,23 +1042,37 @@ export function formatTelegramTriggerMessage(payload: TriggerEventPayload): stri
       ? payload.actionRequired.trim()
       : DEFAULT_EXPECTED_ACTION[payload.kind] || '';
 
+  const deviceName = (payload.deviceName || '').trim();
   const deviceLine = formatTelegramDeviceLine(payload.deviceName);
-  const lines = [
-    `${emoji} mwai · ${payload.projectName}`,
-    ...(deviceLine ? [deviceLine] : []),
-    payload.title.trim(),
-  ];
-  if (shortSummary) {
-    lines.push(`Итог: ${shortSummary}`);
-  }
-  if (expected) {
-    lines.push(`Ожидается от вас: ${expected}`);
-  }
-  if (payload.url) {
-    lines.push(`🔗 ${payload.url}`);
-  }
-  lines.push('💡 Напишите /help (или /manual), и я пришлю доступные команды с примерами.');
-  return lines.join('\n').slice(0, 1500);
+  const url = (payload.url || '').trim();
+  const title = payload.title.trim();
+  const nowTime = new Date().toLocaleTimeString('ru-RU', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+
+  const template = customTemplate?.trim() || DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE;
+  const rendered = renderTemplateString(
+    template,
+    {
+      emoji,
+      project_name: payload.projectName,
+      event_kind: payload.kind,
+      title,
+      summary: shortSummary,
+      summary_line: shortSummary ? `Итог: ${shortSummary}` : '',
+      action_required: expected,
+      action_line: expected ? `Ожидается от вас: ${expected}` : '',
+      device_name: deviceName,
+      device_line: deviceLine,
+      url,
+      url_line: url ? `🔗 ${url}` : '',
+      timestamp: nowTime,
+    },
+    { dropEmptyTokenLines: true },
+  );
+  return rendered.slice(0, 1500);
 }
 
 export function buildCiFailureDigestMarkdown(params: {

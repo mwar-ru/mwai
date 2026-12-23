@@ -409,6 +409,7 @@ export interface TelegramTriggerConfig {
   relayUrl?: string;
   relayAuthToken?: string;
   relayShowAllDevices?: boolean;
+  notificationTemplate?: string;
   events: Record<TriggerEventKind, boolean>;
   profile?: TelegramBotProfileDraft;
 }

@@ -149,6 +149,7 @@ interface AgentWorkspaceBarProps {
   onOpenProjectSettings?: () => void;
   bannersOnly?: boolean;
   hideWatchBannerWhenInTopBar?: boolean;
+  hidePlanBannerWhenInTopBar?: boolean;
 }
 
 export function AgentWorkspaceBar({
@@ -177,6 +178,7 @@ export function AgentWorkspaceBar({
   onOpenProjectSettings,
   bannersOnly = false,
   hideWatchBannerWhenInTopBar = false,
+  hidePlanBannerWhenInTopBar = false,
 }: AgentWorkspaceBarProps) {
   const [draggedTab, setDraggedTab] = useState<AgentPanelKey | null>(null);
   const [dragOverTab, setDragOverTab] = useState<AgentPanelKey | null>(null);
@@ -569,9 +571,12 @@ export function AgentWorkspaceBar({
       </div>
       )}
 
-      {/* Plan policy read-only reminder */}
-      {project.policy === 'plan' && (
-        <div className="border-t border-amber-300/70 bg-amber-50/90 px-3 py-1 text-[0.71875rem] text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200">
+      {/* Plan policy read-only reminder (hidden when already rendered inline in wide TopBar) */}
+      {project.policy === 'plan' && !hidePlanBannerWhenInTopBar && (
+        <div
+          data-testid="agent-plan-banner"
+          className="border-t border-amber-300/70 bg-amber-50/90 px-3 py-1 text-[0.71875rem] text-amber-950 dark:border-amber-500/30 dark:bg-amber-950/30 dark:text-amber-200"
+        >
           Режим <strong>Plan</strong>: мутирующие операции с файлами, Git-запись и локальный shell
           заблокированы.
         </div>

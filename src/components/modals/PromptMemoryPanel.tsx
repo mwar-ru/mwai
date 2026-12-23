@@ -37,6 +37,7 @@ import {
   updatePromptTemplate,
 } from '../../core/promptMemory';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
+import { TemplateVariablesPicker } from '../ui/TemplateVariablesPicker';
 
 interface PromptMemoryPanelProps {
   promptTemplates?: PromptTemplatesConfig;
@@ -54,6 +55,7 @@ interface PromptMemoryPanelProps {
   }) => void;
   onUpdateRule: (ruleId: string, patch: Partial<SelfLearningRule>) => void;
   onDeleteRule: (ruleId: string) => void;
+  resetKey?: string;
 }
 
 const CATEGORY_LABELS: Record<SelfLearningCategory, string> = {
@@ -75,6 +77,7 @@ export function PromptMemoryPanel({
   onAddRule,
   onUpdateRule,
   onDeleteRule,
+  resetKey,
 }: PromptMemoryPanelProps) {
   const [subTab, setSubTab] = useState<'templates' | 'memory'>('templates');
   const [templateKind, setTemplateKind] = useState<'agent' | 'chat' | 'protocol'>('agent');
@@ -205,9 +208,9 @@ export function PromptMemoryPanel({
   );
 
   return (
-    <div className="space-y-4 text-xs" data-testid="prompt-memory-panel">
+    <div className="flex flex-1 min-h-0 flex-col gap-3 text-xs" data-testid="prompt-memory-panel">
       {/* Top segmented switcher */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
         <div
           role="tablist"
           aria-label="Подразделы инструкций и памяти"
@@ -257,8 +260,8 @@ export function PromptMemoryPanel({
       </div>
 
       {subTab === 'templates' && (
-        <div className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-1 min-h-0 flex-col gap-3">
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
             <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-slate-300/80 bg-white/70 p-0.5 dark:border-slate-800 dark:bg-slate-900/70">
               <button
                 type="button"
@@ -408,27 +411,24 @@ export function PromptMemoryPanel({
 
           {templateKind !== 'protocol' ? (
             <>
-              <p className="text-[0.71875rem] leading-relaxed text-slate-600 dark:text-slate-400">
-                Вы редактируете непосредственно основной системный промпт без скрытых обёрток.
-                При обновлении приложения ваши ручные правки сохраняются.
-              </p>
-
-              {/* Variable chips */}
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[0.65625rem] font-medium text-slate-500 dark:text-slate-400">
-                  Переменные:
-                </span>
-                {availableVars.map((v) => (
-                  <button
-                    key={v.token}
-                    type="button"
-                    title={v.label}
-                    onClick={() => handleInsertVariable(v.token, false)}
-                    className="rounded border border-slate-300/90 bg-white/80 px-1.5 py-0.5 font-mono text-[0.65625rem] text-sky-700 hover:border-sky-400 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-900 dark:text-sky-300 dark:hover:border-sky-500/60"
-                  >
-                    {v.token}
-                  </button>
-                ))}
+              <div className="flex shrink-0 flex-wrap items-center justify-between gap-2">
+                <p className="text-[0.71875rem] leading-relaxed text-slate-600 dark:text-slate-400">
+                  Вы редактируете непосредственно основной системный промпт без скрытых обёрток.
+                  При обновлении приложения ваши ручные правки сохраняются.
+                </p>
+                <TemplateVariablesPicker
+                  title={templateKind === 'agent' ? 'Переменные промпта Агента' : 'Переменные промпта Чата'}
+                  description="Кликните по переменной, чтобы вставить её в позицию курсора."
+                  variables={availableVars.map((v) => ({
+                    token: v.token,
+                    key: v.token.replace(/[{}]/g, ''),
+                    label: v.label,
+                    example: '',
+                  }))}
+                  onInsert={(token) => handleInsertVariable(token, false)}
+                  resetKey={`${resetKey ?? ''}:${subTab}:${templateKind}`}
+                  testId="prompt-base-vars"
+                />
               </div>
 
               <textarea
@@ -442,7 +442,7 @@ export function PromptMemoryPanel({
                     : 'Базовая системная инструкция Чата'
                 }
                 data-testid="base-template-textarea"
-                className="w-full rounded-xl border border-slate-300 bg-white/90 p-3 font-mono text-[0.71875rem] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/90 dark:text-slate-100"
+                className="w-full flex-1 min-h-[300px] resize-y rounded-xl border border-slate-300 bg-white/90 p-3 font-mono text-[0.71875rem] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/90 dark:text-slate-100"
               />
 
               {showDefaultSource && (
@@ -480,8 +480,8 @@ export function PromptMemoryPanel({
               )}
             </>
           ) : (
-            <div className="space-y-3" data-testid="protocol-prompts-section">
-              <div className="flex flex-wrap items-start justify-between gap-2 rounded-xl border border-amber-400/70 bg-amber-50/85 px-3.5 py-2.5 dark:border-amber-500/45 dark:bg-amber-950/40">
+            <div className="flex flex-1 min-h-0 flex-col gap-3" data-testid="protocol-prompts-section">
+              <div className="flex shrink-0 flex-wrap items-start justify-between gap-2 rounded-xl border border-amber-400/70 bg-amber-50/85 px-3.5 py-2.5 dark:border-amber-500/45 dark:bg-amber-950/40">
                 <div className="flex items-start gap-2.5 min-w-0">
                   <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
                   <div className="space-y-0.5">
@@ -506,8 +506,8 @@ export function PromptMemoryPanel({
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-[260px_minmax(0,1fr)] items-start">
-                <div className="divide-y divide-slate-200/80 rounded-xl border border-slate-200 bg-white/75 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/55">
+              <div className="grid flex-1 min-h-0 grid-cols-1 gap-3 lg:grid-cols-[260px_minmax(0,1fr)] items-stretch">
+                <div className="divide-y divide-slate-200/80 overflow-y-auto rounded-xl border border-slate-200 bg-white/75 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/55">
                   {PROMPT_PROTOCOL_ITEMS.map((item) => {
                     const itemModified = isPromptTemplateModified(promptTemplates, item.key);
                     const itemOutdated = isPromptDefaultUpdatedSinceEdit(promptTemplates, item.key);
@@ -552,8 +552,8 @@ export function PromptMemoryPanel({
                   })}
                 </div>
 
-                <div className="space-y-2.5 rounded-xl border border-slate-200 bg-white/75 p-3 dark:border-slate-800 dark:bg-slate-900/55">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex min-h-0 flex-1 flex-col gap-2.5 rounded-xl border border-slate-200 bg-white/75 p-3 dark:border-slate-800 dark:bg-slate-900/55">
+                  <div className="flex shrink-0 flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="text-[0.75rem] font-semibold text-slate-900 dark:text-slate-100">
                         {activeProtocolMeta.title}
@@ -563,6 +563,20 @@ export function PromptMemoryPanel({
                       </p>
                     </div>
                     <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                      {activeProtocolMeta.variables && activeProtocolMeta.variables.length > 0 && (
+                        <TemplateVariablesPicker
+                          title="Переменные служебного промпта"
+                          variables={activeProtocolMeta.variables.map((v) => ({
+                            token: v.token,
+                            key: v.token.replace(/[{}]/g, ''),
+                            label: v.label,
+                            example: '',
+                          }))}
+                          onInsert={(token) => handleInsertVariable(token, true)}
+                          resetKey={`${resetKey ?? ''}:${subTab}:${templateKind}:${selectedProtocolKey}`}
+                          testId="prompt-protocol-vars"
+                        />
+                      )}
                       <button
                         type="button"
                         data-testid="protocol-toggle-default"
@@ -585,33 +599,14 @@ export function PromptMemoryPanel({
                     </div>
                   </div>
 
-                  {activeProtocolMeta.variables && activeProtocolMeta.variables.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[0.65625rem] font-medium text-slate-500 dark:text-slate-400">
-                        Переменные:
-                      </span>
-                      {activeProtocolMeta.variables.map((v) => (
-                        <button
-                          key={v.token}
-                          type="button"
-                          title={v.label}
-                          onClick={() => handleInsertVariable(v.token, true)}
-                          className="rounded border border-slate-300/90 bg-white/80 px-1.5 py-0.5 font-mono text-[0.65625rem] text-sky-700 hover:border-sky-400 hover:bg-sky-50 dark:border-slate-700 dark:bg-slate-900 dark:text-sky-300 dark:hover:border-sky-500/60"
-                        >
-                          {v.token}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
                   <textarea
                     ref={protocolTextareaRef}
-                    rows={6}
+                    rows={8}
                     value={activeTemplateValue}
                     onChange={(e) => handleChangeTemplate(e.target.value, selectedProtocolKey)}
                     aria-label={activeProtocolMeta.title}
                     data-testid="protocol-template-textarea"
-                    className="w-full rounded-lg border border-slate-300 bg-white/95 p-2.5 font-mono text-[0.71875rem] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/95 dark:text-slate-100"
+                    className="w-full flex-1 min-h-[240px] resize-y rounded-lg border border-slate-300 bg-white/95 p-2.5 font-mono text-[0.71875rem] leading-relaxed text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950/95 dark:text-slate-100"
                   />
 
                   {showDefaultSource && (

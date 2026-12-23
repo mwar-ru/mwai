@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
   Bot,
@@ -65,10 +65,15 @@ import {
   createDefaultWebhookChannel,
   validateWebhookUrl,
 } from '../../core/notificationChannels';
+import {
+  DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE,
+  TEMPLATE_VARIABLE_SETS,
+} from '../../core/templateVariables';
 import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
 import { PathPickerInput } from '../ui/PathPickerInput';
+import { TemplateVariablesPicker } from '../ui/TemplateVariablesPicker';
 
 interface WatchTelegramSettingsPanelProps {
   settings: SettingsState;
@@ -92,6 +97,7 @@ interface WatchTelegramSettingsPanelProps {
   onTestNotificationChannel?: (channel: NotificationChannelConfig) => Promise<string>;
   onOpenSystemSettings?: () => void;
   onOpenProvidersSettings?: () => void;
+  resetKey?: string;
 }
 
 const HOOK_FILTER_ORDER: Array<'all' | TelegramHookEventCategory> = [
@@ -157,7 +163,31 @@ export function WatchTelegramSettingsPanel({
   onTestNotificationChannel,
   onOpenSystemSettings,
   onOpenProvidersSettings,
+  resetKey,
 }: WatchTelegramSettingsPanelProps) {
+  const watchDigestInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const tgTemplateInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const insertTokenIntoTextarea = (
+    el: HTMLTextAreaElement | null,
+    currentValue: string,
+    token: string,
+    commit: (next: string) => void,
+  ) => {
+    if (!el) {
+      commit(currentValue ? `${currentValue}\n${token}` : token);
+      return;
+    }
+    const start = el.selectionStart ?? currentValue.length;
+    const end = el.selectionEnd ?? start;
+    const next = currentValue.slice(0, start) + token + currentValue.slice(end);
+    commit(next);
+    window.requestAnimationFrame(() => {
+      el.focus();
+      const pos = start + token.length;
+      el.setSelectionRange(pos, pos);
+    });
+  };
   const tg: TelegramTriggerConfig = {
     ...createDefaultTelegramTriggerConfig(),
     ...(settings.telegramConfig ?? {}),
@@ -538,25 +568,43 @@ export function WatchTelegramSettingsPanel({
         </label>
 
         <div>
-          <div className="mb-1 flex items-center justify-between gap-2">
+          <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
             <label
               htmlFor="watch-digest-template-input"
               className="font-medium text-slate-700 dark:text-slate-300"
             >
               Шаблон Markdown-сводки Watch (по умолчанию)
             </label>
-            <button
-              type="button"
-              onClick={() =>
-                onUpdateSettings({ watchDigestTemplate: DEFAULT_WATCH_DIGEST_TEMPLATE })
-              }
-              className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[0.6875rem] text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
-            >
-              <RotateCcw className="h-3 w-3" />
-              Сбросить шаблон
-            </button>
+            <div className="flex items-center gap-1.5">
+              <TemplateVariablesPicker
+                title={TEMPLATE_VARIABLE_SETS.watch_digest.title}
+                description={TEMPLATE_VARIABLE_SETS.watch_digest.description}
+                variables={TEMPLATE_VARIABLE_SETS.watch_digest.variables}
+                onInsert={(token) =>
+                  insertTokenIntoTextarea(
+                    watchDigestInputRef.current,
+                    settings.watchDigestTemplate ?? DEFAULT_WATCH_DIGEST_TEMPLATE,
+                    token,
+                    (next) => onUpdateSettings({ watchDigestTemplate: next }),
+                  )
+                }
+                resetKey={`${resetKey ?? ''}:watch_digest`}
+                testId="watch-digest-vars"
+              />
+              <button
+                type="button"
+                onClick={() =>
+                  onUpdateSettings({ watchDigestTemplate: DEFAULT_WATCH_DIGEST_TEMPLATE })
+                }
+                className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[0.6875rem] text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <RotateCcw className="h-3 w-3" />
+                Сбросить шаблон
+              </button>
+            </div>
           </div>
           <AutoGrowTextarea
+            ref={watchDigestInputRef}
             id="watch-digest-template-input"
             data-testid="watch-digest-template-input"
             value={settings.watchDigestTemplate ?? DEFAULT_WATCH_DIGEST_TEMPLATE}
@@ -565,13 +613,6 @@ export function WatchTelegramSettingsPanel({
             maxHeightPx={320}
             className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-[0.71875rem] leading-relaxed text-slate-800 outline-none focus:border-teal-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
           />
-          <p className="mt-1 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-            Переменные: <code>{'{{project_name}}'}</code>, <code>{'{{updated_at}}'}</code>,{' '}
-            <code>{'{{remote_repo}}'}</code>, <code>{'{{root_path}}'}</code>,{' '}
-            <code>{'{{branch}}'}</code>, <code>{'{{ci_status}}'}</code>,{' '}
-            <code>{'{{overview}}'}</code>, <code>{'{{recent_changes}}'}</code>,{' '}
-            <code>{'{{alerts}}'}</code>, <code>{'{{plan_summary}}'}</code>.
-          </p>
         </div>
       </section>
 
@@ -1392,6 +1433,56 @@ export function WatchTelegramSettingsPanel({
                 </span>
               </span>
             </label>
+          </div>
+
+          {/* Customizable Telegram notification template */}
+          <div className="pt-1">
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+              <label
+                htmlFor="tg-notification-template-input"
+                className="font-medium text-slate-700 dark:text-slate-300"
+              >
+                Шаблон уведомлений Telegram
+              </label>
+              <div className="flex items-center gap-1.5">
+                <TemplateVariablesPicker
+                  title={TEMPLATE_VARIABLE_SETS.telegram_notification.title}
+                  description={TEMPLATE_VARIABLE_SETS.telegram_notification.description}
+                  variables={TEMPLATE_VARIABLE_SETS.telegram_notification.variables}
+                  onInsert={(token) =>
+                    insertTokenIntoTextarea(
+                      tgTemplateInputRef.current,
+                      tg.notificationTemplate ?? DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE,
+                      token,
+                      (next) => patchTelegram({ notificationTemplate: next }),
+                    )
+                  }
+                  resetKey={`${resetKey ?? ''}:telegram_notification`}
+                  testId="tg-template-vars"
+                />
+                <button
+                  type="button"
+                  data-testid="tg-template-reset-btn"
+                  onClick={() =>
+                    patchTelegram({ notificationTemplate: DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE })
+                  }
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[0.6875rem] text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800"
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  Сбросить
+                </button>
+              </div>
+            </div>
+            <AutoGrowTextarea
+              ref={tgTemplateInputRef}
+              id="tg-notification-template-input"
+              data-testid="tg-notification-template-input"
+              value={tg.notificationTemplate ?? DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE}
+              onChange={(e) => patchTelegram({ notificationTemplate: e.target.value })}
+              minRows={5}
+              maxHeightPx={260}
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-[0.71875rem] leading-relaxed text-slate-800 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            />
           </div>
 
           <div

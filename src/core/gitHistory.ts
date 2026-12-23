@@ -347,7 +347,7 @@ export function buildDemoGitHistory(project: ProjectSession | undefined): GitHis
   const secondaryFile = allPaths[1] || 'src/main.ts';
   const tertiaryFile = allPaths[2] || 'README.md';
 
-  const sampleRefsHead = ['HEAD -> ' + branch, 'tag: v0.5.4'];
+  const sampleRefsHead = ['HEAD -> ' + branch, 'tag: v0.5.5'];
 
   const commits: GitHistoryCommit[] = [
     {
@@ -395,8 +395,8 @@ export function buildDemoGitHistory(project: ProjectSession | undefined): GitHis
         `@@ -1,6 +1,11 @@`,
         ` # ${name}`,
         ` `,
-        `-Версия: 0.5.3`,
-        `+Версия: 0.5.4`,
+        `-Версия: 0.5.4`,
+        `+Версия: 0.5.5`,
         `+`,
         `+## История изменений`,
         `+- Универсальный переключатель блоков (включая Диалог)`,
@@ -510,3 +510,18 @@ export function buildDemoGitHistory(project: ProjectSession | undefined): GitHis
     };
   });
 }
+
+/**
+ * Detects Git errors indicating that the project folder or configured external
+ * `gitDirOverride` does not contain an initialized repository yet.
+ */
+export function isNotGitRepositoryError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  return (
+    msg.includes('not a git repository') ||
+    msg.includes('не является git-репозиторием') ||
+    msg.includes('не найден git-репозиторий') ||
+    msg.includes('does not have any commits yet')
+  );
+}
+

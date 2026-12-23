@@ -1034,6 +1034,7 @@ export default function App() {
   const [activePreviewCommitHash, setActivePreviewCommitHash] = useState<string | null>(null);
   const previewReqNonceRef = useRef(0);
   const [watchInlineInTopBar, setWatchInlineInTopBar] = useState(false);
+  const [planInlineInTopBar, setPlanInlineInTopBar] = useState(false);
   const mainWorkspaceRef = useRef<HTMLElement | null>(null);
   const [measuredWorkspaceWidth, setMeasuredWorkspaceWidth] = useState<number>(0);
   const fallbackWorkspaceWidth = computeAvailableWorkspaceWidth(
@@ -8949,7 +8950,7 @@ export default function App() {
         const msgPayload = ch.includeDeviceSignature
           ? signedPayload
           : { ...effectivePayload, deviceName: undefined };
-        const text = formatTelegramTriggerMessage(msgPayload);
+        const text = formatTelegramTriggerMessage(msgPayload, cfg?.notificationTemplate);
 
         if (!isTauriRuntime()) {
           const previewDocs = ch.attachMarkdownDigest
@@ -9176,13 +9177,17 @@ export default function App() {
           chatId,
           action: 'test_channel',
           summary: `[Превью · ${channel.name}] Тест Telegram-канала`,
-          rawPreview: formatTelegramTriggerMessage(samplePayload),
+          rawPreview: formatTelegramTriggerMessage(
+            samplePayload,
+            settingsRef.current.telegramConfig?.notificationTemplate,
+          ),
         });
         return `В веб-превью сформировано тестовое уведомление для «${channel.name}» (chat ${chatId}).`;
       }
       if (!token) throw new Error('Укажите токен Telegram-бота (@BotFather).');
       const text = formatTelegramTriggerMessage(
         channel.includeDeviceSignature ? samplePayload : { ...samplePayload, deviceName: undefined },
+        settingsRef.current.telegramConfig?.notificationTemplate,
       );
       await invokeBackend('telegram_send_message', {
         botToken: token,
@@ -9295,7 +9300,7 @@ export default function App() {
       }),
     };
 
-    const sampleText = formatTelegramTriggerMessage(samplePayload);
+    const sampleText = formatTelegramTriggerMessage(samplePayload, cfg?.notificationTemplate);
     if (!isTauriRuntime()) {
       appendLog('info', 'telegram::test', `Тестовое сообщение и .md-файл сформированы для чата ${chatId} (веб-превью).`);
       recordTelegramHookLog({
@@ -13258,6 +13263,7 @@ export default function App() {
                   void pollCiWatchForProject(activeProject.id, true);
                 },
                 onWatchInlineChange: setWatchInlineInTopBar,
+                onPlanInlineChange: setPlanInlineInTopBar,
                 feedVisible: collectTreePanels(workspaceSplitTree).includes('feed'),
                 onToggleFeedPane: handleToggleFeedPane,
               }
@@ -13406,6 +13412,7 @@ export default function App() {
             <AgentWorkspaceBar
               bannersOnly
               hideWatchBannerWhenInTopBar={watchInlineInTopBar}
+              hidePlanBannerWhenInTopBar={planInlineInTopBar}
               project={activeProject}
               sideTab={agentSideTab}
               isWideMultiColumn={canUseSplitWorkspace}

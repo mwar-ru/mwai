@@ -9,6 +9,7 @@ import {
   extractDiffForFile,
   filterGitHistoryByFile,
   filterSearchableListItems,
+  isNotGitRepositoryError,
   MIN_GIT_DESC_HEIGHT_PX,
   MIN_GIT_DIFF_AREA_HEIGHT_PX,
   parseUnifiedDiff,
@@ -105,3 +106,18 @@ test('clampGitDescriptionHeight always keeps diff area visible and computeSingle
   assert.equal(computeSingleLineFitCount([80, 90, 100], 270, 4, 88), 2);
   assert.equal(computeSingleLineFitCount([120, 120, 120], 200, 4, 88), 0);
 });
+
+test('isNotGitRepositoryError recognizes missing or uninitialized git repositories', () => {
+  assert.equal(
+    isNotGitRepositoryError(
+      new Error("fatal: not a git repository: 'C:\\Other\\AI\\Builds\\GitRepos\\mwPyScrMgr.git'"),
+    ),
+    true,
+  );
+  assert.equal(
+    isNotGitRepositoryError('fatal: your current branch main does not have any commits yet'),
+    true,
+  );
+  assert.equal(isNotGitRepositoryError('network timeout while fetching remote'), false);
+});
+

@@ -53,6 +53,7 @@ export interface TopBarAgentControls {
   onOpenWatchDigest?: () => void;
   onCheckCiWatchNow?: () => void;
   onWatchInlineChange?: (inline: boolean) => void;
+  onPlanInlineChange?: (inline: boolean) => void;
   feedVisible?: boolean;
   onToggleFeedPane?: () => void;
 }
@@ -185,8 +186,11 @@ export function TopBar({
   const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
   const showPanelLabelsInline = headerWidth >= 1380;
   const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1260;
+  const planActive = mode === 'agent' && agentControls?.project.policy === 'plan';
   const watchActive = mode === 'agent' && agentControls?.project.policy === 'watch';
   const ciWatchActive = mode === 'agent' && Boolean(agentControls?.project.ciWatch);
+  const showPlanInline = planActive && headerWidth >= 980;
+  const showPlanFull = planActive && headerWidth >= 1320;
   const showWatchInline = watchActive && headerWidth >= 1080;
   const showWatchFull = watchActive && headerWidth >= 1340;
   const showCiWatchInline = ciWatchActive && headerWidth >= 1120;
@@ -195,6 +199,10 @@ export function TopBar({
   useEffect(() => {
     agentControls?.onWatchInlineChange?.(showWatchInline);
   }, [showWatchInline, agentControls?.onWatchInlineChange]);
+
+  useEffect(() => {
+    agentControls?.onPlanInlineChange?.(showPlanInline);
+  }, [showPlanInline, agentControls?.onPlanInlineChange]);
 
   // Expand topbar drawer ONLY when there are genuinely collapsed controls/info not shown inline
   const hasCollapsedChatControls =
@@ -677,6 +685,17 @@ export function TopBar({
           )}
 
           {showAnalyticsInline && analyticsSlot}
+
+          {showPlanInline && (
+            <span
+              data-testid="topbar-plan-inline"
+              title="Режим Plan: мутирующие операции с файлами, Git-запись и локальный shell заблокированы."
+              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-amber-400/60 bg-amber-500/15 px-1.5 py-0.5 text-[0.6875rem] font-semibold text-amber-900 dark:border-amber-500/45 dark:bg-amber-950/50 dark:text-amber-200 whitespace-nowrap"
+            >
+              <ListChecks className="h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+              <span>{showPlanFull ? 'Plan · только чтение' : 'RO'}</span>
+            </span>
+          )}
 
           {showWatchInline && agentControls && (() => {
             const ws = agentControls.project.watchState;

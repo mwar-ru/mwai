@@ -11,6 +11,7 @@ import {
   buildDemoGitHistory,
   extractDiffForFile,
   filterGitHistoryByFile,
+  isNotGitRepositoryError,
   normalizeGitRelativePath,
   parseUnifiedDiff,
   type GitHistoryCommit,
@@ -40,6 +41,8 @@ export function FileGitPreviewPane({
 }: FileGitPreviewPaneProps) {
   const [commits, setCommits] = useState<GitHistoryCommit[]>([]);
   const [loading, setLoading] = useState(false);
+  const [repoMissing, setRepoMissing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [diffText, setDiffText] = useState('');
   const [diffLoading, setDiffLoading] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -60,6 +63,8 @@ export function FileGitPreviewPane({
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setRepoMissing(false);
+    setLoadError(null);
 
     const load = async () => {
       const currentProject = projectRef.current;
@@ -74,8 +79,18 @@ export function FileGitPreviewPane({
           }
           return;
         }
-      } catch {
-        // fall through to demo fallback
+      } catch (err) {
+        if (cancelled) return;
+        if (isNotGitRepositoryError(err)) {
+          setRepoMissing(true);
+          setLoadError(null);
+        } else {
+          setRepoMissing(false);
+          setLoadError(err instanceof Error ? err.message : String(err));
+        }
+        setCommits([]);
+        onSelectCommitHashRef.current(null);
+        return;
       }
 
       const demoAll = buildDemoGitHistory(currentProject);
@@ -238,7 +253,11 @@ export function FileGitPreviewPane({
                 </>
               ) : (
                 <span className="text-slate-500">
-                  {loading ? 'Загрузка истории…' : 'Нет коммитов'}
+                  {loading
+                    ? 'Загрузка истории…'
+                    : repoMissing
+                      ? 'Репозиторий не подключён'
+                      : 'Нет коммитов'}
                 </span>
               )}
             </span>
@@ -305,6 +324,21 @@ export function FileGitPreviewPane({
       <div className="min-h-0 flex-1 overflow-y-auto">
         {loading && commits.length === 0 ? (
           <div className="p-4 text-center text-xs text-slate-500">Загрузка версий Git…</div>
+        ) : repoMissing ? (
+          <div
+            data-testid="files-git-not-repo-placeholder"
+            className="flex flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300/80 p-5 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400"
+          >
+            <History className="h-5 w-5 opacity-60" />
+            <span className="font-medium text-slate-700 dark:text-slate-200">
+              Git-репозиторий не подключён
+            </span>
+            <span>Для этого проекта история версий пока недоступна.</span>
+          </div>
+        ) : loadError ? (
+          <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-700 dark:text-rose-300">
+            {loadError}
+          </div>
         ) : !activeCommit ? (
           <div className="flex flex-col items-center justify-center gap-1.5 rounded-lg border border-dashed border-slate-300/80 p-5 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
             <History className="h-5 w-5 opacity-60" />

@@ -99,6 +99,7 @@ import {
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
+import { DeferredNumberInput } from '../ui/DeferredNumberInput';
 import { PathPickerInput } from '../ui/PathPickerInput';
 import { McpToolsInspector } from './McpToolsInspector';
 import { PromptMemoryPanel } from './PromptMemoryPanel';
@@ -1090,7 +1091,13 @@ export function SettingsDrawer({
             })}
           </nav>
 
-          <div className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden p-3 space-y-4 sm:p-5">
+          <div
+            className={`flex-1 min-w-0 overflow-x-hidden p-3 sm:p-5 ${
+              section === 'prompts_memory' || section === 'updates_logs'
+                ? 'flex flex-col min-h-0 overflow-y-auto xl:overflow-hidden'
+                : 'overflow-y-auto space-y-4'
+            }`}
+          >
             {section === 'hub' && (
               <div className="space-y-3">
                 <div
@@ -1976,6 +1983,7 @@ export function SettingsDrawer({
               onAddRule={onAddSelfLearningRule}
               onUpdateRule={onUpdateSelfLearningRule}
               onDeleteRule={onDeleteSelfLearningRule}
+              resetKey={section}
             />
           )}
 
@@ -3058,22 +3066,23 @@ export function SettingsDrawer({
                       <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Max tokens
                       </span>
-                      <input
-                        type="number"
-                        step="256"
+                      <DeferredNumberInput
+                        step={256}
                         min={256}
                         max={131072}
+                        fallback={4096}
+                        allowEmpty
                         placeholder="авто"
-                        value={settings.generationParams?.maxTokens ?? ''}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
+                        value={settings.generationParams?.maxTokens ?? undefined}
+                        testId="settings-max-tokens-input"
+                        onCommit={(next) =>
                           onUpdateSettings({
                             generationParams: {
                               ...settings.generationParams,
-                              maxTokens: raw === '' ? undefined : Math.max(256, Number(raw)),
+                              maxTokens: next,
                             },
-                          });
-                        }}
+                          })
+                        }
                         className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
                       />
                     </label>
@@ -3081,17 +3090,15 @@ export function SettingsDrawer({
                       <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
                         Авто-сжатие %
                       </span>
-                      <input
-                        type="number"
+                      <DeferredNumberInput
                         min={55}
                         max={95}
+                        fallback={78}
                         value={settings.autoCompactThresholdPct ?? 78}
-                        onChange={(e) =>
+                        testId="settings-auto-compact-input"
+                        onCommit={(next) =>
                           onUpdateSettings({
-                            autoCompactThresholdPct: Math.max(
-                              55,
-                              Math.min(95, Number(e.target.value) || 78),
-                            ),
+                            autoCompactThresholdPct: next ?? 78,
                           })
                         }
                         className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
@@ -4093,6 +4100,8 @@ export function SettingsDrawer({
                       backgroundColor: 'var(--mwai-canvas-bg)',
                       backgroundImage: 'var(--mwai-wp-image)',
                       backgroundSize: 'var(--mwai-wp-size)',
+                      backgroundRepeat: 'var(--mwai-wp-repeat)',
+                      backgroundPosition: 'center',
                     }}
                   >
                     <div className="rounded-lg border px-2.5 py-1.5 text-[0.6875rem] text-slate-900 dark:text-slate-100 mwai-msg-user">
@@ -4167,14 +4176,9 @@ export function SettingsDrawer({
                             className="h-10 w-full mwai-swatch-preview border border-black/10 dark:border-white/10"
                             style={{
                               backgroundImage: preview.backgroundImage,
-                              backgroundSize:
-                                w.id === 'none' ||
-                                w.id === 'aurora' ||
-                                w.id === 'topo' ||
-                                w.id === 'grid' ||
-                                w.id === 'dots'
-                                  ? preview.backgroundSize
-                                  : '100% 100%, 100% 100%, 130px 130px',
+                              backgroundSize: preview.backgroundSize,
+                              backgroundRepeat: preview.backgroundRepeat,
+                              backgroundPosition: 'center',
                             }}
                           />
                           <span className="text-[0.65625rem] font-medium leading-tight">{w.label}</span>
@@ -5033,8 +5037,8 @@ export function SettingsDrawer({
           })()}
 
           {section === 'updates_logs' && (
-            <div className="grid grid-cols-1 gap-4 xl:grid-cols-2 items-start text-xs">
-              <div className="space-y-4">
+            <div className="flex flex-1 min-h-0 flex-col gap-4 xl:grid xl:grid-cols-2 xl:items-stretch text-xs">
+              <div className="min-w-0 space-y-4 xl:overflow-y-auto xl:pr-1">
               <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/60 p-4 dark:border-slate-800 dark:bg-slate-900/50">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div>
@@ -5327,17 +5331,17 @@ export function SettingsDrawer({
               <div
                 ref={systemLogRef}
                 data-testid="system-log-section"
-                className={`min-w-0 rounded-xl transition-shadow duration-300 ${
+                className={`flex min-h-[280px] min-w-0 flex-1 flex-col rounded-xl transition-shadow duration-300 xl:min-h-0 ${
                   systemLogHighlight ? 'ring-2 ring-sky-500/80 ring-offset-2 ring-offset-transparent' : ''
                 }`}
               >
-                <div className="mb-2 flex items-center justify-between gap-2 font-semibold text-slate-800 dark:text-slate-200">
+                <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-2 font-semibold text-slate-800 dark:text-slate-200">
                   <span>Системный журнал (SystemLogView)</span>
                   <span className="font-mono text-[0.65625rem] font-normal text-slate-500 dark:text-slate-400">
                     F11 — полный экран · F12 — журнал · Ctrl++/-/0 — масштаб
                   </span>
                 </div>
-                <div className="w-full max-w-full max-h-[60dvh] overflow-y-auto space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[0.6875rem] text-slate-200 dark:border-slate-800">
+                <div className="w-full max-w-full flex-1 min-h-0 overflow-y-auto space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[0.6875rem] text-slate-200 dark:border-slate-800">
                   {logs.map((log) => (
                     <div
                       key={log.id}
@@ -5390,6 +5394,7 @@ export function SettingsDrawer({
               onTestNotificationChannel={onTestNotificationChannel}
               onOpenSystemSettings={() => setSection('system')}
               onOpenProvidersSettings={() => setSection('providers')}
+              resetKey={section}
             />
           )}
           </div>

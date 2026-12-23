@@ -78,23 +78,51 @@ test('wallpaper intensity makes doodle SVG strokes thicker and more opaque', () 
   assert.ok(WALLPAPER_OPTIONS.length >= 10);
 });
 
-test('chaotic wallpapers vary layout by seed while regular patterns stay deterministic', () => {
+test('chaotic wallpapers vary layout by seed and use non-repeating 1920x1080 canvases while regular patterns stay deterministic', () => {
   assert.equal(isRandomizedWallpaper('doodles'), true);
   assert.equal(isRandomizedWallpaper('circuit'), true);
+  assert.equal(isRandomizedWallpaper('topo'), true);
   assert.equal(isRandomizedWallpaper('grid'), false);
   assert.equal(isRandomizedWallpaper('dots'), false);
+
+  const extractSvg = (s: string) => {
+    const m = /url\("data:image\/svg\+xml,([^"]+)"\)/.exec(s);
+    return m ? decodeURIComponent(m[1]) : '';
+  };
 
   const doodlesA = buildWallpaperCss('doodles', 70, '#0ea5e9', '#6366f1', true, 12345);
   const doodlesB = buildWallpaperCss('doodles', 70, '#0ea5e9', '#6366f1', true, 67890);
   assert.notEqual(doodlesA.backgroundImage, doodlesB.backgroundImage);
+  assert.equal(doodlesA.backgroundRepeat, 'no-repeat, no-repeat, no-repeat');
+  assert.ok(extractSvg(doodlesA.backgroundImage).includes("width='1920' height='1080'"));
 
   const circuitA = buildWallpaperCss('circuit', 70, '#0ea5e9', '#6366f1', true, 12345);
   const circuitB = buildWallpaperCss('circuit', 70, '#0ea5e9', '#6366f1', true, 67890);
   assert.notEqual(circuitA.backgroundImage, circuitB.backgroundImage);
+  assert.equal(circuitA.backgroundRepeat, 'no-repeat, no-repeat, no-repeat');
+  assert.ok(extractSvg(circuitA.backgroundImage).includes("width='1920' height='1080'"));
+
+  const topoA = buildWallpaperCss('topo', 70, '#0ea5e9', '#6366f1', true, 12345);
+  const topoB = buildWallpaperCss('topo', 70, '#0ea5e9', '#6366f1', true, 67890);
+  assert.notEqual(topoA.backgroundImage, topoB.backgroundImage);
+  assert.equal(topoA.backgroundRepeat, 'no-repeat, no-repeat, no-repeat');
+  assert.ok(extractSvg(topoA.backgroundImage).includes("width='1920' height='1080'"));
 
   const gridA = buildWallpaperCss('grid', 70, '#0ea5e9', '#6366f1', true, 12345);
   const gridB = buildWallpaperCss('grid', 70, '#0ea5e9', '#6366f1', true, 67890);
   assert.equal(gridA.backgroundImage, gridB.backgroundImage);
+  assert.equal(gridA.backgroundRepeat, 'repeat');
+
+  const vars = buildThemeCssVars({
+    accentColor: '#0ea5e9',
+    accentIntensity: 70,
+    wallpaperIntensity: 60,
+    wallpaper: 'space',
+    wallpaperSeed: 99,
+    gradientEnabled: true,
+    isDark: true,
+  });
+  assert.equal(vars['--mwai-wp-repeat'], 'no-repeat, no-repeat, no-repeat');
 });
 
 test('UI scaling resolves orientation and computes proportional root font-size', () => {
