@@ -142,6 +142,7 @@ import {
   createProjectPlan,
   formatUserCommentDirective,
   getUnreadUserPlanComments,
+  reconcileStaleLeadingInProgressSteps,
   updatePlanStep,
 } from './core/agentPlan';
 import {
@@ -167,6 +168,8 @@ import {
   buildCompactionSummaryPrompt,
   estimateConversationTokens,
   extractCompactionCandidates,
+  mergeCompactedMessagesPreservingNewer,
+  resolvePostCompactionTurn,
   runThreeStageCompaction,
   shouldTriggerAutoCompact,
 } from './core/contextCompaction';
@@ -230,16 +233,21 @@ import {
   learnCapabilityFromResponse,
   learnSupportedReasoningLevelsFromError,
   loadCapabilityCache,
+  loadDefaultModel,
   loadFavoriteModelKeys,
   loadRecentModels,
   mergeDiscoveredCapabilities,
   pruneProviderCapabilities,
   recordRecentModel,
+  resolveDefaultModel,
   resolveModelCapability,
   saveCapabilityCache,
+  saveDefaultModel,
   saveFavoriteModelKeys,
   saveRecentModels,
+  toggleDefaultModel,
   toggleFavoriteModelKey,
+  type DefaultModelRef,
 } from './core/modelCapabilities';
 import {
   buildProjectFileTree,
@@ -587,12 +595,15 @@ function loadWorkspace(): PersistedWorkspace {
         const finalProviders = ensured.providers;
         const preferredProviderId = remoteBackup?.selectedProviderId ?? parsed.selectedProviderId;
         const preferredModel = remoteBackup?.selectedModel ?? parsed.selectedModel;
+        const deviceDefault = resolveDefaultModel(loadDefaultModel(), finalProviders);
         const nextSelectedProviderId =
           rawProviders.length === 0
             ? POLLINATIONS_PROVIDER_ID
             : preferredProviderId && finalProviders.some((p) => p.id === preferredProviderId)
               ? preferredProviderId
-              : finalProviders[0].id;
+              : deviceDefault
+                ? deviceDefault.provider.id
+                : finalProviders[0].id;
         const selectedOwner =
           finalProviders.find((p) => p.id === nextSelectedProviderId) || finalProviders[0];
         const nextSelectedModel =
@@ -600,7 +611,9 @@ function loadWorkspace(): PersistedWorkspace {
             ? POLLINATIONS_DEFAULT_MODEL
             : preferredModel && selectedOwner.models.includes(preferredModel)
               ? preferredModel
-              : selectedOwner.models[0];
+              : deviceDefault && deviceDefault.provider.id === selectedOwner.id
+                ? deviceDefault.modelId
+                : selectedOwner.models[0];
         return {
           mode: remoteBackup?.mode ?? nav.mode ?? (parsed.mode === 'agent' ? 'agent' : 'chat'),
           chats: chatsList,
@@ -1086,6 +1099,11 @@ export default function App() {
     const pollinationsKey = `${POLLINATIONS_PROVIDER_ID}::${POLLINATIONS_DEFAULT_MODEL}`;
     return loaded.includes(pollinationsKey) ? loaded : [pollinationsKey, ...loaded];
   });
+  const [defaultModel, setDefaultModel] = useState<DefaultModelRef | null>(() =>
+    loadDefaultModel(),
+  );
+  const defaultModelRef = useRef<DefaultModelRef | null>(defaultModel);
+  defaultModelRef.current = defaultModel;
   const [recentModels, setRecentModels] = useState<RecentModelEntry[]>(() => loadRecentModels());
   const [telegramHookLogs, setTelegramHookLogs] = useState<TelegramHookLogEntry[]>(() =>
     loadTelegramHookLogs(),
@@ -4216,6 +4234,27 @@ export default function App() {
     });
   };
 
+  const handleSetDefaultModel = (ref: DefaultModelRef | null) => {
+    const clean =
+      ref && ref.providerId.trim() && ref.modelId.trim()
+        ? { providerId: ref.providerId.trim(), modelId: ref.modelId.trim() }
+        : null;
+    defaultModelRef.current = clean;
+    setDefaultModel(clean);
+    saveDefaultModel(clean);
+    if (clean) {
+      const provName = providersRef.current.find((p) => p.id === clean.providerId)?.name ?? clean.providerId;
+      showToast(`Модель по умолчанию: ${clean.modelId} (${provName})`);
+    } else {
+      showToast('Модель по умолчанию сброшена');
+    }
+  };
+
+  const handleToggleDefaultModel = (providerId: string, modelId: string) => {
+    const next = toggleDefaultModel(defaultModelRef.current, providerId, modelId);
+    handleSetDefaultModel(next);
+  };
+
   const handleDeleteProvider = (providerId: string) => {
     if (providers.length <= 1) return;
     setProviders((prev) => {
@@ -6062,11 +6101,20 @@ export default function App() {
   ): Promise<string | null> => {
     if (!isTauriRuntime()) return null;
     const allProviders = providersRef.current;
+    const resolvedDef =
+      !providerOverride && !modelOverride
+        ? resolveDefaultModel(defaultModelRef.current, allProviders)
+        : null;
     const provider =
       providerOverride ||
+      resolvedDef?.provider ||
       allProviders.find((p) => p.id === selectedProviderIdRef.current) ||
       allProviders[0];
-    const model = modelOverride || selectedModelRef.current || provider?.models?.[0];
+    const model =
+      modelOverride ||
+      resolvedDef?.modelId ||
+      selectedModelRef.current ||
+      provider?.models?.[0];
     if (!provider || !model) return null;
 
     const cap = resolveModelCapability(capabilityCacheRef.current, provider, model);
@@ -6156,6 +6204,7 @@ export default function App() {
       selectedProviderId: selectedProviderIdRef.current,
       selectedModel: selectedModelRef.current,
       favoriteModelKeys,
+      defaultModel: defaultModelRef.current,
     });
 
     if (!target.ok) {
@@ -6388,6 +6437,7 @@ export default function App() {
       ) {
         return false;
       }
+      const preCompactIds = new Set(proj.messages.map((m) => m.id));
       const activeCount = proj.messages.filter((m) => m.inContext || m.temporaryContext).length;
       const dynamicKeepRecent = Math.max(2, Math.min(6, activeCount - 2));
       const { older } = extractCompactionCandidates(proj.messages, dynamicKeepRecent);
@@ -6408,12 +6458,37 @@ export default function App() {
       });
       if (compactRes.stats.summarizedMessages > 0) {
         lastObservedInputTokens = 0;
-        updateMessagesForScope(scopeType, scopeId, () => compactRes.messages);
-        const rebuilt = buildOpenAiMessages(
+        const liveProjAfterSummary = projectsRef.current.find((p) => p.id === scopeId) || proj;
+        const mergedForConv = mergeCompactedMessagesPreservingNewer(
+          liveProjAfterSummary.messages,
           compactRes.messages,
-          resumeInstruction,
+          preCompactIds,
+        );
+        updateMessagesForScope(scopeType, scopeId, (prev) =>
+          mergeCompactedMessagesPreservingNewer(prev, compactRes.messages, preCompactIds),
+        );
+        projectsRef.current = projectsRef.current.map((p) =>
+          p.id === scopeId
+            ? {
+                ...p,
+                messages: mergeCompactedMessagesPreservingNewer(
+                  p.messages,
+                  compactRes.messages,
+                  preCompactIds,
+                ),
+              }
+            : p,
+        );
+        const postTurn = resolvePostCompactionTurn(mergedForConv, resumeInstruction);
+        const rebuilt = buildOpenAiMessages(
+          postTurn.history,
+          postTurn.userPrompt,
           sysPromptText,
-          { noContext: false, tempContext: false, attachments: [] },
+          {
+            noContext: false,
+            tempContext: false,
+            attachments: postTurn.attachments ?? [],
+          },
         );
         conversation.splice(0, conversation.length, ...rebuilt);
         appendLog(
@@ -6965,6 +7040,22 @@ export default function App() {
 
         completedCleanly = true;
         lastVisibleAnswer = cleanVisible;
+        if (currentProjForGuard.plan) {
+          const reconciled = reconcileStaleLeadingInProgressSteps(currentProjForGuard.plan);
+          if (reconciled.reconciledIds.length > 0) {
+            setProjects((prev) =>
+              prev.map((p) => (p.id === scopeId ? { ...p, plan: reconciled.plan } : p)),
+            );
+            projectsRef.current = projectsRef.current.map((p) =>
+              p.id === scopeId ? { ...p, plan: reconciled.plan } : p,
+            );
+            appendLog(
+              'info',
+              'agent::plan',
+              `Автозакрыт зависший стартовый шаг плана (${reconciled.reconciledIds.join(', ')}) после завершения всех остальных шагов`,
+            );
+          }
+        }
         playUiSound('response_done', settingsRef.current.soundsEnabled);
         notifyModelOutcome('result');
         dispatchDesktopNotification(
@@ -10304,10 +10395,18 @@ export default function App() {
         },
       );
 
+      const nextProjectMessages = [...clearInterruptedFlags(targetProject.messages), userMsg];
+      const updatedTargetProject: ProjectSession = {
+        ...targetProject,
+        messages: nextProjectMessages,
+      };
+      projectsRef.current = projectsRef.current.map((p) =>
+        p.id === scopeId ? updatedTargetProject : p,
+      );
       updateMessagesForScope(scopeType, scopeId, (prev) => [...clearInterruptedFlags(prev), userMsg]);
 
       void runNativeAgentLoop({
-        targetProject,
+        targetProject: updatedTargetProject,
         baseStep,
         conversation,
         provider,
@@ -13609,11 +13708,14 @@ export default function App() {
         modelContextOverrides={settings.modelContextOverrides}
         modelReasoningOverrides={settings.modelReasoningOverrides}
         favoriteModelKeys={favoriteModelKeys}
+        defaultModel={defaultModel}
         syncBackups={syncBackups}
         detectedDeviceLabel={getClientDeviceLabel()}
         onUpdateModelContextOverride={handleUpdateModelContextOverride}
         onUpdateModelReasoningOverride={handleUpdateModelReasoningOverride}
         onToggleFavoriteModel={handleToggleFavoriteModel}
+        onSetDefaultModel={handleSetDefaultModel}
+        onToggleDefaultModel={handleToggleDefaultModel}
         onRefreshSyncBackups={handleRefreshSyncBackups}
         onRestoreSyncBackup={handleRestoreSyncBackup}
         missingPathAliasCount={(() => {

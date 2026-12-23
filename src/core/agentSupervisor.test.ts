@@ -121,5 +121,48 @@ test('evaluateStreamCompleteness detects stream_eof, length, and mid-word cutoff
     maxTotalNudges: 24,
   });
   assert.equal(highTotalBudgetOk.shouldContinue, true);
+
+  // glimmer15 regression: abrupt mid-word cutoff right before planned tool call even with finish_reason="stop"
+  const glimmerCutoff = evaluateStreamCompleteness({
+    content:
+      'План уже закрыт (5/5) — сверю фактическое состояние git и CI, чтобы подтвердить, что релиз действительно опубликован, а не только помечен выполнен',
+    reasoning: 'Do git_status + git_ci_status parallel.',
+    finishReason: 'stop',
+    hasToolCalls: false,
+  });
+  assert.equal(glimmerCutoff.isIncomplete, true);
+  assert.equal(glimmerCutoff.reason, 'mid_word_cutoff');
 });
+
+test('Plan mode enforces unfinished_plan_guard once agent starts closing steps (prevents stuck step-1)', () => {
+  let plan = createProjectPlan({
+    title: 'Аудит mwttt',
+    steps: ['Диагностика CI', 'Аудит геймпада', 'Аудит автообновления'],
+  });
+  // Before any step is done in Plan mode, presenting the proposed plan is allowed
+  const initialPlanAllowed = evaluateNoToolResponse({
+    visibleText: 'Предлагаю следующий план действий по проекту.',
+    policy: 'plan',
+    plan,
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(initialPlanAllowed.shouldContinue, false);
+
+  // Once later steps are done while step-1 is still in_progress, supervisor nudges to close step-1
+  plan = updatePlanStep(plan, 'step-2', { status: 'done', aiNote: 'Проверено' });
+  plan = updatePlanStep(plan, 'step-3', { status: 'done', aiNote: 'Проверено' });
+  const stuckStep1 = evaluateNoToolResponse({
+    visibleText: 'Полный аудит завершён, план исправлений готов.',
+    policy: 'plan',
+    plan,
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(stuckStep1.shouldContinue, true);
+  assert.equal(stuckStep1.guardrail, 'unfinished_plan_guard');
+});
+
 

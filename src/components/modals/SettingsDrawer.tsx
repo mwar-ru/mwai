@@ -24,6 +24,7 @@ import {
   Monitor,
   Palette,
   Pencil,
+  Pin,
   Play,
   Plus,
   Power,
@@ -73,6 +74,11 @@ import {
 } from '../../core/providerPresets';
 import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
 import { DEFAULT_WATCH_KNOWLEDGE_FOLDER } from '../../core/watchKnowledge';
+import {
+  isDefaultModel,
+  resolveDefaultModel,
+  type DefaultModelRef,
+} from '../../core/modelCapabilities';
 import {
   detectClientDeviceLabel,
   formatRemoteSyncSummary,
@@ -198,6 +204,7 @@ interface SettingsDrawerProps {
   modelContextOverrides?: Record<string, number>;
   modelReasoningOverrides?: Record<string, ReasoningEffort>;
   favoriteModelKeys?: string[];
+  defaultModel?: DefaultModelRef | null;
   syncBackups?: SyncBackupMeta[];
   detectedDeviceLabel?: string;
   systemLogFocusSeq?: number;
@@ -205,6 +212,8 @@ interface SettingsDrawerProps {
   onUpdateSettings: (patch: Partial<SettingsState>) => void | Promise<void>;
   onUpdateProvider: (providerId: string, patch: Partial<ProviderConfig>) => void;
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
+  onSetDefaultModel?: (ref: DefaultModelRef | null) => void;
+  onToggleDefaultModel?: (providerId: string, modelId: string) => void;
   onUpdateModelContextOverride?: (
     providerId: string,
     modelId: string,
@@ -386,6 +395,7 @@ export function SettingsDrawer({
   modelContextOverrides,
   modelReasoningOverrides,
   favoriteModelKeys = [],
+  defaultModel = null,
   syncBackups = [],
   detectedDeviceLabel,
   systemLogFocusSeq = 0,
@@ -393,6 +403,8 @@ export function SettingsDrawer({
   onUpdateSettings: onUpdateSettingsProp,
   onUpdateProvider: onUpdateProviderProp,
   onToggleFavoriteModel: onToggleFavoriteModelProp,
+  onSetDefaultModel,
+  onToggleDefaultModel,
   onUpdateModelContextOverride: onUpdateModelContextOverrideProp,
   onUpdateModelReasoningOverride: onUpdateModelReasoningOverrideProp,
   onAddCustomProvider,
@@ -1109,6 +1121,104 @@ export function SettingsDrawer({
 
             {section === 'providers' && (
               <div className="space-y-4">
+                {(() => {
+                  const resolvedDef = resolveDefaultModel(defaultModel, providers);
+                  const currentSelectValue = resolvedDef
+                    ? `${resolvedDef.provider.id}::${resolvedDef.modelId}`
+                    : '';
+                  return (
+                    <div
+                      data-testid="default-model-banner"
+                      className="rounded-xl border border-sky-500/35 bg-sky-500/[0.06] p-3.5 space-y-2.5 dark:border-sky-500/30 dark:bg-sky-500/[0.08]"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-700 dark:text-sky-300">
+                            <Pin className="h-4 w-4" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h3 className="text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
+                                Модель по умолчанию на этом устройстве
+                              </h3>
+                              {resolvedDef ? (
+                                <span
+                                  data-testid="default-model-active-badge"
+                                  className="inline-flex items-center gap-1 rounded-md border border-sky-500/40 bg-sky-500/15 px-2 py-0.5 font-mono text-[0.6875rem] font-semibold text-sky-800 dark:text-sky-200"
+                                >
+                                  {resolvedDef.modelId} · {resolvedDef.provider.name}
+                                </span>
+                              ) : (
+                                <span
+                                  data-testid="default-model-empty-badge"
+                                  className="rounded-md border border-slate-300/80 bg-white/70 px-2 py-0.5 text-[0.6875rem] text-slate-600 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-400"
+                                >
+                                  Не выбрана
+                                </span>
+                              )}
+                            </div>
+                            <p className="mt-0.5 text-[0.6875rem] leading-relaxed text-slate-600 dark:text-slate-400">
+                              Сохраняется локально для каждого устройства (только 1 модель). Автоматически
+                              подставляется при старте, в Watch-анализе и фоновых ИИ-задачах, пока в
+                              конкретном месте не выбрана своя модель. Выбрать можно ниже или кнопкой
+                              <Pin className="mx-1 inline h-3 w-3 align-[-2px]" />
+                              рядом с любой моделью.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          aria-label="Модель по умолчанию на этом устройстве"
+                          data-testid="default-model-select"
+                          value={currentSelectValue}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (!val) {
+                              onSetDefaultModel?.(null);
+                              return;
+                            }
+                            const sepIdx = val.indexOf('::');
+                            if (sepIdx !== -1) {
+                              const pId = val.slice(0, sepIdx);
+                              const mId = val.slice(sepIdx + 2);
+                              onSetDefaultModel?.({ providerId: pId, modelId: mId });
+                            }
+                          }}
+                          className="min-w-[220px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                        >
+                          <option value="">— Не задана (автоподбор) —</option>
+                          {providers.map((p) =>
+                            p.models.length > 0 ? (
+                              <optgroup
+                                key={p.id}
+                                label={`${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`}
+                              >
+                                {p.models.map((m) => (
+                                  <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                                    {m}
+                                  </option>
+                                ))}
+                              </optgroup>
+                            ) : null,
+                          )}
+                        </select>
+                        {resolvedDef && (
+                          <button
+                            type="button"
+                            data-testid="default-model-clear"
+                            onClick={() => onSetDefaultModel?.(null)}
+                            className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                          >
+                            Сбросить
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
                   По умолчанию локальным провайдерам разрешены параллельные запросы между чатами и
                   проектами. Если снять опцию параллельности (1 слот), на время ответа блокируются
@@ -1455,6 +1565,8 @@ export function SettingsDrawer({
                         const favSet = new Set(favoriteModelKeys);
                         const isModelFav = (m: string) =>
                           favSet.has(`${prov.id}::${m}`) || prov.favoriteModels.includes(m);
+                        const isModelDefault = (m: string) =>
+                          isDefaultModel(defaultModel, prov.id, m);
                         const filteredModels = prov.models
                           .filter((m) => {
                             if (favOnly && !isModelFav(m)) return false;
@@ -1462,6 +1574,9 @@ export function SettingsDrawer({
                             return true;
                           })
                           .sort((a, b) => {
+                            const da = isModelDefault(a) ? 0 : 1;
+                            const db = isModelDefault(b) ? 0 : 1;
+                            if (da !== db) return da - db;
                             const fa = isModelFav(a) ? 0 : 1;
                             const fb = isModelFav(b) ? 0 : 1;
                             if (fa !== fb) return fa - fb;
@@ -1523,13 +1638,18 @@ export function SettingsDrawer({
                                 filteredModels.map((modelId) => {
                                   const key = `${prov.id}::${modelId}`;
                                   const fav = isModelFav(modelId);
+                                  const isDef = isModelDefault(modelId);
                                   const forcedEffort = modelReasoningOverrides?.[key] ?? '';
                                   const ctxOvr = modelContextOverrides?.[key];
                                   return (
                                     <div
                                       key={modelId}
                                       data-testid={`provider-model-row-${prov.id}-${modelId}`}
-                                      className="flex items-center justify-between gap-1.5 rounded-md border border-slate-200/70 bg-white/85 px-2 py-1 dark:border-slate-800/80 dark:bg-slate-900/70"
+                                      className={`flex items-center justify-between gap-1.5 rounded-md border px-2 py-1 ${
+                                        isDef
+                                          ? 'border-sky-500/50 bg-sky-500/[0.08] dark:border-sky-400/40 dark:bg-sky-500/15'
+                                          : 'border-slate-200/70 bg-white/85 dark:border-slate-800/80 dark:bg-slate-900/70'
+                                      }`}
                                     >
                                       <button
                                         type="button"
@@ -1551,6 +1671,32 @@ export function SettingsDrawer({
                                       </button>
                                       <button
                                         type="button"
+                                        onClick={() => onToggleDefaultModel?.(prov.id, modelId)}
+                                        data-testid={`provider-model-default-${prov.id}-${modelId}`}
+                                        aria-label={
+                                          isDef
+                                            ? `Снять ${modelId} с модели по умолчанию`
+                                            : `Сделать ${modelId} моделью по умолчанию`
+                                        }
+                                        title={
+                                          isDef
+                                            ? 'Модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
+                                            : 'Сделать моделью по умолчанию на этом устройстве'
+                                        }
+                                        className={`shrink-0 rounded p-0.5 transition-colors ${
+                                          isDef
+                                            ? 'text-sky-600 dark:text-sky-400'
+                                            : 'text-slate-400 hover:text-sky-500'
+                                        }`}
+                                      >
+                                        <Pin
+                                          className={`h-3.5 w-3.5 ${
+                                            isDef ? 'fill-sky-500/30 text-sky-600 dark:text-sky-400' : ''
+                                          }`}
+                                        />
+                                      </button>
+                                      <button
+                                        type="button"
                                         onClick={() =>
                                           setCtxOverrideModelByProv((prev) => ({
                                             ...prev,
@@ -1562,6 +1708,11 @@ export function SettingsDrawer({
                                       >
                                         {modelId}
                                       </button>
+                                      {isDef && (
+                                        <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-sky-700 dark:text-sky-300">
+                                          По умолч.
+                                        </span>
+                                      )}
                                       {typeof ctxOvr === 'number' && (
                                         <span className="shrink-0 rounded bg-sky-500/15 px-1 py-0.5 font-mono text-[0.59375rem] text-sky-700 dark:text-sky-300">
                                           {Math.round(ctxOvr / 1000)}k
@@ -5179,6 +5330,7 @@ export function SettingsDrawer({
               selectedProviderId={selectedProviderId}
               selectedModel={selectedModel}
               favoriteModelKeys={favoriteModelKeys}
+              defaultModel={defaultModel}
               onUpdateSettings={onUpdateSettings}
               onTestTelegramTrigger={onTestTelegramTrigger}
               onSyncTelegramCommands={onSyncTelegramCommands}
@@ -5192,6 +5344,7 @@ export function SettingsDrawer({
               onForgetTelegramUser={onForgetTelegramUser}
               onTestNotificationChannel={onTestNotificationChannel}
               onOpenSystemSettings={() => setSection('system')}
+              onOpenProvidersSettings={() => setSection('providers')}
             />
           )}
           </div>

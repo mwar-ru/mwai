@@ -1,6 +1,6 @@
 [package]
 name = "mwai"
-version = "0.4.4"
+version = "0.4.5"
 description = "Cross-platform AI client, autonomous engineering agent, and local/cloud LLM workstation"
 authors = ["mwar_ru"]
 edition = "2021"

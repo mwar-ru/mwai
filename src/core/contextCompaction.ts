@@ -289,6 +289,19 @@ export function runThreeStageCompaction(params: {
   let insertedSummary = false;
   const firstKeptIdx = inContextIndices[cutoffPos]?.i ?? messages.length;
 
+  // Never drop the very latest non-system user message out of context during compaction
+  let latestUserIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.role === 'user' && !m.isSystemTrigger && (m.inContext || m.temporaryContext)) {
+      latestUserIdx = i;
+      break;
+    }
+  }
+  if (latestUserIdx !== -1 && olderIndexSet.has(latestUserIdx)) {
+    olderIndexSet.delete(latestUserIdx);
+  }
+
   for (let i = 0; i < messages.length; i++) {
     if (i === firstKeptIdx && !insertedSummary) {
       nextMessages.push(summaryMessage);
@@ -325,3 +338,54 @@ export function runThreeStageCompaction(params: {
     },
   };
 }
+
+/**
+ * Merges compacted messages back into live React state without clobbering any newer
+ * user or assistant messages that arrived while async LLM summarization was in flight
+ * (or right before `projectsRef.current` flushed on step 0).
+ */
+export function mergeCompactedMessagesPreservingNewer(
+  currentMessages: MessageItem[],
+  compactedMessages: MessageItem[],
+  preCompactIds: ReadonlySet<string>,
+): MessageItem[] {
+  const compactedIds = new Set(compactedMessages.map((m) => m.id));
+  const newerTrailing = currentMessages.filter(
+    (m) => !preCompactIds.has(m.id) && !compactedIds.has(m.id),
+  );
+  if (newerTrailing.length === 0) {
+    return compactedMessages;
+  }
+  return [...compactedMessages, ...newerTrailing];
+}
+
+/**
+ * Splits compacted messages for `buildOpenAiMessages`: if the newest in-context message
+ * is already an unanswered user prompt (e.g. compaction fired at step 0 right after the
+ * user sent a message), returns `(messagesWithoutTailUser, actualUserPrompt)` so the LLM
+ * sees the user's real request instead of a generic compaction resume placeholder.
+ */
+export function resolvePostCompactionTurn(
+  messages: MessageItem[],
+  fallbackResumeInstruction: string,
+): { history: MessageItem[]; userPrompt: string; attachments: MessageItem['attachments'] } {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.isSystemTrigger) continue;
+    if (!m.inContext && !m.temporaryContext) continue;
+    if (m.role === 'user' && (m.content.trim().length > 0 || (m.attachments?.length ?? 0) > 0)) {
+      return {
+        history: [...messages.slice(0, i), ...messages.slice(i + 1)],
+        userPrompt: m.content,
+        attachments: m.attachments,
+      };
+    }
+    break;
+  }
+  return {
+    history: messages,
+    userPrompt: fallbackResumeInstruction,
+    attachments: undefined,
+  };
+}
+

@@ -9,6 +9,7 @@ import type {
   WatchAiAnalysisConfig,
 } from '../types/mwai';
 import { isLocalProviderUrl } from './providerPresets';
+import { resolveDefaultModel, type DefaultModelRef } from './modelCapabilities';
 
 export const DEFAULT_WATCH_KNOWLEDGE_FOLDER = '<AppData>/mwai/projects-knowledge';
 
@@ -65,7 +66,7 @@ export type WatchAiTargetResolution =
       ok: true;
       provider: ProviderConfig;
       model: string;
-      source: 'manual' | 'auto_local';
+      source: 'manual' | 'device_default' | 'auto_local';
       label: string;
     }
   | {
@@ -81,6 +82,7 @@ export function resolveWatchAiTarget(params: {
   selectedProviderId?: string;
   selectedModel?: string;
   favoriteModelKeys?: string[];
+  defaultModel?: DefaultModelRef | null;
 }): WatchAiTargetResolution {
   const cfg = normalizeWatchAiAnalysisConfig(params.config);
   const providers = Array.isArray(params.providers) ? params.providers : [];
@@ -140,7 +142,19 @@ export function resolveWatchAiTarget(params: {
     };
   }
 
-  // auto_local: strictly local providers only, never silently calls cloud/paid APIs
+  // Prefer the device's configured Default Model when Watch has not overridden it manually
+  const resolvedDefault = resolveDefaultModel(params.defaultModel, providers);
+  if (resolvedDefault && resolvedDefault.provider.status !== 'unavailable') {
+    return {
+      ok: true,
+      provider: resolvedDefault.provider,
+      model: resolvedDefault.modelId,
+      source: 'device_default',
+      label: `${resolvedDefault.modelId} · ${resolvedDefault.provider.name}`,
+    };
+  }
+
+  // Fallback auto_local: strictly local providers only, never silently calls cloud/paid APIs
   const localProvidersWithModels = providers.filter(
     (p) =>
       (!p.isOnline || isLocalProviderUrl(p.baseUrl)) &&

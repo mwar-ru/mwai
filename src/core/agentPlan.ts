@@ -246,7 +246,80 @@ export function formatPlanForPrompt(plan?: ProjectTaskPlan | null): string {
       lines.push(`  - ${who}${fresh}: ${c.text}`);
     }
   }
+  const lastDoneIdx = plan.steps.reduce(
+    (acc, s, idx) => (s.status === 'done' || s.status === 'skipped' ? idx : acc),
+    -1,
+  );
+  if (lastDoneIdx > 0) {
+    const staleLeading = plan.steps
+      .slice(0, lastDoneIdx)
+      .filter((s) => s.status === 'in_progress');
+    if (staleLeading.length > 0) {
+      const ids = staleLeading.map((s) => `${s.id} («${s.title}»)`).join(', ');
+      lines.push(
+        `⚠️ Внимание: более поздние шаги уже закрыты, но ${ids} всё ещё в статусе in_progress — не забудь закрыть его через plan_update_step(step_id="${staleLeading[0].id}", status="done", note="...").`,
+      );
+    }
+  }
   return lines.join('\n');
+}
+
+/**
+ * Reconciles a stale auto-initialized leading `in_progress` step (most commonly `step-1`,
+ * which `createProjectPlan` starts as `in_progress`) when the agent completed all remaining
+ * steps of the plan (`done`/`skipped`) and delivered a clean final response without explicitly
+ * closing the untouched initial step.
+ */
+export function reconcileStaleLeadingInProgressSteps(
+  plan: ProjectTaskPlan,
+  nowIso = new Date().toISOString(),
+): { plan: ProjectTaskPlan; reconciledIds: string[] } {
+  if (!plan || plan.steps.length < 2) {
+    return { plan, reconciledIds: [] };
+  }
+  const hasDoneLaterStep = plan.steps.slice(1).some((s) => s.status === 'done');
+  if (!hasDoneLaterStep) {
+    return { plan, reconciledIds: [] };
+  }
+  const openSteps = plan.steps.filter(
+    (s) => s.status === 'pending' || s.status === 'in_progress' || s.status === 'blocked',
+  );
+  if (openSteps.length === 0) {
+    return { plan, reconciledIds: [] };
+  }
+  // Only auto-reconcile when EVERY remaining open step is an untouched leading `in_progress`
+  // step positioned before the last completed step (no pending/blocked steps left).
+  const lastDoneIdx = plan.steps.reduce(
+    (acc, s, idx) => (s.status === 'done' ? idx : acc),
+    -1,
+  );
+  const allOpenAreStaleLeading = openSteps.every((s) => {
+    const idx = plan.steps.indexOf(s);
+    const untouched = !s.aiNote && (!s.linkedStepNumbers || s.linkedStepNumbers.length === 0);
+    return idx >= 0 && idx < lastDoneIdx && s.status === 'in_progress' && untouched;
+  });
+  if (!allOpenAreStaleLeading) {
+    return { plan, reconciledIds: [] };
+  }
+
+  const staleIdSet = new Set(openSteps.map((s) => s.id));
+  const nextSteps = plan.steps.map((step) =>
+    staleIdSet.has(step.id)
+      ? {
+          ...step,
+          status: 'done' as const,
+          aiNote: 'Завершено в рамках выполненного плана',
+        }
+      : step,
+  );
+  return {
+    plan: {
+      ...plan,
+      updatedAt: nowIso,
+      steps: nextSteps,
+    },
+    reconciledIds: openSteps.map((s) => s.id),
+  };
 }
 
 export function formatUserCommentDirective(

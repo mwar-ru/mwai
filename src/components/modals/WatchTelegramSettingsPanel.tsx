@@ -43,6 +43,7 @@ import {
   resolveWatchAiTarget,
 } from '../../core/watchKnowledge';
 import { isLocalProviderUrl } from '../../core/providerPresets';
+import { resolveDefaultModel, type DefaultModelRef } from '../../core/modelCapabilities';
 import {
   buildTelegramDeviceTag,
   createDefaultTelegramTriggerConfig,
@@ -70,6 +71,7 @@ interface WatchTelegramSettingsPanelProps {
   selectedProviderId?: string;
   selectedModel?: string;
   favoriteModelKeys?: string[];
+  defaultModel?: DefaultModelRef | null;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onTestTelegramTrigger?: () => Promise<string>;
   onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
@@ -83,6 +85,7 @@ interface WatchTelegramSettingsPanelProps {
   onForgetTelegramUser?: (key: string) => void;
   onTestNotificationChannel?: (channel: NotificationChannelConfig) => Promise<string>;
   onOpenSystemSettings?: () => void;
+  onOpenProvidersSettings?: () => void;
 }
 
 const HOOK_FILTER_ORDER: Array<'all' | TelegramHookEventCategory> = [
@@ -132,6 +135,7 @@ export function WatchTelegramSettingsPanel({
   selectedProviderId,
   selectedModel,
   favoriteModelKeys = [],
+  defaultModel = null,
   onUpdateSettings,
   onTestTelegramTrigger,
   onSyncTelegramCommands,
@@ -145,6 +149,7 @@ export function WatchTelegramSettingsPanel({
   onForgetTelegramUser,
   onTestNotificationChannel,
   onOpenSystemSettings,
+  onOpenProvidersSettings,
 }: WatchTelegramSettingsPanelProps) {
   const tg: TelegramTriggerConfig = {
     ...createDefaultTelegramTriggerConfig(),
@@ -164,6 +169,11 @@ export function WatchTelegramSettingsPanel({
     [settings.watchAiAnalysis],
   );
 
+  const resolvedDeviceDefault = useMemo(
+    () => resolveDefaultModel(defaultModel, providers),
+    [defaultModel, providers],
+  );
+
   const resolvedWatchAiTarget = useMemo(
     () =>
       resolveWatchAiTarget({
@@ -172,8 +182,9 @@ export function WatchTelegramSettingsPanel({
         selectedProviderId,
         selectedModel,
         favoriteModelKeys,
+        defaultModel,
       }),
-    [watchAi, providers, selectedProviderId, selectedModel, favoriteModelKeys],
+    [watchAi, providers, selectedProviderId, selectedModel, favoriteModelKeys, defaultModel],
   );
 
   const patchWatchAi = (patch: Partial<WatchAiAnalysisConfig>) => {
@@ -612,9 +623,11 @@ export function WatchTelegramSettingsPanel({
                   className="mt-0.5 accent-violet-600"
                 />
                 <div className="min-w-0">
-                  <div className="font-medium">Авто: любая локальная модель</div>
+                  <div className="font-medium">По умолчанию (модель устройства / локальная)</div>
                   <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
-                    По умолчанию использует только доступный локальный провайдер (облачные API без ручного выбора не расходуются).
+                    {resolvedDeviceDefault
+                      ? `Подставляется модель по умолчанию этого устройства (${resolvedDeviceDefault.modelId} · ${resolvedDeviceDefault.provider.name}). Если её сбросить — используется любая доступная локальная модель.`
+                      : 'Если в «Провайдеры и модели» задана модель по умолчанию для устройства — используется она; иначе берётся любая доступная локальная модель.'}
                   </div>
                 </div>
               </label>
@@ -734,21 +747,36 @@ export function WatchTelegramSettingsPanel({
 
             <div
               data-testid="watch-ai-resolved-status"
-              className={`rounded-md px-2.5 py-1.5 text-[0.6875rem] ${
+              className={`flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[0.6875rem] ${
                 resolvedWatchAiTarget.ok
                   ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                   : 'bg-amber-500/10 text-amber-800 dark:text-amber-300'
               }`}
             >
-              {resolvedWatchAiTarget.ok ? (
-                <>
-                  Активный анализатор:{' '}
-                  <strong className="font-mono">{resolvedWatchAiTarget.label}</strong>
-                </>
-              ) : (
-                <>
-                  {resolvedWatchAiTarget.reason} При срабатывании будет отправлена обычная техническая выжимка без ИИ.
-                </>
+              <div className="min-w-0">
+                {resolvedWatchAiTarget.ok ? (
+                  <>
+                    {resolvedWatchAiTarget.source === 'device_default'
+                      ? 'Модель по умолчанию устройства: '
+                      : resolvedWatchAiTarget.source === 'manual'
+                        ? 'Переопределено для Watch: '
+                        : 'Авто (локальная модель): '}
+                    <strong className="font-mono">{resolvedWatchAiTarget.label}</strong>
+                  </>
+                ) : (
+                  <>
+                    {resolvedWatchAiTarget.reason} При срабатывании будет отправлена обычная техническая выжимка без ИИ.
+                  </>
+                )}
+              </div>
+              {onOpenProvidersSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenProvidersSettings}
+                  className="shrink-0 rounded border border-current/25 bg-white/60 px-2 py-0.5 text-[0.65625rem] font-medium hover:bg-white dark:bg-slate-900/50 dark:hover:bg-slate-900"
+                >
+                  Модель по умолчанию
+                </button>
               )}
             </div>
           </div>

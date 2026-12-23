@@ -4,6 +4,7 @@ import {
   buildSearchableModelList,
   clampReasoningEffortForModel,
   inferModelCapabilityHeuristic,
+  isDefaultModel,
   learnCapabilityFromResponse,
   learnSupportedReasoningLevelsFromError,
   makeModelKey,
@@ -12,6 +13,8 @@ import {
   pickMiddleReasoningEffort,
   pruneProviderCapabilities,
   recordRecentModel,
+  resolveDefaultModel,
+  toggleDefaultModel,
   toggleFavoriteModelKey,
 } from './modelCapabilities';
 import { SEED_PROVIDERS } from '../data/seedData';
@@ -225,3 +228,34 @@ test('soft refresh preserves existing capabilities, adds new models, and removes
   assert.equal(existingAfterHard.source, 'api_metadata');
   assert.deepEqual(existingAfterHard.supportedLevels, ['none', 'low', 'medium', 'high']);
 });
+
+test('glimmer15 / muse-glimmer heuristic exposes llama.cpp-compatible hybrid reasoning levels', () => {
+  const cap = inferModelCapabilityHeuristic('llama-swap', 'glimmer15');
+  assert.equal(cap.supportsThinking, true);
+  assert.deepEqual(cap.supportedLevels, ['none', 'low', 'medium', 'high']);
+  assert.equal(clampReasoningEffortForModel('xhigh', cap), 'medium');
+});
+
+test('per-device default model toggle is strictly single-selection and resolves against local providers', () => {
+  const first = toggleDefaultModel(null, SEED_PROVIDERS[0].id, SEED_PROVIDERS[0].models[0]);
+  assert.deepEqual(first, {
+    providerId: SEED_PROVIDERS[0].id,
+    modelId: SEED_PROVIDERS[0].models[0],
+  });
+  assert.equal(isDefaultModel(first, SEED_PROVIDERS[0].id, SEED_PROVIDERS[0].models[0]), true);
+
+  // Clicking another model replaces the single default rather than accumulating
+  const second = toggleDefaultModel(first, SEED_PROVIDERS[1].id, SEED_PROVIDERS[1].models[0]);
+  assert.equal(isDefaultModel(second, SEED_PROVIDERS[0].id, SEED_PROVIDERS[0].models[0]), false);
+  assert.equal(isDefaultModel(second, SEED_PROVIDERS[1].id, SEED_PROVIDERS[1].models[0]), true);
+
+  const resolved = resolveDefaultModel(second, SEED_PROVIDERS);
+  assert.ok(resolved);
+  assert.equal(resolved!.provider.id, SEED_PROVIDERS[1].id);
+  assert.equal(resolved!.modelId, SEED_PROVIDERS[1].models[0]);
+
+  // Clicking the active default clears it back to null
+  assert.equal(toggleDefaultModel(second, SEED_PROVIDERS[1].id, SEED_PROVIDERS[1].models[0]), null);
+  assert.equal(resolveDefaultModel({ providerId: 'missing-prov', modelId: 'x' }, SEED_PROVIDERS), null);
+});
+

@@ -139,7 +139,21 @@ test('Watch AI analysis defaults to error events and auto_local without calling 
     assert.equal(autoPicked.source, 'auto_local');
   }
 
-  // Manual mode explicitly allows choosing a cloud provider/model
+  // Device default model is picked automatically when Watch has no manual override
+  const deviceDefaultPicked = resolveWatchAiTarget({
+    config: def,
+    providers: [cloudProvider, localProvider],
+    defaultModel: { providerId: 'prov-local', modelId: 'qwen3-coder-30b-a3b' },
+    favoriteModelKeys: ['prov-local::gemma-3-27b'],
+  });
+  assert.equal(deviceDefaultPicked.ok, true);
+  if (deviceDefaultPicked.ok) {
+    assert.equal(deviceDefaultPicked.provider.id, 'prov-local');
+    assert.equal(deviceDefaultPicked.model, 'qwen3-coder-30b-a3b');
+    assert.equal(deviceDefaultPicked.source, 'device_default');
+  }
+
+  // Manual mode overrides even when a device default model is configured
   const manualPicked = resolveWatchAiTarget({
     config: {
       ...def,
@@ -148,6 +162,7 @@ test('Watch AI analysis defaults to error events and auto_local without calling 
       model: 'anthropic/claude-3.5-sonnet',
     },
     providers: [cloudProvider, localProvider],
+    defaultModel: { providerId: 'prov-local', modelId: 'qwen3-coder-30b-a3b' },
   });
   assert.equal(manualPicked.ok, true);
   if (manualPicked.ok) {

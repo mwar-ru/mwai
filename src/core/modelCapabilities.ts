@@ -9,6 +9,12 @@ import type { DiscoveredModelMeta } from './llmClient';
 export const MODEL_CAPABILITIES_STORAGE_KEY = 'mwai_model_capabilities_v1';
 export const RECENT_MODELS_STORAGE_KEY = 'mwai_recent_models_v1';
 export const FAVORITE_MODELS_STORAGE_KEY = 'mwai_favorite_models_v1';
+export const DEFAULT_MODEL_STORAGE_KEY = 'mwai_default_model_v1';
+
+export interface DefaultModelRef {
+  providerId: string;
+  modelId: string;
+}
 
 export const ALL_REASONING_EFFORTS: ReasoningEffort[] = [
   'none',
@@ -124,15 +130,17 @@ export function inferModelCapabilityHeuristic(
   }
 
   if (
-    /(gemini-2\.5-flash|gemini-3|qwen3|claude-3\.7|claude-sonnet-4|claude-opus-4|claude-haiku-4\.5|gpt-5|gpt-oss|grok-3-mini|grok-4|deepseek-v3\.[12]|cogito|nemotron.*think|phi-4-reasoning)/i.test(
+    /(glimmer|muse-glimmer|gemini-2\.5-flash|gemini-3|qwen3|qwen4|claude-3\.7|claude-sonnet-4|claude-opus-4|claude-haiku-4\.5|gpt-5|gpt-oss|grok-3-mini|grok-4|deepseek-v3\.[12]|cogito|nemotron.*think|phi-4-reasoning)/i.test(
       lower,
     )
   ) {
     const providerLevels = normalizeReasoningLevels(provider?.reasoningEfforts);
     const levels: ReasoningEffort[] =
-      providerLevels.length > 1
-        ? providerLevels
-        : ['none', 'low', 'medium', 'high'];
+      /(glimmer|muse-glimmer)/i.test(lower)
+        ? ['none', 'low', 'medium', 'high']
+        : providerLevels.length > 1
+          ? providerLevels
+          : ['none', 'low', 'medium', 'high'];
     return {
       key,
       providerId,
@@ -665,3 +673,81 @@ export function saveFavoriteModelKeys(keys: string[]): void {
     // ignore
   }
 }
+
+export function isDefaultModel(
+  ref: DefaultModelRef | null | undefined,
+  providerId: string,
+  modelId: string,
+): boolean {
+  if (!ref) return false;
+  return ref.providerId === providerId && ref.modelId === modelId;
+}
+
+export function toggleDefaultModel(
+  current: DefaultModelRef | null | undefined,
+  providerId: string,
+  modelId: string,
+): DefaultModelRef | null {
+  const cleanProv = providerId.trim();
+  const cleanModel = modelId.trim();
+  if (!cleanProv || !cleanModel) return current ?? null;
+  if (current && current.providerId === cleanProv && current.modelId === cleanModel) {
+    return null;
+  }
+  return { providerId: cleanProv, modelId: cleanModel };
+}
+
+export function resolveDefaultModel(
+  ref: DefaultModelRef | null | undefined,
+  providers: ProviderConfig[],
+): { provider: ProviderConfig; modelId: string } | null {
+  if (!ref || !ref.providerId.trim() || !ref.modelId.trim()) return null;
+  const prov = providers.find((p) => p.id === ref.providerId);
+  if (!prov) return null;
+  const modelId = ref.modelId.trim();
+  if (Array.isArray(prov.models) && prov.models.length > 0 && !prov.models.includes(modelId)) {
+    return null;
+  }
+  return { provider: prov, modelId };
+}
+
+export function loadDefaultModel(): DefaultModelRef | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(DEFAULT_MODEL_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<DefaultModelRef>;
+    if (
+      parsed &&
+      typeof parsed.providerId === 'string' &&
+      parsed.providerId.trim() &&
+      typeof parsed.modelId === 'string' &&
+      parsed.modelId.trim()
+    ) {
+      return {
+        providerId: parsed.providerId.trim(),
+        modelId: parsed.modelId.trim(),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveDefaultModel(ref: DefaultModelRef | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!ref || !ref.providerId.trim() || !ref.modelId.trim()) {
+      window.localStorage.removeItem(DEFAULT_MODEL_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(
+        DEFAULT_MODEL_STORAGE_KEY,
+        JSON.stringify({ providerId: ref.providerId.trim(), modelId: ref.modelId.trim() }),
+      );
+    }
+  } catch {
+    // ignore
+  }
+}
+

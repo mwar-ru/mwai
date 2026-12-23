@@ -163,11 +163,26 @@ export function evaluateStreamCompleteness(params: {
     };
   }
 
-  // If no explicit stop/end_turn reason was reported and output ends mid-word / mid-phrase
+  // Detect mid-word / mid-phrase cutoff when finish_reason is missing/unknown OR when
+  // a model (e.g. glimmer15 on llama.cpp) stops abruptly mid-sentence right before tool calling.
   const isCleanStopReason = fr === 'stop' || fr === 'end_turn' || fr === 'stop_sequence';
-  if (!isCleanStopReason && trimmed.length >= 12) {
-    const endsWithPunctuation = /[.!?…)"'»\]`*}>:;\n]$/.test(trimmed);
-    const endsWithAlphaOrComma = /[а-яёa-z0-9,\-—–(«\[]$/i.test(trimmed);
+  const endsWithPunctuation = /[.!?…)"'»\]`*}>:;|\n]$/.test(trimmed);
+  const endsWithAlphaOrComma = /[а-яёa-z0-9,\-—–(«\[]$/i.test(trimmed);
+  const lastLine = trimmed.split('\n').pop()?.trim() ?? '';
+  const looksLikeHeadingOrList = /^(?:#{1,6}\s|[-*+]\s|\d+\.\s|\|)/.test(lastLine);
+  const reasoningMentionsTool = Boolean(
+    params.reasoning &&
+      /\b(?:git_[a-z_]+|project_[a-z_]+|plan_[a-z_]+|mcp__[a-z0-9_.-]+|tool_call|web_search)\b/i.test(
+        params.reasoning,
+      ),
+  );
+  const looksAbruptDespiteStop =
+    isCleanStopReason &&
+    trimmed.length >= 24 &&
+    !looksLikeHeadingOrList &&
+    (INTENT_PROMISE_RE.test(trimmed) || reasoningMentionsTool);
+
+  if ((!isCleanStopReason && trimmed.length >= 12) || looksAbruptDespiteStop) {
     if (!endsWithPunctuation && endsWithAlphaOrComma) {
       return {
         isIncomplete: true,
@@ -258,8 +273,10 @@ export function evaluateNoToolResponse(params: {
     };
   }
 
-  // Guardrail #2b: Unfinished Plan Guard — active task plan still has open steps
-  if (policy !== 'plan' && plan && planSummary.openCount > 0) {
+  // Guardrail #2b: Unfinished Plan Guard — active task plan still has open steps.
+  // In Plan mode, also enforce once the agent has actively started closing plan steps (done > 0)
+  // so forgotten auto-initialized step-1 (in_progress) is never left hanging.
+  if (plan && planSummary.openCount > 0 && (policy !== 'plan' || planSummary.done > 0)) {
     const openTitles = plan.steps
       .filter((s) => s.status === 'pending' || s.status === 'in_progress' || s.status === 'blocked')
       .slice(0, 4)

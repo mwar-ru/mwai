@@ -5,6 +5,8 @@ import {
   buildCompactionSummaryPrompt,
   estimateContextTokens,
   extractCompactionCandidates,
+  mergeCompactedMessagesPreservingNewer,
+  resolvePostCompactionTurn,
   runThreeStageCompaction,
   shouldTriggerAutoCompact,
 } from './contextCompaction';
@@ -185,3 +187,40 @@ test('3-stage compaction pins modified files and recent tool errors as explicit 
   assert.match(res.summaryMessage!.content, /Ошибки \/ проверки для контроля/);
   assert.match(res.summaryMessage!.content, /cargo check failed/);
 });
+
+test('mergeCompactedMessagesPreservingNewer and resolvePostCompactionTurn never drop newly sent user prompts', () => {
+  const olderHistory: MessageItem[] = Array.from({ length: 8 }, (_, i) => makeMsg(i + 1));
+  const preCompactIds = new Set(olderHistory.map((m) => m.id));
+  const freshUserMsg: MessageItem = {
+    id: 'u-fresh-1',
+    role: 'user',
+    content: 'Проверь git status и CI по релизу 0.4.4',
+    createdAt: '01:45',
+    inContext: true,
+    temporaryContext: false,
+  };
+
+  // Compaction ran on a snapshot taken before React flushed freshUserMsg
+  const compactRes = runThreeStageCompaction({
+    messages: olderHistory,
+    keepRecent: 3,
+    nowTime: '01:45',
+  });
+  const liveMessages = [...olderHistory, freshUserMsg];
+  const merged = mergeCompactedMessagesPreservingNewer(
+    liveMessages,
+    compactRes.messages,
+    preCompactIds,
+  );
+  assert.ok(merged.some((m) => m.id === 'u-fresh-1'), 'fresh user message must survive compaction');
+  assert.equal(merged[merged.length - 1].id, 'u-fresh-1');
+
+  // Post-compaction turn builder must preserve the real user prompt instead of a generic resume string
+  const turn = resolvePostCompactionTurn(
+    merged,
+    'Продолжай выполнение активного плана после автоматической компактификации контекста.',
+  );
+  assert.equal(turn.userPrompt, 'Проверь git status и CI по релизу 0.4.4');
+  assert.ok(!turn.history.some((m) => m.id === 'u-fresh-1'));
+});
+

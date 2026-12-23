@@ -8,6 +8,7 @@ import {
   formatPlanForPrompt,
   formatUserCommentDirective,
   getUnreadUserPlanComments,
+  reconcileStaleLeadingInProgressSteps,
   summarizePlanProgress,
   updatePlanStep,
 } from './agentPlan';
@@ -75,3 +76,21 @@ test('user comments appear unread, generate priority directive, and acknowledge 
   const donePlan = updatePlanStep(updatePlanStep(acked, 1, { status: 'done' }), 2, { status: 'done' });
   assert.equal(summarizePlanProgress(donePlan).percent, 100);
 });
+
+test('stale leading step-1 in_progress is flagged in prompt and auto-reconciled when all later steps are done', () => {
+  let plan = createProjectPlan({
+    title: 'Аудит проекта',
+    steps: ['Диагностика CI', 'Аудит геймпада', 'Аудит автообновления'],
+  });
+  // Agent completes steps 2 and 3 while forgetting untouched auto-initialized step-1
+  plan = updatePlanStep(plan, 'step-2', { status: 'done', aiNote: 'Готово' }, '2026-12-22T23:00:00Z');
+  plan = updatePlanStep(plan, 'step-3', { status: 'done', aiNote: 'Готово' }, '2026-12-22T23:01:00Z');
+
+  assert.match(formatPlanForPrompt(plan), /step-1.*всё ещё в статусе in_progress/);
+
+  const reconciled = reconcileStaleLeadingInProgressSteps(plan, '2026-12-22T23:02:00Z');
+  assert.deepEqual(reconciled.reconciledIds, ['step-1']);
+  assert.equal(reconciled.plan.steps[0].status, 'done');
+  assert.equal(summarizePlanProgress(reconciled.plan).percent, 100);
+});
+

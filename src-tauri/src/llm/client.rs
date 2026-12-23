@@ -60,9 +60,17 @@ pub struct GenerationParamsInput {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+pub struct StreamToolCallDelta {
+    pub index: usize,
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StreamDelta {
     pub content: String,
     pub reasoning: String,
+    pub tool_calls: Vec<StreamToolCallDelta>,
     pub finish_reason: Option<String>,
     pub usage_tokens: Option<usize>,
     pub usage: Option<StreamUsageDetails>,
@@ -131,6 +139,7 @@ pub fn should_retry_without_optional_fields(status: reqwest::StatusCode, body: &
     }
     let lower = body.to_ascii_lowercase();
     lower.contains("reasoning_effort")
+        || lower.contains("chat_template_kwargs")
         || lower.contains("stream_options")
         || lower.contains("include_usage")
         || lower.contains("temperature")
@@ -189,6 +198,8 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
             item.pointer("/meta/context_length").and_then(|v| v.as_u64()),
             item.pointer("/meta/max_context_length").and_then(|v| v.as_u64()),
             item.pointer("/meta/llamaswap/context_length").and_then(|v| v.as_u64()),
+            item.pointer("/metadata/context_length").and_then(|v| v.as_u64()),
+            item.pointer("/metadata/max_context_length").and_then(|v| v.as_u64()),
         ];
         candidates
             .into_iter()
@@ -218,6 +229,7 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
 
         if let Some(rm) = item
             .pointer("/meta/llamaswap/reasoning_mode")
+            .or_else(|| item.pointer("/metadata/reasoning_mode"))
             .and_then(|v| v.as_str())
             .map(|s| s.trim().to_ascii_lowercase())
         {
@@ -249,6 +261,7 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
 
         if let Some(arr_eff) = item
             .pointer("/meta/llamaswap/reasoning_efforts")
+            .or_else(|| item.pointer("/metadata/reasoning_efforts"))
             .or_else(|| item.get("reasoning_efforts"))
             .and_then(|v| v.as_array())
         {
@@ -406,6 +419,36 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
             usage.finish_reason = Some(fr.to_string());
             has_usage = true;
         }
+        let push_tool_calls_from = |obj: &serde_json::Value, out: &mut Vec<StreamToolCallDelta>| {
+            if let Some(tcs) = obj.get("tool_calls").and_then(|v| v.as_array()) {
+                for (fallback_idx, tc) in tcs.iter().enumerate() {
+                    let index = tc
+                        .get("index")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                        .unwrap_or(fallback_idx);
+                    let fn_obj = tc.get("function");
+                    let name = fn_obj
+                        .and_then(|f| f.get("name"))
+                        .or_else(|| tc.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let arguments = match fn_obj.and_then(|f| f.get("arguments")).or_else(|| tc.get("arguments")) {
+                        Some(serde_json::Value::String(s)) => s.clone(),
+                        Some(v) if !v.is_null() => v.to_string(),
+                        _ => String::new(),
+                    };
+                    if !name.is_empty() || !arguments.is_empty() {
+                        out.push(StreamToolCallDelta {
+                            index,
+                            name,
+                            arguments,
+                        });
+                    }
+                }
+            }
+        };
         if let Some(d) = choice.get("delta") {
             if let Some(c) = d.get("content").and_then(|v| v.as_str()) {
                 delta.content.push_str(c);
@@ -417,6 +460,7 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
             {
                 delta.reasoning.push_str(r);
             }
+            push_tool_calls_from(d, &mut delta.tool_calls);
         } else if let Some(msg) = choice.get("message") {
             if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
                 delta.content.push_str(c);
@@ -428,6 +472,7 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
             {
                 delta.reasoning.push_str(r);
             }
+            push_tool_calls_from(msg, &mut delta.tool_calls);
         }
     }
 
@@ -578,6 +623,7 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
 
     if delta.content.is_empty()
         && delta.reasoning.is_empty()
+        && delta.tool_calls.is_empty()
         && delta.finish_reason.is_none()
         && delta.usage_tokens.is_none()
         && delta.usage.is_none()
@@ -1028,12 +1074,40 @@ impl LlmHttpClient {
                     "stream": true,
                     "stream_options": { "include_usage": true },
                 });
+                let is_local_endpoint = normalized.contains("127.0.0.1")
+                    || normalized.contains("localhost")
+                    || normalized.contains("192.168.")
+                    || normalized.contains("10.");
                 if let Some(obj) = payload.as_object_mut() {
-                    if let Some(effort) = reasoning_effort.map(str::trim) {
-                        if !effort.is_empty() && effort != "none" {
+                    if let Some(effort) = reasoning_effort.map(str::trim).filter(|e| !e.is_empty()) {
+                        if effort.eq_ignore_ascii_case("none") {
+                            if is_local_endpoint {
+                                obj.insert(
+                                    "reasoning_effort".to_string(),
+                                    serde_json::Value::String("none".to_string()),
+                                );
+                                obj.insert(
+                                    "chat_template_kwargs".to_string(),
+                                    serde_json::json!({ "enable_thinking": false }),
+                                );
+                            }
+                        } else {
+                            let mapped_effort: &str = if is_local_endpoint {
+                                if effort.eq_ignore_ascii_case("xhigh")
+                                    || effort.eq_ignore_ascii_case("max")
+                                {
+                                    "high"
+                                } else if effort.eq_ignore_ascii_case("minimal") {
+                                    "low"
+                                } else {
+                                    effort
+                                }
+                            } else {
+                                effort
+                            };
                             obj.insert(
                                 "reasoning_effort".to_string(),
-                                serde_json::Value::String(effort.to_string()),
+                                serde_json::Value::String(mapped_effort.to_string()),
                             );
                         }
                     }
@@ -1098,8 +1172,9 @@ impl LlmHttpClient {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
 
-            // Retry once without optional fields (reasoning_effort / stream_options / generation params) if rejected
+            // Retry once without optional fields (reasoning_effort / chat_template_kwargs / stream_options / generation params) if rejected
             if (initial_payload.get("reasoning_effort").is_some()
+                || initial_payload.get("chat_template_kwargs").is_some()
                 || initial_payload.get("stream_options").is_some()
                 || initial_payload.get("temperature").is_some()
                 || initial_payload.get("top_p").is_some()
@@ -1109,6 +1184,7 @@ impl LlmHttpClient {
                 let mut fallback_payload = initial_payload.clone();
                 if let Some(obj) = fallback_payload.as_object_mut() {
                     obj.remove("reasoning_effort");
+                    obj.remove("chat_template_kwargs");
                     obj.remove("stream_options");
                     obj.remove("temperature");
                     obj.remove("top_p");
@@ -1351,6 +1427,12 @@ mod tests {
         let err_raw = r#"{"error":{"code":500,"message":"slot failed: exceed n_ctx"}}"#;
         let err_delta = parse_sse_chunk(err_raw).expect("error chunk");
         assert_eq!(err_delta.error.as_deref(), Some("slot failed: exceed n_ctx"));
+
+        let tool_raw = r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"git_status","arguments":"{}"}}]}}]}"#;
+        let tool_delta = parse_sse_chunk(tool_raw).expect("tool delta");
+        assert_eq!(tool_delta.tool_calls.len(), 1);
+        assert_eq!(tool_delta.tool_calls[0].name, "git_status");
+        assert_eq!(tool_delta.tool_calls[0].arguments, "{}");
 
         assert!(parse_sse_chunk("[DONE]").is_none());
     }

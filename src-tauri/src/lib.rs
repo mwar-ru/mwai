@@ -454,6 +454,7 @@ async fn start_llm_stream(
                                 &req_id_task,
                                 &delta.content,
                                 &delta.reasoning,
+                                &delta.tool_calls,
                                 delta.usage.as_ref(),
                                 delta.finish_reason.as_deref(),
                             ) {
