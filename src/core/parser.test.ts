@@ -303,3 +303,80 @@ test('parseAssistantPayload recovers complete balanced JSON inside unclosed <too
   assert.equal(stripToolCallMarkup(fallback), fallback);
 });
 
+test('parseAssistantPayload extracts concatenated bare JSON tool calls (glimmer15 step 1045) without breaking normal JSON', () => {
+  const glimmerStep1045 =
+    '<think>Explore codebase.</think>\n' +
+    'Изучаю апдейтер и все места, где показывается общее сообщение — строю план по фактическому коду.' +
+    '{"name": "plan_update_step", "args": {"step_id": "step-1", "status": "in_progress", "note": "Читаю git_status, pubspec, CHANGELOG и ищу все вхождения «недоступен»/lastError"}}' +
+    '{"name": "git_status", "args": {}}' +
+    '{"name": "project_read_file", "args": {"path": "pubspec.yaml"}}' +
+    '{"name": "project_read_file", "args": {"path": "CHANGELOG.md", "limit": 80}}' +
+    '{"name": "project_grep", "args": {"pattern": "недоступен|lastError|GitHub", "max_results": 80, "context_lines": 2}}' +
+    '{"name": "project_read_file", "args": {"path": "lib/updater.dart"}}';
+
+  const parsed = parseAssistantPayload(glimmerStep1045);
+  assert.equal(parsed.thinking, 'Explore codebase.');
+  assert.equal(
+    parsed.visibleText,
+    'Изучаю апдейтер и все места, где показывается общее сообщение — строю план по фактическому коду.',
+  );
+  assert.equal(parsed.toolCalls.length, 6);
+  assert.deepEqual(
+    parsed.toolCalls.map((c) => c.name),
+    [
+      'plan_update_step',
+      'git_status',
+      'project_read_file',
+      'project_read_file',
+      'project_grep',
+      'project_read_file',
+    ],
+  );
+  assert.equal(parsed.toolCalls[0].arguments.step_id, 'step-1');
+  assert.deepEqual(parsed.toolCalls[1].arguments, {});
+  assert.deepEqual(parsed.toolCalls[2].arguments, { path: 'pubspec.yaml' });
+  assert.deepEqual(parsed.toolCalls[3].arguments, { path: 'CHANGELOG.md', limit: 80 });
+  assert.equal(parsed.toolCalls[4].arguments.pattern, 'недоступен|lastError|GitHub');
+  assert.deepEqual(parsed.toolCalls[5].arguments, { path: 'lib/updater.dart' });
+  assert.equal(parsed.toolCalls[0].rawFormat, 'json');
+});
+
+test('parseAssistantPayload handles stringified arguments, no-args bare calls, [tool_call] BBCode, and unmatched backticks across }{', () => {
+  const mixed =
+    'Проверяю:\n' +
+    '[tool_call]{"name": "git_log", "arguments": "{\\"limit\\": 5}"}[/tool_call]\n' +
+    '{"name": "git_status"}\n' +
+    '{"name": "project_read_file", "arguments": "{\\"path\\": \\"lib/updater.dart\\"}"}\n' +
+    '{"name": "project_grep", "args": {"pattern": "`broken1"}}{"name": "project_read_file", "args": {"path": "foo`bar"}}';
+
+  const parsed = parseAssistantPayload(mixed);
+  assert.equal(parsed.visibleText, 'Проверяю:');
+  assert.equal(parsed.toolCalls.length, 5);
+  assert.equal(parsed.toolCalls[0].name, 'git_log');
+  assert.deepEqual(parsed.toolCalls[0].arguments, { limit: 5 });
+  assert.equal(parsed.toolCalls[1].name, 'git_status');
+  assert.deepEqual(parsed.toolCalls[1].arguments, {});
+  assert.equal(parsed.toolCalls[2].name, 'project_read_file');
+  assert.deepEqual(parsed.toolCalls[2].arguments, { path: 'lib/updater.dart' });
+  assert.equal(parsed.toolCalls[3].name, 'project_grep');
+  assert.deepEqual(parsed.toolCalls[3].arguments, { pattern: '`broken1' });
+  assert.equal(parsed.toolCalls[4].name, 'project_read_file');
+  assert.deepEqual(parsed.toolCalls[4].arguments, { path: 'foo`bar' });
+});
+
+test('stripToolCallMarkup strips streaming bare JSON tail while preserving normal JSON prose and fenced blocks', () => {
+  assert.equal(
+    stripToolCallMarkup('Изучаю...\n{"name": "project_read_file", "args": {"path": "lib/upd'),
+    'Изучаю...',
+  );
+  assert.equal(stripToolCallMarkup('Изучаю...\n{"name": "project_read'), 'Изучаю...');
+
+  const normalJson =
+    'Пример объекта: {"name": "mwai", "version": "0.5.7"} и {"name": "alice", "role": "admin"}.\n' +
+    '```json\n{"name": "project_read_file", "args": {"path": "README.md"}}\n```';
+  const parsedNormal = parseAssistantPayload(normalJson);
+  assert.equal(parsedNormal.toolCalls.length, 0);
+  assert.equal(stripToolCallMarkup(normalJson), normalJson);
+});
+
+

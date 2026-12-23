@@ -14,6 +14,7 @@ import {
   renderPromptTemplate,
 } from './promptMemory';
 import {
+  extractBareJsonToolCalls,
   extractBulletToolCalls,
   extractUnclosedTagJsonToolCalls,
   parseAssistantPayload,
@@ -380,6 +381,10 @@ export function detectTruncatedToolCall(rawText: string): boolean {
     return true;
   }
 
+  if (extractBareJsonToolCalls(cleaned, (v) => v).hasTruncated) {
+    return true;
+  }
+
   // Any remaining opening tool/function/invoke tag means a genuinely truncated call!
   return /<(?:tool_call|mcp_call|api_call)\b[^>]*>|<(?:function|invoke)(?:\s*=|\s+name\s*=)[^>]*>/i.test(
     cleaned,
@@ -414,3 +419,27 @@ export function formatToolResultMessage(result: AgentToolExecutionResult): strin
       : result.output;
   return `<tool_result name="${result.tool_name}" status="${result.status}">\n${result.summary}\n${output}\n</tool_result>`;
 }
+
+/**
+ * Canonicalizes assistant tool-call turns stored in the model `conversation` history:
+ * valid XML tool turns keep `rawContent` verbatim (preserving prompt KV prefix caching),
+ * while fallback formats (bare JSON objects without tags, `►` bullets, etc.) are
+ * rewritten into canonical `<tool_call>{...}</tool_call>` blocks so the model returns to
+ * the instructed XML format on the next step instead of reinforcing tagless drift.
+ */
+export function formatCanonicalAssistantToolTurn(
+  visibleText: string,
+  rawContent: string,
+  toolCalls: AgentToolCallSpec[],
+): string {
+  if (toolCalls.length === 0) return rawContent;
+  if (/(?:<tool_call|<mcp_call|<function=|<invoke\s)/i.test(rawContent)) {
+    return rawContent;
+  }
+  const canonicalCalls = toolCalls
+    .map((tc) => `<tool_call>${JSON.stringify({ name: tc.name, args: tc.args })}</tool_call>`)
+    .join('\n');
+  const cleanText = visibleText.trim();
+  return cleanText ? `${cleanText}\n\n${canonicalCalls}` : canonicalCalls;
+}
+

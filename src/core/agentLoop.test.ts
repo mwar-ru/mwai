@@ -6,6 +6,7 @@ import {
   DEFAULT_MAX_AGENT_STEPS,
   detectTruncatedToolCall,
   extractAgentToolCalls,
+  formatCanonicalAssistantToolTurn,
   formatToolResultMessage,
   hasMutatingFileTool,
 } from './agentLoop';
@@ -99,3 +100,35 @@ test('formatToolResultMessage truncates long output and hasMutatingFileTool dete
   assert.equal(hasMutatingFileTool([{ toolName: 'project_write_file', status: 'blocked' }]), false);
   assert.equal(hasMutatingFileTool([{ toolName: 'project_edit_file', status: 'ok' }]), true);
 });
+
+test('detectTruncatedToolCall catches truncated bare JSON tool calls and ignores normal partial JSON', () => {
+  assert.equal(
+    detectTruncatedToolCall('Изучаю...\n{"name": "project_read_file", "args": {"path": "lib/upd'),
+    true,
+  );
+  assert.equal(detectTruncatedToolCall('Изучаю...\n{"name": "project_read'), true);
+  assert.equal(detectTruncatedToolCall('{"user": "alice"'), false);
+  assert.equal(detectTruncatedToolCall('{"name": "mwai", "version": "0.5.7"}'), false);
+});
+
+test('formatCanonicalAssistantToolTurn preserves XML turns verbatim and canonicalizes bare JSON turns', () => {
+  const xmlRaw =
+    'Читаю файл.\n<tool_call>{"name": "project_read_file", "args": {"path": "a.ts"}}</tool_call>';
+  assert.equal(
+    formatCanonicalAssistantToolTurn('Читаю файл.', xmlRaw, [
+      { name: 'project_read_file', args: { path: 'a.ts' } },
+    ]),
+    xmlRaw,
+  );
+
+  const bareRaw =
+    'Читаю оба файла.{"name": "git_status", "args": {}}{"name": "project_read_file", "args": {"path": "a.ts"}}';
+  assert.equal(
+    formatCanonicalAssistantToolTurn('Читаю оба файла.', bareRaw, [
+      { name: 'git_status', args: {} },
+      { name: 'project_read_file', args: { path: 'a.ts' } },
+    ]),
+    'Читаю оба файла.\n\n<tool_call>{"name":"git_status","args":{}}</tool_call>\n<tool_call>{"name":"project_read_file","args":{"path":"a.ts"}}</tool_call>',
+  );
+});
+

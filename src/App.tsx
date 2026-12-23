@@ -153,6 +153,7 @@ import {
   buildAgentSystemPrompt,
   clampAgentMaxSteps,
   extractAgentToolCalls,
+  formatCanonicalAssistantToolTurn,
   formatToolResultMessage,
   hasMutatingFileTool,
   isReadOnlyAgentTool,
@@ -8384,7 +8385,10 @@ export default function App() {
         );
       }
 
-      conversation.push({ role: 'assistant', content: snap.content });
+      conversation.push({
+        role: 'assistant',
+        content: formatCanonicalAssistantToolTurn(cleanVisible, snap.content, parsed.toolCalls),
+      });
 
       if (loopCheck.isLoop && loopBreaksUsed < 3) {
         loopBreaksUsed += 1;

@@ -1,7 +1,7 @@
 export interface ExtractedToolCall {
   name: string;
   arguments: Record<string, unknown>;
-  rawFormat: 'xml' | 'bbcode' | 'fence' | 'bullet';
+  rawFormat: 'xml' | 'bbcode' | 'fence' | 'bullet' | 'json';
 }
 
 export interface ParsedAssistantPayload {
@@ -181,7 +181,11 @@ function maskNonToolCodeSpans(text: string): {
     return `\uE000MWAI_CODE_${idx}\uE001`;
   };
   let masked = text.replace(/```(?!(?:tool_call|mcp_call)\b)[\s\S]*?```/gi, mask);
-  masked = masked.replace(/`[^`\n]+`/g, mask);
+  masked = masked.replace(/`[^`\n]+`/g, (match) => {
+    // Avoid letting an unmatched backtick inside one JSON string swallow `}{` across adjacent calls
+    if (/\}\s*\{/.test(match)) return match;
+    return mask(match);
+  });
   return {
     masked,
     restore: (value: string) =>
@@ -191,8 +195,9 @@ function maskNonToolCodeSpans(text: string): {
 
 /**
  * Removes tool-call markup (`<tool_call>`, `<mcp_call>`, `<api_call>`, `<function=...>`,
- * `<invoke name="...">`, `[mcp_call]`, ```` ```tool_call ```` / ```` ```mcp_call ````,
- * and unclosed trailing tags) while preserving normal prose and backticked code mentions.
+ * `<invoke name="...">`, `[mcp_call]`, `[tool_call]`, ```` ```tool_call ```` / ```` ```mcp_call ````,
+ * standalone bullet calls, bare JSON tool calls, and unclosed trailing tags) while preserving normal prose
+ * and backticked code mentions.
  */
 export function stripToolCallMarkup(raw: string): string {
   if (!raw) return '';
@@ -212,7 +217,7 @@ export function stripToolCallMarkup(raw: string): string {
     /<(function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*?(?:\/>|>[\s\S]*?<\/\1>)/gi,
     '',
   );
-  text = text.replace(/\[mcp_call\][\s\S]*?\[\/mcp_call\]/gi, '');
+  text = text.replace(/\[(?:mcp_call|tool_call)\][\s\S]*?\[\/(?:mcp_call|tool_call)\]/gi, '');
 
   // Strip unclosed trailing tool blocks (truncated streams/history, e.g. ...<parameter=limit>\n3\n</par)
   text = text.replace(/<(?:mcp_call|tool_call|api_call)\b[^>]*>[\s\S]*$/i, '');
@@ -220,7 +225,7 @@ export function stripToolCallMarkup(raw: string): string {
     /<(?:function|invoke)(?:\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+)|\s+name\s*=\s*(?:"[^"]+"|'[^']+'|[^\s/>]+))[^>]*>[\s\S]*$/i,
     '',
   );
-  text = text.replace(/\[mcp_call\][\s\S]*$/i, '');
+  text = text.replace(/\[(?:mcp_call|tool_call)\][\s\S]*$/i, '');
 
   // Strip partial incomplete opening/closing tool tags right at the tail during streaming
   text = text.replace(/<\/?(?:tool_call|mcp_call|api_call)\b[^\n<>]*$/i, '');
@@ -232,6 +237,9 @@ export function stripToolCallMarkup(raw: string): string {
 
   // Strip standalone ► / ▶ / ▸ bullet tool-call blocks (complete or truncated mid-JSON)
   text = stripBulletToolCalls(text).cleaned;
+
+  // Strip bare JSON tool-call objects emitted without <tool_call> tags (complete or truncated tail)
+  text = extractBareJsonToolCalls(text, restore, { stripStreamingPrefix: true }).remaining;
 
   // Restore masked code spans/blocks
   text = restore(text);
@@ -423,6 +431,133 @@ export function stripThinkBlocks(raw: string): string {
   return extractThinkBlocks(raw).remaining;
 }
 
+const KNOWN_MWAI_TOOL_NAME_RE =
+  /^(?:(?:plan|project|git|github|memory|watch)_[a-z0-9_]+|web_search|mcp__[a-zA-Z0-9_.-]+)$/i;
+const VALID_BARE_TOOL_NAME_RE = /^[a-z][a-z0-9_.-]{1,80}$/i;
+const ALLOWED_BARE_TOOL_KEYS = new Set(['name', 'args', 'arguments', 'id', 'type']);
+
+function parseToolArgumentsField(rawArgs: unknown): Record<string, unknown> | null {
+  if (rawArgs === undefined || rawArgs === null) return {};
+  if (typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+    return rawArgs as Record<string, unknown>;
+  }
+  if (typeof rawArgs === 'string') {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) return {};
+    if (trimmed.startsWith('{')) {
+      return recoverJsonObject(trimmed);
+    }
+  }
+  return null;
+}
+
+function parseBareToolCallObject(
+  parsed: Record<string, unknown> | null,
+): { name: string; arguments: Record<string, unknown> } | null {
+  if (!parsed || typeof parsed.name !== 'string') return null;
+  const name = parsed.name.trim();
+  if (!VALID_BARE_TOOL_NAME_RE.test(name)) return null;
+
+  const keys = Object.keys(parsed);
+  if (keys.some((k) => !ALLOWED_BARE_TOOL_KEYS.has(k))) return null;
+
+  const hasArgsKey = 'args' in parsed || 'arguments' in parsed;
+  if (!hasArgsKey) {
+    return KNOWN_MWAI_TOOL_NAME_RE.test(name) ? { name, arguments: {} } : null;
+  }
+  const rawArgs = 'arguments' in parsed ? parsed.arguments : parsed.args;
+  const args = parseToolArgumentsField(rawArgs);
+  if (!args) return null;
+  return { name, arguments: args };
+}
+
+function looksLikeTruncatedBareToolTail(
+  tail: string,
+  stripStreamingPrefix: boolean,
+): boolean {
+  const nameMatch = /^\{\s*"name"\s*:\s*"([^"\n]*)/i.exec(tail);
+  if (nameMatch) {
+    const partialName = nameMatch[1].trim();
+    const afterNameQuote = tail.slice(nameMatch[0].length);
+    const nameClosed = afterNameQuote.startsWith('"');
+    if (!nameClosed) {
+      return /^(?:plan_|project_|git_|github_|memory_|watch_|web_search|mcp__)/i.test(partialName);
+    }
+    if (!VALID_BARE_TOOL_NAME_RE.test(partialName)) return false;
+    if (
+      /^\s*,\s*"(?:args|arguments)"\s*:/i.test(afterNameQuote.slice(1)) ||
+      KNOWN_MWAI_TOOL_NAME_RE.test(partialName)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (stripStreamingPrefix && /^\{\s*"name"\s*:\s*"?$/i.test(tail)) {
+    return true;
+  }
+  if (/^\{\s*"(?:args|arguments)"\s*:[\s\S]*"name"\s*:\s*"/i.test(tail)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts bare JSON tool calls (`{"name": "project_read_file", "args": {...}}` or `"arguments": ...`)
+ * emitted without `<tool_call>` wrapper tags (including back-to-back concatenated `}{` calls and
+ * truncated trailing bare tool calls). Non-tool JSON objects and prose code blocks are left untouched.
+ */
+export function extractBareJsonToolCalls(
+  maskedText: string,
+  restore: (val: string) => string,
+  options?: { stripStreamingPrefix?: boolean },
+): { calls: ExtractedToolCall[]; remaining: string; hasTruncated: boolean } {
+  const calls: ExtractedToolCall[] = [];
+  let hasTruncated = false;
+  let out = '';
+  let cursor = 0;
+
+  const candidateRe = /\{\s*"(?:name|args|arguments|id|type)"\s*:/gi;
+  let m: RegExpExecArray | null;
+
+  while ((m = candidateRe.exec(maskedText)) !== null) {
+    const braceStart = m.index;
+    if (braceStart < cursor) continue;
+
+    const span = scanBalancedJsonSpan(maskedText, braceStart);
+    if (span.endIdx !== -1) {
+      const jsonRaw = restore(maskedText.slice(braceStart, span.endIdx + 1));
+      const parsed = recoverJsonObject(jsonRaw);
+      const validCall = parseBareToolCallObject(parsed);
+      if (validCall) {
+        calls.push({
+          name: validCall.name,
+          arguments: validCall.arguments,
+          rawFormat: 'json',
+        });
+        out += maskedText.slice(cursor, braceStart);
+        cursor = span.endIdx + 1;
+        candidateRe.lastIndex = cursor;
+        continue;
+      }
+      // Valid JSON object, but not a bare tool call -> keep scanning inside/after it
+      continue;
+    }
+
+    if (span.truncated) {
+      const tail = restore(maskedText.slice(braceStart));
+      if (looksLikeTruncatedBareToolTail(tail, Boolean(options?.stripStreamingPrefix))) {
+        hasTruncated = true;
+        out += maskedText.slice(cursor, braceStart);
+        cursor = maskedText.length;
+        break;
+      }
+    }
+  }
+
+  out += maskedText.slice(cursor);
+  return { calls, remaining: out, hasTruncated };
+}
+
 /**
  * Recovers complete, balanced JSON tool calls (`{"name": "...", "args": {...}}`) emitted after
  * an opening `<tool_call>` / `<mcp_call>` / `<api_call>` tag whose closing tag was omitted
@@ -459,10 +594,7 @@ export function extractUnclosedTagJsonToolCalls(
       continue;
     }
     const rawArgs = parsed.arguments ?? parsed.args;
-    const args =
-      rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-        ? (rawArgs as Record<string, unknown>)
-        : {};
+    const args = parseToolArgumentsField(rawArgs) ?? {};
     calls.push({
       name: parsed.name.trim(),
       arguments: args,
@@ -480,9 +612,10 @@ export function extractUnclosedTagJsonToolCalls(
 /**
  * Extracts `<think>...</think>` blocks, XML/BBCode/fenced tool calls
  * (including `<tool_call><function=...><parameter=...>...</parameter></function></tool_call>`,
- * self-closing `<function=.../>`, `<invoke name="...">`, and complete JSON inside unclosed
- * `<tool_call>` wrappers), and cleans raw tool markup and empty `<details>` / `<summary>` shells
- * while preserving fenced code blocks and inline backtick mentions in prose.
+ * self-closing `<function=.../>`, `<invoke name="...">`, complete JSON inside unclosed
+ * `<tool_call>` wrappers, and bare JSON tool calls emitted without wrapper tags), and cleans
+ * raw tool markup and empty `<details>` / `<summary>` shells while preserving fenced code blocks
+ * and inline backtick mentions in prose.
  */
 export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
   const toolCalls: ExtractedToolCall[] = [];
@@ -507,11 +640,8 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
     const parsed = recoverJsonObject(restoredBody);
     if (parsed && typeof parsed.name === 'string') {
       const rawArgs = parsed.arguments ?? parsed.args;
-      const args =
-        rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-          ? (rawArgs as Record<string, unknown>)
-          : {};
-      toolCalls.push({ name: parsed.name, arguments: args, rawFormat });
+      const args = parseToolArgumentsField(rawArgs) ?? {};
+      toolCalls.push({ name: parsed.name.trim(), arguments: args, rawFormat });
       return '';
     }
     return '';
@@ -521,7 +651,7 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
     /<(?:mcp_call|tool_call|api_call)\b[^>]*>([\s\S]*?)<\/(?:mcp_call|tool_call|api_call)>/gi,
     (_m, inner: string) => extractCall(inner, 'xml', true),
   );
-  text = text.replace(/\[mcp_call\]([\s\S]*?)\[\/mcp_call\]/gi, (_m, inner: string) =>
+  text = text.replace(/\[(?:mcp_call|tool_call)\]([\s\S]*?)\[\/(?:mcp_call|tool_call)\]/gi, (_m, inner: string) =>
     extractCall(inner, 'bbcode', true),
   );
   text = text.replace(/```(?:mcp_call|tool_call)\b\s*([\s\S]*?)```/gi, (_m, inner: string) =>
@@ -547,6 +677,13 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
   if (bulletRes.calls.length > 0) {
     toolCalls.push(...bulletRes.calls);
     text = bulletRes.remaining;
+  }
+
+  // Fallback: extract bare JSON tool calls emitted without <tool_call> tags (e.g. concatenated {"name":...,"args":...})
+  const bareJsonRes = extractBareJsonToolCalls(text, restore);
+  if (bareJsonRes.calls.length > 0) {
+    toolCalls.push(...bareJsonRes.calls);
+    text = bareJsonRes.remaining;
   }
 
   return {
