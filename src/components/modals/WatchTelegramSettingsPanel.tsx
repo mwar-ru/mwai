@@ -14,6 +14,7 @@ import {
   Monitor,
   Plus,
   Radio,
+  RefreshCw,
   RotateCcw,
   ScrollText,
   Search,
@@ -47,8 +48,10 @@ import { resolveDefaultModel, type DefaultModelRef } from '../../core/modelCapab
 import {
   buildTelegramDeviceTag,
   createDefaultTelegramTriggerConfig,
+  deriveTelegramHookLogSidecarPath,
   filterTelegramHookLogs,
   generateTelegramRelaySecret,
+  resolveTelegramHookLogFilePath,
   TELEGRAM_BOT_COMMANDS,
   TELEGRAM_HOOK_CATEGORY_LABELS,
   TRIGGER_EVENT_DESCRIPTORS,
@@ -63,7 +66,9 @@ import {
   validateWebhookUrl,
 } from '../../core/notificationChannels';
 import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
+import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
+import { PathPickerInput } from '../ui/PathPickerInput';
 
 interface WatchTelegramSettingsPanelProps {
   settings: SettingsState;
@@ -78,6 +83,7 @@ interface WatchTelegramSettingsPanelProps {
   deviceLabel?: string;
   hookLogs?: TelegramHookLogEntry[];
   onClearHookLogs?: () => void;
+  onSyncHookLogsNow?: () => Promise<void> | void;
   projects?: ProjectSession[];
   telegramUsers?: TelegramUserContact[];
   onToggleSaveTelegramUser?: (key: string, alias?: string) => void;
@@ -142,6 +148,7 @@ export function WatchTelegramSettingsPanel({
   deviceLabel,
   hookLogs = [],
   onClearHookLogs,
+  onSyncHookLogsNow,
   projects = [],
   telegramUsers = [],
   onToggleSaveTelegramUser,
@@ -680,29 +687,31 @@ export function WatchTelegramSettingsPanel({
                   >
                     Провайдер
                   </label>
-                  <select
-                    id="watch-ai-provider-select"
-                    data-testid="watch-ai-provider-select"
+                  <AnimatedSelect
+                    testId="watch-ai-provider-select"
+                    ariaLabel="Провайдер для анализа Watch"
+                    placeholder="— Выберите провайдера —"
+                    searchPlaceholder="Поиск провайдера…"
+                    className="w-full"
                     value={watchAi.providerId ?? ''}
-                    onChange={(e) => {
-                      const nextProvId = e.target.value;
+                    onChange={(nextProvId) => {
                       const nextProv = providers.find((p) => p.id === nextProvId);
                       const nextModel =
                         nextProv?.favoriteModels?.[0] || nextProv?.models?.[0] || '';
                       patchWatchAi({ providerId: nextProvId, model: nextModel });
                     }}
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-violet-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                  >
-                    <option value="">— Выберите провайдера —</option>
-                    {providers.map((p) => {
-                      const isLoc = !p.isOnline || isLocalProviderUrl(p.baseUrl);
-                      return (
-                        <option key={p.id} value={p.id}>
-                          {p.name} ({isLoc ? 'локальный' : 'облачный'})
-                        </option>
-                      );
-                    })}
-                  </select>
+                    options={[
+                      { value: '', label: '— Выберите провайдера —' },
+                      ...providers.map((p) => {
+                        const isLoc = !p.isOnline || isLocalProviderUrl(p.baseUrl);
+                        return {
+                          value: p.id,
+                          label: `${p.name} (${isLoc ? 'локальный' : 'облачный'})`,
+                          hint: p.baseUrl,
+                        };
+                      }),
+                    ]}
+                  />
                 </div>
 
                 <div>
@@ -713,23 +722,26 @@ export function WatchTelegramSettingsPanel({
                     Модель
                   </label>
                   {selectedManualProvider && selectedManualProvider.models.length > 0 ? (
-                    <select
-                      id="watch-ai-model-select"
-                      data-testid="watch-ai-model-select"
+                    <AnimatedSelect
+                      testId="watch-ai-model-select"
+                      ariaLabel="Модель для анализа Watch"
+                      mono
+                      placeholder="Выберите модель…"
+                      searchPlaceholder="Поиск модели…"
+                      className="w-full"
                       value={watchAi.model ?? ''}
-                      onChange={(e) => patchWatchAi({ model: e.target.value })}
-                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-violet-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                    >
-                      {!selectedManualProvider.models.includes(watchAi.model ?? '') &&
-                        watchAi.model && (
-                          <option value={watchAi.model}>{watchAi.model}</option>
-                        )}
-                      {selectedManualProvider.models.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => patchWatchAi({ model: val })}
+                      options={[
+                        ...(!selectedManualProvider.models.includes(watchAi.model ?? '') &&
+                        watchAi.model
+                          ? [{ value: watchAi.model, label: watchAi.model, hint: 'текущая' }]
+                          : []),
+                        ...selectedManualProvider.models.map((m) => ({
+                          value: m,
+                          label: m,
+                        })),
+                      ]}
+                    />
                   ) : (
                     <input
                       id="watch-ai-model-select"
@@ -1611,18 +1623,149 @@ export function WatchTelegramSettingsPanel({
                 </div>
               </div>
             </div>
-            {onClearHookLogs && hookLogs.length > 0 && (
-              <button
-                type="button"
-                data-testid="tg-hook-log-clear-btn"
-                onClick={onClearHookLogs}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-rose-950/40 dark:hover:text-rose-300"
-              >
-                <Trash2 className="h-3 w-3" />
-                Очистить
-              </button>
-            )}
+            {(() => {
+              const hasSyncConfig = Boolean((settings.settingsSyncFilePath ?? '').trim());
+              const effectiveMode = hasSyncConfig
+                ? (settings.telegramHookLogSyncMode ?? 'local_only')
+                : 'local_only';
+              return (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <AnimatedSelect
+                    size="xs"
+                    align="right"
+                    testId="tg-hook-log-sync-mode-select"
+                    ariaLabel="Режим хранения событий Telegram и хуков"
+                    searchPlaceholder="Режим хранения…"
+                    className="w-[225px]"
+                    value={effectiveMode}
+                    onChange={(val) => {
+                      if (val === 'shared_sidecar' && !hasSyncConfig) return;
+                      onUpdateSettings({
+                        telegramHookLogSyncMode: val as 'local_only' | 'shared_sidecar',
+                      });
+                    }}
+                    options={[
+                      {
+                        value: 'local_only',
+                        label: 'Только локально',
+                        hint: 'Хранить только на этом устройстве',
+                      },
+                      {
+                        value: 'shared_sidecar',
+                        label: 'Общий файл рядом с конфигом',
+                        hint: hasSyncConfig
+                          ? 'Мержить события всех устройств'
+                          : 'Сначала подключите файл конфига',
+                        disabled: !hasSyncConfig,
+                      },
+                    ]}
+                  />
+                  {effectiveMode === 'shared_sidecar' && onSyncHookLogsNow && (
+                    <button
+                      type="button"
+                      data-testid="tg-hook-log-sync-btn"
+                      onClick={() => void onSyncHookLogsNow()}
+                      title="Прочитать и объединить общий файл событий прямо сейчас"
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Обновить
+                    </button>
+                  )}
+                  {onClearHookLogs && hookLogs.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="tg-hook-log-clear-btn"
+                      onClick={onClearHookLogs}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300 dark:hover:bg-rose-950/40 dark:hover:text-rose-300"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                      Очистить
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
           </div>
+
+          {(() => {
+            const syncPath = (settings.settingsSyncFilePath ?? '').trim();
+            const hasSyncConfig = Boolean(syncPath);
+            const isShared = hasSyncConfig && settings.telegramHookLogSyncMode === 'shared_sidecar';
+            if (!hasSyncConfig) {
+              return (
+                <div
+                  data-testid="tg-hook-log-sync-disabled-hint"
+                  className="rounded-lg border border-slate-300/70 bg-slate-50/70 px-2.5 py-1.5 text-[0.6875rem] text-slate-600 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400"
+                >
+                  Чтобы включить общий файл событий для всех устройств, сначала подключите файл
+                  синхронизации конфига в разделе «Данные и синхронизация».
+                </div>
+              );
+            }
+            if (!isShared) return null;
+            const defaultSidecar = deriveTelegramHookLogSidecarPath(syncPath) ?? '';
+            const customPath = (settings.telegramHookLogFilePath ?? '').trim();
+            const effectivePath = resolveTelegramHookLogFilePath(syncPath, customPath);
+            const isContentUri = /^content:\/\//i.test(syncPath) && !customPath;
+            return (
+              <div
+                data-testid="tg-hook-log-sync-hint"
+                className="space-y-2 rounded-lg border border-sky-500/30 bg-sky-500/[0.06] p-2.5 text-[0.6875rem] text-sky-900 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-sky-200"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium">
+                    Файл общего журнала событий (путь сохраняется в конфиге)
+                  </span>
+                  {customPath && defaultSidecar && (
+                    <button
+                      type="button"
+                      data-testid="tg-hook-log-path-reset"
+                      onClick={() => onUpdateSettings({ telegramHookLogFilePath: '' })}
+                      className="text-[0.65625rem] font-medium underline hover:opacity-80"
+                    >
+                      Сбросить (рядом с конфигом)
+                    </button>
+                  )}
+                </div>
+                <PathPickerInput
+                  mode="save_file"
+                  value={customPath || defaultSidecar}
+                  onChange={(nextVal) =>
+                    onUpdateSettings({
+                      telegramHookLogFilePath: nextVal.trim() === defaultSidecar ? '' : nextVal.trim(),
+                    })
+                  }
+                  defaultName="mwai-settings.telegram-events.json"
+                  filterName="JSON Events Log"
+                  extensions={['json']}
+                  dialogTitle="Выберите файл общего журнала событий Telegram"
+                  placeholder={defaultSidecar || 'Выберите путь к .telegram-events.json'}
+                  ariaLabel="Путь к общему файлу событий Telegram"
+                  testId="tg-hook-log-file-path-input"
+                />
+                <div className="text-[0.65625rem] opacity-85">
+                  {effectivePath ? (
+                    <>
+                      События автоматически объединяются между устройствами. Одинаковые Telegram{' '}
+                      <span className="font-mono">update_id</span> дедуплицируются (выполненные
+                      события имеют приоритет над пропущенными).
+                    </>
+                  ) : isContentUri ? (
+                    <>
+                      На Android файл конфига выбран как одиночный документ{' '}
+                      <span className="font-mono">content://</span> — выберите отдельный файл для
+                      журнала событий вручную кнопкой «Обзор».
+                    </>
+                  ) : (
+                    <>
+                      Укажите путь к файлу журнала событий, чтобы объединять их между устройствами.
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
 
           <div className="flex flex-wrap items-center gap-1.5" data-testid="tg-hook-log-filters">
             {HOOK_FILTER_ORDER.map((cat) => {
@@ -1666,33 +1809,34 @@ export function WatchTelegramSettingsPanel({
                 className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-3 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
-            <select
-              data-testid="tg-hook-device-filter"
+            <AnimatedSelect
+              testId="tg-hook-device-filter"
+              ariaLabel="Фильтр по целевому устройству"
+              searchPlaceholder="Поиск устройства…"
+              className="min-w-[165px]"
               value={hookDeviceFilter}
-              onChange={(e) => setHookDeviceFilter(e.target.value)}
-              aria-label="Фильтр по целевому устройству"
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="all">Все устройства</option>
-              <option value="this_device">Это устройство ({effectiveDeviceName})</option>
-              <option value="untargeted">Без адресата</option>
-              {availableDevices.map((dev) => (
-                <option key={dev} value={dev}>
-                  {dev}
-                </option>
-              ))}
-            </select>
-            <select
-              data-testid="tg-hook-sort-select"
+              onChange={(val) => setHookDeviceFilter(val)}
+              options={[
+                { value: 'all', label: 'Все устройства' },
+                { value: 'this_device', label: `Это устройство (${effectiveDeviceName})` },
+                { value: 'untargeted', label: 'Без адресата' },
+                ...availableDevices.map((dev) => ({ value: dev, label: dev })),
+              ]}
+            />
+            <AnimatedSelect
+              testId="tg-hook-sort-select"
+              ariaLabel="Сортировка событий"
+              align="right"
+              searchPlaceholder="Сортировка…"
+              className="min-w-[155px]"
               value={hookSortBy}
-              onChange={(e) => setHookSortBy(e.target.value as TelegramHookSortMode)}
-              aria-label="Сортировка событий"
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="newest">Сначала новые</option>
-              <option value="oldest">Сначала старые</option>
-              <option value="device">По устройству</option>
-            </select>
+              onChange={(val) => setHookSortBy(val as TelegramHookSortMode)}
+              options={[
+                { value: 'newest', label: 'Сначала новые' },
+                { value: 'oldest', label: 'Сначала старые' },
+                { value: 'device', label: 'По устройству' },
+              ]}
+            />
           </div>
 
           {filteredHookLogs.length === 0 ? (
@@ -1894,35 +2038,41 @@ export function WatchTelegramSettingsPanel({
                         className="rounded border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[0.71875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                       />
                       {savedUsers.length > 0 && (
-                        <select
+                        <AnimatedSelect
+                          ariaLabel="Выбрать получателя из сохранённых"
+                          align="right"
+                          placeholder="Выбрать из сохранённых…"
+                          searchPlaceholder="Поиск контакта…"
+                          className="min-w-[200px]"
                           value=""
-                          onChange={(e) => {
-                            if (e.target.value) patchChannel(ch.id, { telegramChatId: e.target.value });
+                          onChange={(val) => {
+                            if (val) patchChannel(ch.id, { telegramChatId: val });
                           }}
-                          className="rounded border border-slate-300 bg-white px-2 py-1.5 text-[0.6875rem] text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                        >
-                          <option value="">Выбрать из сохранённых…</option>
-                          {savedUsers.map((u) => (
-                            <option key={u.key} value={u.chatId}>
-                              {u.alias || u.fromName || u.chatId} ({u.chatId})
-                            </option>
-                          ))}
-                        </select>
+                          options={savedUsers.map((u) => ({
+                            value: u.chatId,
+                            label: `${u.alias || u.fromName || u.chatId} (${u.chatId})`,
+                            hint: u.chatId,
+                          }))}
+                        />
                       )}
                     </div>
                   ) : (
                     <div className="space-y-2">
                       <div className="grid grid-cols-1 gap-2 sm:grid-cols-[auto_1fr_90px]">
-                        <select
+                        <AnimatedSelect
+                          ariaLabel="HTTP-метод webhook"
+                          mono
+                          searchPlaceholder="Метод…"
+                          className="w-[92px]"
                           value={ch.webhookMethod || 'POST'}
-                          onChange={(e) =>
-                            patchChannel(ch.id, { webhookMethod: e.target.value as 'POST' | 'PUT' })
+                          onChange={(val) =>
+                            patchChannel(ch.id, { webhookMethod: val as 'POST' | 'PUT' })
                           }
-                          className="rounded border border-slate-300 bg-white px-2 py-1.5 font-mono text-[0.71875rem] text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                        >
-                          <option value="POST">POST</option>
-                          <option value="PUT">PUT</option>
-                        </select>
+                          options={[
+                            { value: 'POST', label: 'POST' },
+                            { value: 'PUT', label: 'PUT' },
+                          ]}
+                        />
                         <input
                           type="url"
                           value={ch.webhookUrl ?? ''}

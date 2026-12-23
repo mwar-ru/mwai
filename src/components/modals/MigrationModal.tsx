@@ -129,7 +129,7 @@ export function MigrationModal({ open, onClose, onImportJson }: MigrationModalPr
       }`}
     >
       <div
-        className={`flex max-h-[90vh] w-full max-w-2xl lg:max-w-4xl flex-col rounded-xl border border-slate-200 bg-[#eef3f8] shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
+        className={`flex mwai-modal-max-h w-full max-w-2xl lg:max-w-4xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-[#eef3f8] shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
           closing ? 'mwai-anim-modal-out' : 'mwai-anim-modal-in'
         }`}
       >

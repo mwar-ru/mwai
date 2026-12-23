@@ -62,11 +62,11 @@ export function ProjectPickerModal({
       }`}
     >
       <div
-        className={`w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
+        className={`flex mwai-modal-max-h w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
           closing ? 'mwai-anim-modal-out' : 'mwai-anim-modal-in'
         }`}
       >
-        <div className="mb-4 flex items-center justify-between">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800/80">
           <div className="flex items-center gap-2">
             <FolderGit2 className="h-4 w-4 text-sky-600 dark:text-sky-400" />
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
@@ -102,7 +102,7 @@ export function ProjectPickerModal({
             setWatchOnlyMode(false);
             onClose();
           }}
-          className="space-y-3.5 text-xs"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain space-y-3.5 p-5 text-xs"
         >
           <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-slate-50/80 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/60">
             <div className="flex items-center gap-2 min-w-0">

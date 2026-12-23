@@ -13,6 +13,8 @@ export interface TriggerEventPayload {
   actionRequired?: string;
   detailsMarkdown?: string;
   attachmentFilename?: string;
+  rawDetailsMarkdown?: string;
+  rawAttachmentFilename?: string;
   url?: string;
   timestampIso?: string;
   deviceName?: string;
@@ -1111,6 +1113,32 @@ export function buildTriggerDigestAttachment(payload: TriggerEventPayload): {
   return { filename, content: body };
 }
 
+export function buildTriggerDigestAttachments(payload: TriggerEventPayload): Array<{
+  filename: string;
+  content: string;
+  kind: 'raw' | 'ai' | 'digest';
+}> {
+  const safeProj =
+    payload.projectName
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]+/gi, '-')
+      .replace(/^-+|-+$/g, '') || 'project';
+  const rawMd = payload.rawDetailsMarkdown?.trim() || '';
+  const aiMd = payload.detailsMarkdown?.trim() || '';
+
+  if (rawMd && aiMd && rawMd !== aiMd) {
+    const rawFilename = payload.rawAttachmentFilename?.trim() || `${safeProj}-${payload.kind}-raw.md`;
+    const aiFilename = payload.attachmentFilename?.trim() || `${safeProj}-${payload.kind}-ai.md`;
+    return [
+      { filename: rawFilename, content: rawMd, kind: 'raw' },
+      { filename: aiFilename, content: aiMd, kind: 'ai' },
+    ];
+  }
+
+  const single = buildTriggerDigestAttachment(payload);
+  return [{ ...single, kind: payload.aiAnalyzed ? 'ai' : 'digest' }];
+}
+
 export type TelegramHookEventCategory =
   | 'bot_start'
   | 'external_start'
@@ -1217,6 +1245,150 @@ export function appendTelegramHookLog(
     timestamp: entry.timestamp || new Date().toISOString(),
   };
   return [nextEntry, ...existing].slice(0, maxEntries);
+}
+
+export const TELEGRAM_HOOK_LOG_SHARED_PREVIEW_KEY = 'mwai_tg_hook_log_shared_preview_v1';
+
+export interface TelegramHookLogSidecarPayload {
+  format: 'mwai-telegram-events-v1';
+  updatedAt: string;
+  updatedByDevice?: string;
+  clearedAt?: string;
+  entries: TelegramHookLogEntry[];
+}
+
+/**
+ * Derives the companion event-log file path next to the settings sync config file.
+ * Returns null for empty paths or Android SAF `content://` single-document URIs.
+ */
+export function deriveTelegramHookLogSidecarPath(settingsSyncFilePath?: string | null): string | null {
+  const trimmed = (settingsSyncFilePath ?? '').trim();
+  if (!trimmed || /^content:\/\//i.test(trimmed)) return null;
+  const sepIdx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  const dir = sepIdx >= 0 ? trimmed.slice(0, sepIdx + 1) : '';
+  const base = sepIdx >= 0 ? trimmed.slice(sepIdx + 1) : trimmed;
+  if (!base) return null;
+  const dotIdx = base.lastIndexOf('.');
+  const stem = dotIdx > 0 ? base.slice(0, dotIdx) : base;
+  return `${dir}${stem}.telegram-events.json`;
+}
+
+/**
+ * Resolves the effective path for the shared Telegram/webhook event log file.
+ * If `overridePath` is non-empty, returns it directly; otherwise derives the
+ * default companion file path next to `settingsSyncFilePath`.
+ */
+export function resolveTelegramHookLogFilePath(
+  settingsSyncFilePath?: string | null,
+  overridePath?: string | null,
+): string | null {
+  const custom = (overridePath ?? '').trim();
+  if (custom) return custom;
+  return deriveTelegramHookLogSidecarPath(settingsSyncFilePath);
+}
+
+function hookStatusPriority(status: TelegramHookEventStatus): number {
+  switch (status) {
+    case 'error':
+      return 5;
+    case 'blocked':
+      return 4;
+    case 'handled':
+    case 'sent':
+      return 3;
+    case 'skipped':
+    default:
+      return 1;
+  }
+}
+
+function preferHookEntry(a: TelegramHookLogEntry, b: TelegramHookLogEntry): TelegramHookLogEntry {
+  const pa = hookStatusPriority(a.status);
+  const pb = hookStatusPriority(b.status);
+  const primary = pb > pa ? b : pa > pb ? a : b.timestamp.localeCompare(a.timestamp) >= 0 ? b : a;
+  const secondary = primary === a ? b : a;
+  return {
+    ...secondary,
+    ...primary,
+    targetDevice: primary.targetDevice || secondary.targetDevice,
+    fromName: primary.fromName || secondary.fromName,
+    fromId: primary.fromId || secondary.fromId,
+    rawPreview: primary.rawPreview || secondary.rawPreview,
+  };
+}
+
+/**
+ * Merges local and remote/incoming Telegram & webhook hook log entries.
+ * - Deduplicates by exact `id`.
+ * - Deduplicates Telegram updates sharing the same `updateId` + `direction` (`in`/`out`/`sys`),
+ *   keeping the richer/higher-priority record (e.g. `handled` beats another device's `skipped`).
+ * - Drops entries strictly older than `clearedAt` when present.
+ * - Returns newest-first up to `maxEntries`.
+ */
+export function mergeTelegramHookLogs(
+  local: TelegramHookLogEntry[],
+  incoming: TelegramHookLogEntry[],
+  options?: { maxEntries?: number; clearedAt?: string },
+): TelegramHookLogEntry[] {
+  const maxEntries = options?.maxEntries ?? MAX_TELEGRAM_HOOK_LOGS;
+  const clearedMs = options?.clearedAt ? Date.parse(options.clearedAt) : NaN;
+
+  const byKey = new Map<string, TelegramHookLogEntry>();
+  const combined = [...(Array.isArray(incoming) ? incoming : []), ...(Array.isArray(local) ? local : [])];
+
+  for (const raw of combined) {
+    if (!raw || typeof raw !== 'object' || !raw.id || !raw.timestamp) continue;
+    if (!Number.isNaN(clearedMs)) {
+      const tsMs = Date.parse(raw.timestamp);
+      if (!Number.isNaN(tsMs) && tsMs <= clearedMs) continue;
+    }
+    const dedupeKey =
+      typeof raw.updateId === 'number' && Number.isFinite(raw.updateId) && raw.direction === 'in'
+        ? `upd:${raw.updateId}:${raw.chatId ?? ''}`
+        : `id:${raw.id}`;
+    const existing = byKey.get(dedupeKey);
+    byKey.set(dedupeKey, existing ? preferHookEntry(existing, raw) : raw);
+  }
+
+  return Array.from(byKey.values())
+    .sort((a, b) => {
+      const cmp = b.timestamp.localeCompare(a.timestamp);
+      if (cmp !== 0) return cmp;
+      return b.id.localeCompare(a.id);
+    })
+    .slice(0, Math.max(1, maxEntries));
+}
+
+export function serializeTelegramHookLogsSidecar(
+  entries: TelegramHookLogEntry[],
+  meta?: { deviceName?: string; updatedAt?: string; clearedAt?: string },
+): string {
+  const payload: TelegramHookLogSidecarPayload = {
+    format: 'mwai-telegram-events-v1',
+    updatedAt: meta?.updatedAt ?? new Date().toISOString(),
+    ...(meta?.deviceName ? { updatedByDevice: meta.deviceName } : {}),
+    ...(meta?.clearedAt ? { clearedAt: meta.clearedAt } : {}),
+    entries: entries.slice(0, MAX_TELEGRAM_HOOK_LOGS),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
+export function parseTelegramHookLogsSidecar(rawJson: string): TelegramHookLogSidecarPayload | null {
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<TelegramHookLogSidecarPayload>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (!Array.isArray(parsed.entries)) return null;
+    return {
+      format: 'mwai-telegram-events-v1',
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      updatedByDevice:
+        typeof parsed.updatedByDevice === 'string' ? parsed.updatedByDevice : undefined,
+      clearedAt: typeof parsed.clearedAt === 'string' ? parsed.clearedAt : undefined,
+      entries: parsed.entries.slice(0, MAX_TELEGRAM_HOOK_LOGS),
+    };
+  } catch {
+    return null;
+  }
 }
 
 export type TelegramHookSortMode = 'newest' | 'oldest' | 'device';

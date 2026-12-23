@@ -2783,6 +2783,15 @@ async fn telegram_send_document(
 }
 
 #[tauri::command]
+async fn telegram_send_documents_group(
+    bot_token: String,
+    chat_id: String,
+    documents: Vec<telegram::TelegramDocumentUpload>,
+) -> Result<Vec<i64>, String> {
+    telegram::send_documents_group(&bot_token, &chat_id, &documents).await
+}
+
+#[tauri::command]
 async fn telegram_poll_updates(
     bot_token: String,
     offset: Option<i64>,
@@ -3024,6 +3033,7 @@ pub fn run() {
             telegram_edit_message_text,
             telegram_answer_callback_query,
             telegram_send_document,
+            telegram_send_documents_group,
             telegram_poll_updates,
             http_webhook_request,
         ]);

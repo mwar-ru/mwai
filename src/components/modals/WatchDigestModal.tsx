@@ -44,7 +44,7 @@ export const WatchDigestModal: React.FC<WatchDigestModalProps> = ({
         role="dialog"
         aria-modal="true"
         aria-label={`Сводка Watch: ${projectName}`}
-        className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 mwai-anim-modal-in"
+        className="flex mwai-modal-max-h w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 mwai-anim-modal-in"
       >
         <div className="flex items-center justify-between gap-2 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
           <div className="min-w-0">

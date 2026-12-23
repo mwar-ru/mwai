@@ -69,6 +69,7 @@ import { isDesktopPlatform } from '../../core/platformCopy';
 import { parsePtyDisplayLine } from '../../core/ptyFormat';
 import { tokenizeCodeLines } from '../../core/syntaxHighlight';
 import { HighlightedTokenList } from '../chat/MarkdownRenderer';
+import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 import { filterProjectFileTree } from '../../core/contextualSearch';
 
@@ -566,7 +567,7 @@ export function AgentWorkspaceBar({
               {overflowOpen && (
                 <div
                   role="menu"
-                  className="mwai-popover absolute right-0 top-full z-50 mt-1 w-56 rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-xs shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+                  className="mwai-popover absolute right-0 top-full z-50 mt-1 w-56 max-w-[calc(100vw-1rem)] max-h-[calc(var(--mwai-vvh,100dvh)-4rem)] overflow-y-auto overscroll-contain rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-xs shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
                 >
                   {!showProjectMetaInline && (
                     <div className="mb-1 border-b border-slate-200/80 px-2 py-1 text-[0.6875rem] text-slate-500 dark:border-slate-800 dark:text-slate-400">
@@ -687,18 +688,22 @@ export function AgentWorkspaceBar({
 
           <div className="flex shrink-0 items-center gap-1">
             {onUpdateWatchInterval && (
-              <select
-                aria-label="Интервал проверки Watch"
-                data-testid="watch-interval-select"
-                value={project.watchConfig?.intervalSec ?? 60}
-                onChange={(e) => onUpdateWatchInterval(Number(e.target.value))}
-                className="rounded border border-teal-300/80 bg-white/90 px-1.5 py-0.5 text-[0.6875rem] font-medium text-teal-950 outline-none dark:border-teal-700/70 dark:bg-slate-900 dark:text-teal-100"
-              >
-                <option value={30}>30с</option>
-                <option value={60}>1м</option>
-                <option value={180}>3м</option>
-                <option value={300}>5м</option>
-              </select>
+              <AnimatedSelect
+                size="xs"
+                align="right"
+                testId="watch-interval-select"
+                ariaLabel="Интервал проверки Watch"
+                searchPlaceholder="Интервал…"
+                className="w-[82px]"
+                value={String(project.watchConfig?.intervalSec ?? 60)}
+                onChange={(val) => onUpdateWatchInterval(Number(val))}
+                options={[
+                  { value: '30', label: '30с' },
+                  { value: '60', label: '1м' },
+                  { value: '180', label: '3м' },
+                  { value: '300', label: '5м' },
+                ]}
+              />
             )}
             {onOpenWatchDigest && (
               <button
@@ -1719,7 +1724,7 @@ export function AgentSidePanel({
               {panelMenuOpen && (
                 <div
                   role="menu"
-                  className="mwai-popover absolute right-0 top-full z-50 mt-1 w-52 rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-[0.71875rem] font-normal shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+                  className="mwai-popover absolute right-0 top-full z-50 mt-1 w-52 max-w-[calc(100vw-1rem)] max-h-[calc(var(--mwai-vvh,100dvh)-4rem)] overflow-y-auto overscroll-contain rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-[0.71875rem] font-normal shadow-xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
                 >
                   {activeTab === 'files' && !showInlineFilesLayout && (
                     <div className="mb-1 border-b border-slate-200/80 pb-1 dark:border-slate-800">

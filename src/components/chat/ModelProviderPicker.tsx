@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Brain,
   Check,
@@ -22,6 +23,7 @@ import {
   makeModelKey,
   type PickerFilterTab,
 } from '../../core/modelCapabilities';
+import { computePopoverPosition, getVisualViewportBounds } from '../../core/viewport';
 
 interface ModelProviderPickerProps {
   providers: ProviderConfig[];
@@ -56,17 +58,61 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
   const [query, setQuery] = useState('');
   const [tab, setTab] = useState<PickerFilterTab>('all');
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
+  const [popoverCoords, setPopoverCoords] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+    placement: 'top' | 'bottom';
+  } | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const selectedProvider =
     providers.find((p) => p.id === selectedProviderId) ?? providers[0];
 
+  const updatePopoverPosition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const anchor = trigger.getBoundingClientRect();
+    const vp = getVisualViewportBounds();
+    const targetWidth = Math.min(420, Math.max(240, vp.width - 16));
+    const measuredH = popoverRef.current
+      ? Math.min(410, Math.ceil(popoverRef.current.scrollHeight))
+      : 380;
+    const pos = computePopoverPosition({
+      anchor,
+      menuWidth: targetWidth,
+      menuHeight: measuredH,
+      viewport: vp,
+      preferredPlacement: 'top',
+      preferredAlign: 'left',
+      gap: 8,
+      padding: 8,
+      minHeight: 160,
+    });
+    setPopoverCoords({
+      top: pos.top,
+      left: pos.left,
+      width: Math.min(targetWidth, pos.maxWidth),
+      maxHeight: Math.min(410, pos.maxHeight),
+      placement: pos.placement,
+    });
+  }, []);
+
   useEffect(() => {
     if (open) {
       setRendered(true);
-      const t = window.setTimeout(() => searchInputRef.current?.focus(), 40);
-      return () => window.clearTimeout(t);
+      if (
+        typeof window !== 'undefined' &&
+        window.matchMedia?.('(pointer: fine)').matches
+      ) {
+        const t = window.setTimeout(() => searchInputRef.current?.focus(), 40);
+        return () => window.clearTimeout(t);
+      }
+      return;
     }
     const t = window.setTimeout(() => {
       setRendered(false);
@@ -75,12 +121,24 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
     return () => window.clearTimeout(t);
   }, [open]);
 
+  useLayoutEffect(() => {
+    if (!rendered || !open) return;
+    updatePopoverPosition();
+  }, [rendered, open, query, tab, providers.length, updatePopoverPosition]);
+
   useEffect(() => {
     if (!open) return;
+    const onResizeOrScroll = () => updatePopoverPosition();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', onResizeOrScroll);
+    window.addEventListener('scroll', onResizeOrScroll, true);
+    vv?.addEventListener('resize', onResizeOrScroll);
+    vv?.addEventListener('scroll', onResizeOrScroll);
     const onOutside = (e: PointerEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+      const target = e.target as Node;
+      if (containerRef.current?.contains(target)) return;
+      if (popoverRef.current?.contains(target)) return;
+      setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -91,10 +149,14 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
     document.addEventListener('pointerdown', onOutside);
     document.addEventListener('keydown', onKey);
     return () => {
+      window.removeEventListener('resize', onResizeOrScroll);
+      window.removeEventListener('scroll', onResizeOrScroll, true);
+      vv?.removeEventListener('resize', onResizeOrScroll);
+      vv?.removeEventListener('scroll', onResizeOrScroll);
       document.removeEventListener('pointerdown', onOutside);
       document.removeEventListener('keydown', onKey);
     };
-  }, [open]);
+  }, [open, updatePopoverPosition]);
 
   const busyCountByProvider = useMemo(() => {
     const map = new Map<string, number>();
@@ -258,6 +320,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
   return (
     <div ref={containerRef} className="relative">
       <button
+        ref={triggerRef}
         type="button"
         data-testid="model-provider-picker-trigger"
         aria-haspopup="dialog"
@@ -290,17 +353,32 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
         />
       </button>
 
-      {rendered && (
-        <div
-          role="dialog"
-          aria-label="Выбор провайдера и модели"
-          data-testid="model-provider-picker-popover"
-          className={`absolute bottom-full left-0 mb-2 z-50 w-[min(92vw,420px)] rounded-xl border border-slate-300/95 dark:border-slate-700/95 bg-[#f6f8fc] dark:bg-[#0b1220] shadow-2xl shadow-slate-950/40 overflow-hidden ${
-            open ? 'mwai-anim-pop-up-in' : 'mwai-anim-pop-up-out pointer-events-none'
-          }`}
-        >
-          {/* Search input */}
-          <div className="p-2.5 border-b border-slate-200/80 dark:border-slate-800/90 space-y-2">
+      {rendered &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            role="dialog"
+            aria-label="Выбор провайдера и модели"
+            data-testid="model-provider-picker-popover"
+            style={{
+              top: popoverCoords ? `${popoverCoords.top}px` : '-9999px',
+              left: popoverCoords ? `${popoverCoords.left}px` : '-9999px',
+              width: popoverCoords ? `${popoverCoords.width}px` : 'min(92vw, 420px)',
+              maxHeight: popoverCoords ? `${popoverCoords.maxHeight}px` : '410px',
+            }}
+            className={`fixed z-[125] flex flex-col rounded-xl border border-slate-300/95 dark:border-slate-700/95 bg-[#f6f8fc] dark:bg-[#0b1220] shadow-2xl shadow-slate-950/40 overflow-hidden ${
+              popoverCoords?.placement === 'bottom'
+                ? open
+                  ? 'mwai-anim-pop-down-in'
+                  : 'mwai-anim-pop-down-out pointer-events-none'
+                : open
+                  ? 'mwai-anim-pop-up-in'
+                  : 'mwai-anim-pop-up-out pointer-events-none'
+            }`}
+          >
+            {/* Search input */}
+            <div className="shrink-0 p-2.5 border-b border-slate-200/80 dark:border-slate-800/90 space-y-2">
             <div className="relative flex items-center">
               <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 pointer-events-none" />
               <input
@@ -357,7 +435,14 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
           </div>
 
           {/* Model list */}
-          <div className="max-h-[300px] overflow-y-auto p-1.5 space-y-1.5">
+          <div
+            style={{
+              maxHeight: popoverCoords
+                ? `${Math.max(88, popoverCoords.maxHeight - 96)}px`
+                : '300px',
+            }}
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-1.5 space-y-1.5"
+          >
             {filteredEntries.length === 0 ? (
               <div className="py-8 px-4 text-center text-xs text-slate-500 dark:text-slate-400">
                 {tab === 'favorites'
@@ -411,7 +496,8 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
               </div>
             )}
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

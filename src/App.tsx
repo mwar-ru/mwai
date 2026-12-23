@@ -6,6 +6,18 @@ import {
   shouldKeepAwake,
 } from './core/concurrency';
 import { resolveBackAction, type BackNavigationSource } from './core/backStack';
+import { getVisualViewportBounds, isSoftKeyboardLikelyOpen } from './core/viewport';
+import {
+  clearScopeUnread,
+  loadScopeLastReplyMap,
+  loadScopeUnreadMap,
+  makeScopeActivityKey,
+  markScopeUnread,
+  saveScopeLastReplyMap,
+  saveScopeUnreadMap,
+  type ScopeLastReplyMap,
+  type ScopeUnreadMap,
+} from './core/scopeActivity';
 import { matchGlobalHotkey } from './core/hotkeys';
 import {
   extractSearchZoneFromElement,
@@ -214,6 +226,7 @@ import {
   listSyncSettingsBackups,
   readAbsTextFile,
   restoreSyncSettingsBackup,
+  writeAbsTextFile,
   writeSyncSettingsWithBackup,
   type SyncBackupMeta,
 } from './api/dialogs';
@@ -328,6 +341,7 @@ import {
   buildTelegramInteractiveMenu,
   buildTelegramManual,
   buildTriggerDigestAttachment,
+  buildTriggerDigestAttachments,
   buildTriggerQuickActionsMarkup,
   classifyTelegramHookCategory,
   encodeTelegramCallbackData,
@@ -339,15 +353,20 @@ import {
   loadSavedTelegramOffset,
   loadTelegramHookLogs,
   loadTelegramUsers,
+  mergeTelegramHookLogs,
   parseIncomingTelegramReply,
   parseRelayPollResponse,
+  parseTelegramHookLogsSidecar,
   recordTelegramUserContact,
+  resolveTelegramHookLogFilePath,
   saveSavedRelayOffset,
   saveSavedTelegramOffset,
   saveTelegramHookLogs,
   saveTelegramUsers,
+  serializeTelegramHookLogsSidecar,
   summarizeForTelegramMessage,
   TELEGRAM_BOT_COMMANDS,
+  TELEGRAM_HOOK_LOG_SHARED_PREVIEW_KEY,
   toggleSaveTelegramUser,
   updateTelegramUserAlias,
   withTelegramDeviceSignature,
@@ -985,6 +1004,10 @@ export default function App() {
   const [desktopUnreadCount, setDesktopUnreadCount] = useState(0);
   const [desktopUnreadError, setDesktopUnreadError] = useState(false);
   const desktopAttentionFlashRef = useRef<'result' | 'error' | null>(null);
+  const [unreadByScope, setUnreadByScope] = useState<ScopeUnreadMap>(() => loadScopeUnreadMap());
+  const [lastReplyAtByScope, setLastReplyAtByScope] = useState<ScopeLastReplyMap>(() =>
+    loadScopeLastReplyMap(),
+  );
   const [migrationOpen, setMigrationOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
@@ -1112,6 +1135,90 @@ export default function App() {
     loadTelegramUsers(),
   );
 
+  const telegramHookLogsRef = useRef<TelegramHookLogEntry[]>(telegramHookLogs);
+  telegramHookLogsRef.current = telegramHookLogs;
+  const telegramHookSyncTimerRef = useRef<number | null>(null);
+  const telegramHookSyncInFlightRef = useRef<boolean>(false);
+
+  const syncTelegramHookLogsWithSidecar = async (opts?: {
+    forceWrite?: boolean;
+    clearedAt?: string;
+    overrideEntries?: TelegramHookLogEntry[];
+  }) => {
+    if (telegramHookSyncInFlightRef.current && !opts?.forceWrite) return;
+    const curSettings = settingsRef.current;
+    const syncPath = (curSettings.settingsSyncFilePath ?? '').trim();
+    if (!syncPath || curSettings.telegramHookLogSyncMode !== 'shared_sidecar') return;
+
+    const sidecarPath = resolveTelegramHookLogFilePath(
+      syncPath,
+      curSettings.telegramHookLogFilePath,
+    );
+    if (isTauriRuntime() && !sidecarPath) return;
+
+    telegramHookSyncInFlightRef.current = true;
+    try {
+      let existingRaw: string | null = null;
+      try {
+        existingRaw = isTauriRuntime()
+          ? await readAbsTextFile(sidecarPath!)
+          : localStorage.getItem(TELEGRAM_HOOK_LOG_SHARED_PREVIEW_KEY);
+      } catch {
+        existingRaw = null;
+      }
+
+      const parsed = existingRaw ? parseTelegramHookLogsSidecar(existingRaw) : null;
+      const effectiveClearedAt = opts?.clearedAt ?? parsed?.clearedAt;
+      const baseEntries = opts?.overrideEntries ?? telegramHookLogsRef.current;
+      const merged = opts?.clearedAt
+        ? []
+        : mergeTelegramHookLogs(baseEntries, parsed?.entries ?? [], {
+            clearedAt: effectiveClearedAt,
+          });
+
+      const localJson = JSON.stringify(telegramHookLogsRef.current);
+      const mergedJson = JSON.stringify(merged);
+      if (mergedJson !== localJson) {
+        setTelegramHookLogs(merged);
+        saveTelegramHookLogs(merged);
+      }
+
+      const diskJson = JSON.stringify(parsed?.entries ?? []);
+      if (opts?.forceWrite || !parsed || mergedJson !== diskJson || Boolean(opts?.clearedAt)) {
+        const serialized = serializeTelegramHookLogsSidecar(merged, {
+          deviceName: getClientDeviceLabel(),
+          clearedAt: effectiveClearedAt,
+        });
+        if (isTauriRuntime()) {
+          await writeAbsTextFile(sidecarPath!, serialized);
+        } else {
+          localStorage.setItem(TELEGRAM_HOOK_LOG_SHARED_PREVIEW_KEY, serialized);
+        }
+      }
+    } catch {
+      // Keep local logs intact if the shared folder is momentarily locked/offline
+    } finally {
+      telegramHookSyncInFlightRef.current = false;
+    }
+  };
+
+  const scheduleTelegramHookLogSync = () => {
+    const curSettings = settingsRef.current;
+    if (
+      curSettings.telegramHookLogSyncMode !== 'shared_sidecar' ||
+      !(curSettings.settingsSyncFilePath ?? '').trim()
+    ) {
+      return;
+    }
+    if (telegramHookSyncTimerRef.current !== null) {
+      window.clearTimeout(telegramHookSyncTimerRef.current);
+    }
+    telegramHookSyncTimerRef.current = window.setTimeout(() => {
+      telegramHookSyncTimerRef.current = null;
+      void syncTelegramHookLogsWithSidecar();
+    }, 650);
+  };
+
   const recordTelegramHookLog = (
     entry: Omit<TelegramHookLogEntry, 'id' | 'timestamp' | 'deviceName'> & {
       deviceName?: string;
@@ -1124,14 +1231,51 @@ export default function App() {
         deviceName: devName,
       });
       saveTelegramHookLogs(next);
+      telegramHookLogsRef.current = next;
       return next;
     });
+    scheduleTelegramHookLogSync();
   };
 
   const handleClearTelegramHookLogs = () => {
+    const clearedAt = new Date().toISOString();
     setTelegramHookLogs([]);
     saveTelegramHookLogs([]);
+    telegramHookLogsRef.current = [];
+    void syncTelegramHookLogsWithSidecar({
+      forceWrite: true,
+      clearedAt,
+      overrideEntries: [],
+    });
   };
+
+  // Track visualViewport height/width/offset for smooth resizing and Android soft keyboard adaptation
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const applyViewportVars = () => {
+      const vp = getVisualViewportBounds();
+      const root = document.documentElement;
+      root.style.setProperty('--mwai-vvh', `${Math.round(vp.height)}px`);
+      root.style.setProperty('--mwai-vvw', `${Math.round(vp.width)}px`);
+      root.style.setProperty('--mwai-vv-top', `${Math.round(vp.offsetTop)}px`);
+      const kbOpen = isSoftKeyboardLikelyOpen(window.innerHeight, vp.height);
+      if (kbOpen) {
+        root.dataset.keyboardOpen = 'true';
+      } else {
+        delete root.dataset.keyboardOpen;
+      }
+    };
+    applyViewportVars();
+    const vv = window.visualViewport;
+    window.addEventListener('resize', applyViewportVars);
+    vv?.addEventListener('resize', applyViewportVars);
+    vv?.addEventListener('scroll', applyViewportVars);
+    return () => {
+      window.removeEventListener('resize', applyViewportVars);
+      vv?.removeEventListener('resize', applyViewportVars);
+      vv?.removeEventListener('scroll', applyViewportVars);
+    };
+  }, []);
 
   const recordTelegramUserInteraction = (input: {
     chatId: string;
@@ -2622,6 +2766,25 @@ export default function App() {
     }
   }, [settings.settingsSyncFilePath, settingsOpen, settingsSection]);
 
+  // Merge shared Telegram/webhook events sidecar when enabled or opening Watch/Telegram settings
+  useEffect(() => {
+    const syncPath = (settings.settingsSyncFilePath ?? '').trim();
+    if (!syncPath || settings.telegramHookLogSyncMode !== 'shared_sidecar') return;
+    void syncTelegramHookLogsWithSidecar();
+    if (settingsOpen && settingsSection === 'watch_telegram') {
+      const id = window.setInterval(() => {
+        void syncTelegramHookLogsWithSidecar();
+      }, 8000);
+      return () => window.clearInterval(id);
+    }
+  }, [
+    settings.settingsSyncFilePath,
+    settings.telegramHookLogSyncMode,
+    settings.telegramHookLogFilePath,
+    settingsOpen,
+    settingsSection,
+  ]);
+
   const handleApplyGitIdentity = async (
     authorName: string,
     authorEmail: string,
@@ -3569,8 +3732,56 @@ export default function App() {
       ? true
       : document.visibilityState === 'visible' && document.hasFocus();
 
-  const notifyModelOutcome = (kind: 'result' | 'error') => {
-    if (isWindowFocusedNow()) return;
+  const clearScopeUnreadState = (scopeType: AppMode, scopeId: string) => {
+    setUnreadByScope((prev) => {
+      const next = clearScopeUnread(prev, scopeType, scopeId);
+      if (next !== prev) saveScopeUnreadMap(next);
+      return next;
+    });
+  };
+
+  const notifyModelOutcome = (
+    kind: 'result' | 'error',
+    scope?: { scopeType: AppMode; scopeId: string },
+  ) => {
+    const nowIso = new Date().toISOString();
+    const resolvedScope = scope ?? {
+      scopeType: modeRef.current,
+      scopeId:
+        modeRef.current === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current,
+    };
+
+    if (resolvedScope.scopeId) {
+      const activityKey = makeScopeActivityKey(resolvedScope.scopeType, resolvedScope.scopeId);
+      setLastReplyAtByScope((prev) => {
+        const next = { ...prev, [activityKey]: nowIso };
+        saveScopeLastReplyMap(next);
+        return next;
+      });
+    }
+
+    const windowFocused = isWindowFocusedNow();
+    const isCurrentlyVisibleScope =
+      resolvedScope.scopeType === modeRef.current &&
+      resolvedScope.scopeId ===
+        (modeRef.current === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current);
+
+    // Highlight in sidebar whenever the event is for a background scope OR window is unfocused
+    if (resolvedScope.scopeId && (!windowFocused || !isCurrentlyVisibleScope)) {
+      setUnreadByScope((prev) => {
+        const next = markScopeUnread(
+          prev,
+          resolvedScope.scopeType,
+          resolvedScope.scopeId,
+          kind,
+          nowIso,
+        );
+        saveScopeUnreadMap(next);
+        return next;
+      });
+    }
+
+    if (windowFocused) return;
     desktopAttentionFlashRef.current = kind;
     if (kind === 'error') {
       setDesktopUnreadError(true);
@@ -3586,15 +3797,17 @@ export default function App() {
       desktopAttentionFlashRef.current = null;
       setDesktopUnreadCount(0);
       setDesktopUnreadError(false);
+      // Clear only the currently active scope so background chats/projects stay highlighted
+      const curMode = modeRef.current;
+      const curId = curMode === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current;
+      if (curId) clearScopeUnreadState(curMode, curId);
     };
     window.addEventListener('focus', clearUnreadAttention);
     document.addEventListener('visibilitychange', clearUnreadAttention);
     let unlistenFocus: (() => void) | null = null;
     if (isTauriRuntime()) {
       void listenBackendEvent<boolean>('mwai://window-focused', () => {
-        desktopAttentionFlashRef.current = null;
-        setDesktopUnreadCount(0);
-        setDesktopUnreadError(false);
+        clearUnreadAttention();
       }).then((fn) => {
         unlistenFocus = fn;
       });
@@ -3605,6 +3818,13 @@ export default function App() {
       if (unlistenFocus) unlistenFocus();
     };
   }, []);
+
+  // Automatically clear unread highlight whenever user navigates to a chat or project while visible
+  useEffect(() => {
+    if (!isWindowFocusedNow()) return;
+    const curId = mode === 'chat' ? activeChatId : activeProjectId;
+    if (curId) clearScopeUnreadState(mode, curId);
+  }, [mode, activeChatId, activeProjectId]);
 
   const activeScopeRunsCount = Object.keys(activeScopeRuns).length;
 
@@ -6190,10 +6410,13 @@ export default function App() {
     webUrl?: string | null;
   }): Promise<{
     reportMarkdown: string;
+    rawMarkdown: string;
     chatSummary: string;
     modelLabel: string;
     savedPath: string;
+    rawSavedPath: string;
     filename: string;
+    rawFilename: string;
   } | null> => {
     const cfg = normalizeWatchAiAnalysisConfig(settingsRef.current.watchAiAnalysis);
     if (!shouldRunWatchAiAnalysis(cfg, params.eventKind)) return null;
@@ -6254,6 +6477,7 @@ export default function App() {
       return null;
     }
 
+    const rawMarkdown = params.rawDetails?.trim() || '';
     const reportMarkdown = composeWatchAiReportMarkdown({
       projectName: params.projectName,
       eventKind: params.eventKind,
@@ -6263,18 +6487,20 @@ export default function App() {
       runId: params.runId,
       webUrl: params.webUrl,
       aiAnalysisMarkdown: aiText,
-      rawDigestMarkdown: params.rawDetails,
     });
 
     const chatSummary = extractShortAiSummaryForChat(aiText, 950);
     const slug = sanitizeProjectSlug(params.projectName || params.project?.id || 'project');
-    const relFile =
-      params.eventKind === 'ci_failed' || params.eventKind === 'ci_passed'
-        ? 'LAST-CI-REPORT.md'
-        : 'LAST-EVENT-REPORT.md';
+    const isCiEvent = params.eventKind === 'ci_failed' || params.eventKind === 'ci_passed';
+    const relFile = isCiEvent ? 'LAST-CI-REPORT.md' : 'LAST-EVENT-REPORT.md';
+    const rawRelFile = isCiEvent ? 'LAST-CI-RAW.md' : 'LAST-EVENT-RAW.md';
     const baseDir = settingsRef.current.watchKnowledgeFolder || DEFAULT_WATCH_KNOWLEDGE_FOLDER;
     saveKnowledgeDocLocalMirror(slug, relFile, reportMarkdown);
+    if (rawMarkdown) {
+      saveKnowledgeDocLocalMirror(slug, rawRelFile, rawMarkdown);
+    }
     let savedPath = `${baseDir}/${slug}/${relFile}`;
+    let rawSavedPath = `${baseDir}/${slug}/${rawRelFile}`;
     try {
       const p = await invokeBackend<string>('save_project_knowledge_doc', {
         baseFolder: baseDir,
@@ -6286,19 +6512,35 @@ export default function App() {
     } catch (err) {
       appendLog('warn', 'watch::ai', formatError(err, `Не удалось сохранить ${relFile}`));
     }
+    if (rawMarkdown) {
+      try {
+        const rp = await invokeBackend<string>('save_project_knowledge_doc', {
+          baseFolder: baseDir,
+          projectSlug: slug,
+          relativeFile: rawRelFile,
+          content: rawMarkdown,
+        });
+        if (rp) rawSavedPath = rp;
+      } catch (err) {
+        appendLog('warn', 'watch::ai', formatError(err, `Не удалось сохранить ${rawRelFile}`));
+      }
+    }
 
     appendLog(
       'info',
       'watch::ai',
-      `Готов ИИ-отчёт [${params.eventKind}] для «${params.projectName}» (${target.label}) → ${savedPath}`,
+      `Готов ИИ-отчёт [${params.eventKind}] для «${params.projectName}» (${target.label}) → ${savedPath}${rawMarkdown ? ` + сырой ${rawSavedPath}` : ''}`,
     );
 
     return {
       reportMarkdown,
+      rawMarkdown,
       chatSummary,
       modelLabel: target.label,
       savedPath,
-      filename: `${slug}-${params.eventKind}-ai-report.md`,
+      rawSavedPath,
+      filename: `${slug}-${params.eventKind}-ai.md`,
+      rawFilename: `${slug}-${params.eventKind}-raw.md`,
     };
   };
 
@@ -6783,7 +7025,7 @@ export default function App() {
           );
           appendLog('error', 'agent::loop', msg);
           playUiSound('error', settingsRef.current.soundsEnabled);
-          notifyModelOutcome('error');
+          notifyModelOutcome('error', { scopeType: 'agent', scopeId: targetProject.id });
           void dispatchTriggerEvent({
             kind: 'agent_error',
             projectId: targetProject.id,
@@ -6837,7 +7079,7 @@ export default function App() {
         const errText = snap.error || 'Ошибка LLM';
         appendLog('error', 'agent::loop', errText);
         playUiSound('error', settingsRef.current.soundsEnabled);
-        notifyModelOutcome('error');
+        notifyModelOutcome('error', { scopeType: 'agent', scopeId: targetProject.id });
         void dispatchTriggerEvent({
           kind: 'agent_error',
           projectId: targetProject.id,
@@ -7057,7 +7299,7 @@ export default function App() {
           }
         }
         playUiSound('response_done', settingsRef.current.soundsEnabled);
-        notifyModelOutcome('result');
+        notifyModelOutcome('result', { scopeType: 'agent', scopeId: freshProj.id });
         dispatchDesktopNotification(
           `mwai · ${freshProj.name}`,
           'Агент завершил задачу',
@@ -8029,7 +8271,10 @@ export default function App() {
         isSuccess ? 'response_done' : 'approval_needed',
         settingsRef.current.soundsEnabled,
       );
-      notifyModelOutcome(isSuccess ? 'result' : 'error');
+      notifyModelOutcome(isSuccess ? 'result' : 'error', {
+        scopeType: 'agent',
+        scopeId: targetProject.id,
+      });
       dispatchDesktopNotification(
         isSuccess ? `mwai · CI зелёный (${targetProject.name})` : `mwai · CI упал (${targetProject.name})`,
         res.summary,
@@ -8245,6 +8490,8 @@ export default function App() {
           summary: `${payload.summary}\n\nИИ-разбор (${aiRes.modelLabel}):\n${aiRes.chatSummary.slice(0, 650)}`,
           detailsMarkdown: aiRes.reportMarkdown,
           attachmentFilename: payload.attachmentFilename || aiRes.filename,
+          rawDetailsMarkdown: aiRes.rawMarkdown || payload.rawDetailsMarkdown,
+          rawAttachmentFilename: payload.rawAttachmentFilename || aiRes.rawFilename,
         };
       }
     }
@@ -8276,10 +8523,17 @@ export default function App() {
         const text = formatTelegramTriggerMessage(msgPayload);
 
         if (!isTauriRuntime()) {
+          const previewDocs = ch.attachMarkdownDigest
+            ? buildTriggerDigestAttachments(msgPayload)
+            : [];
+          const docsHint =
+            previewDocs.length > 0
+              ? `\n\n[Вложения (${previewDocs.length}): ${previewDocs.map((d) => d.filename).join(', ')}]`
+              : '';
           appendLog(
             'info',
             'telegram::preview',
-            `Триггер [${payload.kind}] подготовлен для канала «${ch.name}» (chat ${chatId})`,
+            `Триггер [${payload.kind}] подготовлен для канала «${ch.name}» (chat ${chatId})${previewDocs.length > 0 ? ` · файлов: ${previewDocs.length}` : ''}`,
           );
           recordTelegramHookLog({
             category: 'outgoing',
@@ -8288,7 +8542,7 @@ export default function App() {
             chatId,
             action: payload.kind,
             summary: `[Превью · ${ch.name}] ${payload.projectName}: ${payload.title}`,
-            rawPreview: text,
+            rawPreview: `${text}${docsHint}`,
           });
           deliveredAny = true;
           continue;
@@ -8319,14 +8573,45 @@ export default function App() {
               effectivePayload.kind === 'watch_alert' ||
               effectivePayload.kind === 'agent_finished');
           if (shouldAttachMd) {
-            const doc = buildTriggerDigestAttachment(msgPayload);
-            await invokeBackend('telegram_send_document', {
-              botToken: token,
-              chatId,
-              filename: doc.filename,
-              content: doc.content,
-              caption: `Полная сводка: ${payload.projectName} (${payload.kind})${ch.includeDeviceSignature ? ` · ${deviceName}` : ''}`,
-            });
+            const docs = buildTriggerDigestAttachments(msgPayload);
+            const sigSuffix = ch.includeDeviceSignature ? ` · ${deviceName}` : '';
+            if (docs.length >= 2) {
+              const groupCaption = `Сводка: ${payload.projectName} (${payload.kind}) — сырой и ИИ-отчёт${sigSuffix}`;
+              const payloadDocs = docs.map((d, idx) => ({
+                filename: d.filename,
+                content: d.content,
+                caption: idx === docs.length - 1 ? groupCaption : null,
+              }));
+              try {
+                await invokeBackend('telegram_send_documents_group', {
+                  botToken: token,
+                  chatId,
+                  documents: payloadDocs,
+                });
+              } catch {
+                // Fallback for older desktop binaries without sendMediaGroup command
+                for (let idx = 0; idx < docs.length; idx += 1) {
+                  const d = docs[idx];
+                  const label = d.kind === 'raw' ? 'Сырая сводка' : 'ИИ-отчёт';
+                  await invokeBackend('telegram_send_document', {
+                    botToken: token,
+                    chatId,
+                    filename: d.filename,
+                    content: d.content,
+                    caption: `${label}: ${payload.projectName} (${payload.kind})${sigSuffix}`,
+                  });
+                }
+              }
+            } else {
+              const doc = docs[0];
+              await invokeBackend('telegram_send_document', {
+                botToken: token,
+                chatId,
+                filename: doc.filename,
+                content: doc.content,
+                caption: `Полная сводка: ${payload.projectName} (${payload.kind})${sigSuffix}`,
+              });
+            }
           }
           deliveredAny = true;
         } catch (err) {
@@ -8354,6 +8639,7 @@ export default function App() {
         );
         if (!ch.attachMarkdownDigest) {
           delete envelope.detailsMarkdown;
+          delete envelope.rawDetailsMarkdown;
         }
         const bodyJson = JSON.stringify(envelope, null, 2);
 
@@ -8859,7 +9145,7 @@ export default function App() {
         });
         persistWatchCiStateMap();
         if (!manual && hadBaseline && isNewFailure) {
-          notifyModelOutcome('error');
+          notifyModelOutcome('error', { scopeType: 'agent', scopeId: proj.id });
         }
         if (manual || (hadBaseline && isNewFailure)) {
           const aiFailReport = await runWatchAiAnalysisForEvent({
@@ -8902,7 +9188,7 @@ export default function App() {
           }
           if (shouldPostToChat) {
             const aiChatBlock = aiFailReport
-              ? `\n\n---\n**Первичный ИИ-разбор** (\`${aiFailReport.modelLabel}\`):\n\n${aiFailReport.chatSummary}\n\n_Готовый .md-отчёт сохранён: \`${aiFailReport.savedPath}\`_`
+              ? `\n\n---\n**Первичный ИИ-разбор** (\`${aiFailReport.modelLabel}\`):\n\n${aiFailReport.chatSummary}\n\n_Отчёты .md сохранены: ИИ \`${aiFailReport.savedPath}\`${aiFailReport.rawMarkdown ? ` · сырой \`${aiFailReport.rawSavedPath}\`` : ''}_`
               : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
@@ -8926,9 +9212,11 @@ export default function App() {
             summary: aiFailReport
               ? `${ciSummary}\n\nИИ-разбор (${aiFailReport.modelLabel}):\n${aiFailReport.chatSummary.slice(0, 650)}`
               : ciSummary,
-            actionRequired: 'перешлите готовый вложенный .md-отчёт агенту или отправьте команду на исправление.',
+            actionRequired: 'перешлите готовые вложенные .md-файлы (сырой и ИИ-отчёт) агенту или отправьте команду на исправление.',
             detailsMarkdown: aiFailReport?.reportMarkdown || ciErrorDigestMd || digestMd,
             attachmentFilename: aiFailReport?.filename,
+            rawDetailsMarkdown: aiFailReport?.rawMarkdown || undefined,
+            rawAttachmentFilename: aiFailReport?.rawFilename,
             url: ciAlertUrl,
             aiAnalyzed: true,
           });
@@ -8954,7 +9242,7 @@ export default function App() {
           });
           if (shouldPostToChat) {
             const aiChatBlock = aiPendingReport
-              ? `\n\n---\n**Замечания наблюдателя** (\`${aiPendingReport.modelLabel}\`):\n\n${aiPendingReport.chatSummary}\n\n_Отчёт: \`${aiPendingReport.savedPath}\`_`
+              ? `\n\n---\n**Замечания наблюдателя** (\`${aiPendingReport.modelLabel}\`):\n\n${aiPendingReport.chatSummary}\n\n_Отчёты .md: ИИ \`${aiPendingReport.savedPath}\`${aiPendingReport.rawMarkdown ? ` · сырой \`${aiPendingReport.rawSavedPath}\`` : ''}_`
               : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
@@ -8980,6 +9268,8 @@ export default function App() {
               : ciSummary,
             detailsMarkdown: aiPendingReport?.reportMarkdown,
             attachmentFilename: aiPendingReport?.filename,
+            rawDetailsMarkdown: aiPendingReport?.rawMarkdown || undefined,
+            rawAttachmentFilename: aiPendingReport?.rawFilename,
             url: ciAlertUrl,
             aiAnalyzed: true,
           });
@@ -8998,7 +9288,7 @@ export default function App() {
         });
         persistWatchCiStateMap();
         if (!manual && isNotableSuccess) {
-          notifyModelOutcome('result');
+          notifyModelOutcome('result', { scopeType: 'agent', scopeId: proj.id });
         }
         if (manual || isNotableSuccess) {
           const title = recoveredFromFailure
@@ -9017,7 +9307,7 @@ export default function App() {
           });
           if (shouldPostToChat) {
             const aiChatBlock = aiSuccessReport
-              ? `\n\n---\n**Отчёт наблюдателя** (\`${aiSuccessReport.modelLabel}\`):\n\n${aiSuccessReport.chatSummary}\n\n_Готовый .md-отчёт: \`${aiSuccessReport.savedPath}\`_`
+              ? `\n\n---\n**Отчёт наблюдателя** (\`${aiSuccessReport.modelLabel}\`):\n\n${aiSuccessReport.chatSummary}\n\n_Отчёты .md: ИИ \`${aiSuccessReport.savedPath}\`${aiSuccessReport.rawMarkdown ? ` · сырой \`${aiSuccessReport.rawSavedPath}\`` : ''}_`
               : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
@@ -9043,6 +9333,8 @@ export default function App() {
               : ciSummary,
             detailsMarkdown: aiSuccessReport?.reportMarkdown,
             attachmentFilename: aiSuccessReport?.filename,
+            rawDetailsMarkdown: aiSuccessReport?.rawMarkdown || undefined,
+            rawAttachmentFilename: aiSuccessReport?.rawFilename,
             url: ciAlertUrl,
             aiAnalyzed: true,
           });
@@ -10900,7 +11192,7 @@ export default function App() {
                 }
                 appendLog('error', 'llm::stream', finalSnap.error);
                 playUiSound('error', settingsRef.current.soundsEnabled);
-                notifyModelOutcome('error');
+                notifyModelOutcome('error', { scopeType, scopeId });
                 showToast(`Ошибка LLM: ${finalSnap.error}`);
               }
               break;
@@ -10944,7 +11236,7 @@ export default function App() {
                 return prev;
               });
               playUiSound('response_done', settingsRef.current.soundsEnabled);
-              notifyModelOutcome('result');
+              notifyModelOutcome('result', { scopeType, scopeId });
               dispatchDesktopNotification(
                 `mwai · ${scopeTitle}`,
                 'Ответ модели готов',
@@ -11090,7 +11382,7 @@ export default function App() {
           );
           appendLog('error', 'llm::stream', msg);
           playUiSound('error', settingsRef.current.soundsEnabled);
-          notifyModelOutcome('error');
+          notifyModelOutcome('error', { scopeType, scopeId });
           showToast(msg);
         }
       })();
@@ -11196,7 +11488,7 @@ export default function App() {
           }),
         );
         playUiSound('response_done', settings.soundsEnabled);
-        notifyModelOutcome('result');
+        notifyModelOutcome('result', { scopeType, scopeId });
       }
     }, 36);
 
@@ -11396,9 +11688,9 @@ export default function App() {
               if (snap.status !== 'streaming') {
                 if (snap.status === 'done') {
                   playUiSound('response_done', settingsRef.current.soundsEnabled);
-                  notifyModelOutcome('result');
+                  notifyModelOutcome('result', { scopeType, scopeId });
                 } else if (snap.status === 'error') {
-                  notifyModelOutcome('error');
+                  notifyModelOutcome('error', { scopeType, scopeId });
                 }
                 settleResolve();
               }
@@ -11519,7 +11811,7 @@ export default function App() {
         streamTimersRef.current.delete(reqId);
         setActiveSlots((prev) => prev.filter((s) => s.requestId !== reqId));
         playUiSound('response_done', settings.soundsEnabled);
-        notifyModelOutcome('result');
+        notifyModelOutcome('result', { scopeType, scopeId });
         showToast('Ответ догенерирован с места обрыва');
       }
     }, 34);
@@ -12294,7 +12586,7 @@ export default function App() {
 
   return (
     <ContextMenuProvider>
-    <div className="mwai-app-shell mwai-wallpaper-host flex h-dvh w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
+    <div className="mwai-app-shell mwai-wallpaper-host flex mwai-vvh-shell w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
       <TopBar
         mode={mode}
         activeRequestCount={activeSlots.length}
@@ -12425,6 +12717,8 @@ export default function App() {
           projects={projects}
           activeProjectId={activeProject.id}
           activeSlots={activeSlots}
+          unreadByScope={unreadByScope}
+          lastReplyAtByScope={lastReplyAtByScope}
           keepAwakeActive={keepAwakeActive}
           widthPx={isVerticalLayout ? undefined : columnWidths.sidebar}
           searchOpen={sidebarSearchOpen}
@@ -12447,6 +12741,7 @@ export default function App() {
           onSelectChat={(chatId) => {
             setActiveChatId(chatId);
             setMode('chat');
+            clearScopeUnreadState('chat', chatId);
           }}
           onCreateChat={handleCreateChat}
           onEditChat={setEditingChat}
@@ -12455,6 +12750,7 @@ export default function App() {
           onSelectProject={(projectId) => {
             setActiveProjectId(projectId);
             setMode('agent');
+            clearScopeUnreadState('agent', projectId);
           }}
           onCreateProject={() => setProjectPickerOpen(true)}
           onOpenProjectFolderInExplorer={(proj) => handleOpenPathInSystem(proj.rootPath)}
@@ -13699,6 +13995,7 @@ export default function App() {
         onSyncTelegramCommands={handleSyncTelegramCommands}
         telegramHookLogs={telegramHookLogs}
         onClearTelegramHookLogs={handleClearTelegramHookLogs}
+        onSyncTelegramHookLogsNow={() => syncTelegramHookLogsWithSidecar()}
         projects={projects}
         telegramUsers={telegramUsers}
         onToggleSaveTelegramUser={handleToggleSaveTelegramUser}

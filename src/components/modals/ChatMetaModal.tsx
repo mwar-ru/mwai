@@ -46,11 +46,11 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
       }`}
     >
       <div
-        className={`w-full max-w-lg rounded-xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
+        className={`flex mwai-modal-max-h w-full max-w-lg flex-col overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xl dark:border-slate-800 dark:bg-slate-950 ${
           closing ? 'mwai-anim-modal-out' : 'mwai-anim-modal-in'
         }`}
       >
-        <div className="mb-4 flex items-center justify-between">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-5 py-3.5 dark:border-slate-800/80">
           <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
             Настройки чата
           </h2>
@@ -71,7 +71,7 @@ export function ChatMetaModal({ chat, onClose, onSave }: ChatMetaModalProps) {
             onSave(activeChat.id, title.trim(), systemPrompt);
             onClose();
           }}
-          className="space-y-4"
+          className="min-h-0 flex-1 overflow-y-auto overscroll-contain space-y-4 p-5"
         >
           <div>
             <label

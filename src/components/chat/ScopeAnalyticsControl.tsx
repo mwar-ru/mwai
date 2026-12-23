@@ -151,7 +151,7 @@ export function ScopeAnalyticsControl({
           data-testid="scope-analytics-popover"
           role="dialog"
           aria-label="Сводка контекста и задачи"
-          className="fixed inset-x-3 top-11 z-50 rounded-xl border border-slate-300/80 bg-white/95 p-3.5 text-xs text-slate-800 shadow-xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-[376px] dark:border-slate-700/85 dark:bg-slate-900/95 dark:text-slate-100"
+          className="fixed inset-x-3 top-11 z-50 max-h-[calc(var(--mwai-vvh,100dvh)-3.5rem)] max-w-[calc(100vw-1.5rem)] overflow-y-auto overscroll-contain rounded-xl border border-slate-300/80 bg-white/95 p-3.5 text-xs text-slate-800 shadow-xl backdrop-blur-xl sm:absolute sm:inset-x-auto sm:right-0 sm:top-full sm:mt-1.5 sm:w-[376px] dark:border-slate-700/85 dark:bg-slate-900/95 dark:text-slate-100"
         >
           <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-slate-200/80 pb-2 dark:border-slate-800">
             <div className="min-w-0">

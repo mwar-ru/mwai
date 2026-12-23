@@ -769,7 +769,7 @@ export function TopBar({
           data-testid="topbar-drawer"
           onPointerDown={handleDrawerSwipeStart}
           onPointerUp={handleDrawerSwipeEnd}
-          className="absolute inset-x-0 top-full z-40 border-b border-slate-300/90 bg-white/95 px-3 py-2.5 shadow-lg backdrop-blur-xl dark:border-slate-800 dark:bg-slate-950/95"
+          className="absolute inset-x-0 top-full z-40 max-h-[calc(var(--mwai-vvh,100dvh)-3.5rem)] overflow-y-auto overscroll-contain border-b border-slate-300/90 bg-white/95 px-3 py-2.5 shadow-lg backdrop-blur-xl dark:border-slate-800 dark:bg-slate-950/95"
         >
           <div className="mx-auto flex flex-col gap-2">
             {/* Scope summary line */}

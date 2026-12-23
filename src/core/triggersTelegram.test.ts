@@ -8,10 +8,12 @@ import {
   buildTelegramManual,
   buildTelegramOffsetStorageKey,
   buildTriggerDigestAttachment,
+  buildTriggerDigestAttachments,
   buildTriggerQuickActionsMarkup,
   classifyTelegramHookCategory,
   createDefaultTelegramTriggerConfig,
   decodeTelegramCallbackData,
+  deriveTelegramHookLogSidecarPath,
   encodeTelegramCallbackData,
   evaluateTelegramUpdateTarget,
   extractTargetDeviceFromText,
@@ -21,9 +23,13 @@ import {
   generateTelegramRelaySecret,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
+  mergeTelegramHookLogs,
   parseIncomingTelegramReply,
   parseRelayPollResponse,
+  parseTelegramHookLogsSidecar,
   recordTelegramUserContact,
+  resolveTelegramHookLogFilePath,
+  serializeTelegramHookLogsSidecar,
   summarizeForTelegramMessage,
   TELEGRAM_BOT_COMMANDS,
   toggleSaveTelegramUser,
@@ -482,6 +488,136 @@ test('v0.4.0 classifies external_start/webhook, filters/sorts by target device, 
   const secB = generateTelegramRelaySecret();
   assert.match(secA, /^mwai-relay-[0-9a-f]{32}$/);
   assert.notEqual(secA, secB);
+});
+
+test('deriveTelegramHookLogSidecarPath and resolveTelegramHookLogFilePath work across platforms', () => {
+  assert.equal(
+    deriveTelegramHookLogSidecarPath('C:\\Users\\user\\OneDrive\\mwai-settings.json'),
+    'C:\\Users\\user\\OneDrive\\mwai-settings.telegram-events.json',
+  );
+  assert.equal(
+    deriveTelegramHookLogSidecarPath('/home/user/Syncthing/mwai-settings.json'),
+    '/home/user/Syncthing/mwai-settings.telegram-events.json',
+  );
+  assert.equal(
+    deriveTelegramHookLogSidecarPath('/sync/my-config'),
+    '/sync/my-config.telegram-events.json',
+  );
+  assert.equal(deriveTelegramHookLogSidecarPath(''), null);
+  assert.equal(
+    deriveTelegramHookLogSidecarPath('content://com.android.externalstorage.documents/document/primary%3Amwai.json'),
+    null,
+  );
+  assert.equal(
+    resolveTelegramHookLogFilePath('/sync/mwai-settings.json', ''),
+    '/sync/mwai-settings.telegram-events.json',
+  );
+  assert.equal(
+    resolveTelegramHookLogFilePath('/sync/mwai-settings.json', '/custom/events.json'),
+    '/custom/events.json',
+  );
+});
+
+test('mergeTelegramHookLogs deduplicates shared Telegram updates and prefers handled over skipped', () => {
+  const skippedOnPhone = {
+    id: 'phone-1',
+    timestamp: '2026-12-23T10:00:01.000Z',
+    updateId: 500,
+    category: 'other_device' as const,
+    status: 'skipped' as const,
+    direction: 'in' as const,
+    deviceName: 'Pixel-8',
+    targetDevice: 'MainPC',
+    chatId: '12345',
+    summary: 'Пропущено (адресовано MainPC)',
+  };
+  const handledOnPc = {
+    id: 'pc-1',
+    timestamp: '2026-12-23T10:00:00.500Z',
+    updateId: 500,
+    category: 'command' as const,
+    status: 'handled' as const,
+    direction: 'in' as const,
+    deviceName: 'MainPC',
+    chatId: '12345',
+    action: '/status',
+    summary: 'Выполнена команда /status',
+  };
+  const outgoingPc = {
+    id: 'pc-out-1',
+    timestamp: '2026-12-23T10:00:02.000Z',
+    category: 'outgoing' as const,
+    status: 'sent' as const,
+    direction: 'out' as const,
+    deviceName: 'MainPC',
+    chatId: '12345',
+    summary: 'Отправлен ответ статуса',
+  };
+  const oldBeforeClear = {
+    id: 'old-1',
+    timestamp: '2026-12-23T09:00:00.000Z',
+    category: 'message' as const,
+    status: 'handled' as const,
+    direction: 'in' as const,
+    deviceName: 'MainPC',
+    summary: 'Старое событие до очистки',
+  };
+
+  const merged = mergeTelegramHookLogs(
+    [skippedOnPhone, oldBeforeClear],
+    [handledOnPc, outgoingPc, handledOnPc],
+    { clearedAt: '2026-12-23T09:30:00.000Z' },
+  );
+  assert.equal(merged.length, 2);
+  assert.equal(merged[0].id, 'pc-out-1');
+  assert.equal(merged[1].id, 'pc-1');
+  assert.equal(merged[1].status, 'handled');
+  assert.equal(merged[1].targetDevice, 'MainPC');
+
+  const raw = serializeTelegramHookLogsSidecar(merged, {
+    deviceName: 'MainPC',
+    updatedAt: '2026-12-23T10:05:00.000Z',
+    clearedAt: '2026-12-23T09:30:00.000Z',
+  });
+  const parsed = parseTelegramHookLogsSidecar(raw);
+  assert.ok(parsed);
+  assert.equal(parsed.format, 'mwai-telegram-events-v1');
+  assert.equal(parsed.updatedByDevice, 'MainPC');
+  assert.equal(parsed.clearedAt, '2026-12-23T09:30:00.000Z');
+  assert.equal(parsed.entries.length, 2);
+  assert.equal(parseTelegramHookLogsSidecar('{bad json'), null);
+});
+
+test('buildTriggerDigestAttachments returns separate raw and AI markdown files when both exist', () => {
+  const two = buildTriggerDigestAttachments({
+    kind: 'ci_failed',
+    projectName: 'mwai',
+    title: 'Watch обнаружил падение CI',
+    summary: 'Build failed',
+    detailsMarkdown: '# Watch AI-отчёт — mwai\n\nИсправить ошибку в lib.rs.',
+    attachmentFilename: 'mwai-ci_failed-ai.md',
+    rawDetailsMarkdown: '# Raw CI log\n\nerror[E0425]: foo',
+    rawAttachmentFilename: 'mwai-ci_failed-raw.md',
+    aiAnalyzed: true,
+  });
+  assert.equal(two.length, 2);
+  assert.equal(two[0].kind, 'raw');
+  assert.equal(two[0].filename, 'mwai-ci_failed-raw.md');
+  assert.match(two[0].content, /error\[E0425\]/);
+  assert.equal(two[1].kind, 'ai');
+  assert.equal(two[1].filename, 'mwai-ci_failed-ai.md');
+  assert.match(two[1].content, /Watch AI-отчёт/);
+
+  const one = buildTriggerDigestAttachments({
+    kind: 'ci_failed',
+    projectName: 'mwai',
+    title: 'Watch обнаружил падение CI',
+    summary: 'Build failed',
+    detailsMarkdown: '# Raw CI log only',
+  });
+  assert.equal(one.length, 1);
+  assert.equal(one[0].kind, 'digest');
+  assert.equal(one[0].filename, 'mwai-ci_failed.md');
 });
 
 

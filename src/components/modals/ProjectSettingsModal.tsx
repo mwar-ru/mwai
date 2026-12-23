@@ -17,6 +17,7 @@ import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type { RustGitSyncStatus } from '../../core/persistence';
 import { normalizeRemoteRepoInput } from '../../core/watchKnowledge';
 import type { AgentPolicy, ProjectSession, ProjectWatchConfig } from '../../types/mwai';
+import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { PathPickerInput } from '../ui/PathPickerInput';
 
 interface ProjectSettingsModalProps {
@@ -224,7 +225,7 @@ export function ProjectSettingsModal({
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 mwai-anim-modal-in"
+        className="flex mwai-modal-max-h w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 mwai-anim-modal-in"
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-2 dark:border-slate-800">
           <div className="flex min-w-0 items-center gap-2">
@@ -539,17 +540,22 @@ export function ProjectSettingsModal({
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="text-[0.65625rem] text-slate-500">Интервал:</span>
-                <select
-                  value={watchIntervalSec}
-                  onChange={(e) => setWatchIntervalSec(Number(e.target.value))}
-                  className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
-                >
-                  <option value={30}>30 сек</option>
-                  <option value={60}>1 мин</option>
-                  <option value={180}>3 мин</option>
-                  <option value={300}>5 мин</option>
-                  <option value={600}>10 мин</option>
-                </select>
+                <AnimatedSelect
+                  size="xs"
+                  align="right"
+                  ariaLabel="Интервал проверки Watch"
+                  searchPlaceholder="Интервал…"
+                  className="w-[104px]"
+                  value={String(watchIntervalSec)}
+                  onChange={(val) => setWatchIntervalSec(Number(val))}
+                  options={[
+                    { value: '30', label: '30 сек' },
+                    { value: '60', label: '1 мин' },
+                    { value: '180', label: '3 мин' },
+                    { value: '300', label: '5 мин' },
+                    { value: '600', label: '10 мин' },
+                  ]}
+                />
               </div>
             </div>
 

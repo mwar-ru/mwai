@@ -131,6 +131,7 @@ export interface ChatSession {
   systemPrompt: string;
   storageFile: string;
   updatedAt: string;
+  lastReplyAt?: string;
   messages: MessageItem[];
 }
 
@@ -307,6 +308,7 @@ export interface ProjectSession {
   ciWatch?: import('../core/ciWatcher').ProjectCiWatch | null;
   watchConfig?: ProjectWatchConfig;
   watchState?: ProjectWatchState;
+  lastReplyAt?: string;
 }
 
 export interface ActiveRequestSlot {
@@ -464,6 +466,8 @@ export interface SettingsState {
   settingsSyncFilePath?: string;
   settingsSyncLastSyncedAt?: string;
   settingsSyncHistory?: SettingsSyncHistoryEntry[];
+  telegramHookLogSyncMode?: 'local_only' | 'shared_sidecar';
+  telegramHookLogFilePath?: string;
   keepAwakeDesktop: boolean;
   minimizeToTray: boolean;
   autostartEnabled: boolean;

@@ -51,8 +51,7 @@ import {
 } from '../../core/mcpSlash';
 import { clampAgentMaxSteps } from '../../core/agentLoop';
 import { formatError } from '../../api/transport';
-import { isAndroidDevice, pickSystemSaveFile, type SyncBackupMeta } from '../../api/dialogs';
-import { DirectoryBrowserModal } from '../ui/DirectoryBrowserModal';
+import { pickSystemSaveFile, type SyncBackupMeta } from '../../api/dialogs';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import {
   getPlatformDisplayLabel,
@@ -190,6 +189,7 @@ interface SettingsDrawerProps {
   onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
   telegramHookLogs?: TelegramHookLogEntry[];
   onClearTelegramHookLogs?: () => void;
+  onSyncTelegramHookLogsNow?: () => Promise<void> | void;
   projects?: ProjectSession[];
   telegramUsers?: TelegramUserContact[];
   onToggleSaveTelegramUser?: (key: string, alias?: string) => void;
@@ -318,6 +318,8 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   webSearchEnabled: 'Веб-поиск',
   settingsSyncFilePath: 'Файл синхронизации',
   settingsSyncEnabled: 'Автосинхронизация настроек',
+  telegramHookLogSyncMode: 'Хранение событий Telegram/хуков',
+  telegramHookLogFilePath: 'Файл журнала событий Telegram',
   watchKnowledgeFolder: 'Папка базы знаний Watch',
   watchAiAnalysis: 'ИИ-анализ событий Watch',
   telegramConfig: 'Настройки Telegram',
@@ -381,6 +383,7 @@ export function SettingsDrawer({
   onSyncTelegramCommands,
   telegramHookLogs = [],
   onClearTelegramHookLogs,
+  onSyncTelegramHookLogsNow,
   projects = [],
   telegramUsers = [],
   onToggleSaveTelegramUser,
@@ -813,7 +816,6 @@ export function SettingsDrawer({
   const [portableNotice, setPortableNotice] = useState<{ ok: boolean; text: string } | null>(null);
   const [syncBusy, setSyncBusy] = useState(false);
   const [syncNotice, setSyncNotice] = useState<{ ok: boolean; text: string } | null>(null);
-  const [syncSaveBrowserOpen, setSyncSaveBrowserOpen] = useState(false);
   const [restoringBackupPath, setRestoringBackupPath] = useState<string | null>(null);
   const [showGitToken, setShowGitToken] = useState(false);
   const [gitIdentityBusy, setGitIdentityBusy] = useState(false);
@@ -971,7 +973,7 @@ export function SettingsDrawer({
     >
       <div
         data-testid="settings-drawer-panel"
-        className={`flex max-h-[94dvh] sm:max-h-[calc(100dvh-1.5rem)] lg:h-[min(94dvh,1040px)] lg:max-h-[min(94dvh,1040px)] w-full max-w-xl lg:max-w-[min(96vw,1520px)] flex-col rounded-b-2xl sm:rounded-2xl border border-slate-400/35 bg-[#e6edf5]/92 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/90 safe-area-shell overflow-hidden ${
+        className={`flex max-h-[calc(var(--mwai-vvh,100dvh)-0.5rem)] sm:max-h-[calc(var(--mwai-vvh,100dvh)-1.5rem)] lg:h-[min(calc(var(--mwai-vvh,100dvh)-3rem),1040px)] lg:max-h-[min(calc(var(--mwai-vvh,100dvh)-3rem),1040px)] w-full max-w-xl lg:max-w-[min(96vw,1520px)] flex-col rounded-b-2xl sm:rounded-2xl border border-slate-400/35 bg-[#e6edf5]/92 shadow-2xl backdrop-blur-xl dark:border-slate-700/70 dark:bg-slate-950/90 safe-area-shell overflow-hidden ${
           open ? 'mwai-anim-sheet-down-in' : 'mwai-anim-sheet-down-out pointer-events-none'
         }`}
       >
@@ -1169,12 +1171,30 @@ export function SettingsDrawer({
                       </div>
 
                       <div className="flex flex-wrap items-center gap-2">
-                        <select
-                          aria-label="Модель по умолчанию на этом устройстве"
-                          data-testid="default-model-select"
+                        <AnimatedSelect
+                          ariaLabel="Модель по умолчанию на этом устройстве"
+                          testId="default-model-select"
                           value={currentSelectValue}
-                          onChange={(e) => {
-                            const val = e.target.value;
+                          mono
+                          placeholder="— Не задана (автоподбор) —"
+                          searchPlaceholder="Поиск модели или провайдера…"
+                          className="min-w-[220px] flex-1"
+                          options={[
+                            {
+                              value: '',
+                              label: '— Не задана (автоподбор) —',
+                              hint: 'Подставлять первую доступную модель устройства',
+                            },
+                            ...providers.flatMap((p) =>
+                              p.models.map((m) => ({
+                                value: `${p.id}::${m}`,
+                                label: m,
+                                hint: p.name,
+                                group: `${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`,
+                              })),
+                            ),
+                          ]}
+                          onChange={(val) => {
                             if (!val) {
                               onSetDefaultModel?.(null);
                               return;
@@ -1186,24 +1206,7 @@ export function SettingsDrawer({
                               onSetDefaultModel?.({ providerId: pId, modelId: mId });
                             }
                           }}
-                          className="min-w-[220px] flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                        >
-                          <option value="">— Не задана (автоподбор) —</option>
-                          {providers.map((p) =>
-                            p.models.length > 0 ? (
-                              <optgroup
-                                key={p.id}
-                                label={`${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`}
-                              >
-                                {p.models.map((m) => (
-                                  <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
-                                    {m}
-                                  </option>
-                                ))}
-                              </optgroup>
-                            ) : null,
-                          )}
-                        </select>
+                        />
                         {resolvedDef && (
                           <button
                             type="button"
@@ -1719,33 +1722,32 @@ export function SettingsDrawer({
                                         </span>
                                       )}
                                       {onUpdateModelReasoningOverride && (
-                                        <select
+                                        <AnimatedSelect
+                                          size="xs"
+                                          align="right"
                                           value={forcedEffort}
-                                          onChange={(e) => {
-                                            const val = e.target.value as ReasoningEffort | '';
+                                          testId={`provider-model-reasoning-${prov.id}-${modelId}`}
+                                          ariaLabel={`Форсированный уровень рассуждения для ${modelId}`}
+                                          title="Форсированный уровень рассуждения (reasoning_effort) для этой модели"
+                                          searchPlaceholder="Уровень рассуждения…"
+                                          className="shrink-0 w-[138px]"
+                                          options={[
+                                            { value: '', label: 'Рассужд.: авто' },
+                                            { value: 'none', label: 'Выкл (none)' },
+                                            { value: 'minimal', label: 'Мин (minimal)' },
+                                            { value: 'low', label: 'Низкий (low)' },
+                                            { value: 'medium', label: 'Средний (med)' },
+                                            { value: 'high', label: 'Высокий (high)' },
+                                            { value: 'xhigh', label: 'Макс (xhigh)' },
+                                          ]}
+                                          onChange={(val) => {
                                             onUpdateModelReasoningOverride(
                                               prov.id,
                                               modelId,
-                                              val ? val : null,
+                                              val ? (val as ReasoningEffort) : null,
                                             );
                                           }}
-                                          data-testid={`provider-model-reasoning-${prov.id}-${modelId}`}
-                                          aria-label={`Форсированный уровень рассуждения для ${modelId}`}
-                                          title="Форсированный уровень рассуждения (reasoning_effort) для этой модели"
-                                          className={`shrink-0 rounded border px-1.5 py-0.5 text-[0.625rem] outline-none ${
-                                            forcedEffort
-                                              ? 'border-sky-500/60 bg-sky-500/10 font-medium text-sky-800 dark:text-sky-200'
-                                              : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
-                                          }`}
-                                        >
-                                          <option value="">Рассужд.: авто</option>
-                                          <option value="none">Выкл (none)</option>
-                                          <option value="minimal">Мин (minimal)</option>
-                                          <option value="low">Низкий (low)</option>
-                                          <option value="medium">Средний (med)</option>
-                                          <option value="high">Высокий (high)</option>
-                                          <option value="xhigh">Макс (xhigh)</option>
-                                        </select>
+                                        />
                                       )}
                                     </div>
                                   );
@@ -3621,10 +3623,6 @@ export function SettingsDrawer({
                         });
                         return;
                       }
-                      if (isAndroidDevice()) {
-                        setSyncSaveBrowserOpen(true);
-                        return;
-                      }
                       try {
                         const picked = await pickSystemSaveFile({
                           title: 'Создать файл синхронизации настроек mwai',
@@ -3641,8 +3639,11 @@ export function SettingsDrawer({
                           const written = await onSyncSettingsWrite(picked);
                           setSyncNotice({ ok: written.ok, text: written.summary });
                         }
-                      } catch {
-                        setSyncSaveBrowserOpen(true);
+                      } catch (err) {
+                        setSyncNotice({
+                          ok: false,
+                          text: `Не удалось открыть системный диалог сохранения: ${formatError(err, 'Неизвестная ошибка')}`,
+                        });
                       }
                     }}
                     className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-[0.71875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -3651,24 +3652,6 @@ export function SettingsDrawer({
                     Создать новый файл…
                   </button>
                 </div>
-
-                <DirectoryBrowserModal
-                  open={syncSaveBrowserOpen}
-                  mode="save_file"
-                  title="Создать файл синхронизации настроек mwai"
-                  initialPath={settings.settingsSyncFilePath || undefined}
-                  defaultFileName="mwai-settings.json"
-                  extensions={['json']}
-                  onClose={() => setSyncSaveBrowserOpen(false)}
-                  onSelect={async (picked) => {
-                    onUpdateSettings({
-                      settingsSyncFilePath: picked,
-                      settingsSyncEnabled: true,
-                    });
-                    const written = await onSyncSettingsWrite(picked);
-                    setSyncNotice({ ok: written.ok, text: written.summary });
-                  }}
-                />
 
                 <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-white/60 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
                   <input
@@ -5293,7 +5276,7 @@ export function SettingsDrawer({
                     F11 — полный экран · F12 — журнал · Ctrl++/-/0 — масштаб
                   </span>
                 </div>
-                <div className="w-full max-w-full max-h-[60vh] overflow-y-auto space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[0.6875rem] text-slate-200 dark:border-slate-800">
+                <div className="w-full max-w-full max-h-[60dvh] overflow-y-auto space-y-2 overflow-x-hidden rounded-xl border border-slate-200 bg-slate-950 p-3 font-mono text-[0.6875rem] text-slate-200 dark:border-slate-800">
                   {logs.map((log) => (
                     <div
                       key={log.id}
@@ -5337,6 +5320,7 @@ export function SettingsDrawer({
               deviceLabel={detectedDeviceLabel}
               hookLogs={telegramHookLogs}
               onClearHookLogs={onClearTelegramHookLogs}
+              onSyncHookLogsNow={onSyncTelegramHookLogsNow}
               projects={projects}
               telegramUsers={telegramUsers}
               onToggleSaveTelegramUser={onToggleSaveTelegramUser}

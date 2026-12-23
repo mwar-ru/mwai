@@ -109,7 +109,7 @@ export function OsPathSetupModal({
     >
       <form
         onSubmit={(e) => void handleSubmit(e)}
-        className="flex max-h-[90dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 mwai-anim-modal-in"
+        className="flex mwai-modal-max-h w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950 mwai-anim-modal-in"
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 px-3.5 py-2 dark:border-slate-800">
           <div className="flex min-w-0 items-center gap-2">

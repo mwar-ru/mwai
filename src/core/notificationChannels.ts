@@ -25,6 +25,7 @@ export interface UnifiedNotificationEnvelope {
   actionRequired?: string;
   url?: string;
   detailsMarkdown?: string;
+  rawDetailsMarkdown?: string;
   availableActions: string[];
 }
 
@@ -166,6 +167,7 @@ export function buildUnifiedNotificationEnvelope(
     actionRequired: payload.actionRequired,
     url: payload.url,
     detailsMarkdown: payload.detailsMarkdown,
+    rawDetailsMarkdown: payload.rawDetailsMarkdown,
     availableActions: ['status', 'check', 'ci', 'plan', 'build', 'auto', 'watch', 'compact', 'stop', 'prompt'],
   };
 }

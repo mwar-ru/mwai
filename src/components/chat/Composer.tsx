@@ -416,23 +416,21 @@ export function Composer({
                   Контекст проекта
                 </button>
                 {chatProjectContextEnabled && onSelectChatLinkedProject && (
-                  <select
-                    data-testid="composer-chat-project-select"
+                  <AnimatedSelect
+                    testId="composer-chat-project-select"
+                    size="xs"
+                    placement="top"
+                    ariaLabel="Проект для контекста чата"
+                    searchPlaceholder="Поиск проекта…"
+                    className="max-w-[165px]"
                     value={chatLinkedProjectId || projects[0]?.id || ''}
-                    onChange={(e) => onSelectChatLinkedProject(e.target.value)}
-                    aria-label="Проект для контекста чата"
-                    className="max-w-[140px] truncate rounded-md border border-sky-500/40 bg-sky-500/10 px-1.5 py-1 text-xs font-medium text-sky-900 dark:text-sky-200"
-                  >
-                    {projects.map((p) => (
-                      <option
-                        key={p.id}
-                        value={p.id}
-                        className="bg-white text-slate-900 dark:bg-slate-900 dark:text-slate-100"
-                      >
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
+                    onChange={(val) => onSelectChatLinkedProject(val)}
+                    options={projects.map((p) => ({
+                      value: p.id,
+                      label: p.name,
+                      hint: p.gitBranch || undefined,
+                    }))}
+                  />
                 )}
               </div>
             )}

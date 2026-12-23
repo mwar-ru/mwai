@@ -321,6 +321,26 @@ pub async fn answer_callback_query(
     Ok(())
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelegramDocumentUpload {
+    pub filename: String,
+    pub content: String,
+    pub caption: Option<String>,
+}
+
+fn sanitize_md_filename(filename: &str, fallback: &str) -> String {
+    let safe_name: String = filename
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if safe_name.is_empty() {
+        fallback.to_string()
+    } else {
+        safe_name
+    }
+}
+
 pub async fn send_document(
     bot_token: &str,
     chat_id: &str,
@@ -333,16 +353,7 @@ pub async fn send_document(
     if chat.is_empty() {
         return Err("Укажите ID чата или пользователя Telegram.".to_string());
     }
-    let safe_name: String = filename
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect();
-    let final_name = if safe_name.is_empty() {
-        "digest.md".to_string()
-    } else {
-        safe_name
-    };
+    let final_name = sanitize_md_filename(filename, "digest.md");
 
     let boundary = format!("----mwaiTelegramBoundary{}", uuid::Uuid::new_v4().simple());
     let mut body: Vec<u8> = Vec::new();
@@ -392,6 +403,111 @@ pub async fn send_document(
         .map_err(|e| format!("Некорректный ответ sendDocument: {e}"))?;
     let result = check_telegram_json(&json, "sendDocument")?;
     Ok(result.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0))
+}
+
+/// Sends 2..=10 markdown documents as a single grouped Telegram message via `sendMediaGroup`.
+pub async fn send_documents_group(
+    bot_token: &str,
+    chat_id: &str,
+    documents: &[TelegramDocumentUpload],
+) -> Result<Vec<i64>, String> {
+    if documents.is_empty() {
+        return Ok(Vec::new());
+    }
+    if documents.len() == 1 {
+        let doc = &documents[0];
+        let msg_id = send_document(
+            bot_token,
+            chat_id,
+            &doc.filename,
+            &doc.content,
+            doc.caption.as_deref(),
+        )
+        .await?;
+        return Ok(vec![msg_id]);
+    }
+
+    let token = clean_token(bot_token)?;
+    let chat = chat_id.trim();
+    if chat.is_empty() {
+        return Err("Укажите ID чата или пользователя Telegram.".to_string());
+    }
+
+    let limited = &documents[..documents.len().min(10)];
+    let mut media_items: Vec<Value> = Vec::with_capacity(limited.len());
+    for (idx, doc) in limited.iter().enumerate() {
+        let attach_name = format!("file{idx}");
+        let mut item = serde_json::json!({
+            "type": "document",
+            "media": format!("attach://{attach_name}"),
+        });
+        if let Some(cap) = doc.caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let clipped: String = cap.chars().take(1000).collect();
+            item["caption"] = Value::String(clipped);
+        }
+        media_items.push(item);
+    }
+    let media_json = serde_json::to_string(&media_items)
+        .map_err(|e| format!("Ошибка сериализации media для sendMediaGroup: {e}"))?;
+
+    let boundary = format!("----mwaiTelegramMediaGroup{}", uuid::Uuid::new_v4().simple());
+    let mut body: Vec<u8> = Vec::new();
+
+    // chat_id field
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"chat_id\"\r\n\r\n");
+    body.extend_from_slice(chat.as_bytes());
+    body.extend_from_slice(b"\r\n");
+
+    // media JSON field
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(b"Content-Disposition: form-data; name=\"media\"\r\n\r\n");
+    body.extend_from_slice(media_json.as_bytes());
+    body.extend_from_slice(b"\r\n");
+
+    // attached document parts
+    for (idx, doc) in limited.iter().enumerate() {
+        let fallback_name = format!("digest-{}.md", idx + 1);
+        let final_name = sanitize_md_filename(&doc.filename, &fallback_name);
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"file{idx}\"; filename=\"{final_name}\"\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(b"Content-Type: text/markdown; charset=utf-8\r\n\r\n");
+        body.extend_from_slice(doc.content.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let client = build_client(45)?;
+    let url = format!("https://api.telegram.org/bot{token}/sendMediaGroup");
+    let resp = client
+        .post(&url)
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка отправки группы файлов в Telegram: {e}"))?;
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ sendMediaGroup: {e}"))?;
+    let result = check_telegram_json(&json, "sendMediaGroup")?;
+    let ids = result
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("message_id").and_then(|v| v.as_i64()))
+                .collect::<Vec<i64>>()
+        })
+        .unwrap_or_default();
+    Ok(ids)
 }
 
 /// Serverless outbound long-polling via `getUpdates`: works behind NAT without any external server.

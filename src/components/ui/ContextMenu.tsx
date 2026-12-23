@@ -251,7 +251,11 @@ function setNativeEditableValue(el: HTMLInputElement | HTMLTextAreaElement, next
 
 export function ContextMenuProvider({ children }: { children: React.ReactNode }) {
   const [menu, setMenu] = useState<ActiveContextMenu | null>(null);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  const [pos, setPos] = useState<{ left: number; top: number; maxHeight: number }>({
+    left: 0,
+    top: 0,
+    maxHeight: 360,
+  });
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   const closeContextMenu = useCallback(() => {
@@ -261,28 +265,35 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
   const openContextMenu = useCallback(
     (coords: { x: number; y: number }, items: ContextMenuItem[], title?: string) => {
       if (items.length === 0) return;
-      setPos({ left: coords.x, top: coords.y });
+      setPos({ left: coords.x, top: coords.y, maxHeight: 360 });
       setMenu({ x: coords.x, y: coords.y, items, title });
     },
     [],
   );
 
-  // Clamp menu position inside viewport bounds after measuring rendered size
+  // Clamp menu position inside live visualViewport bounds after measuring rendered size
   useLayoutEffect(() => {
     if (!menu || !menuRef.current) return;
     const rect = menuRef.current.getBoundingClientRect();
     const pad = 10;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const vv = window.visualViewport;
+    const vpLeft = vv?.offsetLeft ?? 0;
+    const vpTop = vv?.offsetTop ?? 0;
+    const vw = vv?.width || window.innerWidth;
+    const vh = vv?.height || window.innerHeight;
+    const maxHeight = Math.max(120, Math.floor(vh - pad * 2));
+    const renderedH = Math.min(rect.height, maxHeight);
     let left = menu.x;
     let top = menu.y;
-    if (left + rect.width + pad > vw) {
-      left = Math.max(pad, vw - rect.width - pad);
+    if (left + rect.width + pad > vpLeft + vw) {
+      left = Math.max(vpLeft + pad, vpLeft + vw - rect.width - pad);
     }
-    if (top + rect.height + pad > vh) {
-      top = Math.max(pad, vh - rect.height - pad);
+    if (left < vpLeft + pad) left = vpLeft + pad;
+    if (top + renderedH + pad > vpTop + vh) {
+      top = Math.max(vpTop + pad, vpTop + vh - renderedH - pad);
     }
-    setPos({ left, top });
+    if (top < vpTop + pad) top = vpTop + pad;
+    setPos({ left: Math.round(left), top: Math.round(top), maxHeight });
   }, [menu]);
 
   // Global suppression of native browser context menu + native-styled text/input fallback
@@ -410,12 +421,16 @@ export function ContextMenuProvider({ children }: { children: React.ReactNode })
           role="menu"
           aria-label={menu.title || 'Контекстное меню'}
           data-testid="app-context-menu"
-          style={{ left: `${pos.left}px`, top: `${pos.top}px` }}
+          style={{
+            left: `${pos.left}px`,
+            top: `${pos.top}px`,
+            maxHeight: `${pos.maxHeight}px`,
+          }}
           onContextMenu={(e) => {
             e.preventDefault();
             e.stopPropagation();
           }}
-          className="fixed z-[120] min-w-[215px] max-w-[290px] rounded-xl border border-slate-300/90 bg-white/95 p-1.5 text-xs text-slate-800 shadow-2xl backdrop-blur-xl dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100 mwai-anim-pop-down-in select-none"
+          className="fixed z-[120] min-w-[200px] max-w-[min(290px,calc(100vw-20px))] overflow-y-auto overscroll-contain rounded-xl border border-slate-300/90 bg-white/95 p-1.5 text-xs text-slate-800 shadow-2xl backdrop-blur-xl dark:border-slate-700/90 dark:bg-slate-900/95 dark:text-slate-100 mwai-anim-pop-down-in select-none"
         >
           {menu.title && (
             <div className="mb-1 border-b border-slate-200/80 px-2.5 py-1 text-[0.65625rem] font-semibold text-slate-500 truncate dark:border-slate-800 dark:text-slate-400">

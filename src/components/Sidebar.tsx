@@ -27,6 +27,13 @@ import type {
   ProjectSession,
 } from '../types/mwai';
 import { filterChatsByQuery, filterProjectsByQuery } from '../core/contextualSearch';
+import {
+  formatLastReplyDateTime,
+  makeScopeActivityKey,
+  summarizeUnreadCounts,
+  type ScopeLastReplyMap,
+  type ScopeUnreadMap,
+} from '../core/scopeActivity';
 import { useContextMenuBinder, type ContextMenuItem } from './ui/ContextMenu';
 
 interface SidebarProps {
@@ -38,6 +45,8 @@ interface SidebarProps {
   projects: ProjectSession[];
   activeProjectId: string;
   activeSlots: ActiveRequestSlot[];
+  unreadByScope?: ScopeUnreadMap;
+  lastReplyAtByScope?: ScopeLastReplyMap;
   keepAwakeActive: boolean;
   onCloseMobile: () => void;
   onSelectChat: (chatId: string) => void;
@@ -69,6 +78,8 @@ export function Sidebar({
   projects,
   activeProjectId,
   activeSlots,
+  unreadByScope = {},
+  lastReplyAtByScope = {},
   keepAwakeActive,
   onCloseMobile,
   onSelectChat,
@@ -124,6 +135,24 @@ export function Sidebar({
     [projects, searchQuery],
   );
   const hasActiveQuery = searchQuery.trim().length > 0;
+  const chatsUnreadSummary = useMemo(
+    () =>
+      summarizeUnreadCounts(
+        unreadByScope,
+        'chat',
+        chats.map((c) => c.id),
+      ),
+    [unreadByScope, chats],
+  );
+  const projectsUnreadSummary = useMemo(
+    () =>
+      summarizeUnreadCounts(
+        unreadByScope,
+        'agent',
+        projects.map((p) => p.id),
+      ),
+    [unreadByScope, projects],
+  );
 
   useEffect(() => {
     if (openMobile) {
@@ -155,6 +184,21 @@ export function Sidebar({
           <span>
             Чаты ({hasActiveQuery ? `${filteredChats.length}/${chats.length}` : chats.length})
           </span>
+          {chatsUnreadSummary.unreadScopes > 0 && (
+            <span
+              data-testid="sidebar-chats-unread-badge"
+              title={
+                chatsUnreadSummary.hasError
+                  ? 'Есть непрочитанные ошибки в чатах'
+                  : 'Есть непрочитанные ответы в чатах'
+              }
+              className={`ml-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full px-1 py-0 text-[0.625rem] font-semibold leading-4 tabular-nums text-white ${
+                chatsUnreadSummary.hasError ? 'bg-rose-500' : 'bg-emerald-500'
+              }`}
+            >
+              {chatsUnreadSummary.totalCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -177,6 +221,16 @@ export function Sidebar({
             const isLastActive = mode !== 'chat' && chat.id === activeChatId;
             const isBusy = activeSlots.some(
               (s) => s.scopeType === 'chat' && s.scopeId === chat.id,
+            );
+            const unread = unreadByScope[makeScopeActivityKey('chat', chat.id)];
+            const hasUnread = Boolean(unread && unread.count > 0);
+            const hasUnreadError = Boolean(unread?.hasError);
+            const lastAssistantMsg = [...chat.messages].reverse().find((m) => m.role === 'assistant');
+            const lastReply = formatLastReplyDateTime(
+              lastReplyAtByScope[makeScopeActivityKey('chat', chat.id)] ??
+                chat.lastReplyAt ??
+                unread?.lastEventAt,
+              lastAssistantMsg?.createdAt || chat.updatedAt,
             );
             return (
               <div
@@ -223,9 +277,13 @@ export function Sidebar({
                 className={`group flex items-start justify-between gap-1 rounded-lg border px-2.5 py-1.5 transition-colors ${
                   isSelected
                     ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
-                    : isLastActive
-                      ? 'border-slate-400/25 bg-slate-200/35 text-slate-800 hover:bg-slate-300/40 dark:border-slate-700/60 dark:bg-slate-800/35 dark:text-slate-200 dark:hover:bg-slate-800/60'
-                      : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                    : hasUnreadError
+                      ? 'border-rose-500/60 bg-rose-500/[0.09] text-slate-900 shadow-xs hover:bg-rose-500/[0.14] dark:border-rose-500/55 dark:bg-rose-500/[0.13] dark:text-rose-50'
+                      : hasUnread
+                        ? 'border-emerald-500/55 bg-emerald-500/[0.09] text-slate-900 shadow-xs hover:bg-emerald-500/[0.14] dark:border-emerald-500/50 dark:bg-emerald-500/[0.12] dark:text-emerald-50'
+                        : isLastActive
+                          ? 'border-slate-400/25 bg-slate-200/35 text-slate-800 hover:bg-slate-300/40 dark:border-slate-700/60 dark:bg-slate-800/35 dark:text-slate-200 dark:hover:bg-slate-800/60'
+                          : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <button
@@ -236,19 +294,52 @@ export function Sidebar({
                   }}
                   className="flex-1 min-w-0 text-left"
                 >
-                  <div className="flex items-center gap-1.5">
-                    {isBusy && (
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      {isBusy ? (
+                        <span
+                          className="h-2 w-2 rounded-full bg-sky-500 animate-pulse shrink-0"
+                          title="Идёт генерация ответа"
+                        />
+                      ) : hasUnread ? (
+                        <span
+                          data-testid={`sidebar-chat-unread-dot-${chat.id}`}
+                          className={`h-2 w-2 rounded-full shrink-0 ${
+                            hasUnreadError ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'
+                          }`}
+                          title={hasUnreadError ? 'Непрочитанная ошибка' : 'Непрочитанный ответ'}
+                        />
+                      ) : null}
                       <span
-                        className="h-2 w-2 rounded-full bg-sky-500 animate-pulse shrink-0"
-                        title="Идёт генерация ответа"
-                      />
+                        className={`truncate text-[0.8125rem] ${hasUnread ? 'font-semibold' : 'font-medium'}`}
+                      >
+                        {chat.title}
+                      </span>
+                    </div>
+                    {hasUnread && (
+                      <span
+                        data-testid={`sidebar-chat-unread-badge-${chat.id}`}
+                        className={`shrink-0 inline-flex min-w-[16px] items-center justify-center rounded-full px-1 text-[0.625rem] font-semibold leading-4 tabular-nums text-white ${
+                          hasUnreadError ? 'bg-rose-500' : 'bg-emerald-500'
+                        }`}
+                      >
+                        {hasUnreadError ? '!' : unread!.count}
+                      </span>
                     )}
-                    <span className="truncate text-[0.8125rem] font-medium">{chat.title}</span>
                   </div>
-                  <div className="mt-0.5 flex items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
                     <span>{chat.messages.length} сообщ.</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{chat.updatedAt}</span>
+                    {lastReply && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          data-testid={`sidebar-chat-last-reply-${chat.id}`}
+                          title={`Последний ответ: ${lastReply.full}`}
+                        >
+                          {lastReply.short}
+                        </span>
+                      </>
+                    )}
                     {chat.systemPrompt && (
                       <>
                         <span aria-hidden="true">·</span>
@@ -310,6 +401,21 @@ export function Sidebar({
             Проекты (
             {hasActiveQuery ? `${filteredProjects.length}/${projects.length}` : projects.length})
           </span>
+          {projectsUnreadSummary.unreadScopes > 0 && (
+            <span
+              data-testid="sidebar-projects-unread-badge"
+              title={
+                projectsUnreadSummary.hasError
+                  ? 'Есть непрочитанные ошибки в проектах'
+                  : 'Есть непрочитанные события в проектах'
+              }
+              className={`ml-0.5 inline-flex min-w-[16px] items-center justify-center rounded-full px-1 py-0 text-[0.625rem] font-semibold leading-4 tabular-nums text-white ${
+                projectsUnreadSummary.hasError ? 'bg-rose-500' : 'bg-emerald-500'
+              }`}
+            >
+              {projectsUnreadSummary.totalCount}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -332,6 +438,16 @@ export function Sidebar({
             const isLastActive = mode !== 'agent' && proj.id === activeProjectId;
             const isBusy = activeSlots.some(
               (s) => s.scopeType === 'agent' && s.scopeId === proj.id,
+            );
+            const unread = unreadByScope[makeScopeActivityKey('agent', proj.id)];
+            const hasUnread = Boolean(unread && unread.count > 0);
+            const hasUnreadError = Boolean(unread?.hasError);
+            const lastAssistantMsg = [...proj.messages].reverse().find((m) => m.role === 'assistant');
+            const lastReply = formatLastReplyDateTime(
+              lastReplyAtByScope[makeScopeActivityKey('agent', proj.id)] ??
+                proj.lastReplyAt ??
+                unread?.lastEventAt,
+              lastAssistantMsg?.createdAt || proj.watchState?.lastCheckAt,
             );
             return (
               <div
@@ -410,9 +526,13 @@ export function Sidebar({
                 className={`group flex w-full items-start justify-between gap-1 rounded-lg border px-2.5 py-1.5 text-left transition-colors ${
                   isSelected
                     ? 'mwai-accent-soft text-slate-900 shadow-xs dark:text-slate-50'
-                    : isLastActive
-                      ? 'border-slate-400/25 bg-slate-200/35 text-slate-800 hover:bg-slate-300/40 dark:border-slate-700/60 dark:bg-slate-800/35 dark:text-slate-200 dark:hover:bg-slate-800/60'
-                      : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
+                    : hasUnreadError
+                      ? 'border-rose-500/60 bg-rose-500/[0.09] text-slate-900 shadow-xs hover:bg-rose-500/[0.14] dark:border-rose-500/55 dark:bg-rose-500/[0.13] dark:text-rose-50'
+                      : hasUnread
+                        ? 'border-emerald-500/55 bg-emerald-500/[0.09] text-slate-900 shadow-xs hover:bg-emerald-500/[0.14] dark:border-emerald-500/50 dark:bg-emerald-500/[0.12] dark:text-emerald-50'
+                        : isLastActive
+                          ? 'border-slate-400/25 bg-slate-200/35 text-slate-800 hover:bg-slate-300/40 dark:border-slate-700/60 dark:bg-slate-800/35 dark:text-slate-200 dark:hover:bg-slate-800/60'
+                          : 'border-transparent text-slate-700 hover:bg-slate-300/40 dark:text-slate-300 dark:hover:bg-slate-800/60'
                 }`}
               >
                 <button
@@ -425,17 +545,40 @@ export function Sidebar({
                 >
                   <div className="flex w-full items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
-                      <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                      <span className="truncate text-[0.8125rem] font-medium">{proj.name}</span>
-                    </div>
-                    {isBusy && (
+                      {isBusy ? (
+                        <span
+                          className="h-2 w-2 shrink-0 rounded-full bg-sky-500 animate-pulse"
+                          title="Агент выполняет задачу"
+                        />
+                      ) : hasUnread ? (
+                        <span
+                          data-testid={`sidebar-project-unread-dot-${proj.id}`}
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            hasUnreadError ? 'bg-rose-500 animate-pulse' : 'bg-emerald-500'
+                          }`}
+                          title={hasUnreadError ? 'Непрочитанная ошибка' : 'Новое событие / ответ'}
+                        />
+                      ) : (
+                        <FolderGit2 className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                      )}
                       <span
-                        className="h-2 w-2 shrink-0 rounded-full bg-sky-500 animate-pulse"
-                        title="Агент выполняет задачу"
-                      />
+                        className={`truncate text-[0.8125rem] ${hasUnread ? 'font-semibold' : 'font-medium'}`}
+                      >
+                        {proj.name}
+                      </span>
+                    </div>
+                    {hasUnread && (
+                      <span
+                        data-testid={`sidebar-project-unread-badge-${proj.id}`}
+                        className={`shrink-0 inline-flex min-w-[16px] items-center justify-center rounded-full px-1 text-[0.625rem] font-semibold leading-4 tabular-nums text-white ${
+                          hasUnreadError ? 'bg-rose-500' : 'bg-emerald-500'
+                        }`}
+                      >
+                        {hasUnreadError ? '!' : unread!.count}
+                      </span>
                     )}
                   </div>
-                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                  <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
                     <span className="font-mono">{proj.gitBranch}</span>
                     <span aria-hidden="true">·</span>
                     <span className="capitalize">{proj.policy}</span>
@@ -443,6 +586,17 @@ export function Sidebar({
                       <>
                         <span aria-hidden="true">·</span>
                         <span className="text-emerald-600 dark:text-emerald-400">AGENTS.md</span>
+                      </>
+                    )}
+                    {lastReply && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          data-testid={`sidebar-project-last-reply-${proj.id}`}
+                          title={`Последний ответ: ${lastReply.full}`}
+                        >
+                          {lastReply.short}
+                        </span>
                       </>
                     )}
                   </div>
