@@ -5,11 +5,15 @@ import {
   POLLINATIONS_PROVIDER_ID,
   analyzeSyncConflict,
   analyzeSyncWriteGuard,
+  buildActiveSyncConfigMeta,
   buildPortableSettingsJson,
   computePortableSettingsDiff,
   ensurePollinationsProvider,
   extractRemoteActiveWatchDevices,
+  extractSyncConfigFileName,
   findMissingOsPathAliases,
+  formatSyncMetaTimestampCompact,
+  formatSyncMetaTimestampFull,
   hasWatchPresenceDifference,
   haveSamePortableContent,
   parseAndMergePortableSettings,
@@ -1909,5 +1913,66 @@ test('older app version never overwrites newer shared config, unknown fields, or
   assert.equal(rebuilt.settings.autoCheckUpdates, undefined);
 });
 
+test('buildActiveSyncConfigMeta extracts version, timestamp, device, newer-version flag, and filename cleanly', () => {
+  assert.equal(
+    buildActiveSyncConfigMeta({ filePath: '', currentAppVersion: '0.6.4' }),
+    null,
+  );
+  assert.equal(
+    extractSyncConfigFileName('C:\\Users\\me\\OneDrive\\mwai-settings.json'),
+    'mwai-settings.json',
+  );
+  assert.equal(
+    extractSyncConfigFileName('content://com.android.externalstorage/document/primary%3Amwai%2Fsettings.json'),
+    'settings.json',
+  );
 
+  const now = new Date(2026, 11, 24, 15, 0, 0);
+  const sameDayIso = new Date(2026, 11, 24, 12, 19, 5).toISOString();
+  const earlierDayIso = new Date(2026, 10, 3, 9, 4, 7).toISOString();
 
+  assert.equal(formatSyncMetaTimestampCompact(sameDayIso, now), '12:19');
+  assert.equal(formatSyncMetaTimestampCompact(earlierDayIso, now), '03.11 09:04');
+  assert.equal(formatSyncMetaTimestampFull(earlierDayIso), '03.11.2026 09:04:07');
+
+  const meta = buildActiveSyncConfigMeta({
+    filePath: '/shared/mwai-settings.json',
+    enabled: true,
+    currentAppVersion: '0.6.4',
+    snapshot: {
+      appVersion: '0.6.5',
+      exportedAt: earlierDayIso,
+      deviceName: 'Workstation-Win',
+      platform: 'windows',
+    },
+    now,
+  });
+  assert.ok(meta);
+  assert.equal(meta.fileName, 'mwai-settings.json');
+  assert.equal(meta.appVersion, '0.6.5');
+  assert.equal(meta.deviceName, 'Workstation-Win');
+  assert.equal(meta.platform, 'windows');
+  assert.equal(meta.isNewerAppVersion, true);
+  assert.equal(meta.compactTimestamp, '03.11 09:04');
+  assert.equal(meta.fullTimestamp, '03.11.2026 09:04:07');
+
+  const fallbackMeta = buildActiveSyncConfigMeta({
+    filePath: '/shared/mwai.json',
+    enabled: false,
+    currentAppVersion: '0.6.4',
+    fallbackHistory: [
+      {
+        id: 'h1',
+        timestamp: sameDayIso,
+        deviceName: 'Phone-Android',
+        platform: 'android',
+        changes: ['Тема'],
+      },
+    ],
+    now,
+  });
+  assert.ok(fallbackMeta);
+  assert.equal(fallbackMeta.deviceName, 'Phone-Android');
+  assert.equal(fallbackMeta.compactTimestamp, '12:19');
+  assert.equal(fallbackMeta.isNewerAppVersion, false);
+});

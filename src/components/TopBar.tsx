@@ -3,10 +3,12 @@ import {
   ArrowDownToLine,
   Bot,
   Eye,
+  FileJson,
   FolderOpen,
   GitCommitHorizontal,
   Globe,
   GripVertical,
+  History,
   LayoutGrid,
   ListChecks,
   Loader2,
@@ -23,6 +25,7 @@ import {
   Sun,
   Terminal,
 } from 'lucide-react';
+import type { ActiveSyncConfigMeta } from '../core/settingsSync';
 import type { AgentPolicy, AppMode, ProjectSession } from '../types/mwai';
 import { summarizePlanProgress } from '../core/agentPlan';
 import {
@@ -70,6 +73,7 @@ export interface TopBarChatInfo {
 interface TopBarProps {
   mode: AppMode;
   appVersion?: string;
+  syncConfigMeta?: ActiveSyncConfigMeta | null;
   activeRequestCount: number;
   keepAwakeActive: boolean;
   keepAwakeTitle?: string;
@@ -90,6 +94,8 @@ interface TopBarProps {
   onToggleSidebar: () => void;
   onOpenSettings: () => void;
   onOpenUpdates: () => void;
+  onOpenVersionHistory?: () => void;
+  onOpenSyncHistory?: () => void;
   onSyncRemote?: () => void;
   onDisconnectRemote: () => void;
 }
@@ -99,6 +105,7 @@ const INTERACTIVE_SELECTOR = 'button, a, input, select, textarea, [role="button"
 export function TopBar({
   mode,
   appVersion,
+  syncConfigMeta = null,
   activeRequestCount,
   keepAwakeActive,
   keepAwakeTitle,
@@ -119,6 +126,8 @@ export function TopBar({
   onToggleSidebar,
   onOpenSettings,
   onOpenUpdates,
+  onOpenVersionHistory,
+  onOpenSyncHistory,
   onSyncRemote,
   onDisconnectRemote,
 }: TopBarProps) {
@@ -170,7 +179,8 @@ export function TopBar({
     };
     updateWidth();
     const ro = new ResizeObserver((entries) => {
-      const w = entries[0]?.contentRect?.width;
+      const target = entries[0]?.target as HTMLElement | undefined;
+      const w = target?.getBoundingClientRect().width ?? entries[0]?.contentRect?.width;
       if (w && w > 0) setHeaderWidth(Math.round(w));
     });
     ro.observe(el);
@@ -210,7 +220,7 @@ export function TopBar({
   const showVersionInline =
     Boolean(appVersion?.trim()) &&
     showWordmarkInline &&
-    headerWidth >= (mode === 'agent' ? 900 : 640);
+    headerWidth >= (mode === 'agent' ? 760 : 560);
   const showTitleInline = headerWidth >= 520;
   const showPolicyInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 820;
   const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
@@ -224,13 +234,34 @@ export function TopBar({
   const showWatchFull = watchActive && headerWidth >= 1340;
   const showCiWatchInline = ciWatchActive && headerWidth >= 1080;
   const showAnalyticsInline = Boolean(analyticsSlot);
+  const hasAnyAgentInlineBadge = showPlanInline || showWatchInline || showCiWatchInline;
+  const showSyncMetaInline =
+    Boolean(syncConfigMeta) &&
+    showVersionInline &&
+    headerWidth >= (mode === 'agent' ? 820 : 680);
+  const showSyncMetaFullInline =
+    Boolean(syncConfigMeta) &&
+    showSyncMetaInline &&
+    headerWidth >= (mode === 'agent' ? (hasAnyAgentInlineBadge ? 1420 : 1220) : 960);
   const hasInlineStatuses =
     showPlanInline ||
     showWatchInline ||
     (showCiWatchInline && Boolean(agentControls?.project.ciWatch)) ||
     keepAwakeActive ||
     activeRequestCount > 0;
-  const showPanelLabelsInline = headerWidth >= (showPlanInline || showWatchInline || showCiWatchInline ? 1560 : 1400);
+  const showPanelLabelsInline =
+    headerWidth >=
+    (showSyncMetaFullInline
+      ? hasAnyAgentInlineBadge
+        ? 1880
+        : 1740
+      : showSyncMetaInline
+        ? hasAnyAgentInlineBadge
+          ? 1720
+          : 1580
+        : hasAnyAgentInlineBadge
+          ? 1560
+          : 1400);
 
   useEffect(() => {
     agentControls?.onWatchInlineChange?.(showWatchInline);
@@ -241,6 +272,8 @@ export function TopBar({
   }, [showPlanInline, agentControls?.onPlanInlineChange]);
 
   // Expand topbar drawer ONLY when there are genuinely collapsed controls/info not shown inline
+  const hasVersionInDrawer = Boolean(appVersion?.trim()) && !showVersionInline;
+  const hasSyncMetaInDrawer = Boolean(syncConfigMeta) && !showSyncMetaFullInline;
   const hasCollapsedChatControls =
     mode === 'chat' &&
     ((Boolean(chatInfo) && !showTitleInline) || (!showAnalyticsInline && Boolean(analyticsSlot)));
@@ -252,7 +285,11 @@ export function TopBar({
       !showPanelsInline ||
       (filesActive && !showPinInline) ||
       (!showAnalyticsInline && Boolean(analyticsSlot)));
-  const hasDrawerContent = hasCollapsedChatControls || hasCollapsedAgentControls;
+  const hasDrawerContent =
+    hasCollapsedChatControls ||
+    hasCollapsedAgentControls ||
+    hasVersionInDrawer ||
+    hasSyncMetaInDrawer;
   hasDrawerContentRef.current = hasDrawerContent;
 
   useEffect(() => {
@@ -831,19 +868,81 @@ export function TopBar({
           </button>
 
           {showWordmarkInline && (
-            <div className="flex items-baseline gap-1.5 shrink-0">
-              <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
+            <div className="flex min-w-0 items-center gap-1.5 shrink-0">
+              <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0">
                 mwai
               </span>
               {showVersionInline && appVersion && (
-                <span
-                  data-testid="topbar-app-version"
-                  title={`Версия приложения mwai v${appVersion}`}
-                  className="font-mono text-[0.65625rem] font-medium text-slate-500/90 dark:text-slate-400/90 whitespace-nowrap select-none"
-                >
-                  v{appVersion}
-                </span>
+                onOpenVersionHistory ? (
+                  <button
+                    type="button"
+                    data-testid="topbar-app-version"
+                    onClick={onOpenVersionHistory}
+                    title={`Версия приложения mwai v${appVersion} — открыть историю версий`}
+                    className="rounded px-1 py-0.5 font-mono text-[0.65625rem] font-medium text-slate-500/90 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400/90 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    v{appVersion}
+                  </button>
+                ) : (
+                  <span
+                    data-testid="topbar-app-version"
+                    title={`Версия приложения mwai v${appVersion}`}
+                    className="font-mono text-[0.65625rem] font-medium text-slate-500/90 dark:text-slate-400/90 whitespace-nowrap select-none shrink-0"
+                  >
+                    v{appVersion}
+                  </span>
+                )
               )}
+              {showSyncMetaInline && syncConfigMeta && (() => {
+                const versionLabel = syncConfigMeta.appVersion
+                  ? `v${syncConfigMeta.appVersion}`
+                  : 'конфиг';
+                const timeLabel = syncConfigMeta.compactTimestamp;
+                const deviceLabel = syncConfigMeta.deviceName;
+                const fullTooltip = [
+                  `Общий конфиг: ${syncConfigMeta.fileName || syncConfigMeta.filePath}`,
+                  syncConfigMeta.appVersion ? `версия v${syncConfigMeta.appVersion}` : null,
+                  syncConfigMeta.fullTimestamp || null,
+                  deviceLabel ? `устройство: ${deviceLabel}` : null,
+                  syncConfigMeta.isNewerAppVersion
+                    ? 'новее текущей версии приложения (только чтение)'
+                    : null,
+                  'нажмите для истории версий и отката',
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+                return (
+                  <button
+                    type="button"
+                    data-testid="topbar-sync-meta"
+                    onClick={onOpenSyncHistory}
+                    title={fullTooltip}
+                    className={`inline-flex min-w-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.65625rem] transition-colors shrink overflow-hidden ${
+                      showSyncMetaFullInline ? 'max-w-[330px]' : 'max-w-[165px]'
+                    } ${
+                      syncConfigMeta.isNewerAppVersion
+                        ? 'border-amber-400/60 bg-amber-500/15 text-amber-900 hover:bg-amber-500/25 dark:border-amber-500/45 dark:bg-amber-950/50 dark:text-amber-200'
+                        : 'border-slate-300/75 bg-white/40 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700/80 dark:bg-slate-900/50 dark:text-slate-300 dark:hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <FileJson className="h-3 w-3 shrink-0 opacity-75" />
+                    {showSyncMetaFullInline && (
+                      <span className="shrink-0 opacity-75 whitespace-nowrap">конфиг</span>
+                    )}
+                    <span className="font-mono font-semibold shrink-0 whitespace-nowrap">
+                      {versionLabel}
+                    </span>
+                    {timeLabel && (
+                      <span className="font-mono tabular-nums opacity-80 shrink-0 whitespace-nowrap">
+                        · {timeLabel}
+                      </span>
+                    )}
+                    {showSyncMetaFullInline && deviceLabel && (
+                      <span className="truncate opacity-85">· {deviceLabel}</span>
+                    )}
+                  </button>
+                );
+              })()}
             </div>
           )}
 
@@ -893,14 +992,14 @@ export function TopBar({
                   {activeScopeTitle}
                 </span>
               )}
-              {mode === 'chat' && chatInfo && headerWidth >= 1080 && (
+              {mode === 'chat' && chatInfo && headerWidth >= (showSyncMetaFullInline ? 1240 : 1080) && (
                 <span className="shrink-0 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
                   · {chatInfo.messageCount} сообщ.
                 </span>
               )}
               {mode === 'agent' &&
                 agentControls &&
-                headerWidth >= (showWatchInline || showPlanInline || showCiWatchInline ? 1500 : 1420) && (
+                headerWidth >= (showSyncMetaInline ? 1860 : hasAnyAgentInlineBadge ? 1560 : 1420) && (
                 <>
                   <span aria-hidden="true" className="shrink-0 text-slate-400">
                     ·
@@ -1144,12 +1243,30 @@ export function TopBar({
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 {!showVersionInline && appVersion && (
-                  <span
-                    data-testid="topbar-drawer-version"
-                    className="font-mono text-[0.6875rem] font-medium text-slate-500 dark:text-slate-400"
-                  >
-                    v{appVersion} ·
-                  </span>
+                  onOpenVersionHistory ? (
+                    <button
+                      type="button"
+                      data-testid="topbar-drawer-version"
+                      onClick={() => {
+                        setDrawerOpenSafe(false);
+                        onOpenVersionHistory();
+                      }}
+                      title={`Версия приложения mwai v${appVersion} — открыть историю версий`}
+                      className="rounded px-1 py-0.5 font-mono text-[0.6875rem] font-medium text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/80"
+                    >
+                      v{appVersion}
+                    </button>
+                  ) : (
+                    <span
+                      data-testid="topbar-drawer-version"
+                      className="font-mono text-[0.6875rem] font-medium text-slate-500 dark:text-slate-400"
+                    >
+                      v{appVersion}
+                    </span>
+                  )
+                )}
+                {!showVersionInline && appVersion && activeScopeTitle && (
+                  <span aria-hidden="true" className="text-slate-400">·</span>
                 )}
                 {activeScopeTitle && (
                   <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[240px]">
@@ -1195,6 +1312,49 @@ export function TopBar({
                 <div className="shrink-0">{analyticsSlot}</div>
               )}
             </div>
+
+            {/* Active shared config version & rollback trigger (collapsed into drawer on narrow/busy headers) */}
+            {(hasSyncMetaInDrawer || (hasVersionInDrawer && onOpenVersionHistory)) && (
+              <div className="flex flex-wrap items-center gap-2">
+                {syncConfigMeta && hasSyncMetaInDrawer && (
+                  <button
+                    type="button"
+                    data-testid="topbar-drawer-sync-meta"
+                    onClick={() => {
+                      setDrawerOpenSafe(false);
+                      onOpenSyncHistory?.();
+                    }}
+                    className={`flex w-full sm:w-auto max-w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 overflow-hidden rounded-lg border px-2.5 py-1.5 text-left text-[0.71875rem] transition-colors ${
+                      syncConfigMeta.isNewerAppVersion
+                        ? 'border-amber-400/60 bg-amber-500/15 text-amber-900 hover:bg-amber-500/25 dark:border-amber-500/45 dark:bg-amber-950/45 dark:text-amber-200'
+                        : 'border-slate-300/80 bg-slate-100/75 text-slate-700 hover:bg-slate-200/70 dark:border-slate-700/80 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:bg-slate-800/80'
+                    }`}
+                  >
+                    <span className="inline-flex shrink-0 items-center gap-1 font-semibold">
+                      <FileJson className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                      <span>Конфиг:</span>
+                      <span className="font-mono">
+                        {syncConfigMeta.appVersion ? `v${syncConfigMeta.appVersion}` : 'подключён'}
+                      </span>
+                    </span>
+                    {syncConfigMeta.fullTimestamp && (
+                      <span className="shrink-0 font-mono text-[0.6875rem] tabular-nums opacity-85">
+                        {syncConfigMeta.fullTimestamp}
+                      </span>
+                    )}
+                    {syncConfigMeta.deviceName && (
+                      <span className="min-w-0 truncate opacity-90">
+                        · {syncConfigMeta.deviceName}
+                      </span>
+                    )}
+                    <span className="inline-flex items-center gap-1 font-medium text-teal-700 dark:text-teal-300">
+                      <History className="h-3 w-3" />
+                      <span>История и откат</span>
+                    </span>
+                  </button>
+                )}
+              </div>
+            )}
 
             {mode === 'agent' && agentControls && (
               <>

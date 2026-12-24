@@ -2,7 +2,7 @@ import type { PlatformKind } from '../types/mwai';
 import { parseChangelogMarkdownSections, type ReleaseHistoryItem } from './patchNotes';
 
 export const DEFAULT_GITHUB_REPO = 'mwar-ru/mwai';
-export const FALLBACK_APP_VERSION = '0.6.4';
+export const FALLBACK_APP_VERSION = '0.6.5';
 
 export interface AppVersionInfo {
   version: string;

@@ -3804,7 +3804,7 @@ export function SettingsDrawer({
                             </span>
                           </div>
                           <div className="mt-0.5 text-slate-600 dark:text-slate-300">
-                            {entry.changes.join(' · ')}
+                            {Array.isArray(entry.changes) ? entry.changes.join(' · ') : ''}
                           </div>
                         </div>
                       ))}

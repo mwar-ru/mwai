@@ -95,6 +95,10 @@ import {
   SEED_SLASH_COMMANDS,
   sanitizeSeedProjectsForPlatform,
 } from './data/seedData';
+import {
+  PREVIEW_SYNC_DEMO_SEEDED_KEY,
+  buildPreviewSyncDemoSeed,
+} from './data/previewSyncSeed';
 import type {
   ActiveRequestSlot,
   AgentPolicy,
@@ -108,6 +112,7 @@ import type {
   ModelCapabilityRecord,
   NotificationChannelConfig,
   PlanStepStatus,
+  PlatformKind,
   PortableProjectSyncEntry,
   PreviewServerStatus,
   ProjectSession,
@@ -239,6 +244,7 @@ import {
   POLLINATIONS_PROVIDER_ID,
   analyzeSyncConflict,
   analyzeSyncWriteGuard,
+  buildActiveSyncConfigMeta,
   buildPortableSettingsJson,
   ensurePollinationsProvider,
   extractRemoteActiveWatchDevices,
@@ -249,6 +255,7 @@ import {
   resolveSyncConflictSelections,
   stripPortableWatchConfig,
   threeWayMergePortablePayloads,
+  type ActiveSyncConfigMeta,
   type MissingOsPathAliasesResult,
   type PortableSettingsPayload,
   type SyncBaseSnapshot,
@@ -339,6 +346,7 @@ import {
 import { ChatMetaModal } from './components/modals/ChatMetaModal';
 import { MigrationModal } from './components/modals/MigrationModal';
 import { OsPathSetupModal } from './components/modals/OsPathSetupModal';
+import { SyncConfigHistoryModal } from './components/modals/SyncConfigHistoryModal';
 import {
   SettingsDrawer,
   type RemoteHostStatusUi,
@@ -1024,8 +1032,33 @@ export default function App() {
   const chatLinkedProjectIdRef = useRef<string>(chatLinkedProjectId);
   chatLinkedProjectIdRef.current = chatLinkedProjectId;
   const [syncBackups, setSyncBackups] = useState<SyncBackupMeta[]>([]);
+  const [syncHistoryOpen, setSyncHistoryOpen] = useState(false);
   const lastSyncPayloadRef = useRef<PortableSettingsPayload | null>(null);
   const initialSyncBase = useMemo(() => loadSyncBaseSnapshot(), []);
+  const [activeSyncSnapshotMeta, setActiveSyncSnapshotMeta] = useState<{
+    appVersion?: string;
+    exportedAt?: string;
+    deviceName?: string;
+    platform?: PlatformKind;
+  } | null>(() =>
+    initialSyncBase?.payload
+      ? {
+          appVersion: initialSyncBase.payload.appVersion,
+          exportedAt: initialSyncBase.payload.exportedAt,
+          deviceName: initialSyncBase.payload.exportedByDevice,
+          platform: initialSyncBase.payload.sourcePlatform,
+        }
+      : null,
+  );
+  const syncSnapshotMetaFromPayload = (p?: PortableSettingsPayload | null) => {
+    if (!p) return;
+    setActiveSyncSnapshotMeta({
+      appVersion: p.appVersion,
+      exportedAt: p.exportedAt,
+      deviceName: p.exportedByDevice,
+      platform: p.sourcePlatform,
+    });
+  };
   const initialKnownSyncBases = useMemo(() => loadKnownSyncBases(), []);
   const syncBaseSnapshotRef = useRef<SyncBaseSnapshot | null>(initialSyncBase);
   const knownSyncBasesRef = useRef<SyncBaseSnapshot[]>(
@@ -2546,6 +2579,7 @@ export default function App() {
     });
     const prevChatsFolder = settingsRef.current.chatsFolder;
     lastSyncPayloadRef.current = merged.rawPayload;
+    syncSnapshotMetaFromPayload(merged.rawPayload);
     setSettings(merged.settings);
     settingsRef.current = merged.settings;
     setProviders(merged.providers);
@@ -2698,6 +2732,7 @@ export default function App() {
         if (mergeRes.status === 'identical') {
           syncRemoteWatchDevicesFromPayload(mergeRes.mergedPayload.projects);
           lastSyncPayloadRef.current = mergeRes.mergedPayload;
+          syncSnapshotMetaFromPayload(incomingParsed);
           hydrationBaselinePayloadRef.current = localPayload;
           hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig();
           notifyNewerSyncAppVersion(incomingParsed.appVersion, notice);
@@ -2720,6 +2755,7 @@ export default function App() {
           payload: incomingParsed,
         };
         lastSyncPayloadRef.current = mergeRes.mergedPayload;
+        syncSnapshotMetaFromPayload(incomingParsed);
         syncBaseSnapshotRef.current = nextBase;
         hydrationBaselinePayloadRef.current = localPayload;
         hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig();
@@ -2909,6 +2945,7 @@ export default function App() {
           if (guard.action === 'noop' && !ownPathsChanged) {
             lastObservedDiskRawRef.current = existingDiskRaw;
             lastSyncPayloadRef.current = diskPayload;
+            syncSnapshotMetaFromPayload(diskPayload);
             hydrationBaselinePayloadRef.current = localPayload;
             hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig(curSettings);
             const syncedAt = diskPayload.exportedAt || new Date().toISOString();
@@ -3028,6 +3065,7 @@ export default function App() {
             payload: parsedWritten,
           };
           syncBaseSnapshotRef.current = nextBase;
+          syncSnapshotMetaFromPayload(parsedWritten);
           localPortableModifiedAtRef.current = syncedAt;
           saveSyncBaseSnapshot(nextBase);
           recordKnownSyncBase(nextBase);
@@ -3070,6 +3108,7 @@ export default function App() {
           payload: parsedWritten,
         };
         syncBaseSnapshotRef.current = nextBase;
+        syncSnapshotMetaFromPayload(parsedWritten);
         localPortableModifiedAtRef.current = syncedAt;
         saveSyncBaseSnapshot(nextBase);
         recordKnownSyncBase(nextBase);
@@ -3176,17 +3215,78 @@ export default function App() {
     }
   };
 
-  // Refresh available backup versions when sync file path changes or Settings opens
+  // Refresh available backup versions when sync file path changes or Settings/History opens
   useEffect(() => {
     const syncPath = (settings.settingsSyncFilePath ?? '').trim();
     if (!syncPath) {
       setSyncBackups([]);
       return;
     }
-    if (settingsOpen && settingsSection === 'data_sync') {
+    if ((settingsOpen && settingsSection === 'data_sync') || syncHistoryOpen) {
       void handleRefreshSyncBackups(syncPath);
     }
-  }, [settings.settingsSyncFilePath, settingsOpen, settingsSection]);
+  }, [settings.settingsSyncFilePath, settingsOpen, settingsSection, syncHistoryOpen]);
+
+  // Seed realistic demo shared config metadata, multi-device history, and .backups in web preview only
+  useEffect(() => {
+    if (isTauriRuntime()) return;
+    try {
+      if (localStorage.getItem(PREVIEW_SYNC_DEMO_SEEDED_KEY) === '1') return;
+      if ((settingsRef.current.settingsSyncFilePath ?? '').trim()) return;
+      const seed = buildPreviewSyncDemoSeed(currentVersion, {
+        providers: providersRef.current,
+        mcpServers: mcpServersRef.current,
+        slashCommands: slashCommandsRef.current,
+        selfLearningRules: selfLearningRulesRef.current,
+      });
+      localStorage.setItem(PREVIEW_SYNC_DEMO_SEEDED_KEY, '1');
+      localStorage.setItem(PREVIEW_SYNC_FILE_KEY, seed.activeJson);
+      localStorage.setItem(PREVIEW_SYNC_BACKUPS_KEY, JSON.stringify(seed.backups));
+      const nextBase: SyncBaseSnapshot = {
+        syncedAt: seed.syncedAt,
+        localModifiedAt: seed.syncedAt,
+        payload: seed.activePayload,
+      };
+      saveSyncBaseSnapshot(nextBase);
+      recordKnownSyncBase(nextBase);
+      syncBaseSnapshotRef.current = nextBase;
+      lastObservedDiskRawRef.current = seed.activeJson;
+      lastSyncPayloadRef.current = seed.activePayload;
+      localPortableModifiedAtRef.current = seed.syncedAt;
+      syncSnapshotMetaFromPayload(seed.activePayload);
+      setSyncBackups(seed.backups.map((b) => b.meta));
+      setSettings((prev) => ({
+        ...prev,
+        settingsSyncEnabled: true,
+        settingsSyncFilePath: seed.filePath,
+        settingsSyncLastSyncedAt: seed.syncedAt,
+        settingsSyncHistory: seed.history,
+      }));
+    } catch {
+      // Ignore storage failure in restricted browser contexts
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const activeSyncConfigMeta: ActiveSyncConfigMeta | null = useMemo(
+    () =>
+      buildActiveSyncConfigMeta({
+        filePath: settings.settingsSyncFilePath,
+        enabled: settings.settingsSyncEnabled,
+        currentAppVersion: currentVersion,
+        snapshot: activeSyncSnapshotMeta,
+        fallbackExportedAt: settings.settingsSyncLastSyncedAt,
+        fallbackHistory: settings.settingsSyncHistory,
+      }),
+    [
+      settings.settingsSyncFilePath,
+      settings.settingsSyncEnabled,
+      settings.settingsSyncLastSyncedAt,
+      settings.settingsSyncHistory,
+      currentVersion,
+      activeSyncSnapshotMeta,
+    ],
+  );
 
   // Merge shared Telegram/webhook events sidecar when enabled or opening Watch/Telegram settings
   useEffect(() => {
@@ -14468,6 +14568,19 @@ export default function App() {
           setSettingsSection('updates_logs');
           setSettingsOpen(true);
         }}
+        syncConfigMeta={activeSyncConfigMeta}
+        onOpenVersionHistory={() => {
+          setReleaseNotesMode('full_history');
+          setReleaseNotesOpen(true);
+          if (releaseHistory.length <= 1) {
+            void loadReleaseHistory();
+          }
+        }}
+        onOpenSyncHistory={() => {
+          setSyncHistoryOpen(true);
+          const syncPath = (settings.settingsSyncFilePath ?? '').trim();
+          if (syncPath) void handleRefreshSyncBackups(syncPath);
+        }}
         onSyncRemote={() => {
           void handleSyncRemoteWorkspace();
         }}
@@ -15759,6 +15872,33 @@ export default function App() {
         onSwitchMode={(nextMode) => {
           setReleaseNotesMode(nextMode);
           if (nextMode === 'full_history' && releaseHistory.length <= 1) {
+            void loadReleaseHistory();
+          }
+        }}
+      />
+
+      <SyncConfigHistoryModal
+        open={syncHistoryOpen}
+        meta={activeSyncConfigMeta}
+        currentAppVersion={currentVersion}
+        backups={syncBackups}
+        history={settings.settingsSyncHistory ?? []}
+        onClose={() => setSyncHistoryOpen(false)}
+        onRefreshBackups={async () => {
+          const syncPath = (settingsRef.current.settingsSyncFilePath ?? '').trim();
+          if (syncPath) await handleRefreshSyncBackups(syncPath);
+        }}
+        onRestoreBackup={handleRestoreSyncBackup}
+        onOpenFullSyncSettings={() => {
+          setSyncHistoryOpen(false);
+          setSettingsSection('data_sync');
+          setSettingsOpen(true);
+        }}
+        onOpenAppVersionHistory={() => {
+          setSyncHistoryOpen(false);
+          setReleaseNotesMode('full_history');
+          setReleaseNotesOpen(true);
+          if (releaseHistory.length <= 1) {
             void loadReleaseHistory();
           }
         }}

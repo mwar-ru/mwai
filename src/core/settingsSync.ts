@@ -3649,3 +3649,110 @@ export function analyzeSyncWriteGuard(input: {
   };
 }
 
+export interface ActiveSyncConfigMeta {
+  filePath: string;
+  fileName: string;
+  enabled: boolean;
+  appVersion: string;
+  exportedAt: string;
+  deviceName: string;
+  platform?: PlatformKind;
+  isNewerAppVersion: boolean;
+  compactTimestamp: string;
+  fullTimestamp: string;
+}
+
+function pad2Sync(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+export function extractSyncConfigFileName(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('content://')) {
+    const decoded = (() => {
+      try {
+        return decodeURIComponent(trimmed);
+      } catch {
+        return trimmed;
+      }
+    })();
+    const parts = decoded.split(/[/:]/).filter(Boolean);
+    return parts[parts.length - 1] || trimmed;
+  }
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || trimmed;
+}
+
+export function formatSyncMetaTimestampCompact(
+  raw?: string | null,
+  now: Date = new Date(),
+): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) return trimmed;
+  const d = new Date(ms);
+  const hh = pad2Sync(d.getHours());
+  const min = pad2Sync(d.getMinutes());
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${min}`;
+  const dd = pad2Sync(d.getDate());
+  const mm = pad2Sync(d.getMonth() + 1);
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${dd}.${mm} ${hh}:${min}`;
+  }
+  return `${dd}.${mm}.${String(d.getFullYear()).slice(-2)} ${hh}:${min}`;
+}
+
+export function formatSyncMetaTimestampFull(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) return trimmed;
+  const d = new Date(ms);
+  return `${pad2Sync(d.getDate())}.${pad2Sync(d.getMonth() + 1)}.${d.getFullYear()} ${pad2Sync(d.getHours())}:${pad2Sync(d.getMinutes())}:${pad2Sync(d.getSeconds())}`;
+}
+
+export function buildActiveSyncConfigMeta(input: {
+  filePath?: string | null;
+  enabled?: boolean;
+  currentAppVersion: string;
+  snapshot?: {
+    appVersion?: string | null;
+    exportedAt?: string | null;
+    deviceName?: string | null;
+    platform?: PlatformKind;
+  } | null;
+  fallbackExportedAt?: string | null;
+  fallbackHistory?: SettingsSyncHistoryEntry[] | null;
+  now?: Date;
+}): ActiveSyncConfigMeta | null {
+  const filePath = (input.filePath ?? '').trim();
+  if (!filePath) return null;
+  const latestHist = input.fallbackHistory?.[0];
+  const appVersion = (input.snapshot?.appVersion ?? '').trim();
+  const exportedAt = (
+    input.snapshot?.exportedAt ||
+    input.fallbackExportedAt ||
+    latestHist?.timestamp ||
+    ''
+  ).trim();
+  const deviceName = (input.snapshot?.deviceName || latestHist?.deviceName || '').trim();
+  const platform = input.snapshot?.platform || latestHist?.platform;
+  return {
+    filePath,
+    fileName: extractSyncConfigFileName(filePath),
+    enabled: Boolean(input.enabled),
+    appVersion,
+    exportedAt,
+    deviceName,
+    platform,
+    isNewerAppVersion: Boolean(appVersion && isNewerAppVersion(appVersion, input.currentAppVersion)),
+    compactTimestamp: formatSyncMetaTimestampCompact(exportedAt, input.now),
+    fullTimestamp: formatSyncMetaTimestampFull(exportedAt),
+  };
+}
