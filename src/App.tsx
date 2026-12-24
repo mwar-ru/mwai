@@ -279,6 +279,7 @@ import {
   mapRustUsageToUi,
   mapUiProviderToRust,
   maskApiKey,
+  type DiscoveredModelMeta,
   type RustProviderConfig,
   type StartStreamResponse,
   type StreamSnapshot,
@@ -4943,12 +4944,7 @@ export default function App() {
 
     const applyCapabilityRefresh = (
       activeModels: string[],
-      metaList: Array<{
-        id: string;
-        supports_thinking?: boolean | null;
-        supported_levels?: string[];
-        context_length?: number | null;
-      }>,
+      metaList: DiscoveredModelMeta[],
       providerInfo: ProviderConfig,
     ) => {
       const baseCache = isHard
@@ -4995,22 +4991,21 @@ export default function App() {
       const mapped = mapRustProviderToUi(updatedRust);
       setProviders((prev) => prev.map((p) => (p.id === providerId ? mapped : p)));
       const details = await invokeBackend<{
-        model_meta?: Array<{
-          id: string;
-          supports_thinking?: boolean | null;
-          supported_levels?: string[];
-          context_length?: number | null;
-        }>;
+        model_meta?: DiscoveredModelMeta[];
       }>('discover_provider_details', {
         providerId,
         baseUrlOverride: urlToUse,
         apiKeyOverride: trimmedKey || null,
       }).catch(() => null);
-      const metaList = (details?.model_meta ?? []).map((m) => ({
+      const metaList: DiscoveredModelMeta[] = (details?.model_meta ?? []).map((m) => ({
         id: m.id,
         supports_thinking: m.supports_thinking ?? null,
         supported_levels: m.supported_levels ?? [],
         context_length: m.context_length ?? undefined,
+        supports_vision: m.supports_vision ?? null,
+        supports_audio: m.supports_audio ?? null,
+        supports_video: m.supports_video ?? null,
+        supports_pdf: m.supports_pdf ?? null,
       }));
       applyCapabilityRefresh(mapped.models, metaList, mapped);
 

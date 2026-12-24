@@ -91,7 +91,7 @@ export function inferModelModalitiesHeuristic(modelId: string): {
 
   // Omni / full multimodal families (local & cloud)
   if (
-    /(qwen2\.5-omni|qwen3-omni|gemma-?3n|minicpm-?o|phi-4-multimodal|baichuan-omni|gpt-4o-audio|gpt-4o-mini-audio|gpt-audio)/i.test(
+    /(qwen2\.5-omni|qwen3-omni|gemma-?3n|gemma-?4[-_]?e[24]b|minicpm-?o|phi-4-multimodal|baichuan-omni|gpt-4o-audio|gpt-4o-mini-audio|gpt-audio)/i.test(
       lower,
     )
   ) {
@@ -304,25 +304,25 @@ export function mergeDiscoveredCapabilities(
         supportsVision:
           typeof meta.supports_vision === 'boolean'
             ? meta.supports_vision
-            : base?.supportsVision !== undefined
+            : base?.supportsVision != null
               ? base.supportsVision
               : heuristic.supportsVision,
         supportsAudio:
           typeof meta.supports_audio === 'boolean'
             ? meta.supports_audio
-            : base?.supportsAudio !== undefined
+            : base?.supportsAudio != null
               ? base.supportsAudio
               : heuristic.supportsAudio,
         supportsVideo:
           typeof meta.supports_video === 'boolean'
             ? meta.supports_video
-            : base?.supportsVideo !== undefined
+            : base?.supportsVideo != null
               ? base.supportsVideo
               : heuristic.supportsVideo,
         supportsPdf:
           typeof meta.supports_pdf === 'boolean'
             ? meta.supports_pdf
-            : base?.supportsPdf !== undefined
+            : base?.supportsPdf != null
               ? base.supportsPdf
               : heuristic.supportsPdf,
       };
@@ -331,10 +331,10 @@ export function mergeDiscoveredCapabilities(
     if (prev && preserveExisting) {
       const needsCtx = Boolean(meta.context_length && !prev.contextLength);
       const needsMod =
-        (typeof meta.supports_vision === 'boolean' && prev.supportsVision === undefined) ||
-        (typeof meta.supports_audio === 'boolean' && prev.supportsAudio === undefined) ||
-        (typeof meta.supports_video === 'boolean' && prev.supportsVideo === undefined) ||
-        (typeof meta.supports_pdf === 'boolean' && prev.supportsPdf === undefined);
+        (typeof meta.supports_vision === 'boolean' && prev.supportsVision !== meta.supports_vision) ||
+        (typeof meta.supports_audio === 'boolean' && prev.supportsAudio !== meta.supports_audio) ||
+        (typeof meta.supports_video === 'boolean' && prev.supportsVideo !== meta.supports_video) ||
+        (typeof meta.supports_pdf === 'boolean' && prev.supportsPdf !== meta.supports_pdf);
       if (needsCtx || needsMod) {
         next[key] = {
           ...prev,
@@ -487,6 +487,10 @@ export function learnCapabilityFromResponse(
         supportedLevels: levels,
         source: 'observed',
         contextLength: prev?.contextLength,
+        supportsVision: prev?.supportsVision,
+        supportsAudio: prev?.supportsAudio,
+        supportsVideo: prev?.supportsVideo,
+        supportsPdf: prev?.supportsPdf,
         updatedAt: now,
       },
     };
@@ -508,6 +512,10 @@ export function learnCapabilityFromResponse(
         supportedLevels: ['none'],
         source: 'observed',
         contextLength: prev?.contextLength,
+        supportsVision: prev?.supportsVision,
+        supportsAudio: prev?.supportsAudio,
+        supportsVideo: prev?.supportsVideo,
+        supportsPdf: prev?.supportsPdf,
         updatedAt: now,
       },
     };
@@ -673,6 +681,10 @@ export function learnSupportedReasoningLevelsFromError(
       supportedLevels: levels,
       source: 'observed',
       contextLength: prev?.contextLength,
+      supportsVision: prev?.supportsVision,
+      supportsAudio: prev?.supportsAudio,
+      supportsVideo: prev?.supportsVideo,
+      supportsPdf: prev?.supportsPdf,
       updatedAt: now,
     },
   };

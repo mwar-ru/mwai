@@ -174,13 +174,28 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
   }
 
   // llama-swap metadata reasoning_mode / reasoning_effort
-  const rawReasoningMode = typeof metaObj?.reasoning_mode === 'string' ? metaObj.reasoning_mode.toLowerCase() : '';
+  const llamaSwapObj =
+    llamaMetaObj?.llamaswap &&
+    typeof llamaMetaObj.llamaswap === 'object' &&
+    !Array.isArray(llamaMetaObj.llamaswap)
+      ? (llamaMetaObj.llamaswap as Record<string, unknown>)
+      : null;
+  const rawReasoningMode = (
+    typeof llamaSwapObj?.reasoning_mode === 'string'
+      ? llamaSwapObj.reasoning_mode
+      : typeof metaObj?.reasoning_mode === 'string'
+        ? metaObj.reasoning_mode
+        : ''
+  ).toLowerCase();
   if (rawReasoningMode === 'always') {
     supportsThinking = true;
     supportedLevels = ['low', 'medium', 'high'];
-  } else if (rawReasoningMode === 'optional' || rawReasoningMode === 'enabled') {
+  } else if (rawReasoningMode === 'optional' || rawReasoningMode === 'enabled' || rawReasoningMode === 'hybrid' || rawReasoningMode === 'toggle' || rawReasoningMode === 'auto') {
     supportsThinking = true;
     supportedLevels = ['none', 'low', 'medium', 'high'];
+  } else if (rawReasoningMode === 'none' || rawReasoningMode === 'off' || rawReasoningMode === 'disabled') {
+    supportsThinking = false;
+    supportedLevels = ['none'];
   }
 
   // Ollama / generic capabilities array
@@ -205,10 +220,15 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
   let supportsVideo: boolean | null = null;
   let supportsPdf: boolean | null = null;
 
-  const archObj =
-    rec.architecture && typeof rec.architecture === 'object' && !Array.isArray(rec.architecture)
-      ? (rec.architecture as Record<string, unknown>)
+  const asObj = (raw: unknown): Record<string, unknown> | null =>
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
       : null;
+
+  const archObj = asObj(rec.architecture);
+  const metaArchObj = asObj(metaObj?.architecture);
+  const llamaArchObj = asObj(llamaMetaObj?.architecture);
+  const llamaSwapArchObj = asObj(llamaSwapObj?.architecture);
 
   const collectModalities = (raw: unknown): string[] => {
     if (Array.isArray(raw)) {
@@ -224,12 +244,17 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
 
   const modalitySources = [
     collectModalities(archObj?.input_modalities),
+    collectModalities(metaArchObj?.input_modalities),
+    collectModalities(llamaArchObj?.input_modalities),
+    collectModalities(llamaSwapArchObj?.input_modalities),
     collectModalities(rec.input_modalities),
     collectModalities(rec.modalities),
     collectModalities(metaObj?.input_modalities),
     collectModalities(metaObj?.modalities),
     collectModalities(llamaMetaObj?.input_modalities),
     collectModalities(llamaMetaObj?.modalities),
+    collectModalities(llamaSwapObj?.input_modalities),
+    collectModalities(llamaSwapObj?.modalities),
   ].filter((arr) => arr.length > 0);
 
   if (modalitySources.length > 0) {

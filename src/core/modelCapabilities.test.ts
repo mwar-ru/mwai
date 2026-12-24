@@ -20,6 +20,7 @@ import {
   toggleFavoriteModelKey,
 } from './modelCapabilities';
 import { SEED_PROVIDERS } from '../data/seedData';
+import { parseModelsPayloadDetailed } from './llmClient';
 
 test('inferModelCapabilityHeuristic distinguishes thinking, always-thinking, non-thinking, and unknown models', () => {
   const r1 = inferModelCapabilityHeuristic('local', 'deepseek-r1-distill-32b');
@@ -305,5 +306,118 @@ test('inferModelModalitiesHeuristic and resolveModelModalities handle auto-detec
   assert.equal(rec.supportsAudio, true);
   assert.equal(resolveModelModalities(rec, { audio: false }).audio, false);
 });
+
+test('parseModelsPayloadDetailed reads nested llama-swap metadata.architecture.input_modalities and meta.llamaswap', () => {
+  const payload = {
+    data: [
+      {
+        id: 'gemma4-e4b',
+        meta: {
+          llamaswap: {
+            context_length: 32768,
+            reasoning_mode: 'none',
+            architecture: {
+              input_modalities: ['text', 'image', 'audio'],
+              output_modalities: ['text'],
+            },
+          },
+        },
+      },
+      {
+        id: 'custom-meta-model',
+        metadata: {
+          reasoning_mode: 'none',
+          architecture: {
+            input_modalities: ['text', 'audio'],
+          },
+        },
+      },
+    ],
+  };
+
+  const parsed = parseModelsPayloadDetailed(payload);
+  const g4 = parsed.modelDetails.find((m) => m.id === 'gemma4-e4b');
+  assert.ok(g4);
+  assert.equal(g4!.supports_thinking, false);
+  assert.equal(g4!.supports_vision, true);
+  assert.equal(g4!.supports_audio, true);
+  assert.equal(g4!.supports_video, false);
+  assert.equal(g4!.supports_pdf, false);
+
+  const cm = parsed.modelDetails.find((m) => m.id === 'custom-meta-model');
+  assert.ok(cm);
+  assert.equal(cm!.supports_thinking, false);
+  assert.equal(cm!.supports_vision, false);
+  assert.equal(cm!.supports_audio, true);
+});
+
+test('soft reload updates API modalities on pre-cached models and reasoning learning preserves modalities', () => {
+  const preCached = {
+    [makeModelKey('llama-swap', 'custom-gemma')]: {
+      key: makeModelKey('llama-swap', 'custom-gemma'),
+      providerId: 'llama-swap',
+      modelId: 'custom-gemma',
+      supportsThinking: true,
+      supportedLevels: ['low', 'high'] as Array<'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh'>,
+      source: 'observed' as const,
+      contextLength: 32768,
+      supportsVision: null,
+      supportsAudio: null,
+      supportsVideo: null,
+      supportsPdf: null,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  };
+
+  const softMerged = mergeDiscoveredCapabilities(
+    preCached,
+    'llama-swap',
+    [
+      {
+        id: 'custom-gemma',
+        supports_thinking: false,
+        supported_levels: ['none'],
+        context_length: 8192,
+        supports_vision: true,
+        supports_audio: true,
+        supports_video: false,
+        supports_pdf: false,
+      },
+    ],
+    undefined,
+    { preserveExisting: true },
+  );
+
+  const afterSoft = softMerged[makeModelKey('llama-swap', 'custom-gemma')];
+  assert.equal(afterSoft.source, 'observed');
+  assert.deepEqual(afterSoft.supportedLevels, ['low', 'high']);
+  assert.equal(afterSoft.contextLength, 32768);
+  assert.equal(afterSoft.supportsVision, true);
+  assert.equal(afterSoft.supportsAudio, true);
+  assert.equal(afterSoft.supportsVideo, false);
+  assert.equal(afterSoft.supportsPdf, false);
+
+  const afterResponse = learnCapabilityFromResponse(softMerged, {
+    providerId: 'llama-swap',
+    modelId: 'custom-gemma',
+    requestedEffort: 'high',
+    observedThinkingText: 'thinking...',
+    status: 'done',
+  });
+  const afterRespRec = afterResponse[makeModelKey('llama-swap', 'custom-gemma')];
+  assert.equal(afterRespRec.supportsVision, true);
+  assert.equal(afterRespRec.supportsAudio, true);
+
+  const afterErr = learnSupportedReasoningLevelsFromError(afterResponse, {
+    providerId: 'llama-swap',
+    modelId: 'custom-gemma',
+    errorText: 'reasoning_effort "medium" not supported; supported levels: low, high',
+  });
+  assert.ok(afterErr);
+  const afterErrRec = afterErr.nextCache[makeModelKey('llama-swap', 'custom-gemma')];
+  assert.equal(afterErrRec.supportsVision, true);
+  assert.equal(afterErrRec.supportsAudio, true);
+});
+
 
 

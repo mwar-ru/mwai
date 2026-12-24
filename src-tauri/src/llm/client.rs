@@ -306,8 +306,12 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
         let mut collected_modalities: Vec<String> = Vec::new();
         for ptr in [
             "/architecture/input_modalities",
+            "/metadata/architecture/input_modalities",
+            "/meta/architecture/input_modalities",
+            "/meta/llamaswap/architecture/input_modalities",
             "/input_modalities",
             "/modalities",
+            "/meta/llamaswap/input_modalities",
             "/meta/llamaswap/modalities",
             "/meta/input_modalities",
             "/meta/modalities",
