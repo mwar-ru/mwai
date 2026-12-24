@@ -143,6 +143,7 @@ interface AgentWorkspaceBarProps {
   onRunWatchCheckNow?: () => void;
   onUpdateWatchInterval?: (intervalSec: number) => void;
   onOpenWatchDigest?: () => void;
+  onOpenWatchSettings?: () => void;
   onCheckCiWatchNow?: () => void;
   onCancelCiWatch?: () => void;
   onOpenExternalUrl?: (url: string) => void;
@@ -172,6 +173,7 @@ export function AgentWorkspaceBar({
   onRunWatchCheckNow,
   onUpdateWatchInterval,
   onOpenWatchDigest,
+  onOpenWatchSettings,
   onCheckCiWatchNow,
   onCancelCiWatch,
   onOpenExternalUrl,
@@ -590,27 +592,57 @@ export function AgentWorkspaceBar({
           data-testid="agent-watch-banner"
           className="flex flex-wrap items-center justify-between gap-1.5 border-t border-teal-300/80 bg-teal-50/90 px-2.5 py-1 text-[0.71875rem] text-teal-950 dark:border-teal-500/35 dark:bg-teal-950/35 dark:text-teal-100"
         >
-          <div className="flex items-center gap-1.5 min-w-0 flex-1">
-            <Eye
-              className={`h-3.5 w-3.5 shrink-0 ${
-                project.watchState?.running
-                  ? 'text-teal-600 dark:text-teal-400 animate-pulse'
-                  : 'text-slate-500 dark:text-slate-400'
-              }`}
-            />
-            <span className="truncate font-semibold">
-              Watch ({project.watchState?.running ? 'активен' : 'пауза'})
-              {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
-              {remoteWatchList.length > 0
-                ? ` · также на ${remoteWatchList.map((d) => d.deviceName).join(', ')}`
-                : ''}
-            </span>
-            <span className="hidden md:inline truncate opacity-80">
-              {project.watchState?.lastSummary
-                ? `· ${project.watchState.lastSummary} · проверок: ${project.watchState.checkCount}`
-                : `· проверок: ${project.watchState?.checkCount ?? 0}`}
-            </span>
-          </div>
+          {onOpenWatchSettings || onOpenProjectSettings ? (
+            <button
+              type="button"
+              data-testid="agent-watch-settings-trigger"
+              onClick={onOpenWatchSettings ?? onOpenProjectSettings}
+              title="Нажмите, чтобы открыть настройки Watch (интервал, фильтры, фокус)"
+              className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-teal-500/15 transition-colors"
+            >
+              <Eye
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  project.watchState?.running
+                    ? 'text-teal-600 dark:text-teal-400 animate-pulse'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              />
+              <span className="truncate font-semibold">
+                Watch ({project.watchState?.running ? 'активен' : 'пауза'})
+                {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
+                {remoteWatchList.length > 0
+                  ? ` · также на ${remoteWatchList.map((d) => d.deviceName).join(', ')}`
+                  : ''}
+              </span>
+              <span className="hidden md:inline truncate opacity-80">
+                {project.watchState?.lastSummary
+                  ? `· ${project.watchState.lastSummary} · проверок: ${project.watchState.checkCount}`
+                  : `· проверок: ${project.watchState?.checkCount ?? 0}`}
+              </span>
+            </button>
+          ) : (
+            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+              <Eye
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  project.watchState?.running
+                    ? 'text-teal-600 dark:text-teal-400 animate-pulse'
+                    : 'text-slate-500 dark:text-slate-400'
+                }`}
+              />
+              <span className="truncate font-semibold">
+                Watch ({project.watchState?.running ? 'активен' : 'пауза'})
+                {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
+                {remoteWatchList.length > 0
+                  ? ` · также на ${remoteWatchList.map((d) => d.deviceName).join(', ')}`
+                  : ''}
+              </span>
+              <span className="hidden md:inline truncate opacity-80">
+                {project.watchState?.lastSummary
+                  ? `· ${project.watchState.lastSummary} · проверок: ${project.watchState.checkCount}`
+                  : `· проверок: ${project.watchState?.checkCount ?? 0}`}
+              </span>
+            </div>
+          )}
 
           <div className="flex shrink-0 items-center gap-1">
             {onUpdateWatchInterval && (

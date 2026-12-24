@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Brain,
+  FileText,
+  Film,
   FolderGit2,
   Globe,
+  Mic,
   Paperclip,
   Send,
   Square,
@@ -11,10 +14,18 @@ import {
   Zap,
 } from 'lucide-react';
 import { canAcquireProviderSlot } from '../../core/concurrency';
-import { formatAttachmentSize, readBrowserFileAsAttachment } from '../../core/attachmentsSearch';
 import {
+  encodePcm16MonoWav,
+  formatAttachmentSize,
+  formatRecordingDuration,
+  readBrowserFileAsAttachment,
+} from '../../core/attachmentsSearch';
+import {
+  attachmentKindToModality,
+  MODEL_MODALITY_LABELS,
   REASONING_EFFORT_LABELS,
   resolveModelCapability,
+  resolveModelModalities,
 } from '../../core/modelCapabilities';
 import { getComposerPlaceholder } from '../../core/platformCopy';
 import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect';
@@ -24,6 +35,8 @@ import type {
   AppMode,
   AttachmentItem,
   ModelCapabilityRecord,
+  ModelModality,
+  ModelModalityOverrides,
   PlatformKind,
   ProjectSession,
   ProviderConfig,
@@ -52,6 +65,7 @@ interface ComposerProps {
   onSelectChatLinkedProject?: (projectId: string) => void;
   slashCommands: SlashCommandConfig[];
   capabilityCache?: Record<string, ModelCapabilityRecord>;
+  modelModalityOverrides?: Record<string, ModelModalityOverrides>;
   favoriteModelKeys?: string[];
   recentModels?: RecentModelEntry[];
   onSelectProviderModel: (providerId: string, model: string) => void;
@@ -94,6 +108,7 @@ export function Composer({
   onSelectChatLinkedProject,
   slashCommands,
   capabilityCache = {},
+  modelModalityOverrides,
   favoriteModelKeys = [],
   recentModels = [],
   onSelectProviderModel,
@@ -157,6 +172,25 @@ export function Composer({
     if (!activeProvider || !selectedModel) return null;
     return resolveModelCapability(capabilityCache, activeProvider, selectedModel);
   }, [capabilityCache, activeProvider, selectedModel]);
+
+  const activeModalities = useMemo(() => {
+    if (!activeProvider || !selectedModel) {
+      return resolveModelModalities(null, null);
+    }
+    const key = `${activeProvider.id}::${selectedModel}`;
+    return resolveModelModalities(activeCapability, modelModalityOverrides?.[key]);
+  }, [activeCapability, activeProvider, selectedModel, modelModalityOverrides]);
+
+  const unsupportedAttachmentModalities = useMemo(() => {
+    const missing = new Set<ModelModality>();
+    for (const att of attachments) {
+      const mod = attachmentKindToModality(att.kind);
+      if (mod && !activeModalities[mod]) {
+        missing.add(mod);
+      }
+    }
+    return Array.from(missing);
+  }, [attachments, activeModalities]);
 
   const effortOptions: AnimatedSelectOption<ReasoningEffort>[] = useMemo(() => {
     const levels = activeCapability?.supportedLevels?.length
@@ -238,6 +272,149 @@ export function Composer({
   };
 
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordingTimerRef = useRef<number | null>(null);
+  const recordingStartedAtRef = useRef<number>(0);
+
+  const cleanupRecordingResources = () => {
+    if (recordingTimerRef.current !== null) {
+      window.clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      for (const track of mediaStreamRef.current.getTracks()) {
+        track.stop();
+      }
+      mediaStreamRef.current = null;
+    }
+    mediaRecorderRef.current = null;
+  };
+
+  useEffect(() => {
+    return () => {
+      cleanupRecordingResources();
+    };
+  }, []);
+
+  const convertBlobToWavFile = async (rawBlob: Blob, fileStem: string): Promise<File> => {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) {
+      const ext = rawBlob.type.includes('ogg') ? 'ogg' : rawBlob.type.includes('mp4') ? 'm4a' : 'webm';
+      return new File([rawBlob], `${fileStem}.${ext}`, { type: rawBlob.type || 'audio/webm' });
+    }
+    const ctx = new AudioCtx();
+    try {
+      const ab = await rawBlob.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(ab);
+      const targetRate = 16000;
+      const outLength = Math.max(1, Math.round(decoded.duration * targetRate));
+      const mono = new Float32Array(outLength);
+      const chCount = decoded.numberOfChannels || 1;
+      for (let i = 0; i < outLength; i += 1) {
+        const srcPos = (i / targetRate) * decoded.sampleRate;
+        const idx0 = Math.min(decoded.length - 1, Math.floor(srcPos));
+        const idx1 = Math.min(decoded.length - 1, idx0 + 1);
+        const frac = srcPos - idx0;
+        let sum = 0;
+        for (let ch = 0; ch < chCount; ch += 1) {
+          const channelData = decoded.getChannelData(ch);
+          sum += channelData[idx0] * (1 - frac) + channelData[idx1] * frac;
+        }
+        mono[i] = sum / chCount;
+      }
+      const wavBytes = encodePcm16MonoWav(mono, targetRate);
+      const wavBuffer = new ArrayBuffer(wavBytes.byteLength);
+      new Uint8Array(wavBuffer).set(wavBytes);
+      return new File([wavBuffer], `${fileStem}.wav`, { type: 'audio/wav' });
+    } catch {
+      const ext = rawBlob.type.includes('ogg') ? 'ogg' : rawBlob.type.includes('mp4') ? 'm4a' : 'webm';
+      return new File([rawBlob], `${fileStem}.${ext}`, { type: rawBlob.type || 'audio/webm' });
+    } finally {
+      void ctx.close().catch(() => {});
+    }
+  };
+
+  const handleToggleVoiceRecording = async () => {
+    setVoiceError(null);
+    if (isRecording) {
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== 'inactive') {
+        recorder.stop();
+      } else {
+        cleanupRecordingResources();
+        setIsRecording(false);
+        setRecordingSec(0);
+      }
+      return;
+    }
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setVoiceError('Запись с микрофона недоступна в этом окружении.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'].find(
+        (m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m),
+      );
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      recordingStartedAtRef.current = Date.now();
+      setRecordingSec(0);
+      setIsRecording(true);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const durationSec = Math.max(1, Math.round((Date.now() - recordingStartedAtRef.current) / 1000));
+        const blobType = recorder.mimeType || preferredMime || 'audio/webm';
+        const rawBlob = new Blob(audioChunksRef.current, { type: blobType });
+        audioChunksRef.current = [];
+        cleanupRecordingResources();
+        setIsRecording(false);
+        setRecordingSec(0);
+        if (rawBlob.size === 0) return;
+
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const stem = `voice-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+        void (async () => {
+          const audioFile = await convertBlobToWavFile(rawBlob, stem);
+          const att = await readBrowserFileAsAttachment(audioFile, Date.now() % 1000);
+          att.durationSec = durationSec;
+          att.previewText = `${formatRecordingDuration(durationSec)} · ${formatAttachmentSize(att.sizeBytes)}`;
+          setAttachments((prev) => [...prev, att]);
+        })();
+      };
+
+      recorder.start(250);
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingSec(Math.floor((Date.now() - recordingStartedAtRef.current) / 1000));
+      }, 250);
+    } catch (err) {
+      cleanupRecordingResources();
+      setIsRecording(false);
+      setRecordingSec(0);
+      const msg = err instanceof Error ? err.message : 'Нет доступа к микрофону.';
+      setVoiceError(`Не удалось начать запись: ${msg}`);
+    }
+  };
 
   const handleFilesSelected = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
@@ -486,14 +663,25 @@ export function Composer({
             {attachments.map((att) => (
               <div
                 key={att.id}
-                className="inline-flex items-center gap-2 rounded-lg border border-slate-300/80 bg-white/85 px-2 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                data-testid={`composer-attachment-${att.kind}`}
+                className="inline-flex max-w-full flex-wrap items-center gap-2 rounded-lg border border-slate-300/80 bg-white/85 px-2 py-1 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
               >
                 {att.kind === 'image' && att.dataUrl && (
                   <img
                     src={att.dataUrl}
                     alt={att.name}
-                    className="h-7 w-7 rounded object-cover border border-black/10 dark:border-white/10"
+                    className="h-7 w-7 shrink-0 rounded object-cover border border-black/10 dark:border-white/10"
                   />
+                )}
+                {att.kind === 'video' && (
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-violet-500/15 text-violet-700 dark:text-violet-300">
+                    <Film className="h-3.5 w-3.5" />
+                  </span>
+                )}
+                {att.kind === 'pdf' && (
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                    <FileText className="h-3.5 w-3.5" />
+                  </span>
                 )}
                 <div className="min-w-0">
                   <div className="max-w-[160px] truncate font-mono text-[0.6875rem] font-medium">
@@ -503,6 +691,15 @@ export function Composer({
                     {att.previewText || formatAttachmentSize(att.sizeBytes)}
                   </div>
                 </div>
+                {att.kind === 'audio' && att.dataUrl && (
+                  <audio
+                    controls
+                    preload="metadata"
+                    src={att.dataUrl}
+                    className="h-7 max-w-[200px]"
+                    aria-label={`Предпрослушивание ${att.name}`}
+                  />
+                )}
                 <button
                   type="button"
                   onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
@@ -513,6 +710,39 @@ export function Composer({
                 </button>
               </div>
             ))}
+          </div>
+        )}
+
+        {/* Non-blocking modality hint when attached file isn't enabled for current model */}
+        {unsupportedAttachmentModalities.length > 0 && (
+          <div
+            data-testid="composer-modality-warning"
+            className="mb-2 flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[0.6875rem] text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200"
+          >
+            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
+            <span>
+              Модель может не поддерживать:{' '}
+              {unsupportedAttachmentModalities.map((m) => MODEL_MODALITY_LABELS[m]).join(', ')}. Если
+              локальная модель поддерживает этот формат — включите переключатель в Настройки →
+              Провайдеры.
+            </span>
+          </div>
+        )}
+
+        {voiceError && (
+          <div
+            data-testid="composer-voice-error"
+            className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1 text-[0.6875rem] text-rose-800 dark:text-rose-200"
+          >
+            <span>{voiceError}</span>
+            <button
+              type="button"
+              onClick={() => setVoiceError(null)}
+              aria-label="Скрыть ошибку записи"
+              className="text-rose-500 hover:text-rose-700"
+            >
+              <X className="h-3 w-3" />
+            </button>
           </div>
         )}
 
@@ -547,11 +777,41 @@ export function Composer({
             type="button"
             onClick={() => fileInputRef.current?.click()}
             aria-label="Прикрепить файлы"
-            title="Прикрепить изображения, код или документы (можно также вставить скриншот Ctrl+V или перетащить файл)"
+            title="Прикрепить изображения, аудио, видео, PDF, код или документы (Ctrl+V для скриншотов или перетаскивание)"
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"
           >
             <Paperclip className="h-4 w-4" />
           </button>
+          {activeModalities.audio && (
+            <button
+              type="button"
+              data-testid="composer-voice-input-btn"
+              onClick={() => void handleToggleVoiceRecording()}
+              aria-pressed={isRecording}
+              aria-label={isRecording ? 'Остановить запись голоса' : 'Записать голосовое сообщение'}
+              title={
+                isRecording
+                  ? `Остановить запись (${formatRecordingDuration(recordingSec)})`
+                  : 'Голосовой ввод (запись WAV 16 кГц для аудио-модели)'
+              }
+              className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs transition-colors ${
+                isRecording
+                  ? 'bg-rose-600 text-white hover:bg-rose-500 animate-pulse'
+                  : 'w-8 px-0 text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
+              }`}
+            >
+              {isRecording ? (
+                <>
+                  <Square className="h-3 w-3 fill-current" />
+                  <span className="font-mono text-[0.6875rem] tabular-nums">
+                    {formatRecordingDuration(recordingSec)}
+                  </span>
+                </>
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
+            </button>
+          )}
 
           <textarea
             ref={textareaRef}

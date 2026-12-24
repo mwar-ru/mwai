@@ -22,12 +22,20 @@ export type PlatformKind = 'windows' | 'linux' | 'macos' | 'android' | 'web';
 export type BubbleSurfaceMode = 'translucent' | 'blur';
 export type KeepAwakeMode = 'off' | 'model' | 'model_and_watch' | 'always';
 
+export type ModelModality = 'vision' | 'audio' | 'video' | 'pdf';
+
+export type ModelModalityOverrides = Partial<Record<ModelModality, boolean>>;
+
 export interface ModelCapabilityRecord {
   key: string;
   providerId: string;
   modelId: string;
   supportsThinking: boolean | null;
   supportedLevels: ReasoningEffort[];
+  supportsVision?: boolean | null;
+  supportsAudio?: boolean | null;
+  supportsVideo?: boolean | null;
+  supportsPdf?: boolean | null;
   source: 'api_metadata' | 'heuristic' | 'observed';
   contextLength?: number;
   updatedAt: string;
@@ -119,12 +127,13 @@ export interface AttachmentItem {
   id: string;
   name: string;
   sizeBytes: number;
-  kind: 'image' | 'code' | 'document';
+  kind: 'image' | 'audio' | 'video' | 'pdf' | 'code' | 'document';
   mimeType?: string;
   dataUrl?: string;
   dataBase64?: string;
   textContent?: string;
   previewText?: string;
+  durationSec?: number;
 }
 
 export interface ChatSession {
@@ -577,6 +586,7 @@ export interface SettingsState {
   autoCompactThresholdPct?: number;
   modelContextOverrides?: Record<string, number>;
   modelReasoningOverrides?: Record<string, ReasoningEffort>;
+  modelModalityOverrides?: Record<string, ModelModalityOverrides>;
   generationParams?: GenerationParams;
   promptTemplates?: PromptTemplatesConfig;
   webSearchEnabled: boolean;

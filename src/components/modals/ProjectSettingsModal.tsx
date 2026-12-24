@@ -67,6 +67,7 @@ export interface GitHubRepoSummaryResult {
 
 interface ProjectSettingsModalProps {
   project: ProjectSession | null;
+  initialSection?: 'general' | 'watch';
   allProjects?: ProjectSession[];
   onClose: () => void;
   onSave: (
@@ -183,6 +184,7 @@ function buildRemoteRepoUrl(raw?: string): string | null {
 
 export function ProjectSettingsModal({
   project,
+  initialSection = 'general',
   allProjects = [],
   onClose,
   onSave,
@@ -232,6 +234,8 @@ export function ProjectSettingsModal({
   const backdropClose = useSafeBackdropClose(onClose);
   const inspectGitSyncRef = useRef(onInspectGitSync);
   inspectGitSyncRef.current = onInspectGitSync;
+  const watchSectionRef = useRef<HTMLDivElement | null>(null);
+  const [highlightWatchSection, setHighlightWatchSection] = useState(false);
 
   useEffect(() => {
     if (!project) return;
@@ -284,6 +288,24 @@ export function ProjectSettingsModal({
     }
     return undefined;
   }, [project?.id]);
+
+  useEffect(() => {
+    if (!project || initialSection !== 'watch') {
+      setHighlightWatchSection(false);
+      return undefined;
+    }
+    const scrollTimer = window.setTimeout(() => {
+      watchSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlightWatchSection(true);
+    }, 60);
+    const clearTimer = window.setTimeout(() => {
+      setHighlightWatchSection(false);
+    }, 1800);
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+    };
+  }, [project?.id, initialSection]);
 
   if (!project) return null;
 
@@ -1437,7 +1459,15 @@ export function ProjectSettingsModal({
           </div>
 
           {/* Watch configuration */}
-          <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+          <div
+            ref={watchSectionRef}
+            data-testid="project-settings-watch-section"
+            className={`space-y-2.5 rounded-xl border p-3 transition-shadow duration-300 ${
+              highlightWatchSection
+                ? 'border-teal-500/70 bg-teal-50/70 ring-2 ring-teal-500/35 dark:border-teal-400/60 dark:bg-teal-950/35 dark:ring-teal-400/30'
+                : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900/50'
+            }`}
+          >
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">

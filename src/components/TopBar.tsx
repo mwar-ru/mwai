@@ -57,6 +57,7 @@ export interface TopBarAgentControls {
   onToggleWatchRunning?: (running: boolean) => void;
   onRunWatchCheckNow?: () => void;
   onOpenWatchDigest?: () => void;
+  onOpenWatchSettings?: () => void;
   onCheckCiWatchNow?: () => void;
   onWatchInlineChange?: (inline: boolean) => void;
   onPlanInlineChange?: (inline: boolean) => void;
@@ -1070,17 +1071,43 @@ export function TopBar({
                     title={summaryTitle}
                     className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-400/50 bg-teal-500/10 px-1.5 py-0.5 text-[0.6875rem] text-teal-900 dark:border-teal-500/40 dark:bg-teal-950/50 dark:text-teal-100 whitespace-nowrap"
                   >
-                    <Eye
-                      className={`h-3 w-3 shrink-0 ${
-                        running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
-                      }`}
-                    />
-                    {showWatchFull ? (
-                      <span className="font-semibold">
-                        Watch {running ? '●' : '⏸'} <span className="font-mono tabular-nums opacity-80">{checks}</span>
-                      </span>
+                    {agentControls.onOpenWatchSettings ? (
+                      <button
+                        type="button"
+                        data-testid="topbar-watch-settings-trigger"
+                        onClick={agentControls.onOpenWatchSettings}
+                        title={`${summaryTitle} — нажмите, чтобы открыть настройки Watch`}
+                        aria-label="Открыть настройки Watch для текущего проекта"
+                        className="inline-flex items-center gap-1 rounded px-0.5 hover:bg-teal-500/20 transition-colors"
+                      >
+                        <Eye
+                          className={`h-3 w-3 shrink-0 ${
+                            running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        />
+                        {showWatchFull ? (
+                          <span className="font-semibold">
+                            Watch {running ? '●' : '⏸'} <span className="font-mono tabular-nums opacity-80">{checks}</span>
+                          </span>
+                        ) : (
+                          <span className="font-mono tabular-nums font-semibold">{checks}</span>
+                        )}
+                      </button>
                     ) : (
-                      <span className="font-mono tabular-nums font-semibold">{checks}</span>
+                      <>
+                        <Eye
+                          className={`h-3 w-3 shrink-0 ${
+                            running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        />
+                        {showWatchFull ? (
+                          <span className="font-semibold">
+                            Watch {running ? '●' : '⏸'} <span className="font-mono tabular-nums opacity-80">{checks}</span>
+                          </span>
+                        ) : (
+                          <span className="font-mono tabular-nums font-semibold">{checks}</span>
+                        )}
+                      </>
                     )}
                     {showWatchFull && agentControls.onOpenWatchDigest && (
                       <button

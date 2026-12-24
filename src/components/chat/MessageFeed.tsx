@@ -12,6 +12,8 @@ import {
   Clock,
   Cog,
   Copy,
+  FileText,
+  Film,
   Play,
   Search,
   Trash2,
@@ -1345,14 +1347,27 @@ export function MessageFeed({
                           {msg.attachments.map((att) => (
                             <div
                               key={att.id}
-                              className="inline-flex items-center gap-2 rounded-lg border border-slate-400/35 bg-white/60 px-2.5 py-1.5 dark:border-slate-700/80 dark:bg-slate-950/55"
+                              data-testid={`message-attachment-${att.kind}`}
+                              className={`inline-flex max-w-full items-center gap-2 rounded-lg border border-slate-400/35 bg-white/60 px-2.5 py-1.5 dark:border-slate-700/80 dark:bg-slate-950/55 ${
+                                att.kind === 'audio' && att.dataUrl ? 'flex-col items-start gap-1.5 sm:flex-row sm:items-center' : ''
+                              }`}
                             >
                               {att.kind === 'image' && att.dataUrl && (
                                 <img
                                   src={att.dataUrl}
                                   alt={att.name}
-                                  className="h-12 w-12 rounded object-cover border border-black/10 dark:border-white/10"
+                                  className="h-12 w-12 shrink-0 rounded object-cover border border-black/10 dark:border-white/10"
                                 />
+                              )}
+                              {att.kind === 'video' && (
+                                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-violet-500/15 text-violet-700 dark:text-violet-300">
+                                  <Film className="h-4 w-4" />
+                                </span>
+                              )}
+                              {att.kind === 'pdf' && (
+                                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                  <FileText className="h-4 w-4" />
+                                </span>
                               )}
                               <div className="min-w-0">
                                 <div className="max-w-[200px] truncate font-mono text-[0.71875rem] font-medium text-slate-800 dark:text-slate-100">
@@ -1362,6 +1377,15 @@ export function MessageFeed({
                                   {att.previewText || `${Math.max(1, Math.round(att.sizeBytes / 1024))} КБ`}
                                 </div>
                               </div>
+                              {att.kind === 'audio' && att.dataUrl && (
+                                <audio
+                                  controls
+                                  preload="metadata"
+                                  src={att.dataUrl}
+                                  className="h-8 max-w-[240px]"
+                                  aria-label={`Аудиовложение ${att.name}`}
+                                />
+                              )}
                             </div>
                           ))}
                         </div>

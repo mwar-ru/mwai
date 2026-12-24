@@ -117,6 +117,8 @@ import type {
   PreviewServerStatus,
   ProjectSession,
   ProviderConfig,
+  ModelModality,
+  ModelModalityOverrides,
   ReasoningEffort,
   RecentModelEntry,
   RemoteGitRepoSummary,
@@ -1025,6 +1027,7 @@ export default function App() {
   const [pinnedFiles, setPinnedFiles] = useState(true);
   const [editingChat, setEditingChat] = useState<ChatSession | null>(null);
   const [editingProject, setEditingProject] = useState<ProjectSession | null>(null);
+  const [editingProjectSection, setEditingProjectSection] = useState<'general' | 'watch'>('general');
   const [chatProjectContextEnabled, setChatProjectContextEnabled] = useState<boolean>(false);
   const [chatLinkedProjectId, setChatLinkedProjectId] = useState<string>('');
   const chatProjectContextEnabledRef = useRef<boolean>(chatProjectContextEnabled);
@@ -3431,6 +3434,7 @@ export default function App() {
     settings.maxAgentSteps,
     settings.modelContextOverrides,
     settings.modelReasoningOverrides,
+    settings.modelModalityOverrides,
     settings.notificationChannels,
     settings.projectsContextFolder,
     settings.promptTemplates,
@@ -3485,6 +3489,7 @@ export default function App() {
     settings.maxAgentSteps,
     settings.modelContextOverrides,
     settings.modelReasoningOverrides,
+    settings.modelModalityOverrides,
     settings.notificationChannels,
     settings.projectsContextFolder,
     settings.promptTemplates,
@@ -4251,6 +4256,29 @@ export default function App() {
       setReasoningEffort(effort);
     }
   };
+  const handleUpdateModelModalityOverride = (
+    providerId: string,
+    modelId: string,
+    modality: ModelModality,
+    value: boolean | null,
+  ) => {
+    const key = `${providerId}::${modelId}`;
+    setSettings((prev) => {
+      const next = { ...(prev.modelModalityOverrides ?? {}) };
+      const currentEntry: ModelModalityOverrides = { ...(next[key] ?? {}) };
+      if (value === null) {
+        delete currentEntry[modality];
+      } else {
+        currentEntry[modality] = value;
+      }
+      if (Object.keys(currentEntry).length === 0) {
+        delete next[key];
+      } else {
+        next[key] = currentEntry;
+      }
+      return { ...prev, modelModalityOverrides: next };
+    });
+  };
   const activeScopeMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
   const currentScopeContextUsage = useMemo(
     () =>
@@ -4878,6 +4906,29 @@ export default function App() {
     });
   };
 
+  const pruneProviderModalityOverrides = (providerId: string, keepModelIds?: string[]) => {
+    const prefix = `${providerId}::`;
+    const keepSet = keepModelIds ? new Set(keepModelIds) : null;
+    setSettings((prev) => {
+      const overrides = prev.modelModalityOverrides;
+      if (!overrides) return prev;
+      let changed = false;
+      const next: Record<string, ModelModalityOverrides> = {};
+      for (const [k, v] of Object.entries(overrides)) {
+        if (!k.startsWith(prefix)) {
+          next[k] = v;
+          continue;
+        }
+        if (keepSet && keepSet.has(k.slice(prefix.length))) {
+          next[k] = v;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? { ...prev, modelModalityOverrides: next } : prev;
+    });
+  };
+
   const handleRefreshProviderModels = async (
     providerId: string,
     baseUrlOverride?: string,
@@ -4917,6 +4968,7 @@ export default function App() {
       setCapabilityCache(finalCache);
       saveCapabilityCache(finalCache);
       pruneProviderReasoningOverrides(providerId, isHard ? undefined : activeModels);
+      pruneProviderModalityOverrides(providerId, isHard ? undefined : activeModels);
 
       if (isHard && selectedProviderIdRef.current === providerId) {
         const activeModel = activeModels.includes(selectedModelRef.current)
@@ -5064,6 +5116,7 @@ export default function App() {
     setCapabilityCache(pruned);
     saveCapabilityCache(pruned);
     pruneProviderReasoningOverrides(providerId);
+    pruneProviderModalityOverrides(providerId);
     previewKeysRef.current.delete(providerId);
     if (isTauriRuntime()) {
       void invokeBackend('delete_provider', { providerId }).catch(() => {});
@@ -14507,6 +14560,10 @@ export default function App() {
                 onOpenWatchDigest: () => {
                   void handleOpenWatchDigest(activeProject);
                 },
+                onOpenWatchSettings: () => {
+                  setEditingProjectSection('watch');
+                  setEditingProject(activeProject);
+                },
                 onCheckCiWatchNow: () => {
                   void pollCiWatchForProject(activeProject.id, true);
                 },
@@ -14635,6 +14692,7 @@ export default function App() {
           onCreateProject={() => setProjectPickerOpen(true)}
           onOpenProjectFolderInExplorer={(proj) => handleOpenPathInSystem(proj.rootPath)}
           onConfigureProject={(proj) => {
+            setEditingProjectSection('general');
             setEditingProject(proj);
           }}
           onRefreshProject={(projectId) => {
@@ -14729,7 +14787,10 @@ export default function App() {
               onTogglePinFiles={() => setPinnedFiles((v) => !v)}
               onResolveApproval={handleResolveApproval}
               onSwitchProjectPrompt={() => setProjectPickerOpen(true)}
-              onOpenProjectSettings={() => setEditingProject(activeProject)}
+              onOpenProjectSettings={() => {
+                setEditingProjectSection('general');
+                setEditingProject(activeProject);
+              }}
               onOpenSearch={() => setFindOpen((v) => !v)}
               onToggleWatchRunning={() => handleToggleWatchRunning(activeProject.id)}
               onRunWatchCheckNow={() => {
@@ -14738,6 +14799,10 @@ export default function App() {
               onUpdateWatchInterval={(sec) => handleUpdateWatchInterval(activeProject.id, sec)}
               onOpenWatchDigest={() => {
                 void handleOpenWatchDigest(activeProject);
+              }}
+              onOpenWatchSettings={() => {
+                setEditingProjectSection('watch');
+                setEditingProject(activeProject);
               }}
               onCheckCiWatchNow={() => {
                 void pollCiWatchForProject(activeProject.id, true);
@@ -14888,6 +14953,7 @@ export default function App() {
                           }}
                           slashCommands={slashCommands}
                           capabilityCache={capabilityCache}
+                          modelModalityOverrides={settings.modelModalityOverrides}
                           favoriteModelKeys={favoriteModelKeys}
                           recentModels={recentModels}
                           onSelectProviderModel={handleSelectProviderModel}
@@ -15130,6 +15196,7 @@ export default function App() {
                     }}
                     slashCommands={slashCommands}
                     capabilityCache={capabilityCache}
+                    modelModalityOverrides={settings.modelModalityOverrides}
                     favoriteModelKeys={favoriteModelKeys}
                     recentModels={recentModels}
                     onSelectProviderModel={handleSelectProviderModel}
@@ -15275,9 +15342,13 @@ export default function App() {
 
       <ProjectSettingsModal
         project={editingProject}
+        initialSection={editingProjectSection}
         allProjects={projects}
         onListRemoteUserRepos={handleListRemoteUserRepos}
-        onClose={() => setEditingProject(null)}
+        onClose={() => {
+          setEditingProject(null);
+          setEditingProjectSection('general');
+        }}
         onOpenFolderInExplorer={(proj) => handleOpenPathInSystem(proj.rootPath)}
         onOpenExternalUrl={(url) => {
           void handleOpenExternalUrl(url);
@@ -15546,12 +15617,15 @@ export default function App() {
         onTestNotificationChannel={handleTestNotificationChannel}
         modelContextOverrides={settings.modelContextOverrides}
         modelReasoningOverrides={settings.modelReasoningOverrides}
+        modelModalityOverrides={settings.modelModalityOverrides}
+        capabilityCache={capabilityCache}
         favoriteModelKeys={favoriteModelKeys}
         defaultModel={defaultModel}
         syncBackups={syncBackups}
         detectedDeviceLabel={getClientDeviceLabel()}
         onUpdateModelContextOverride={handleUpdateModelContextOverride}
         onUpdateModelReasoningOverride={handleUpdateModelReasoningOverride}
+        onUpdateModelModalityOverride={handleUpdateModelModalityOverride}
         onToggleFavoriteModel={handleToggleFavoriteModel}
         onSetDefaultModel={handleSetDefaultModel}
         onToggleDefaultModel={handleToggleDefaultModel}

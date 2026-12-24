@@ -795,6 +795,19 @@ export function computePortableSettingsDiff(
   if (stableJson(prevReasOverrides) !== stableJson(nextReasOverrides)) {
     changes.push('Форсирование рассуждения моделей');
   }
+  const prevModOverrides = filterPortableModelOverrides(
+    ps.modelModalityOverrides,
+    prev.providers,
+    next.providers,
+  );
+  const nextModOverrides = filterPortableModelOverrides(
+    ns.modelModalityOverrides,
+    next.providers,
+    prev.providers,
+  );
+  if (stableJson(prevModOverrides) !== stableJson(nextModOverrides)) {
+    changes.push('Модальности моделей (аудио/фото/видео/PDF)');
+  }
 
   const prevPlat = next.platform ?? ns.platform;
   const prevPlatPaths = prevPlat ? prev.platformPaths?.[prevPlat] : undefined;
@@ -1027,6 +1040,12 @@ export function stripSecretsFromSettings(
   if (copy.modelReasoningOverrides) {
     copy.modelReasoningOverrides = filterPortableModelOverrides(
       copy.modelReasoningOverrides,
+      providers,
+    );
+  }
+  if (copy.modelModalityOverrides) {
+    copy.modelModalityOverrides = filterPortableModelOverrides(
+      copy.modelModalityOverrides,
       providers,
     );
   }
@@ -1506,6 +1525,12 @@ export function parseAndMergePortableSettings(
       current.providers,
       obj.providers,
     ),
+    modelModalityOverrides: mergePortableModelOverrides(
+      current.settings.modelModalityOverrides,
+      incomingSettings.modelModalityOverrides,
+      current.providers,
+      obj.providers,
+    ),
     platform: targetPlatform,
   };
 
@@ -1592,6 +1617,15 @@ export function parseAndMergePortableSettings(
         ? {
             modelReasoningOverrides: filterPortableModelOverrides(
               incomingSettings.modelReasoningOverrides,
+              current.providers,
+              obj.providers,
+            ),
+          }
+        : {}),
+      ...(incomingSettings.modelModalityOverrides
+        ? {
+            modelModalityOverrides: filterPortableModelOverrides(
+              incomingSettings.modelModalityOverrides,
               current.providers,
               obj.providers,
             ),
@@ -1965,6 +1999,11 @@ function extractSectionValue(
           payload?.providers,
           extraProviders,
         ),
+        modelModalityOverrides: filterPortableModelOverrides(
+          s.modelModalityOverrides,
+          payload?.providers,
+          extraProviders,
+        ),
       };
     case 'mcp':
       return stripSecretsFromMcp(payload?.mcpServers ?? []);
@@ -2048,7 +2087,10 @@ function summarizeConflictSection(
       const reasN = Object.keys(
         filterPortableModelOverrides(s.modelReasoningOverrides, payload?.providers),
       ).length;
-      return `Лимитов n_ctx: ${ctxN}, рассуждений: ${reasN}`;
+      const modN = Object.keys(
+        filterPortableModelOverrides(s.modelModalityOverrides, payload?.providers),
+      ).length;
+      return `Лимитов n_ctx: ${ctxN}, рассуждений: ${reasN}${modN > 0 ? `, модальностей: ${modN}` : ''}`;
     }
     case 'mcp':
       return `MCP-серверов: ${(payload?.mcpServers ?? []).length}`;
@@ -2326,6 +2368,11 @@ export function buildConflictSectionDiffs(input: {
       const iReas = filterPortableModelOverrides(is.modelReasoningOverrides, knownProviders);
       for (const k of new Set([...Object.keys(lReas), ...Object.keys(iReas)])) {
         pushFieldDiff(`reas:${k}`, `${k} (рассуждения)`, lReas[k], iReas[k]);
+      }
+      const lMod = filterPortableModelOverrides(ls.modelModalityOverrides, knownProviders);
+      const iMod = filterPortableModelOverrides(is.modelModalityOverrides, knownProviders);
+      for (const k of new Set([...Object.keys(lMod), ...Object.keys(iMod)])) {
+        pushFieldDiff(`mod:${k}`, `${k} (модальности)`, lMod[k], iMod[k]);
       }
       break;
     }
@@ -2698,6 +2745,11 @@ export function resolveSyncConflictSelections(input: {
   );
   mergedSettings.modelReasoningOverrides = filterPortableModelOverrides(
     chosenOverrideSource.modelReasoningOverrides,
+    input.localPayload.providers,
+    input.incomingPayload.providers,
+  );
+  mergedSettings.modelModalityOverrides = filterPortableModelOverrides(
+    chosenOverrideSource.modelModalityOverrides,
     input.localPayload.providers,
     input.incomingPayload.providers,
   );

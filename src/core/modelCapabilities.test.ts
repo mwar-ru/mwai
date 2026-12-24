@@ -4,6 +4,7 @@ import {
   buildSearchableModelList,
   clampReasoningEffortForModel,
   inferModelCapabilityHeuristic,
+  inferModelModalitiesHeuristic,
   isDefaultModel,
   learnCapabilityFromResponse,
   learnSupportedReasoningLevelsFromError,
@@ -14,6 +15,7 @@ import {
   pruneProviderCapabilities,
   recordRecentModel,
   resolveDefaultModel,
+  resolveModelModalities,
   toggleDefaultModel,
   toggleFavoriteModelKey,
 } from './modelCapabilities';
@@ -258,4 +260,50 @@ test('per-device default model toggle is strictly single-selection and resolves 
   assert.equal(toggleDefaultModel(second, SEED_PROVIDERS[1].id, SEED_PROVIDERS[1].models[0]), null);
   assert.equal(resolveDefaultModel({ providerId: 'missing-prov', modelId: 'x' }, SEED_PROVIDERS), null);
 });
+
+test('inferModelModalitiesHeuristic and resolveModelModalities handle auto-detection and manual overrides', () => {
+  const gemini = inferModelModalitiesHeuristic('gemini-2.5-flash');
+  assert.equal(gemini.supportsVision, true);
+  assert.equal(gemini.supportsAudio, true);
+  assert.equal(gemini.supportsVideo, true);
+  assert.equal(gemini.supportsPdf, true);
+
+  const claude = inferModelModalitiesHeuristic('claude-sonnet-4');
+  assert.equal(claude.supportsVision, true);
+  assert.equal(claude.supportsPdf, true);
+  assert.equal(claude.supportsAudio, false);
+
+  const qwenOmni = inferModelModalitiesHeuristic('qwen2.5-omni-7b');
+  assert.equal(qwenOmni.supportsVision, true);
+  assert.equal(qwenOmni.supportsAudio, true);
+  assert.equal(qwenOmni.supportsVideo, true);
+
+  const customLocal = inferModelCapabilityHeuristic('llama-swap', 'my-custom-local-gguf');
+  assert.equal(customLocal.supportsAudio, null);
+  const autoResolved = resolveModelModalities(customLocal, null);
+  assert.equal(autoResolved.audio, false);
+  assert.equal(autoResolved.sources.audio, 'unknown');
+
+  const manuallyEnabled = resolveModelModalities(customLocal, { audio: true, vision: false });
+  assert.equal(manuallyEnabled.audio, true);
+  assert.equal(manuallyEnabled.sources.audio, 'manual');
+  assert.equal(manuallyEnabled.vision, false);
+  assert.equal(manuallyEnabled.sources.vision, 'manual');
+
+  // API metadata overrides heuristic when merging
+  const merged = mergeDiscoveredCapabilities({}, 'llama-swap', [
+    {
+      id: 'my-custom-local-gguf',
+      supports_vision: true,
+      supports_audio: true,
+      supports_video: false,
+      supports_pdf: false,
+    },
+  ]);
+  const rec = merged[makeModelKey('llama-swap', 'my-custom-local-gguf')];
+  assert.equal(rec.supportsVision, true);
+  assert.equal(rec.supportsAudio, true);
+  assert.equal(resolveModelModalities(rec, { audio: false }).audio, false);
+});
+
 

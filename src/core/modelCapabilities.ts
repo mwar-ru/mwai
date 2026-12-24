@@ -1,5 +1,7 @@
 import type {
   ModelCapabilityRecord,
+  ModelModality,
+  ModelModalityOverrides,
   ProviderConfig,
   ReasoningEffort,
   RecentModelEntry,
@@ -51,8 +53,102 @@ export function normalizeReasoningLevels(levels?: string[] | null): ReasoningEff
   return out;
 }
 
+export function inferModelModalitiesHeuristic(modelId: string): {
+  supportsVision: boolean | null;
+  supportsAudio: boolean | null;
+  supportsVideo: boolean | null;
+  supportsPdf: boolean | null;
+} {
+  const lower = modelId.toLowerCase();
+
+  // Audio-only / embedding / image-gen models
+  if (/embedding|rerank|moderation|dall-e|imagen/i.test(lower)) {
+    return {
+      supportsVision: false,
+      supportsAudio: false,
+      supportsVideo: false,
+      supportsPdf: false,
+    };
+  }
+  if (/whisper|voxtral|ultravox|kimi-audio|audio-flamingo/i.test(lower)) {
+    return {
+      supportsVision: false,
+      supportsAudio: true,
+      supportsVideo: false,
+      supportsPdf: false,
+    };
+  }
+
+  // Gemini 1.5 / 2.x / 3.x (excluding embedding/tts/imagen)
+  if (/gemini-(1\.5|2\.|3\.|flash|pro|exp)/i.test(lower) && !/tts|embedding|imagen/i.test(lower)) {
+    return {
+      supportsVision: true,
+      supportsAudio: true,
+      supportsVideo: true,
+      supportsPdf: true,
+    };
+  }
+
+  // Omni / full multimodal families (local & cloud)
+  if (
+    /(qwen2\.5-omni|qwen3-omni|gemma-?3n|minicpm-?o|phi-4-multimodal|baichuan-omni|gpt-4o-audio|gpt-4o-mini-audio|gpt-audio)/i.test(
+      lower,
+    )
+  ) {
+    const hasVideo = /(qwen2\.5-omni|qwen3-omni|minicpm-?o)/i.test(lower);
+    return {
+      supportsVision: true,
+      supportsAudio: true,
+      supportsVideo: hasVideo ? true : null,
+      supportsPdf: false,
+    };
+  }
+
+  // Claude 3.5 / 3.7 / 4 (vision + PDF documents)
+  if (/claude-(3\.5|3-5|3\.7|3-7|sonnet-4|opus-4|haiku-4|4)/i.test(lower)) {
+    return {
+      supportsVision: true,
+      supportsAudio: false,
+      supportsVideo: false,
+      supportsPdf: true,
+    };
+  }
+
+  // GPT-4o / GPT-4.1 / GPT-5 / o3 / o4 (vision + PDF via Responses/Chat file)
+  if (/(^|\/)(gpt-4o|chatgpt-4o|gpt-4\.1|gpt-5|o3|o4)\b/i.test(lower)) {
+    return {
+      supportsVision: true,
+      supportsAudio: false,
+      supportsVideo: false,
+      supportsPdf: true,
+    };
+  }
+
+  // Vision-focused cloud & local families
+  if (
+    /(qwen.*-vl|qwen2\.5-vl|qwen3-vl|llava|pixtral|internvl|gemma-?3(?!n)|llama-?3\.2-.*vision|llama-?4|deepseek-vl|mistral-small-3\.1|grok-4|grok-2-vision|vision|vl-)/i.test(
+      lower,
+    )
+  ) {
+    return {
+      supportsVision: true,
+      supportsAudio: false,
+      supportsVideo: null,
+      supportsPdf: null,
+    };
+  }
+
+  // Unknown local / custom model: leave null so manual toggles in Settings clearly control them
+  return {
+    supportsVision: null,
+    supportsAudio: null,
+    supportsVideo: null,
+    supportsPdf: null,
+  };
+}
+
 /**
- * Infers thinking capability & supported effort levels from well-known model families
+ * Infers thinking & multimodal capabilities from well-known model families
  * when explicit API metadata or runtime observations are not yet available.
  */
 export function inferModelCapabilityHeuristic(
@@ -63,6 +159,7 @@ export function inferModelCapabilityHeuristic(
   const lower = modelId.toLowerCase();
   const now = new Date().toISOString();
   const key = makeModelKey(providerId, modelId);
+  const modalities = inferModelModalitiesHeuristic(modelId);
 
   // Explicit non-thinking / embedding / audio / image / classic chat models
   const isKnownNonThinking =
@@ -83,6 +180,7 @@ export function inferModelCapabilityHeuristic(
       supportsThinking: false,
       supportedLevels: ['none'],
       source: 'heuristic',
+      ...modalities,
       updatedAt: now,
     };
   }
@@ -96,6 +194,7 @@ export function inferModelCapabilityHeuristic(
       supportsThinking: true,
       supportedLevels: ['low', 'medium', 'high'],
       source: 'heuristic',
+      ...modalities,
       updatedAt: now,
     };
   }
@@ -112,6 +211,7 @@ export function inferModelCapabilityHeuristic(
       supportsThinking: true,
       supportedLevels: ['low', 'medium', 'high'],
       source: 'heuristic',
+      ...modalities,
       updatedAt: now,
     };
   }
@@ -125,6 +225,7 @@ export function inferModelCapabilityHeuristic(
       supportsThinking: true,
       supportedLevels: ['low', 'medium', 'high'],
       source: 'heuristic',
+      ...modalities,
       updatedAt: now,
     };
   }
@@ -148,6 +249,7 @@ export function inferModelCapabilityHeuristic(
       supportsThinking: true,
       supportedLevels: levels,
       source: 'heuristic',
+      ...modalities,
       updatedAt: now,
     };
   }
@@ -163,6 +265,7 @@ export function inferModelCapabilityHeuristic(
     supportedLevels:
       providerLevels.length > 0 ? providerLevels : ['none', 'low', 'medium', 'high'],
     source: 'heuristic',
+    ...modalities,
     updatedAt: now,
   };
 }
@@ -189,12 +292,54 @@ export function mergeDiscoveredCapabilities(
   for (const meta of details) {
     const key = makeModelKey(providerId, meta.id);
     const prev = next[key];
+    const hasMetaModalities =
+      typeof meta.supports_vision === 'boolean' ||
+      typeof meta.supports_audio === 'boolean' ||
+      typeof meta.supports_video === 'boolean' ||
+      typeof meta.supports_pdf === 'boolean';
+
+    const mergeModalities = (base?: ModelCapabilityRecord) => {
+      const heuristic = inferModelModalitiesHeuristic(meta.id);
+      return {
+        supportsVision:
+          typeof meta.supports_vision === 'boolean'
+            ? meta.supports_vision
+            : base?.supportsVision !== undefined
+              ? base.supportsVision
+              : heuristic.supportsVision,
+        supportsAudio:
+          typeof meta.supports_audio === 'boolean'
+            ? meta.supports_audio
+            : base?.supportsAudio !== undefined
+              ? base.supportsAudio
+              : heuristic.supportsAudio,
+        supportsVideo:
+          typeof meta.supports_video === 'boolean'
+            ? meta.supports_video
+            : base?.supportsVideo !== undefined
+              ? base.supportsVideo
+              : heuristic.supportsVideo,
+        supportsPdf:
+          typeof meta.supports_pdf === 'boolean'
+            ? meta.supports_pdf
+            : base?.supportsPdf !== undefined
+              ? base.supportsPdf
+              : heuristic.supportsPdf,
+      };
+    };
 
     if (prev && preserveExisting) {
-      if (meta.context_length && !prev.contextLength) {
+      const needsCtx = Boolean(meta.context_length && !prev.contextLength);
+      const needsMod =
+        (typeof meta.supports_vision === 'boolean' && prev.supportsVision === undefined) ||
+        (typeof meta.supports_audio === 'boolean' && prev.supportsAudio === undefined) ||
+        (typeof meta.supports_video === 'boolean' && prev.supportsVideo === undefined) ||
+        (typeof meta.supports_pdf === 'boolean' && prev.supportsPdf === undefined);
+      if (needsCtx || needsMod) {
         next[key] = {
           ...prev,
-          contextLength: meta.context_length,
+          ...(needsCtx ? { contextLength: meta.context_length ?? undefined } : {}),
+          ...(needsMod ? mergeModalities(prev) : {}),
           updatedAt: now,
         };
       }
@@ -228,6 +373,7 @@ export function mergeDiscoveredCapabilities(
         supportedLevels,
         source: observedThinking ? 'observed' : 'api_metadata',
         contextLength: meta.context_length ?? prev?.contextLength,
+        ...mergeModalities(prev),
         updatedAt: now,
       };
     } else if (!prev) {
@@ -235,11 +381,13 @@ export function mergeDiscoveredCapabilities(
       next[key] = {
         ...inferred,
         contextLength: meta.context_length ?? inferred.contextLength,
+        ...mergeModalities(inferred),
       };
-    } else if (meta.context_length && meta.context_length !== prev.contextLength) {
+    } else if ((meta.context_length && meta.context_length !== prev.contextLength) || hasMetaModalities) {
       next[key] = {
         ...prev,
-        contextLength: meta.context_length,
+        contextLength: meta.context_length ?? prev.contextLength,
+        ...(hasMetaModalities ? mergeModalities(prev) : {}),
         updatedAt: now,
       };
     }
@@ -377,6 +525,72 @@ export function resolveModelCapability(
   const cached = cache[key];
   if (cached) return cached;
   return inferModelCapabilityHeuristic(provider.id, modelId, provider);
+}
+
+export interface ResolvedModelModalities {
+  vision: boolean;
+  audio: boolean;
+  video: boolean;
+  pdf: boolean;
+  sources: Record<ModelModality, 'manual' | 'auto' | 'unknown'>;
+}
+
+export const MODEL_MODALITY_LABELS: Record<ModelModality, string> = {
+  vision: 'Изображения',
+  audio: 'Аудио и голос',
+  video: 'Видео',
+  pdf: 'PDF-документы',
+};
+
+/**
+ * Resolves effective multimodal capabilities for a model:
+ * manual override (boolean) always wins over cached API/heuristic values;
+ * unknown (`null`/`undefined`) defaults to `false`.
+ */
+export function resolveModelModalities(
+  cap: Partial<ModelCapabilityRecord> | null | undefined,
+  overrides?: ModelModalityOverrides | null,
+): ResolvedModelModalities {
+  const pick = (
+    mod: ModelModality,
+    autoVal: boolean | null | undefined,
+  ): { value: boolean; source: 'manual' | 'auto' | 'unknown' } => {
+    const manual = overrides?.[mod];
+    if (typeof manual === 'boolean') {
+      return { value: manual, source: 'manual' };
+    }
+    if (typeof autoVal === 'boolean') {
+      return { value: autoVal, source: 'auto' };
+    }
+    return { value: false, source: 'unknown' };
+  };
+
+  const heuristic = cap?.modelId ? inferModelModalitiesHeuristic(cap.modelId) : null;
+  const v = pick('vision', cap?.supportsVision ?? heuristic?.supportsVision);
+  const a = pick('audio', cap?.supportsAudio ?? heuristic?.supportsAudio);
+  const vid = pick('video', cap?.supportsVideo ?? heuristic?.supportsVideo);
+  const p = pick('pdf', cap?.supportsPdf ?? heuristic?.supportsPdf);
+
+  return {
+    vision: v.value,
+    audio: a.value,
+    video: vid.value,
+    pdf: p.value,
+    sources: {
+      vision: v.source,
+      audio: a.source,
+      video: vid.source,
+      pdf: p.source,
+    },
+  };
+}
+
+export function attachmentKindToModality(kind: string): ModelModality | null {
+  if (kind === 'image') return 'vision';
+  if (kind === 'audio') return 'audio';
+  if (kind === 'video') return 'video';
+  if (kind === 'pdf') return 'pdf';
+  return null;
 }
 
 /**

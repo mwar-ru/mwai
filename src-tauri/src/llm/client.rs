@@ -18,6 +18,14 @@ pub struct DiscoveredModelMeta {
     pub supports_thinking: Option<bool>,
     pub supported_levels: Vec<String>,
     pub context_length: Option<usize>,
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
+    #[serde(default)]
+    pub supports_audio: Option<bool>,
+    #[serde(default)]
+    pub supports_video: Option<bool>,
+    #[serde(default)]
+    pub supports_pdf: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,11 +298,102 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
             }
         }
 
+        let mut supports_vision: Option<bool> = None;
+        let mut supports_audio: Option<bool> = None;
+        let mut supports_video: Option<bool> = None;
+        let mut supports_pdf: Option<bool> = None;
+
+        let mut collected_modalities: Vec<String> = Vec::new();
+        for ptr in [
+            "/architecture/input_modalities",
+            "/input_modalities",
+            "/modalities",
+            "/meta/llamaswap/modalities",
+            "/meta/input_modalities",
+            "/meta/modalities",
+            "/metadata/input_modalities",
+            "/metadata/modalities",
+        ] {
+            if let Some(arr) = item.pointer(ptr).and_then(|v| v.as_array()) {
+                for entry in arr {
+                    if let Some(s) = entry.as_str() {
+                        let ls = s.trim().to_ascii_lowercase();
+                        if !ls.is_empty() {
+                            collected_modalities.push(ls);
+                        }
+                    }
+                }
+            }
+        }
+        if !collected_modalities.is_empty() {
+            supports_vision = Some(
+                collected_modalities
+                    .iter()
+                    .any(|m| m == "image" || m == "images" || m == "vision"),
+            );
+            supports_audio = Some(
+                collected_modalities
+                    .iter()
+                    .any(|m| m == "audio" || m == "speech" || m == "sound" || m == "voice"),
+            );
+            supports_video = Some(
+                collected_modalities
+                    .iter()
+                    .any(|m| m == "video" || m == "videos"),
+            );
+            supports_pdf = Some(
+                collected_modalities
+                    .iter()
+                    .any(|m| m == "pdf" || m == "file" || m == "document"),
+            );
+        }
+        if let Some(caps) = item.get("capabilities").and_then(|v| v.as_array()) {
+            for entry in caps {
+                if let Some(s) = entry.as_str() {
+                    match s.trim().to_ascii_lowercase().as_str() {
+                        "vision" | "image" => supports_vision = Some(true),
+                        "audio" | "speech" | "voice" => supports_audio = Some(true),
+                        "video" => supports_video = Some(true),
+                        "pdf" | "document" => supports_pdf = Some(true),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let Some(b) = item.get("supports_vision").and_then(|v| v.as_bool()) {
+            supports_vision = Some(b);
+        }
+        if let Some(b) = item.get("supports_audio").and_then(|v| v.as_bool()) {
+            supports_audio = Some(b);
+        }
+        if let Some(b) = item.get("supports_video").and_then(|v| v.as_bool()) {
+            supports_video = Some(b);
+        }
+        if let Some(b) = item.get("supports_pdf").and_then(|v| v.as_bool()) {
+            supports_pdf = Some(b);
+        }
+        if let Some(b) = item.pointer("/meta/vision").and_then(|v| v.as_bool()) {
+            supports_vision = Some(b);
+        }
+        if let Some(b) = item.pointer("/meta/audio").and_then(|v| v.as_bool()) {
+            supports_audio = Some(b);
+        }
+        if let Some(b) = item.pointer("/metadata/vision").and_then(|v| v.as_bool()) {
+            supports_vision = Some(b);
+        }
+        if let Some(b) = item.pointer("/metadata/audio").and_then(|v| v.as_bool()) {
+            supports_audio = Some(b);
+        }
+
         out.push(DiscoveredModelMeta {
             id,
             supports_thinking,
             supported_levels,
             context_length,
+            supports_vision,
+            supports_audio,
+            supports_video,
+            supports_pdf,
         });
     }
     out
@@ -634,10 +733,45 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
     Some(delta)
 }
 
+fn infer_openai_audio_format(mime: Option<&str>, name: &str) -> &'static str {
+    let m = mime.unwrap_or("").trim().to_ascii_lowercase();
+    let lower_name = name.trim().to_ascii_lowercase();
+    let ext = lower_name.rsplit('.').next().unwrap_or("");
+    if m.contains("wav") || ext == "wav" {
+        "wav"
+    } else if m.contains("mpeg") || m.contains("mp3") || ext == "mp3" {
+        "mp3"
+    } else if m.contains("ogg") || m.contains("opus") || ext == "ogg" || ext == "opus" {
+        "ogg"
+    } else if m.contains("flac") || ext == "flac" {
+        "flac"
+    } else if m.contains("webm") || ext == "webm" {
+        "webm"
+    } else if m.contains("mp4") || m.contains("m4a") || ext == "m4a" || ext == "mp4" {
+        "m4a"
+    } else {
+        "wav"
+    }
+}
+
+fn is_binary_media_kind(kind: &str) -> bool {
+    matches!(kind, "image" | "audio" | "video" | "pdf")
+}
+
+fn default_mime_for_kind(kind: &str) -> &'static str {
+    match kind {
+        "image" => "image/png",
+        "audio" => "audio/wav",
+        "video" => "video/mp4",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
 fn compose_text_with_file_attachments(m: &LlmMessageInput) -> String {
     let mut text = m.content.clone();
     for att in &m.attachments {
-        if att.kind != "image" {
+        if !is_binary_media_kind(&att.kind) {
             if let Some(body) = att.text_content.as_deref().filter(|s| !s.trim().is_empty()) {
                 if !text.is_empty() {
                     text.push_str("\n\n");
@@ -654,13 +788,16 @@ fn build_openai_messages_json(messages: &[LlmMessageInput]) -> Vec<serde_json::V
         .iter()
         .map(|m| {
             let combined_text = compose_text_with_file_attachments(m);
-            let images: Vec<&LlmAttachmentInput> = m
+            let media: Vec<&LlmAttachmentInput> = m
                 .attachments
                 .iter()
-                .filter(|a| a.kind == "image" && a.data_base64.as_deref().is_some_and(|s| !s.is_empty()))
+                .filter(|a| {
+                    is_binary_media_kind(&a.kind)
+                        && a.data_base64.as_deref().is_some_and(|s| !s.is_empty())
+                })
                 .collect();
 
-            if images.is_empty() {
+            if media.is_empty() {
                 serde_json::json!({
                     "role": m.role,
                     "content": combined_text
@@ -670,13 +807,47 @@ fn build_openai_messages_json(messages: &[LlmMessageInput]) -> Vec<serde_json::V
                 if !combined_text.trim().is_empty() {
                     parts.push(serde_json::json!({ "type": "text", "text": combined_text }));
                 }
-                for img in images {
-                    let mime = img.mime_type.as_deref().unwrap_or("image/png");
-                    let b64 = img.data_base64.as_deref().unwrap_or("");
-                    parts.push(serde_json::json!({
-                        "type": "image_url",
-                        "image_url": { "url": format!("data:{mime};base64,{b64}") }
-                    }));
+                for att in media {
+                    let mime = att
+                        .mime_type
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| default_mime_for_kind(&att.kind));
+                    let b64 = att.data_base64.as_deref().unwrap_or("");
+                    match att.kind.as_str() {
+                        "image" => {
+                            parts.push(serde_json::json!({
+                                "type": "image_url",
+                                "image_url": { "url": format!("data:{mime};base64,{b64}") }
+                            }));
+                        }
+                        "audio" => {
+                            let fmt = infer_openai_audio_format(att.mime_type.as_deref(), &att.name);
+                            parts.push(serde_json::json!({
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": b64,
+                                    "format": fmt
+                                }
+                            }));
+                        }
+                        "video" => {
+                            parts.push(serde_json::json!({
+                                "type": "video_url",
+                                "video_url": { "url": format!("data:{mime};base64,{b64}") }
+                            }));
+                        }
+                        "pdf" => {
+                            parts.push(serde_json::json!({
+                                "type": "file",
+                                "file": {
+                                    "filename": att.name,
+                                    "file_data": format!("data:{mime};base64,{b64}")
+                                }
+                            }));
+                        }
+                        _ => {}
+                    }
                 }
                 serde_json::json!({
                     "role": m.role,
@@ -708,11 +879,16 @@ fn build_gemini_native_payload(
                 parts.push(serde_json::json!({ "text": combined_text }));
             }
             for att in &m.attachments {
-                if att.kind == "image" {
+                if is_binary_media_kind(&att.kind) {
                     if let Some(b64) = att.data_base64.as_deref().filter(|s| !s.is_empty()) {
+                        let mime = att
+                            .mime_type
+                            .as_deref()
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| default_mime_for_kind(&att.kind));
                         parts.push(serde_json::json!({
                             "inlineData": {
-                                "mimeType": att.mime_type.as_deref().unwrap_or("image/png"),
+                                "mimeType": mime,
                                 "data": b64
                             }
                         }));
@@ -784,30 +960,53 @@ fn build_anthropic_payload(
             }
         } else {
             let role = if m.role == "assistant" { "assistant" } else { "user" };
-            let combined_text = compose_text_with_file_attachments(m);
-            let images: Vec<&LlmAttachmentInput> = m
-                .attachments
-                .iter()
-                .filter(|a| a.kind == "image" && a.data_base64.as_deref().is_some_and(|s| !s.is_empty()))
-                .collect();
-            if images.is_empty() {
+            let mut combined_text = compose_text_with_file_attachments(m);
+            let mut media_blocks = Vec::new();
+            for att in &m.attachments {
+                let Some(b64) = att.data_base64.as_deref().filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                match att.kind.as_str() {
+                    "image" => {
+                        media_blocks.push(serde_json::json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": att.mime_type.as_deref().unwrap_or("image/png"),
+                                "data": b64
+                            }
+                        }));
+                    }
+                    "pdf" => {
+                        media_blocks.push(serde_json::json!({
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": b64
+                            }
+                        }));
+                    }
+                    "audio" | "video" => {
+                        let label = if att.kind == "audio" { "Аудио" } else { "Видео" };
+                        if !combined_text.is_empty() {
+                            combined_text.push_str("\n\n");
+                        }
+                        combined_text.push_str(&format!(
+                            "[Вложение {} «{}» не поддерживается напрямую Anthropic Messages API]",
+                            label, att.name
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if media_blocks.is_empty() {
                 chat_msgs.push(serde_json::json!({ "role": role, "content": combined_text }));
             } else {
-                let mut blocks = Vec::new();
-                for img in images {
-                    blocks.push(serde_json::json!({
-                        "type": "image",
-                        "source": {
-                            "type": "base64",
-                            "media_type": img.mime_type.as_deref().unwrap_or("image/png"),
-                            "data": img.data_base64.as_deref().unwrap_or("")
-                        }
-                    }));
-                }
                 if !combined_text.trim().is_empty() {
-                    blocks.push(serde_json::json!({ "type": "text", "text": combined_text }));
+                    media_blocks.push(serde_json::json!({ "type": "text", "text": combined_text }));
                 }
-                chat_msgs.push(serde_json::json!({ "role": role, "content": blocks }));
+                chat_msgs.push(serde_json::json!({ "role": role, "content": media_blocks }));
             }
         }
     }

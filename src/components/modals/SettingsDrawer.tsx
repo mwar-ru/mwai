@@ -13,14 +13,18 @@ import {
   Eye,
   EyeOff,
   FileDown,
+  FileText,
+  Film,
   FolderGit2,
   FolderOpen,
   FolderSync,
   Globe,
   History,
+  Image as ImageIcon,
   KeyRound,
   Loader2,
   Maximize2,
+  Mic,
   Monitor,
   Palette,
   Pencil,
@@ -82,7 +86,10 @@ import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
 import { DEFAULT_WATCH_KNOWLEDGE_FOLDER } from '../../core/watchKnowledge';
 import {
   isDefaultModel,
+  MODEL_MODALITY_LABELS,
   resolveDefaultModel,
+  resolveModelCapability,
+  resolveModelModalities,
   type DefaultModelRef,
 } from '../../core/modelCapabilities';
 import {
@@ -117,6 +124,9 @@ import type {
   BubbleSurfaceMode,
   GitServiceKind,
   McpServerConfig,
+  ModelCapabilityRecord,
+  ModelModality,
+  ModelModalityOverrides,
   NotificationChannelConfig,
   PlatformKind,
   ProjectSession,
@@ -212,6 +222,8 @@ interface SettingsDrawerProps {
   savedRemoteHosts?: SavedRemoteHostEntry[];
   modelContextOverrides?: Record<string, number>;
   modelReasoningOverrides?: Record<string, ReasoningEffort>;
+  modelModalityOverrides?: Record<string, ModelModalityOverrides>;
+  capabilityCache?: Record<string, ModelCapabilityRecord>;
   favoriteModelKeys?: string[];
   defaultModel?: DefaultModelRef | null;
   syncBackups?: SyncBackupMeta[];
@@ -232,6 +244,12 @@ interface SettingsDrawerProps {
     providerId: string,
     modelId: string,
     effort: ReasoningEffort | null,
+  ) => void;
+  onUpdateModelModalityOverride?: (
+    providerId: string,
+    modelId: string,
+    modality: ModelModality,
+    value: boolean | null,
   ) => void;
   onAddCustomProvider: (provider: ProviderConfig, apiKey?: string) => void;
   onSaveProviderApiKey: (providerId: string, apiKey: string) => Promise<void>;
@@ -408,6 +426,8 @@ export function SettingsDrawer({
   savedRemoteHosts = [],
   modelContextOverrides,
   modelReasoningOverrides,
+  modelModalityOverrides,
+  capabilityCache = {},
   favoriteModelKeys = [],
   defaultModel = null,
   syncBackups = [],
@@ -421,6 +441,7 @@ export function SettingsDrawer({
   onToggleDefaultModel,
   onUpdateModelContextOverride: onUpdateModelContextOverrideProp,
   onUpdateModelReasoningOverride: onUpdateModelReasoningOverrideProp,
+  onUpdateModelModalityOverride,
   onAddCustomProvider,
   onSaveProviderApiKey: onSaveProviderApiKeyProp,
   onRefreshProviderModels,
@@ -1669,11 +1690,14 @@ export function SettingsDrawer({
                                   const isDef = isModelDefault(modelId);
                                   const forcedEffort = modelReasoningOverrides?.[key] ?? '';
                                   const ctxOvr = modelContextOverrides?.[key];
+                                  const modOvr = modelModalityOverrides?.[key];
+                                  const capRec = resolveModelCapability(capabilityCache, prov, modelId);
+                                  const resolvedMod = resolveModelModalities(capRec, modOvr);
                                   return (
                                     <div
                                       key={modelId}
                                       data-testid={`provider-model-row-${prov.id}-${modelId}`}
-                                      className={`flex items-center justify-between gap-1.5 rounded-md border px-2 py-1 ${
+                                      className={`flex flex-wrap items-center justify-between gap-1.5 rounded-md border px-2 py-1 ${
                                         isDef
                                           ? 'border-sky-500/50 bg-sky-500/[0.08] dark:border-sky-400/40 dark:bg-sky-500/15'
                                           : 'border-slate-200/70 bg-white/85 dark:border-slate-800/80 dark:bg-slate-900/70'
@@ -1745,6 +1769,71 @@ export function SettingsDrawer({
                                         <span className="shrink-0 rounded bg-sky-500/15 px-1 py-0.5 font-mono text-[0.59375rem] text-sky-700 dark:text-sky-300">
                                           {Math.round(ctxOvr / 1000)}k
                                         </span>
+                                      )}
+                                      {onUpdateModelModalityOverride && (
+                                        <div
+                                          role="group"
+                                          aria-label={`Модальности модели ${modelId}`}
+                                          className="flex shrink-0 items-center gap-0.5"
+                                        >
+                                          {(
+                                            [
+                                              { mod: 'vision', icon: ImageIcon },
+                                              { mod: 'audio', icon: Mic },
+                                              { mod: 'video', icon: Film },
+                                              { mod: 'pdf', icon: FileText },
+                                            ] as Array<{ mod: ModelModality; icon: typeof Mic }>
+                                          ).map(({ mod, icon: Icon }) => {
+                                            const manualVal = modOvr?.[mod];
+                                            const enabled = resolvedMod[mod];
+                                            const src = resolvedMod.sources[mod];
+                                            const nextVal: boolean | null =
+                                              manualVal === undefined
+                                                ? true
+                                                : manualVal === true
+                                                  ? false
+                                                  : null;
+                                            const stateText =
+                                              manualVal === true
+                                                ? 'вручную: ВКЛ'
+                                                : manualVal === false
+                                                  ? 'вручную: ВЫКЛ'
+                                                  : src === 'auto'
+                                                    ? enabled
+                                                      ? 'авто: ВКЛ'
+                                                      : 'авто: ВЫКЛ'
+                                                    : 'авто: неизвестно';
+                                            return (
+                                              <button
+                                                key={mod}
+                                                type="button"
+                                                data-testid={`provider-model-modality-${prov.id}-${modelId}-${mod}`}
+                                                aria-pressed={enabled}
+                                                aria-label={`${MODEL_MODALITY_LABELS[mod]} для ${modelId}: ${stateText}`}
+                                                title={`${MODEL_MODALITY_LABELS[mod]} (${stateText}) — клик: авто → вкл → выкл`}
+                                                onClick={() =>
+                                                  onUpdateModelModalityOverride(
+                                                    prov.id,
+                                                    modelId,
+                                                    mod,
+                                                    nextVal,
+                                                  )
+                                                }
+                                                className={`inline-flex h-5 w-5 items-center justify-center rounded border transition-colors ${
+                                                  manualVal === true
+                                                    ? 'border-teal-500/70 bg-teal-500/20 text-teal-800 dark:border-teal-400/60 dark:text-teal-200'
+                                                    : manualVal === false
+                                                      ? 'border-rose-400/50 bg-rose-500/10 text-rose-500/80 line-through dark:border-rose-500/40 dark:text-rose-300/70'
+                                                      : enabled
+                                                        ? 'border-sky-400/45 bg-sky-500/10 text-sky-700 dark:border-sky-500/40 dark:text-sky-300'
+                                                        : 'border-slate-200/80 bg-transparent text-slate-400/70 hover:text-slate-600 dark:border-slate-800 dark:text-slate-500/70 dark:hover:text-slate-300'
+                                                }`}
+                                              >
+                                                <Icon className="h-3 w-3" />
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
                                       )}
                                       {onUpdateModelReasoningOverride && (
                                         <AnimatedSelect

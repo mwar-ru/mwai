@@ -49,6 +49,10 @@ export interface DiscoveredModelMeta {
   supports_thinking?: boolean | null;
   supported_levels?: string[];
   context_length?: number | null;
+  supports_vision?: boolean | null;
+  supports_audio?: boolean | null;
+  supports_video?: boolean | null;
+  supports_pdf?: boolean | null;
 }
 
 export interface StartStreamResponse {
@@ -195,11 +199,76 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
     supportsThinking = levels.some((l) => l !== 'none');
   }
 
+  // Parse multimodal input capabilities from OpenRouter / Ollama / llama-swap / generic payloads
+  let supportsVision: boolean | null = null;
+  let supportsAudio: boolean | null = null;
+  let supportsVideo: boolean | null = null;
+  let supportsPdf: boolean | null = null;
+
+  const archObj =
+    rec.architecture && typeof rec.architecture === 'object' && !Array.isArray(rec.architecture)
+      ? (rec.architecture as Record<string, unknown>)
+      : null;
+
+  const collectModalities = (raw: unknown): string[] => {
+    if (Array.isArray(raw)) {
+      return raw.map((item) => String(item).trim().toLowerCase()).filter(Boolean);
+    }
+    if (typeof raw === 'object' && raw !== null) {
+      return Object.entries(raw as Record<string, unknown>)
+        .filter(([, v]) => v === true)
+        .map(([k]) => k.trim().toLowerCase());
+    }
+    return [];
+  };
+
+  const modalitySources = [
+    collectModalities(archObj?.input_modalities),
+    collectModalities(rec.input_modalities),
+    collectModalities(rec.modalities),
+    collectModalities(metaObj?.input_modalities),
+    collectModalities(metaObj?.modalities),
+    collectModalities(llamaMetaObj?.input_modalities),
+    collectModalities(llamaMetaObj?.modalities),
+  ].filter((arr) => arr.length > 0);
+
+  if (modalitySources.length > 0) {
+    const flat = new Set(modalitySources.flat());
+    supportsVision = flat.has('image') || flat.has('vision') || flat.has('images');
+    supportsAudio = flat.has('audio') || flat.has('speech') || flat.has('sound') || flat.has('voice');
+    supportsVideo = flat.has('video') || flat.has('videos');
+    supportsPdf = flat.has('pdf') || flat.has('file') || flat.has('document');
+  }
+
+  // Also check explicit capabilities array (e.g. Ollama: ["completion","vision","tools","audio"])
+  if (Array.isArray(rec.capabilities)) {
+    const caps = new Set(rec.capabilities.map((c) => String(c).trim().toLowerCase()));
+    if (caps.has('vision') || caps.has('image')) supportsVision = true;
+    if (caps.has('audio') || caps.has('speech') || caps.has('voice')) supportsAudio = true;
+    if (caps.has('video')) supportsVideo = true;
+    if (caps.has('pdf') || caps.has('document')) supportsPdf = true;
+  }
+
+  if (typeof rec.supports_vision === 'boolean') supportsVision = rec.supports_vision;
+  if (typeof rec.supports_audio === 'boolean') supportsAudio = rec.supports_audio;
+  if (typeof rec.supports_video === 'boolean') supportsVideo = rec.supports_video;
+  if (typeof rec.supports_pdf === 'boolean') supportsPdf = rec.supports_pdf;
+  if (typeof metaObj?.vision === 'boolean') supportsVision = metaObj.vision;
+  if (typeof metaObj?.audio === 'boolean') supportsAudio = metaObj.audio;
+  if (typeof metaObj?.video === 'boolean') supportsVideo = metaObj.video;
+  if (typeof metaObj?.pdf === 'boolean') supportsPdf = metaObj.pdf;
+  if (typeof llamaMetaObj?.vision === 'boolean') supportsVision = llamaMetaObj.vision;
+  if (typeof llamaMetaObj?.audio === 'boolean') supportsAudio = llamaMetaObj.audio;
+
   return {
     id,
     supports_thinking: supportsThinking,
     supported_levels: supportedLevels,
     context_length: contextLength,
+    supports_vision: supportsVision,
+    supports_audio: supportsAudio,
+    supports_video: supportsVideo,
+    supports_pdf: supportsPdf,
   };
 }
 
