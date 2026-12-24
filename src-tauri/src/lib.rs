@@ -387,6 +387,34 @@ async fn discover_provider_details(
 }
 
 #[tauri::command]
+async fn probe_local_provider_running_models(
+    state: State<'_, SharedState>,
+    provider_id: String,
+    base_url_override: Option<String>,
+) -> Result<llm::client::LocalRunningModelsProbe, String> {
+    let (base_url, api_key) = {
+        let guard = state.read().await;
+        let prov = guard
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id);
+        let url = base_url_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prov.map(|p| p.base_url.clone()))
+            .unwrap_or_default();
+        let key = guard.get_provider_api_key(&provider_id);
+        (url, key)
+    };
+    if base_url.trim().is_empty() {
+        return Ok(llm::client::LocalRunningModelsProbe::default());
+    }
+    let client = LlmHttpClient::new(30).map_err(|e| e.to_string())?;
+    Ok(client
+        .fetch_running_local_models(&base_url, api_key.as_deref())
+        .await)
+}
+
+#[tauri::command]
 async fn transcribe_audio_api(
     state: State<'_, SharedState>,
     provider_id: String,
@@ -3617,6 +3645,7 @@ pub fn run() {
             delete_provider,
             refresh_provider_models,
             discover_provider_details,
+            probe_local_provider_running_models,
             transcribe_audio_api,
             transcribe_audio_local_whisper,
             ocr_image_api,

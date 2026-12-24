@@ -348,3 +348,169 @@ test('extractRelevantCiLogExcerpt preserves Playwright traceback and Call log wh
   assert.match(prompt, /Expected` vs `Actual/);
   assert.match(prompt, /Не выдумывай факты/);
 });
+
+test('Watch AI smartly reuses recently active local text model on same provider via live running/TTL or manual window', async () => {
+  const {
+    parseRunningLocalModelsPayload,
+    recordRecentLocalTextUsage,
+    resolveWatchAiTarget,
+  } = await import('./watchKnowledge');
+
+  const llamaSwap: ProviderConfig = {
+    id: 'llama-swap',
+    name: 'llama-swap (Local)',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    isOnline: false,
+    allowParallel: true,
+    maxConcurrent: 4,
+    models: ['glimmer15-basalt', 'qwen3-coder-30b-a3b', 'whisper-large-v3', 'glm-ocr'],
+    favoriteModels: [],
+    contextLength: 32768,
+    reasoningEfforts: ['none', 'low', 'medium', 'high'],
+    status: 'ok',
+    timeoutSec: 300,
+  };
+  const cloudProv: ProviderConfig = {
+    id: 'openrouter',
+    name: 'OpenRouter',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    isOnline: true,
+    allowParallel: true,
+    maxConcurrent: 2,
+    models: ['claude-3.7-sonnet', 'gpt-4o'],
+    favoriteModels: [],
+    contextLength: 200000,
+    reasoningEfforts: ['none', 'medium', 'high'],
+    status: 'ok',
+    timeoutSec: 120,
+  };
+
+  const now = 1_760_000_000_000;
+  // Whisper/OCR and cloud providers are ignored when recording recent local text activity
+  let usages = recordRecentLocalTextUsage({}, llamaSwap, 'whisper-large-v3', undefined, now - 10_000);
+  usages = recordRecentLocalTextUsage(usages, llamaSwap, 'glm-ocr', undefined, now - 10_000);
+  usages = recordRecentLocalTextUsage(usages, cloudProv, 'gpt-4o', undefined, now - 10_000);
+  assert.deepEqual(usages, {});
+
+  usages = recordRecentLocalTextUsage(usages, llamaSwap, 'qwen3-coder-30b-a3b', undefined, now - 45_000);
+  assert.equal(usages['llama-swap']?.model, 'qwen3-coder-30b-a3b');
+
+  // 1. Live llama-swap /running confirms recent model is loaded -> reuse it
+  const runningSnap = parseRunningLocalModelsPayload(
+    { running: [{ model: 'qwen3-coder-30b-a3b', state: 'ready' }] },
+    now,
+  );
+  assert.equal(runningSnap.supported, true);
+  assert.equal(runningSnap.source, 'llama-swap');
+
+  const resLive = resolveWatchAiTarget({
+    config: { enabled: true, modelMode: 'auto_local', reuseRecentLocalModel: true },
+    providers: [llamaSwap, cloudProv],
+    defaultModel: { providerId: 'llama-swap', modelId: 'glimmer15-basalt' },
+    recentLocalTextUsages: usages,
+    liveRunningModelsByProvider: { 'llama-swap': runningSnap },
+    nowMs: now,
+  });
+  assert.equal(resLive.ok, true);
+  if (resLive.ok) {
+    assert.equal(resLive.source, 'recent_local');
+    assert.equal(resLive.model, 'qwen3-coder-30b-a3b');
+    assert.equal(resLive.replacedModel, 'glimmer15-basalt');
+  }
+
+  // 2. If live /running says recent model is already unloaded -> fall back to configured Watch model
+  const emptySnap = parseRunningLocalModelsPayload({ running: [] }, now);
+  const resUnloaded = resolveWatchAiTarget({
+    config: { enabled: true, modelMode: 'auto_local', reuseRecentLocalModel: true },
+    providers: [llamaSwap],
+    defaultModel: { providerId: 'llama-swap', modelId: 'glimmer15-basalt' },
+    recentLocalTextUsages: usages,
+    liveRunningModelsByProvider: { 'llama-swap': emptySnap },
+    nowMs: now,
+  });
+  assert.equal(resUnloaded.ok, true);
+  if (resUnloaded.ok) {
+    assert.equal(resUnloaded.source, 'device_default');
+    assert.equal(resUnloaded.model, 'glimmer15-basalt');
+  }
+
+  // 3. Ollama /api/ps with valid vs expired expires_at
+  const ollamaLive = parseRunningLocalModelsPayload(
+    { models: [{ name: 'qwen3-coder-30b-a3b', expires_at: new Date(now + 120_000).toISOString() }] },
+    now,
+  );
+  assert.equal(ollamaLive.supported, true);
+  assert.equal(ollamaLive.source, 'ollama');
+  assert.equal(ollamaLive.models.length, 1);
+
+  const ollamaExpired = parseRunningLocalModelsPayload(
+    { models: [{ name: 'qwen3-coder-30b-a3b', expires_at: new Date(now - 5_000).toISOString() }] },
+    now,
+  );
+  assert.equal(ollamaExpired.models.length, 0);
+
+  // 4. Fallback to discovered model TTL when live snapshot is unavailable
+  const resTtlOk = resolveWatchAiTarget({
+    config: { enabled: true, modelMode: 'manual', providerId: 'llama-swap', model: 'glimmer15-basalt', recentLocalModelWindowSec: 20 },
+    providers: [llamaSwap],
+    recentLocalTextUsages: usages, // 45s ago
+    capabilityCache: {
+      'llama-swap::qwen3-coder-30b-a3b': {
+        key: 'llama-swap::qwen3-coder-30b-a3b',
+        providerId: 'llama-swap',
+        modelId: 'qwen3-coder-30b-a3b',
+        supportsThinking: true,
+        supportedLevels: ['none', 'low', 'medium', 'high'],
+        source: 'api_metadata',
+        ttlSec: 120,
+        updatedAt: new Date(now).toISOString(),
+      },
+    },
+    nowMs: now,
+  });
+  assert.equal(resTtlOk.ok, true);
+  if (resTtlOk.ok) {
+    assert.equal(resTtlOk.source, 'recent_local');
+    assert.equal(resTtlOk.model, 'qwen3-coder-30b-a3b');
+  }
+
+  // 5. Fallback to manual window when neither live probe nor TTL exists
+  const resWindowIn = resolveWatchAiTarget({
+    config: { enabled: true, modelMode: 'manual', providerId: 'llama-swap', model: 'glimmer15-basalt', recentLocalModelWindowSec: 60 },
+    providers: [llamaSwap],
+    recentLocalTextUsages: usages, // 45s ago <= 60s
+    nowMs: now,
+  });
+  assert.equal(resWindowIn.ok, true);
+  if (resWindowIn.ok) {
+    assert.equal(resWindowIn.source, 'recent_local');
+    assert.equal(resWindowIn.model, 'qwen3-coder-30b-a3b');
+  }
+
+  const resWindowExpired = resolveWatchAiTarget({
+    config: { enabled: true, modelMode: 'manual', providerId: 'llama-swap', model: 'glimmer15-basalt', recentLocalModelWindowSec: 30 },
+    providers: [llamaSwap],
+    recentLocalTextUsages: usages, // 45s ago > 30s
+    nowMs: now,
+  });
+  assert.equal(resWindowExpired.ok, true);
+  if (resWindowExpired.ok) {
+    assert.equal(resWindowExpired.source, 'manual');
+    assert.equal(resWindowExpired.model, 'glimmer15-basalt');
+  }
+
+  // 6. Checkbox OFF disables reuse
+  const resDisabled = resolveWatchAiTarget({
+    config: { enabled: true, modelMode: 'manual', providerId: 'llama-swap', model: 'glimmer15-basalt', reuseRecentLocalModel: false },
+    providers: [llamaSwap],
+    recentLocalTextUsages: usages,
+    liveRunningModelsByProvider: { 'llama-swap': runningSnap },
+    nowMs: now,
+  });
+  assert.equal(resDisabled.ok, true);
+  if (resDisabled.ok) {
+    assert.equal(resDisabled.source, 'manual');
+    assert.equal(resDisabled.model, 'glimmer15-basalt');
+  }
+});
+

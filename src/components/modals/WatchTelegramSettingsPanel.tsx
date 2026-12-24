@@ -27,6 +27,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import type {
+  ModelCapabilityRecord,
   NotificationChannelConfig,
   ProjectSession,
   ProviderConfig,
@@ -38,13 +39,19 @@ import type {
 } from '../../types/mwai';
 import {
   DEFAULT_WATCH_AI_INSTRUCTIONS,
+  DEFAULT_WATCH_AI_RECENT_LOCAL_WINDOW_SEC,
   DEFAULT_WATCH_DIGEST_TEMPLATE,
   DEFAULT_WATCH_KNOWLEDGE_FOLDER,
+  MAX_WATCH_AI_RECENT_LOCAL_WINDOW_SEC,
+  MIN_WATCH_AI_RECENT_LOCAL_WINDOW_SEC,
+  isLocalProviderConfig,
   normalizeWatchAiAnalysisConfig,
+  normalizeWatchAiRecentLocalWindowSec,
   resolveWatchAiTarget,
+  type RecentLocalTextUsage,
 } from '../../core/watchKnowledge';
 import { isLocalProviderUrl } from '../../core/providerPresets';
-import { resolveDefaultModel, type DefaultModelRef } from '../../core/modelCapabilities';
+import { makeModelKey, resolveDefaultModel, type DefaultModelRef } from '../../core/modelCapabilities';
 import {
   buildTelegramDeviceTag,
   createDefaultTelegramTriggerConfig,
@@ -82,6 +89,8 @@ interface WatchTelegramSettingsPanelProps {
   selectedModel?: string;
   favoriteModelKeys?: string[];
   defaultModel?: DefaultModelRef | null;
+  capabilityCache?: Record<string, ModelCapabilityRecord>;
+  recentLocalTextUsages?: Record<string, RecentLocalTextUsage>;
   onUpdateSettings: (patch: Partial<SettingsState>) => void;
   onTestTelegramTrigger?: () => Promise<string>;
   onSyncTelegramCommands?: (tokenOverride?: string) => Promise<string>;
@@ -148,6 +157,8 @@ export function WatchTelegramSettingsPanel({
   selectedModel,
   favoriteModelKeys = [],
   defaultModel = null,
+  capabilityCache = {},
+  recentLocalTextUsages = {},
   onUpdateSettings,
   onTestTelegramTrigger,
   onSyncTelegramCommands,
@@ -223,6 +234,38 @@ export function WatchTelegramSettingsPanel({
       }),
     [watchAi, providers, selectedProviderId, selectedModel, favoriteModelKeys, defaultModel],
   );
+
+  const resolvedEffectiveWatchAiTarget = useMemo(
+    () =>
+      resolveWatchAiTarget({
+        config: watchAi,
+        providers,
+        selectedProviderId,
+        selectedModel,
+        favoriteModelKeys,
+        defaultModel,
+        recentLocalTextUsages,
+        capabilityCache,
+      }),
+    [
+      watchAi,
+      providers,
+      selectedProviderId,
+      selectedModel,
+      favoriteModelKeys,
+      defaultModel,
+      recentLocalTextUsages,
+      capabilityCache,
+    ],
+  );
+
+  const targetModelTtlSec = useMemo(() => {
+    if (!resolvedWatchAiTarget.ok) return null;
+    const recentUsage = recentLocalTextUsages[resolvedWatchAiTarget.provider.id];
+    const recentModelId = recentUsage?.model?.trim();
+    if (!recentModelId) return null;
+    return capabilityCache[makeModelKey(resolvedWatchAiTarget.provider.id, recentModelId)]?.ttlSec ?? null;
+  }, [resolvedWatchAiTarget, recentLocalTextUsages, capabilityCache]);
 
   const patchWatchAi = (patch: Partial<WatchAiAnalysisConfig>) => {
     const next: WatchAiAnalysisConfig = {
@@ -798,6 +841,75 @@ export function WatchTelegramSettingsPanel({
               </div>
             )}
 
+            <div className="rounded-lg border border-slate-200/80 bg-white/75 px-2.5 py-2 space-y-2 dark:border-slate-800 dark:bg-slate-900/60">
+              <label className="flex cursor-pointer items-start gap-2">
+                <input
+                  type="checkbox"
+                  data-testid="watch-ai-reuse-recent-local-toggle"
+                  checked={watchAi.reuseRecentLocalModel !== false}
+                  onChange={(e) => patchWatchAi({ reuseRecentLocalModel: e.target.checked })}
+                  className="mt-0.5 accent-violet-600"
+                />
+                <div className="min-w-0">
+                  <div className="font-medium text-slate-800 dark:text-slate-100">
+                    Не выгружать недавнюю локальную текстовую модель у этого же провайдера
+                  </div>
+                  <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    Если выбрана локальная модель и недавно на этом устройстве выполнялись
+                    текстовые задачи у того же провайдера, отчёт пойдёт через последнюю загруженную
+                    текстовую модель (Whisper / OCR-only пропускаются). Сначала проверяется живой
+                    статус/TTL модели на сервере (<span className="font-mono">/running</span>,{' '}
+                    <span className="font-mono">/api/ps</span>); если он недоступен — действует
+                    ручное окно времени.
+                  </div>
+                </div>
+              </label>
+
+              {watchAi.reuseRecentLocalModel !== false && (
+                <div className="flex flex-wrap items-center justify-between gap-2 pl-6 pt-0.5 text-[0.6875rem] text-slate-600 dark:text-slate-300">
+                  <label
+                    htmlFor="watch-ai-recent-window-input"
+                    className="min-w-0 text-[0.6875rem] text-slate-600 dark:text-slate-300"
+                  >
+                    Ручное окно (если сервер не отдал TTL / список активных моделей):
+                  </label>
+                  <div className="inline-flex items-center gap-1.5 shrink-0">
+                    <input
+                      id="watch-ai-recent-window-input"
+                      data-testid="watch-ai-recent-window-input"
+                      type="number"
+                      min={MIN_WATCH_AI_RECENT_LOCAL_WINDOW_SEC}
+                      max={MAX_WATCH_AI_RECENT_LOCAL_WINDOW_SEC}
+                      step={15}
+                      value={
+                        watchAi.recentLocalModelWindowSec ??
+                        DEFAULT_WATCH_AI_RECENT_LOCAL_WINDOW_SEC
+                      }
+                      onChange={(e) => {
+                        const rawVal = Number(e.target.value);
+                        if (!Number.isFinite(rawVal)) return;
+                        patchWatchAi({
+                          recentLocalModelWindowSec: normalizeWatchAiRecentLocalWindowSec(rawVal),
+                        });
+                      }}
+                      className="w-20 rounded-md border border-slate-300 bg-white px-2 py-1 text-right font-mono text-xs text-slate-900 outline-none focus:border-violet-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <span className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                      сек (≈{' '}
+                      {Math.max(
+                        1,
+                        Math.round(
+                          (watchAi.recentLocalModelWindowSec ??
+                            DEFAULT_WATCH_AI_RECENT_LOCAL_WINDOW_SEC) / 60,
+                        ),
+                      )}{' '}
+                      мин)
+                    </span>
+                  </div>
+                </div>
+              )}
+            </div>
+
             <div
               data-testid="watch-ai-resolved-status"
               className={`flex flex-wrap items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-[0.6875rem] ${
@@ -806,21 +918,42 @@ export function WatchTelegramSettingsPanel({
                   : 'bg-amber-500/10 text-amber-800 dark:text-amber-300'
               }`}
             >
-              <div className="min-w-0">
-                {resolvedWatchAiTarget.ok ? (
-                  <>
-                    {resolvedWatchAiTarget.source === 'device_default'
-                      ? 'Модель по умолчанию устройства: '
-                      : resolvedWatchAiTarget.source === 'manual'
-                        ? 'Переопределено для Watch: '
-                        : 'Авто (локальная модель): '}
-                    <strong className="font-mono">{resolvedWatchAiTarget.label}</strong>
-                  </>
-                ) : (
-                  <>
-                    {resolvedWatchAiTarget.reason} При срабатывании будет отправлена обычная техническая выжимка без ИИ.
-                  </>
-                )}
+              <div className="min-w-0 space-y-0.5">
+                <div>
+                  {resolvedWatchAiTarget.ok ? (
+                    <>
+                      {resolvedWatchAiTarget.source === 'device_default'
+                        ? 'Модель по умолчанию устройства: '
+                        : resolvedWatchAiTarget.source === 'manual'
+                          ? 'Переопределено для Watch: '
+                          : 'Авто (локальная модель): '}
+                      <strong className="font-mono">{resolvedWatchAiTarget.label}</strong>
+                    </>
+                  ) : (
+                    <>
+                      {resolvedWatchAiTarget.reason} При срабатывании будет отправлена обычная
+                      техническая выжимка без ИИ.
+                    </>
+                  )}
+                </div>
+                {resolvedEffectiveWatchAiTarget.ok &&
+                  resolvedEffectiveWatchAiTarget.source === 'recent_local' && (
+                    <div
+                      data-testid="watch-ai-recent-active-hint"
+                      className="text-[0.65625rem] opacity-90"
+                    >
+                      Сейчас вместо переключения будет переиспользована{' '}
+                      <strong className="font-mono">{resolvedEffectiveWatchAiTarget.model}</strong>{' '}
+                      ({resolvedEffectiveWatchAiTarget.recentReason}
+                      {targetModelTtlSec ? `, TTL ${targetModelTtlSec} с` : ''}).
+                    </div>
+                  )}
+                {resolvedWatchAiTarget.ok &&
+                  !isLocalProviderConfig(resolvedWatchAiTarget.provider) && (
+                    <div className="text-[0.65625rem] opacity-85">
+                      Выбран облачный провайдер — опция удержания локальной модели не применяется.
+                    </div>
+                  )}
               </div>
               {onOpenProvidersSettings && (
                 <button

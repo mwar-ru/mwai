@@ -39,6 +39,8 @@ export interface ModelCapabilityRecord {
   supportsText?: boolean | null;
   source: 'api_metadata' | 'heuristic' | 'observed';
   contextLength?: number;
+  /** Optional server-advertised idle unload TTL in seconds (e.g. llama-swap model TTL). */
+  ttlSec?: number;
   updatedAt: string;
 }
 
@@ -353,6 +355,8 @@ export interface RemoteWatchDeviceInfo {
   platform: PlatformKind;
   active: boolean;
   updatedAt: string;
+  /** Check interval (seconds) configured on that device so peers can detect missed heartbeats. */
+  intervalSec?: number;
 }
 
 export interface PortableProjectSyncEntry {
@@ -536,6 +540,10 @@ export interface WatchAiAnalysisConfig {
   onProviderBusy?: WatchAiBusyBehavior;
   /** Maximum seconds to wait for a busy provider slot when onProviderBusy === 'wait' (15..900). */
   busyWaitTimeoutSec?: number;
+  /** When true (default) and Watch targets a local provider, reuse the recently active local text model on the same provider to avoid unnecessary unload/reload. */
+  reuseRecentLocalModel?: boolean;
+  /** Fallback time window in seconds (15..3600, default 300) when the local server does not report live loaded models or TTL. */
+  recentLocalModelWindowSec?: number;
 }
 
 export interface SettingsState {

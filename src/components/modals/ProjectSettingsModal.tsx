@@ -34,6 +34,7 @@ import {
   PERMISSION_CAPABILITY_LABELS,
   type ProjectPermissionCapability,
 } from '../../core/projectPermissions';
+import { partitionRemoteWatchDevices } from '../../core/settingsSync';
 import { normalizeRemoteRepoInput } from '../../core/watchKnowledge';
 import type {
   AgentPolicy,
@@ -968,26 +969,57 @@ export function ProjectSettingsModal({
                 автоматическое слежение на остальных синхронизированных ПК или телефонах.
               </p>
               {(project.remoteWatchDevices ?? []).some((d) => d.active) && (() => {
-                const remoteActive = (project.remoteWatchDevices ?? []).filter((d) => d.active);
+                const { allActive, live, stale } = partitionRemoteWatchDevices(
+                  project.remoteWatchDevices,
+                  { projectIntervalSec: project.watchConfig?.intervalSec },
+                );
+                if (allActive.length === 0) return null;
+                const allStale = live.length === 0;
+                const formatList = (list: typeof allActive) =>
+                  list
+                    .map((d) =>
+                      d.deviceName.toLowerCase().includes(d.platform.toLowerCase())
+                        ? d.deviceName
+                        : `${d.deviceName} (${d.platform})`,
+                    )
+                    .join(', ');
                 return (
                   <div
                     data-testid="project-settings-remote-watch-notice"
-                    className="flex items-start gap-2 rounded-lg border border-sky-400/45 bg-sky-50/90 px-2.5 py-2 text-[0.6875rem] text-sky-900 dark:border-sky-500/35 dark:bg-sky-950/35 dark:text-sky-200"
+                    data-watch-stale={allStale ? 'true' : 'false'}
+                    className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-[0.6875rem] ${
+                      allStale
+                        ? 'border-slate-300/70 bg-slate-100/80 text-slate-500 dark:border-slate-700/60 dark:bg-slate-900/50 dark:text-slate-400'
+                        : 'border-sky-400/45 bg-sky-50/90 text-sky-900 dark:border-sky-500/35 dark:bg-sky-950/35 dark:text-sky-200'
+                    }`}
                   >
-                    <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                    <Eye
+                      className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                        allStale
+                          ? 'text-slate-400 dark:text-slate-500'
+                          : 'text-sky-600 dark:text-sky-400'
+                      }`}
+                    />
                     <div className="min-w-0 leading-relaxed">
-                      Watch уже активен на другом устройстве:{' '}
-                      <strong>
-                        {remoteActive
-                          .map((d) =>
-                            d.deviceName.toLowerCase().includes(d.platform.toLowerCase())
-                              ? d.deviceName
-                              : `${d.deviceName} (${d.platform})`,
-                          )
-                          .join(', ')}
-                      </strong>
-                      . Если не нужны дублирующие проверки и повторные пуши, на этом устройстве Watch
-                      можно не включать.
+                      {allStale ? (
+                        <>
+                          Watch на другом устройстве не отвечает (пропущено несколько проверок,
+                          вероятно устройство выключено): <strong>{formatList(stale)}</strong>.
+                        </>
+                      ) : (
+                        <>
+                          Watch уже активен на другом устройстве:{' '}
+                          <strong>{formatList(live)}</strong>
+                          {stale.length > 0 && (
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {' '}
+                              · нет пинга от: {formatList(stale)}
+                            </span>
+                          )}
+                          . Если не нужны дублирующие проверки и повторные пуши, на этом устройстве
+                          Watch можно не включать.
+                        </>
+                      )}
                     </div>
                   </div>
                 );

@@ -25,7 +25,10 @@ import {
   Sun,
   Terminal,
 } from 'lucide-react';
-import type { ActiveSyncConfigMeta } from '../core/settingsSync';
+import {
+  partitionRemoteWatchDevices,
+  type ActiveSyncConfigMeta,
+} from '../core/settingsSync';
 import type { AgentPolicy, AppMode, ProjectSession } from '../types/mwai';
 import { summarizePlanProgress } from '../core/agentPlan';
 import {
@@ -271,6 +274,19 @@ export function TopBar({
   useEffect(() => {
     agentControls?.onPlanInlineChange?.(showPlanInline);
   }, [showPlanInline, agentControls?.onPlanInlineChange]);
+
+  const hasRemoteWatchDevices = Boolean(
+    agentControls?.project.remoteWatchDevices?.some((d) => d.active),
+  );
+  const [watchNowMs, setWatchNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    setWatchNowMs(Date.now());
+    if (!hasRemoteWatchDevices) return;
+    const timer = window.setInterval(() => {
+      setWatchNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasRemoteWatchDevices]);
 
   // Expand topbar drawer ONLY when there are genuinely collapsed controls/info not shown inline
   const hasVersionInDrawer = Boolean(appVersion?.trim()) && !showVersionInline;
@@ -625,7 +641,10 @@ export function TopBar({
 
   const renderPolicyControl = (compact: boolean) => {
     if (!agentControls) return null;
-    const remoteWatchList = (agentControls.project.remoteWatchDevices ?? []).filter((d) => d.active);
+    const partitionedRemote = partitionRemoteWatchDevices(
+      agentControls.project.remoteWatchDevices,
+      { projectIntervalSec: agentControls.project.watchConfig?.intervalSec, nowMs: watchNowMs },
+    );
     return (
       <div
         role="group"
@@ -635,12 +654,18 @@ export function TopBar({
         }`}
       >
         {(['auto', 'plan', 'build', 'watch'] as AgentPolicy[]).map((pol) => {
-          const hasRemoteWatch = pol === 'watch' && remoteWatchList.length > 0;
+          const hasLiveRemoteWatch = pol === 'watch' && partitionedRemote.live.length > 0;
+          const hasOnlyStaleRemoteWatch =
+            pol === 'watch' &&
+            partitionedRemote.live.length === 0 &&
+            partitionedRemote.stale.length > 0;
           const watchTitle =
             pol === 'watch'
-              ? hasRemoteWatch
-                ? `Локальный Watch (уже активен на: ${remoteWatchList.map((d) => d.deviceName).join(', ')})`
-                : 'Локальный режим наблюдения Watch (только для этого устройства)'
+              ? hasLiveRemoteWatch
+                ? `Локальный Watch (уже активен на: ${partitionedRemote.live.map((d) => d.deviceName).join(', ')})`
+                : hasOnlyStaleRemoteWatch
+                  ? `Локальный Watch (ранее на ${partitionedRemote.stale.map((d) => d.deviceName).join(', ')}, сейчас нет пинга)`
+                  : 'Локальный режим наблюдения Watch (только для этого устройства)'
               : undefined;
           return (
           <button
@@ -665,12 +690,15 @@ export function TopBar({
             }`}
           >
             {pol === 'watch' ? 'Watch' : pol}
-            {hasRemoteWatch && agentControls.project.policy !== 'watch' && (
-              <span
-                aria-hidden="true"
-                className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-sky-500 align-middle"
-              />
-            )}
+            {(hasLiveRemoteWatch || hasOnlyStaleRemoteWatch) &&
+              agentControls.project.policy !== 'watch' && (
+                <span
+                  aria-hidden="true"
+                  className={`ml-1 inline-block h-1.5 w-1.5 rounded-full align-middle ${
+                    hasLiveRemoteWatch ? 'bg-sky-500' : 'bg-slate-400 dark:bg-slate-500'
+                  }`}
+                />
+              )}
           </button>
           );
         })}
@@ -1057,12 +1085,19 @@ export function TopBar({
                 const ws = agentControls.project.watchState;
                 const running = Boolean(ws?.running);
                 const checks = ws?.checkCount ?? 0;
-                const remoteWatchList = (agentControls.project.remoteWatchDevices ?? []).filter((d) => d.active);
+                const partitionedRemote = partitionRemoteWatchDevices(
+                  agentControls.project.remoteWatchDevices,
+                  { projectIntervalSec: agentControls.project.watchConfig?.intervalSec, nowMs: watchNowMs },
+                );
                 const summaryTitle = `Watch (${running ? 'активен' : 'пауза'})${
                   ws?.lastSummary ? ` · ${ws.lastSummary}` : ''
                 } · проверок: ${checks}${
-                  remoteWatchList.length > 0
-                    ? ` · также на: ${remoteWatchList.map((d) => d.deviceName).join(', ')}`
+                  partitionedRemote.live.length > 0
+                    ? ` · также на: ${partitionedRemote.live.map((d) => d.deviceName).join(', ')}`
+                    : ''
+                }${
+                  partitionedRemote.stale.length > 0
+                    ? ` · нет пинга: ${partitionedRemote.stale.map((d) => d.deviceName).join(', ')}`
                     : ''
                 }`;
                 return (

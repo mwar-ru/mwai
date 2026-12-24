@@ -86,7 +86,10 @@ import {
   type ProviderPreset,
 } from '../../core/providerPresets';
 import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
-import { DEFAULT_WATCH_KNOWLEDGE_FOLDER } from '../../core/watchKnowledge';
+import {
+  DEFAULT_WATCH_KNOWLEDGE_FOLDER,
+  type RecentLocalTextUsage,
+} from '../../core/watchKnowledge';
 import {
   isDefaultModel,
   isOcrCapableModel,
@@ -256,6 +259,7 @@ interface SettingsDrawerProps {
   capabilityCache?: Record<string, ModelCapabilityRecord>;
   favoriteModelKeys?: string[];
   defaultModel?: DefaultModelRef | null;
+  recentLocalTextUsages?: Record<string, RecentLocalTextUsage>;
   defaultSttModel?: DefaultSttModelRef | null;
   localWhisperConfig?: LocalWhisperConfig;
   defaultOcrModel?: DefaultOcrModelRef | null;
@@ -470,6 +474,7 @@ export function SettingsDrawer({
   capabilityCache = {},
   favoriteModelKeys = [],
   defaultModel = null,
+  recentLocalTextUsages = {},
   defaultSttModel = null,
   localWhisperConfig = DEFAULT_LOCAL_WHISPER_CONFIG,
   defaultOcrModel = null,
@@ -6558,6 +6563,8 @@ export function SettingsDrawer({
               selectedModel={selectedModel}
               favoriteModelKeys={favoriteModelKeys}
               defaultModel={defaultModel}
+              capabilityCache={capabilityCache}
+              recentLocalTextUsages={recentLocalTextUsages}
               onUpdateSettings={onUpdateSettings}
               onTestTelegramTrigger={onTestTelegramTrigger}
               onSyncTelegramCommands={onSyncTelegramCommands}

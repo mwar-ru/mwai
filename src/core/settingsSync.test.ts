@@ -1976,3 +1976,141 @@ test('buildActiveSyncConfigMeta extracts version, timestamp, device, newer-versi
   assert.equal(fallbackMeta.compactTimestamp, '12:19');
   assert.equal(fallbackMeta.isNewerAppVersion, false);
 });
+
+test('remote Watch device turns stale/offline after missed checks (1m -> ~3.5m, 5m -> ~13.5m) and updates heartbeat cleanly', async () => {
+  const {
+    getRemoteWatchStaleAfterMs,
+    isRemoteWatchDeviceStale,
+    partitionRemoteWatchDevices,
+  } = await import('./settingsSync');
+
+  // Threshold scaling: 1 min check -> ~3.5 min; 5 min check -> ~13.5 min
+  assert.equal(getRemoteWatchStaleAfterMs(60), 210_000);
+  assert.equal(getRemoteWatchStaleAfterMs(300), 810_000);
+
+  const nowMs = Date.parse('2026-12-24T12:20:00.000Z');
+  const dev1mFresh = {
+    deviceName: 'HomePC (Windows)',
+    platform: 'windows' as const,
+    active: true,
+    intervalSec: 60,
+    updatedAt: new Date(nowMs - 2 * 60_000).toISOString(), // 2m ago -> still live
+  };
+  const dev1mStale = {
+    deviceName: 'Laptop (Linux)',
+    platform: 'linux' as const,
+    active: true,
+    intervalSec: 60,
+    updatedAt: new Date(nowMs - 4 * 60_000).toISOString(), // 4m ago (> 3.5m) -> stale/offline
+  };
+  const dev5mWait = {
+    deviceName: 'Server (Linux)',
+    platform: 'linux' as const,
+    active: true,
+    intervalSec: 300,
+    updatedAt: new Date(nowMs - 9 * 60_000).toISOString(), // 9m ago (< 13.5m for 5m interval) -> still live
+  };
+  const dev5mStale = {
+    deviceName: 'OldPC (Windows)',
+    platform: 'windows' as const,
+    active: true,
+    intervalSec: 300,
+    updatedAt: new Date(nowMs - 15 * 60_000).toISOString(), // 15m ago (>= 13.5m) -> stale/offline
+  };
+
+  assert.equal(isRemoteWatchDeviceStale(dev1mFresh, { nowMs }), false);
+  assert.equal(isRemoteWatchDeviceStale(dev1mStale, { nowMs }), true);
+  assert.equal(isRemoteWatchDeviceStale(dev5mWait, { nowMs }), false);
+  assert.equal(isRemoteWatchDeviceStale(dev5mStale, { nowMs }), true);
+
+  const part = partitionRemoteWatchDevices(
+    [dev1mFresh, dev1mStale, dev5mWait, dev5mStale],
+    { nowMs },
+  );
+  assert.equal(part.allActive.length, 4);
+  assert.deepEqual(
+    part.live.map((d) => d.deviceName),
+    ['HomePC (Windows)', 'Server (Linux)'],
+  );
+  assert.deepEqual(
+    part.stale.map((d) => d.deviceName),
+    ['Laptop (Linux)', 'OldPC (Windows)'],
+  );
+
+  // Heartbeat advances updatedAt on subsequent check without triggering portable conflict or backup noise
+  const t0 = '2026-12-24T12:00:00.000Z';
+  const t1 = '2026-12-24T12:01:05.000Z';
+  const projBase: ProjectSession = {
+    ...SEED_PROJECTS[0],
+    id: 'proj-watch-hb',
+    name: 'WatchHB',
+    rootPath: 'C:\\Dev\\WatchHB',
+    policy: 'watch',
+    portablePolicy: 'auto',
+    watchConfig: {
+      enabled: true,
+      intervalSec: 60,
+      watchCi: true,
+      watchGit: true,
+      watchFiles: false,
+      autoUpdateDigest: true,
+    },
+    watchState: {
+      running: true,
+      checkCount: 1,
+      lastCheckAt: t0,
+    },
+  };
+  const payload0 = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.7.3',
+      deviceName: 'HomePC (Windows)',
+      settings: { ...SEED_SETTINGS, platform: 'windows' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+      projects: [projBase],
+    }),
+  );
+  assert.equal(payload0.projects[0].watchDevices?.[0]?.updatedAt, t0);
+  assert.equal(payload0.projects[0].watchDevices?.[0]?.intervalSec, 60);
+
+  const payload1 = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.7.3',
+      deviceName: 'HomePC (Windows)',
+      settings: { ...SEED_SETTINGS, platform: 'windows' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+      projects: [
+        {
+          ...projBase,
+          watchState: {
+            running: true,
+            checkCount: 2,
+            lastCheckAt: t1,
+          },
+        },
+      ],
+      previousPayload: payload0,
+    }),
+  );
+  assert.equal(payload1.projects[0].watchDevices?.[0]?.updatedAt, t1);
+  assert.equal(haveSamePortableContent(payload0, payload1), true);
+  assert.equal(hasWatchPresenceDifference(payload1, payload0, 'HomePC (Windows)'), true);
+
+  const hbGuard = analyzeSyncWriteGuard({
+    basePayload: payload0,
+    localPayload: payload1,
+    diskPayload: payload0,
+    currentDeviceName: 'HomePC (Windows)',
+    targetPlatform: 'windows',
+  });
+  assert.equal(hbGuard.action, 'merge_and_write');
+  if (hbGuard.action === 'merge_and_write') {
+    assert.equal(hbGuard.isPureWatchPresenceUpdate, true);
+  }
+});

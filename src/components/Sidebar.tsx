@@ -29,6 +29,7 @@ import type {
 } from '../types/mwai';
 import { filterChatsByQuery, filterProjectsByQuery } from '../core/contextualSearch';
 import { isCrossProjectManagerMode } from '../core/crossAccess';
+import { partitionRemoteWatchDevices } from '../core/settingsSync';
 import {
   formatLastReplyDateTime,
   makeScopeActivityKey,
@@ -157,6 +158,20 @@ export function Sidebar({
       ),
     [unreadByScope, projects],
   );
+
+  const hasAnyRemoteWatchDevices = useMemo(
+    () => projects.some((p) => (p.remoteWatchDevices ?? []).some((d) => d.active)),
+    [projects],
+  );
+  const [watchPresenceNowMs, setWatchPresenceNowMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    setWatchPresenceNowMs(Date.now());
+    if (!hasAnyRemoteWatchDevices) return;
+    const timer = window.setInterval(() => {
+      setWatchPresenceNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasAnyRemoteWatchDevices]);
 
   useEffect(() => {
     if (openMobile) {
@@ -621,20 +636,74 @@ export function Sidebar({
                         : proj.policy}
                     </span>
                     {(proj.remoteWatchDevices ?? []).some((d) => d.active) && (() => {
-                      const remoteWatch = (proj.remoteWatchDevices ?? []).filter((d) => d.active);
+                      const { allActive, live, stale } = partitionRemoteWatchDevices(
+                        proj.remoteWatchDevices,
+                        { projectIntervalSec: proj.watchConfig?.intervalSec, nowMs: watchPresenceNowMs },
+                      );
+                      if (allActive.length === 0) return null;
+                      const formatStaleTooltip = (list: typeof allActive) =>
+                        list
+                          .map((d) => {
+                            const ts = Date.parse(d.updatedAt || '');
+                            const mins = Number.isFinite(ts)
+                              ? Math.max(1, Math.round((watchPresenceNowMs - ts) / 60_000))
+                              : null;
+                            const interval = d.intervalSec ?? proj.watchConfig?.intervalSec ?? 60;
+                            return mins !== null
+                              ? `${d.deviceName} (нет пинга ~${mins} мин, интервал ${interval} с)`
+                              : d.deviceName;
+                          })
+                          .join(', ');
+
+                      if (live.length === 0) {
+                        return (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              data-testid={`sidebar-project-remote-watch-${proj.id}`}
+                              data-watch-stale="true"
+                              title={`Watch на другом устройстве не отвечает (вероятно выключено): ${formatStaleTooltip(stale)}`}
+                              className="inline-flex items-center gap-0.5 font-medium text-slate-400 opacity-75 dark:text-slate-500"
+                            >
+                              <Eye className="h-2.5 w-2.5 shrink-0" />
+                              {stale.length === 1
+                                ? stale[0].deviceName
+                                : `Watch: ${stale.length} устр. (неакт.)`}
+                            </span>
+                          </>
+                        );
+                      }
+
                       return (
                         <>
                           <span aria-hidden="true">·</span>
                           <span
                             data-testid={`sidebar-project-remote-watch-${proj.id}`}
-                            title={`Watch уже включён на: ${remoteWatch.map((d) => d.deviceName).join(', ')} (на этом устройстве настраивается локально)`}
+                            data-watch-stale="false"
+                            title={`Watch уже включён на: ${live.map((d) => d.deviceName).join(', ')}${
+                              stale.length > 0 ? ` · не отвечает: ${formatStaleTooltip(stale)}` : ''
+                            } (на этом устройстве настраивается локально)`}
                             className="inline-flex items-center gap-0.5 font-medium text-sky-700 dark:text-sky-400"
                           >
                             <Eye className="h-2.5 w-2.5 shrink-0" />
-                            {remoteWatch.length === 1
-                              ? remoteWatch[0].deviceName
-                              : `Watch: ${remoteWatch.length} устр.`}
+                            {live.length === 1
+                              ? live[0].deviceName
+                              : `Watch: ${live.length} устр.`}
                           </span>
+                          {stale.length > 0 && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span
+                                data-testid={`sidebar-project-remote-watch-stale-${proj.id}`}
+                                data-watch-stale="true"
+                                title={`Нет пинга Watch (вероятно устройство выключено): ${formatStaleTooltip(stale)}`}
+                                className="inline-flex items-center gap-0.5 font-medium text-slate-400 opacity-75 dark:text-slate-500"
+                              >
+                                <Eye className="h-2.5 w-2.5 shrink-0" />
+                                {stale.length === 1 ? stale[0].deviceName : `${stale.length} неакт.`}
+                              </span>
+                            </>
+                          )}
                         </>
                       );
                     })()}

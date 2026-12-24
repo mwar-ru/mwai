@@ -347,11 +347,16 @@ export function mergeWatchDevicesLists(
     const prev = byKey.get(key);
     const itemTs = item.updatedAt || '';
     if (!prev || itemTs >= (prev.updatedAt || '')) {
+      const interval =
+        typeof item.intervalSec === 'number' && Number.isFinite(item.intervalSec) && item.intervalSec > 0
+          ? Math.round(item.intervalSec)
+          : prev?.intervalSec;
       byKey.set(key, {
         deviceName: cleanName,
         platform: item.platform,
         active: Boolean(item.active),
         updatedAt: itemTs || new Date().toISOString(),
+        ...(interval ? { intervalSec: interval } : {}),
       });
     }
   }
@@ -367,6 +372,76 @@ export function extractRemoteActiveWatchDevices(
   const ownKey = normalizeWatchDeviceKey(ownDeviceName);
   return mergeWatchDevicesLists(watchDevices)
     .filter((d) => d.active && (!ownKey || normalizeWatchDeviceKey(d.deviceName) !== ownKey));
+}
+
+export function getWatchHeartbeatIntervalMs(intervalSec?: number | null): number {
+  const sec =
+    typeof intervalSec === 'number' && Number.isFinite(intervalSec) && intervalSec > 0
+      ? intervalSec
+      : 60;
+  return Math.max(60_000, Math.round(sec * 1000));
+}
+
+/**
+ * Computes when a remote active Watch entry is treated as stale/offline
+ * because multiple consecutive checks/heartbeats were missed:
+ * - 1 min interval -> ~3.5 min
+ * - 5 min interval -> ~13.5 min
+ */
+export function getRemoteWatchStaleAfterMs(
+  intervalSec?: number | null,
+  projectWatchIntervalSec?: number | null,
+): number {
+  const effectiveSec =
+    typeof intervalSec === 'number' && Number.isFinite(intervalSec) && intervalSec > 0
+      ? intervalSec
+      : typeof projectWatchIntervalSec === 'number' &&
+          Number.isFinite(projectWatchIntervalSec) &&
+          projectWatchIntervalSec > 0
+        ? projectWatchIntervalSec
+        : 60;
+  const beatMs = getWatchHeartbeatIntervalMs(effectiveSec);
+  return Math.max(180_000, Math.round(beatMs * 2.5 + 60_000));
+}
+
+export function isRemoteWatchDeviceStale(
+  device: Pick<RemoteWatchDeviceInfo, 'active' | 'updatedAt' | 'intervalSec'>,
+  options?: {
+    projectIntervalSec?: number | null;
+    nowMs?: number;
+  },
+): boolean {
+  if (!device?.active) return false;
+  const updatedMs = Date.parse(device.updatedAt || '');
+  if (!Number.isFinite(updatedMs)) return false;
+  const nowMs = options?.nowMs ?? Date.now();
+  const ageMs = nowMs - updatedMs;
+  if (ageMs <= 0) return false;
+  return ageMs >= getRemoteWatchStaleAfterMs(device.intervalSec, options?.projectIntervalSec);
+}
+
+export function partitionRemoteWatchDevices(
+  devices?: readonly RemoteWatchDeviceInfo[] | null,
+  options?: {
+    projectIntervalSec?: number | null;
+    nowMs?: number;
+  },
+): {
+  allActive: RemoteWatchDeviceInfo[];
+  live: RemoteWatchDeviceInfo[];
+  stale: RemoteWatchDeviceInfo[];
+} {
+  const allActive = (devices ?? []).filter((d) => d.active);
+  const live: RemoteWatchDeviceInfo[] = [];
+  const stale: RemoteWatchDeviceInfo[] = [];
+  for (const d of allActive) {
+    if (isRemoteWatchDeviceStale(d, options)) {
+      stale.push(d);
+    } else {
+      live.push(d);
+    }
+  }
+  return { allActive, live, stale };
 }
 
 function normalizePortableProjectForCompare(p: PortableProjectSyncEntry): Record<string, unknown> {
@@ -387,7 +462,15 @@ function projectWatchDevicesDifferForDevice(
   if (!key) return false;
   const entryA = (a?.watchDevices ?? []).find((d) => normalizeWatchDeviceKey(d.deviceName) === key);
   const entryB = (b?.watchDevices ?? []).find((d) => normalizeWatchDeviceKey(d.deviceName) === key);
-  return Boolean(entryA?.active) !== Boolean(entryB?.active);
+  if (Boolean(entryA?.active) !== Boolean(entryB?.active)) return true;
+  if (!entryA?.active || !entryB?.active) return false;
+  if ((entryA.intervalSec ?? 0) !== (entryB.intervalSec ?? 0)) return true;
+  const tsA = Date.parse(entryA.updatedAt || '');
+  const tsB = Date.parse(entryB.updatedAt || '');
+  if (Number.isFinite(tsA) && Number.isFinite(tsB) && Math.abs(tsA - tsB) >= 30_000) {
+    return true;
+  }
+  return false;
 }
 
 export function hasWatchPresenceDifference(
@@ -449,16 +532,29 @@ export function buildPortableProjectsList(
 
     const mergedDevices = mergeWatchDevicesLists(prev?.watchDevices, proj.remoteWatchDevices);
     const isOwnWatchActive = proj.policy === 'watch' && Boolean(proj.watchState?.running);
+    const ownIntervalSec = Math.max(15, Math.round(proj.watchConfig?.intervalSec ?? 60));
     if (ownKey) {
       const existingOwn = mergedDevices.find(
         (d) => normalizeWatchDeviceKey(d.deviceName) === ownKey,
       );
       if (isOwnWatchActive) {
+        let nextUpdatedAt = existingOwn?.active
+          ? existingOwn.updatedAt
+          : (proj.watchState?.lastCheckAt || nowIso);
+        if (existingOwn?.active && proj.watchState?.lastCheckAt) {
+          const prevMs = Date.parse(existingOwn.updatedAt || '');
+          const checkMs = Date.parse(proj.watchState.lastCheckAt);
+          const minStepMs = Math.max(45_000, getWatchHeartbeatIntervalMs(ownIntervalSec) - 10_000);
+          if (Number.isFinite(checkMs) && (!Number.isFinite(prevMs) || checkMs - prevMs >= minStepMs)) {
+            nextUpdatedAt = proj.watchState.lastCheckAt;
+          }
+        }
         const updatedOwn: RemoteWatchDeviceInfo = {
           deviceName: cleanOwnName,
           platform: currentPlatform,
           active: true,
-          updatedAt: existingOwn?.active ? existingOwn.updatedAt : nowIso,
+          updatedAt: nextUpdatedAt,
+          intervalSec: ownIntervalSec,
         };
         const rest = mergedDevices.filter(
           (d) => normalizeWatchDeviceKey(d.deviceName) !== ownKey,
@@ -470,6 +566,7 @@ export function buildPortableProjectsList(
           platform: currentPlatform,
           active: false,
           updatedAt: nowIso,
+          intervalSec: ownIntervalSec,
         };
         const rest = mergedDevices.filter(
           (d) => normalizeWatchDeviceKey(d.deviceName) !== ownKey,
@@ -3605,7 +3702,7 @@ export type SyncWriteGuardAction =
   | { action: 'write'; reason: string }
   | { action: 'noop'; reason: string }
   | { action: 'pull_only'; reason: string; blockedByNewerAppVersion?: boolean }
-  | { action: 'merge_and_write'; mergedJson: string; reason: string }
+  | { action: 'merge_and_write'; mergedJson: string; reason: string; isPureWatchPresenceUpdate?: boolean }
   | { action: 'conflict'; analysis: SyncConflictAnalysis; reason: string };
 
 /**
@@ -3659,6 +3756,7 @@ export function analyzeSyncWriteGuard(input: {
         action: 'merge_and_write',
         mergedJson: JSON.stringify(updatedPayload),
         reason: 'Обновлён статус Watch этого устройства без перезаписи настроек.',
+        isPureWatchPresenceUpdate: true,
       };
     }
     return { action: 'noop', reason: 'Локальные настройки уже совпадают с файлом на диске.' };

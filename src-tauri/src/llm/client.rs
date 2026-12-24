@@ -28,6 +28,26 @@ pub struct DiscoveredModelMeta {
     pub supports_pdf: Option<bool>,
     #[serde(default)]
     pub supports_text: Option<bool>,
+    #[serde(default)]
+    pub ttl_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunningLocalModelEntry {
+    pub model: String,
+    #[serde(default)]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalRunningModelsProbe {
+    pub supported: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub models: Vec<RunningLocalModelEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -397,6 +417,21 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
             supports_audio = Some(b);
         }
 
+        let ttl_sec = [
+            item.get("ttl").and_then(|v| v.as_u64()),
+            item.get("ttl_sec").and_then(|v| v.as_u64()),
+            item.get("ttl_seconds").and_then(|v| v.as_u64()),
+            item.pointer("/meta/llamaswap/ttl").and_then(|v| v.as_u64()),
+            item.pointer("/meta/llamaswap/ttl_sec").and_then(|v| v.as_u64()),
+            item.pointer("/meta/ttl").and_then(|v| v.as_u64()),
+            item.pointer("/meta/ttl_sec").and_then(|v| v.as_u64()),
+            item.pointer("/metadata/ttl").and_then(|v| v.as_u64()),
+            item.pointer("/metadata/ttl_sec").and_then(|v| v.as_u64()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| *v > 0);
+
         out.push(DiscoveredModelMeta {
             id,
             supports_thinking,
@@ -407,6 +442,7 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
             supports_video,
             supports_pdf,
             supports_text,
+            ttl_sec,
         });
     }
     out
@@ -1110,6 +1146,120 @@ impl LlmHttpClient {
             context_length: n_ctx,
             reasoning_efforts: efforts,
         })
+    }
+
+    async fn fetch_optional_json_short(
+        &self,
+        url: &str,
+        api_key: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        let mut req = self
+            .http
+            .get(url)
+            .header("Accept", "application/json")
+            .timeout(Duration::from_millis(1600));
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<serde_json::Value>().await.ok()
+    }
+
+    /// Probes local inference servers (llama-swap `/running`, Ollama `/api/ps`) for models
+    /// currently loaded in VRAM/memory so Watch AI can reuse them without forcing an unload/reload.
+    pub async fn fetch_running_local_models(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+    ) -> LocalRunningModelsProbe {
+        let normalized = normalize_base_url(base_url);
+        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+            return LocalRunningModelsProbe::default();
+        }
+        let root = normalized
+            .trim_end_matches("/openai/v1")
+            .trim_end_matches("/v1")
+            .trim_end_matches('/');
+
+        if let Some(body) = self
+            .fetch_optional_json_short(&format!("{root}/running"), api_key)
+            .await
+        {
+            if let Some(arr) = body.get("running").and_then(|v| v.as_array()) {
+                let mut models = Vec::new();
+                for item in arr {
+                    let Some(name) = item
+                        .get("model")
+                        .or_else(|| item.get("id"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let state = item
+                        .get("state")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_ascii_lowercase());
+                    if matches!(
+                        state.as_deref(),
+                        Some("stopped" | "unloaded" | "stopping")
+                    ) {
+                        continue;
+                    }
+                    models.push(RunningLocalModelEntry {
+                        model: name.to_string(),
+                        state,
+                        expires_at: None,
+                    });
+                }
+                return LocalRunningModelsProbe {
+                    supported: true,
+                    source: Some("llama-swap".to_string()),
+                    models,
+                };
+            }
+        }
+
+        if let Some(body) = self
+            .fetch_optional_json_short(&format!("{root}/api/ps"), api_key)
+            .await
+        {
+            if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+                let mut models = Vec::new();
+                for item in arr {
+                    let Some(name) = item
+                        .get("name")
+                        .or_else(|| item.get("model"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let expires_at = item
+                        .get("expires_at")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    models.push(RunningLocalModelEntry {
+                        model: name.to_string(),
+                        state: Some("ready".to_string()),
+                        expires_at,
+                    });
+                }
+                return LocalRunningModelsProbe {
+                    supported: true,
+                    source: Some("ollama".to_string()),
+                    models,
+                };
+            }
+        }
+
+        LocalRunningModelsProbe::default()
     }
 
     async fn try_fetch_models_detailed_once(

@@ -1,5 +1,6 @@
 import type {
   AgentPolicy,
+  ModelCapabilityRecord,
   ProjectSession,
   ProjectTaskPlan,
   ProjectWatchConfig,
@@ -10,7 +11,13 @@ import type {
   WatchAiBusyBehavior,
 } from '../types/mwai';
 import { isLocalProviderUrl } from './providerPresets';
-import { resolveDefaultModel, type DefaultModelRef } from './modelCapabilities';
+import {
+  isOcrOnlyModel,
+  isSttOnlyModel,
+  makeModelKey,
+  resolveDefaultModel,
+  type DefaultModelRef,
+} from './modelCapabilities';
 
 export const DEFAULT_WATCH_KNOWLEDGE_FOLDER = '<AppData>/mwai/projects-knowledge';
 
@@ -20,6 +27,12 @@ export const DEFAULT_WATCH_AI_INSTRUCTIONS =
 export const DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC = 180;
 export const MIN_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC = 15;
 export const MAX_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC = 900;
+
+export const DEFAULT_WATCH_AI_REUSE_RECENT_LOCAL = true;
+export const DEFAULT_WATCH_AI_RECENT_LOCAL_WINDOW_SEC = 300;
+export const MIN_WATCH_AI_RECENT_LOCAL_WINDOW_SEC = 15;
+export const MAX_WATCH_AI_RECENT_LOCAL_WINDOW_SEC = 3600;
+export const RECENT_LOCAL_TEXT_USAGE_STORAGE_KEY = 'mwai_recent_local_text_usages_v1';
 
 export function createDefaultWatchAiAnalysisConfig(): WatchAiAnalysisConfig {
   return {
@@ -38,6 +51,8 @@ export function createDefaultWatchAiAnalysisConfig(): WatchAiAnalysisConfig {
     customInstructions: '',
     onProviderBusy: 'wait',
     busyWaitTimeoutSec: DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
+    reuseRecentLocalModel: DEFAULT_WATCH_AI_REUSE_RECENT_LOCAL,
+    recentLocalModelWindowSec: DEFAULT_WATCH_AI_RECENT_LOCAL_WINDOW_SEC,
   };
 }
 
@@ -51,6 +66,15 @@ export function normalizeWatchAiBusyWaitTimeoutSec(raw: unknown): number {
   return Math.max(
     MIN_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
     Math.min(MAX_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC, Math.round(num)),
+  );
+}
+
+export function normalizeWatchAiRecentLocalWindowSec(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num)) return DEFAULT_WATCH_AI_RECENT_LOCAL_WINDOW_SEC;
+  return Math.max(
+    MIN_WATCH_AI_RECENT_LOCAL_WINDOW_SEC,
+    Math.min(MAX_WATCH_AI_RECENT_LOCAL_WINDOW_SEC, Math.round(num)),
   );
 }
 
@@ -72,6 +96,13 @@ export function normalizeWatchAiAnalysisConfig(
       typeof raw.customInstructions === 'string' ? raw.customInstructions : '',
     onProviderBusy: normalizeWatchAiBusyBehavior(raw.onProviderBusy),
     busyWaitTimeoutSec: normalizeWatchAiBusyWaitTimeoutSec(raw.busyWaitTimeoutSec),
+    reuseRecentLocalModel:
+      typeof raw.reuseRecentLocalModel === 'boolean'
+        ? raw.reuseRecentLocalModel
+        : base.reuseRecentLocalModel,
+    recentLocalModelWindowSec: normalizeWatchAiRecentLocalWindowSec(
+      raw.recentLocalModelWindowSec,
+    ),
   };
 }
 
@@ -172,13 +203,186 @@ export async function waitForWatchAiProviderSlot(params: {
   }
 }
 
+export interface RecentLocalTextUsage {
+  providerId: string;
+  model: string;
+  usedAt: number;
+}
+
+export interface RunningLocalModelEntry {
+  model: string;
+  state?: string;
+  expiresAtMs?: number | null;
+}
+
+export interface LocalProviderRunningSnapshot {
+  supported: boolean;
+  source?: 'llama-swap' | 'ollama' | 'unknown';
+  models: RunningLocalModelEntry[];
+}
+
+export function isLocalProviderConfig(
+  prov: Pick<ProviderConfig, 'isOnline' | 'baseUrl'>,
+): boolean {
+  return !prov.isOnline || isLocalProviderUrl(prov.baseUrl);
+}
+
+export function isEligibleLocalTextModel(
+  modelId: string,
+  cap?: Partial<ModelCapabilityRecord> | null,
+): boolean {
+  const clean = (modelId || '').trim();
+  if (!clean) return false;
+  if (isSttOnlyModel(clean, cap)) return false;
+  if (isOcrOnlyModel(clean, cap)) return false;
+  if (cap?.supportsText === false) return false;
+  if (/embedding|rerank|moderation|dall-e|imagen|whisper|tts/i.test(clean)) return false;
+  return true;
+}
+
+export function recordRecentLocalTextUsage(
+  existing: Record<string, RecentLocalTextUsage>,
+  provider: Pick<ProviderConfig, 'id' | 'isOnline' | 'baseUrl'>,
+  modelId: string,
+  cap?: Partial<ModelCapabilityRecord> | null,
+  nowMs = Date.now(),
+): Record<string, RecentLocalTextUsage> {
+  if (!provider?.id || !isLocalProviderConfig(provider)) return existing;
+  if (!isEligibleLocalTextModel(modelId, cap)) return existing;
+  const cleanModel = modelId.trim();
+  const prev = existing[provider.id];
+  if (prev && prev.model === cleanModel && Math.abs(nowMs - prev.usedAt) < 1000) {
+    return existing;
+  }
+  return {
+    ...existing,
+    [provider.id]: {
+      providerId: provider.id,
+      model: cleanModel,
+      usedAt: nowMs,
+    },
+  };
+}
+
+export function loadRecentLocalTextUsages(): Record<string, RecentLocalTextUsage> {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(RECENT_LOCAL_TEXT_USAGE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, Partial<RecentLocalTextUsage>>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Record<string, RecentLocalTextUsage> = {};
+    for (const [provId, entry] of Object.entries(parsed)) {
+      if (
+        entry &&
+        typeof entry.model === 'string' &&
+        entry.model.trim() &&
+        typeof entry.usedAt === 'number' &&
+        Number.isFinite(entry.usedAt)
+      ) {
+        out[provId] = {
+          providerId: entry.providerId?.trim() || provId,
+          model: entry.model.trim(),
+          usedAt: entry.usedAt,
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveRecentLocalTextUsages(
+  usages: Record<string, RecentLocalTextUsage>,
+): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(
+      RECENT_LOCAL_TEXT_USAGE_STORAGE_KEY,
+      JSON.stringify(usages),
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+/**
+ * Parses live running/loaded model payloads from local inference servers:
+ * - llama-swap GET /running: `{ running: [{ model, state }] }`
+ * - Ollama GET /api/ps: `{ models: [{ name, model, expires_at }] }`
+ */
+export function parseRunningLocalModelsPayload(
+  payload: unknown,
+  nowMs = Date.now(),
+): LocalProviderRunningSnapshot {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { supported: false, models: [] };
+  }
+  const obj = payload as Record<string, unknown>;
+
+  if (Array.isArray(obj.running)) {
+    const models: RunningLocalModelEntry[] = [];
+    for (const item of obj.running) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const model =
+        typeof rec.model === 'string'
+          ? rec.model.trim()
+          : typeof rec.id === 'string'
+            ? rec.id.trim()
+            : '';
+      if (!model) continue;
+      const state = typeof rec.state === 'string' ? rec.state.trim().toLowerCase() : undefined;
+      if (state && (state === 'stopped' || state === 'unloaded' || state === 'stopping')) {
+        continue;
+      }
+      models.push({ model, state });
+    }
+    return { supported: true, source: 'llama-swap', models };
+  }
+
+  if (Array.isArray(obj.models)) {
+    const models: RunningLocalModelEntry[] = [];
+    for (const item of obj.models) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const model =
+        typeof rec.name === 'string'
+          ? rec.name.trim()
+          : typeof rec.model === 'string'
+            ? rec.model.trim()
+            : '';
+      if (!model) continue;
+      let expiresAtMs: number | null = null;
+      if (typeof rec.expires_at === 'string' && rec.expires_at.trim()) {
+        const parsedTs = Date.parse(rec.expires_at);
+        if (Number.isFinite(parsedTs)) {
+          if (parsedTs <= nowMs) continue;
+          expiresAtMs = parsedTs;
+        }
+      }
+      models.push({
+        model,
+        state: 'ready',
+        ...(expiresAtMs !== null ? { expiresAtMs } : {}),
+      });
+    }
+    return { supported: true, source: 'ollama', models };
+  }
+
+  return { supported: false, models: [] };
+}
+
 export type WatchAiTargetResolution =
   | {
       ok: true;
       provider: ProviderConfig;
       model: string;
-      source: 'manual' | 'device_default' | 'auto_local';
+      source: 'manual' | 'device_default' | 'auto_local' | 'recent_local';
       label: string;
+      replacedModel?: string;
+      recentReason?: string;
     }
   | {
       ok: false;
@@ -187,16 +391,15 @@ export type WatchAiTargetResolution =
       reason: string;
     };
 
-export function resolveWatchAiTarget(params: {
-  config?: Partial<WatchAiAnalysisConfig> | null;
+function resolveBaseWatchAiTarget(params: {
+  cfg: WatchAiAnalysisConfig;
   providers: ProviderConfig[];
   selectedProviderId?: string;
   selectedModel?: string;
   favoriteModelKeys?: string[];
   defaultModel?: DefaultModelRef | null;
 }): WatchAiTargetResolution {
-  const cfg = normalizeWatchAiAnalysisConfig(params.config);
-  const providers = Array.isArray(params.providers) ? params.providers : [];
+  const { cfg, providers } = params;
   const favSet = new Set(params.favoriteModelKeys ?? []);
 
   const pickModelForProvider = (
@@ -322,6 +525,121 @@ export function resolveWatchAiTarget(params: {
     source: 'auto_local',
     label: `${chosenModel} · ${chosenProvider.name}`,
   };
+}
+
+export function resolveWatchAiTarget(params: {
+  config?: Partial<WatchAiAnalysisConfig> | null;
+  providers: ProviderConfig[];
+  selectedProviderId?: string;
+  selectedModel?: string;
+  favoriteModelKeys?: string[];
+  defaultModel?: DefaultModelRef | null;
+  recentLocalTextUsages?: Record<string, RecentLocalTextUsage>;
+  liveRunningModelsByProvider?: Record<string, LocalProviderRunningSnapshot>;
+  capabilityCache?: Record<string, ModelCapabilityRecord>;
+  nowMs?: number;
+}): WatchAiTargetResolution {
+  const cfg = normalizeWatchAiAnalysisConfig(params.config);
+  const providers = Array.isArray(params.providers) ? params.providers : [];
+  const baseTarget = resolveBaseWatchAiTarget({
+    cfg,
+    providers,
+    selectedProviderId: params.selectedProviderId,
+    selectedModel: params.selectedModel,
+    favoriteModelKeys: params.favoriteModelKeys,
+    defaultModel: params.defaultModel,
+  });
+
+  if (!baseTarget.ok) return baseTarget;
+  if (cfg.reuseRecentLocalModel === false) return baseTarget;
+  if (!isLocalProviderConfig(baseTarget.provider)) return baseTarget;
+
+  const provId = baseTarget.provider.id;
+  const usage = params.recentLocalTextUsages?.[provId];
+  if (!usage || !usage.model) return baseTarget;
+
+  const candidateModel = usage.model.trim();
+  if (!candidateModel || candidateModel === baseTarget.model) return baseTarget;
+
+  if (
+    Array.isArray(baseTarget.provider.models) &&
+    baseTarget.provider.models.length > 0 &&
+    !baseTarget.provider.models.includes(candidateModel)
+  ) {
+    return baseTarget;
+  }
+
+  const capKey = makeModelKey(provId, candidateModel);
+  const cap = params.capabilityCache?.[capKey];
+  if (!isEligibleLocalTextModel(candidateModel, cap)) {
+    return baseTarget;
+  }
+
+  const nowMs = params.nowMs ?? Date.now();
+  const ageMs = nowMs - usage.usedAt;
+  if (!Number.isFinite(ageMs) || ageMs < 0) return baseTarget;
+
+  const liveSnapshot = params.liveRunningModelsByProvider?.[provId];
+  if (liveSnapshot?.supported) {
+    const isModelActive = (targetModelId: string) =>
+      liveSnapshot.models.find(
+        (m) =>
+          m.model === targetModelId &&
+          (m.expiresAtMs == null || m.expiresAtMs > nowMs),
+      );
+
+    // If the configured Watch model itself is already loaded in VRAM, no unload/reload is needed
+    if (isModelActive(baseTarget.model)) {
+      return baseTarget;
+    }
+
+    const activeRecent = isModelActive(candidateModel);
+    if (activeRecent) {
+      const sourceLabel =
+        liveSnapshot.source === 'ollama'
+          ? 'активна в Ollama (/api/ps)'
+          : liveSnapshot.source === 'llama-swap'
+            ? 'загружена в llama-swap (/running)'
+            : 'подтверждена активной на сервере';
+      return {
+        ok: true,
+        provider: baseTarget.provider,
+        model: candidateModel,
+        source: 'recent_local',
+        label: `${candidateModel} · ${baseTarget.provider.name}`,
+        replacedModel: baseTarget.model,
+        recentReason: sourceLabel,
+      };
+    }
+
+    // Live running endpoint responded reliably and the recent model is NOT in memory anymore
+    return baseTarget;
+  }
+
+  // Fallback when server does not expose live loaded models: use discovered model TTL if available, otherwise manual window
+  const modelTtlSec =
+    typeof cap?.ttlSec === 'number' && Number.isFinite(cap.ttlSec) && cap.ttlSec > 0
+      ? Math.round(cap.ttlSec)
+      : null;
+  const effectiveWindowSec =
+    modelTtlSec ??
+    normalizeWatchAiRecentLocalWindowSec(cfg.recentLocalModelWindowSec);
+
+  if (ageMs <= effectiveWindowSec * 1000) {
+    return {
+      ok: true,
+      provider: baseTarget.provider,
+      model: candidateModel,
+      source: 'recent_local',
+      label: `${candidateModel} · ${baseTarget.provider.name}`,
+      replacedModel: baseTarget.model,
+      recentReason: modelTtlSec
+        ? `TTL модели ${modelTtlSec} с`
+        : `окно ${effectiveWindowSec} с на устройстве`,
+    };
+  }
+
+  return baseTarget;
 }
 
 function isCiNoiseLineTs(line: string): boolean {

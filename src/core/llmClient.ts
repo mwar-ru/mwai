@@ -54,6 +54,7 @@ export interface DiscoveredModelMeta {
   supports_video?: boolean | null;
   supports_pdf?: boolean | null;
   supports_text?: boolean | null;
+  ttl_sec?: number | null;
 }
 
 export interface StartStreamResponse {
@@ -288,6 +289,17 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
   if (typeof llamaMetaObj?.vision === 'boolean') supportsVision = llamaMetaObj.vision;
   if (typeof llamaMetaObj?.audio === 'boolean') supportsAudio = llamaMetaObj.audio;
 
+  const ttlSec =
+    pickPositiveNum(rec.ttl) ??
+    pickPositiveNum(rec.ttl_sec) ??
+    pickPositiveNum(rec.ttl_seconds) ??
+    pickPositiveNum(llamaSwapObj?.ttl) ??
+    pickPositiveNum(llamaSwapObj?.ttl_sec) ??
+    pickPositiveNum(llamaMetaObj?.ttl) ??
+    pickPositiveNum(llamaMetaObj?.ttl_sec) ??
+    pickPositiveNum(metaObj?.ttl) ??
+    pickPositiveNum(metaObj?.ttl_sec);
+
   return {
     id,
     supports_thinking: supportsThinking,
@@ -298,6 +310,7 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
     supports_video: supportsVideo,
     supports_pdf: supportsPdf,
     supports_text: supportsText,
+    ...(ttlSec !== null ? { ttl_sec: Math.round(ttlSec) } : {}),
   };
 }
 

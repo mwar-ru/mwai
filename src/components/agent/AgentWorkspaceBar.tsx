@@ -97,6 +97,7 @@ import {
   FILES_AUTO_SINGLE_WIDTH_PX,
   type WorkspacePaneKind,
 } from '../../core/splitLayout';
+import { partitionRemoteWatchDevices } from '../../core/settingsSync';
 import {
   findFileNodeByPath,
   loadProjectFileTreeState,
@@ -202,6 +203,18 @@ export function AgentWorkspaceBar({
     git: isWideMultiColumn ? Boolean(desktopPanels?.git) : sideTab === 'git',
   };
 
+  const hasRemoteWatch = useMemo(
+    () => (project.remoteWatchDevices ?? []).some((d) => d.active),
+    [project.remoteWatchDevices],
+  );
+  const [watchNowMs, setWatchNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    setWatchNowMs(Date.now());
+    if (!hasRemoteWatch) return;
+    const timer = window.setInterval(() => setWatchNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(timer);
+  }, [hasRemoteWatch]);
+
   useEffect(() => {
     const el = barRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
@@ -304,7 +317,8 @@ export function AgentWorkspaceBar({
     project.policy === 'plan' ||
     project.policy === 'watch' ||
     Boolean(project.ciWatch) ||
-    pendingApprovals.length > 0;
+    pendingApprovals.length > 0 ||
+    (project.remoteWatchDevices ?? []).some((d) => d.active);
 
   if (bannersOnly && !hasAnyBanner) return null;
 
@@ -586,7 +600,10 @@ export function AgentWorkspaceBar({
 
       {/* Watch / Слежение persistent read-only monitoring banner (hidden when already rendered inline in wide TopBar) */}
       {project.policy === 'watch' && !hideWatchBannerWhenInTopBar && (() => {
-        const remoteWatchList = (project.remoteWatchDevices ?? []).filter((d) => d.active);
+        const partitionedRemote = partitionRemoteWatchDevices(project.remoteWatchDevices, {
+          projectIntervalSec: project.watchConfig?.intervalSec,
+          nowMs: watchNowMs,
+        });
         return (
         <div
           data-testid="agent-watch-banner"
@@ -610,9 +627,11 @@ export function AgentWorkspaceBar({
               <span className="truncate font-semibold">
                 Watch ({project.watchState?.running ? 'активен' : 'пауза'})
                 {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
-                {remoteWatchList.length > 0
-                  ? ` · также на ${remoteWatchList.map((d) => d.deviceName).join(', ')}`
-                  : ''}
+                {partitionedRemote.live.length > 0
+                  ? ` · также на ${partitionedRemote.live.map((d) => d.deviceName).join(', ')}`
+                  : partitionedRemote.stale.length > 0
+                    ? ` · нет пинга от ${partitionedRemote.stale.map((d) => d.deviceName).join(', ')}`
+                    : ''}
               </span>
               <span className="hidden md:inline truncate opacity-80">
                 {project.watchState?.lastSummary
@@ -632,9 +651,11 @@ export function AgentWorkspaceBar({
               <span className="truncate font-semibold">
                 Watch ({project.watchState?.running ? 'активен' : 'пауза'})
                 {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
-                {remoteWatchList.length > 0
-                  ? ` · также на ${remoteWatchList.map((d) => d.deviceName).join(', ')}`
-                  : ''}
+                {partitionedRemote.live.length > 0
+                  ? ` · также на ${partitionedRemote.live.map((d) => d.deviceName).join(', ')}`
+                  : partitionedRemote.stale.length > 0
+                    ? ` · нет пинга от ${partitionedRemote.stale.map((d) => d.deviceName).join(', ')}`
+                    : ''}
               </span>
               <span className="hidden md:inline truncate opacity-80">
                 {project.watchState?.lastSummary
@@ -718,24 +739,57 @@ export function AgentWorkspaceBar({
       {/* Remote-device Watch notice (shown when Watch is already active on another synced device) */}
       {(project.remoteWatchDevices ?? []).some((d) => d.active) &&
         (project.policy !== 'watch' || hideWatchBannerWhenInTopBar) && (() => {
-          const remoteWatchList = (project.remoteWatchDevices ?? []).filter((d) => d.active);
+          const { allActive, live, stale } = partitionRemoteWatchDevices(
+            project.remoteWatchDevices,
+            { projectIntervalSec: project.watchConfig?.intervalSec, nowMs: watchNowMs },
+          );
+          if (allActive.length === 0) return null;
+          const allStale = live.length === 0;
           const localWatchActive = project.policy === 'watch' && Boolean(project.watchState?.running);
           return (
             <div
               data-testid="remote-watch-indicator"
-              className="flex flex-wrap items-center justify-between gap-2 border-t border-sky-300/60 bg-sky-50/75 px-3 py-1 text-[0.71875rem] text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/25 dark:text-sky-200"
+              data-watch-stale={allStale ? 'true' : 'false'}
+              className={`flex flex-wrap items-center justify-between gap-2 border-t px-3 py-1 text-[0.71875rem] ${
+                allStale
+                  ? 'border-slate-300/60 bg-slate-100/80 text-slate-500 dark:border-slate-700/60 dark:bg-slate-900/50 dark:text-slate-400'
+                  : 'border-sky-300/60 bg-sky-50/75 text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/25 dark:text-sky-200'
+              }`}
             >
               <div className="flex min-w-0 items-center gap-1.5">
-                <Eye className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                <Eye
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    allStale
+                      ? 'text-slate-400 dark:text-slate-500'
+                      : 'text-sky-600 dark:text-sky-400'
+                  }`}
+                />
                 <span className="truncate">
-                  Watch уже включён на другом устройстве:{' '}
-                  <strong>{remoteWatchList.map((d) => d.deviceName).join(', ')}</strong>
+                  {allStale ? (
+                    <>
+                      Watch на другом устройстве не отвечает (вероятно выключено):{' '}
+                      <strong>{stale.map((d) => d.deviceName).join(', ')}</strong>
+                    </>
+                  ) : (
+                    <>
+                      Watch уже включён на другом устройстве:{' '}
+                      <strong>{live.map((d) => d.deviceName).join(', ')}</strong>
+                      {stale.length > 0 && (
+                        <span className="text-slate-500 dark:text-slate-400">
+                          {' '}
+                          (нет пинга: {stale.map((d) => d.deviceName).join(', ')})
+                        </span>
+                      )}
+                    </>
+                  )}
                 </span>
               </div>
               <span className="shrink-0 text-[0.65625rem] opacity-80">
                 {localWatchActive
                   ? 'На этом устройстве Watch тоже активен'
-                  : 'На этом устройстве настраивается локально'}
+                  : allStale
+                    ? 'Пропущено несколько проверок подряд'
+                    : 'На этом устройстве настраивается локально'}
               </span>
             </div>
           );

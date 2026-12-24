@@ -335,18 +335,25 @@ export function mergeDiscoveredCapabilities(
       };
     };
 
+    const discoveredTtlSec =
+      typeof meta.ttl_sec === 'number' && Number.isFinite(meta.ttl_sec) && meta.ttl_sec > 0
+        ? Math.round(meta.ttl_sec)
+        : undefined;
+
     if (prev && preserveExisting) {
       const needsCtx = Boolean(meta.context_length && !prev.contextLength);
+      const needsTtl = Boolean(discoveredTtlSec && prev.ttlSec !== discoveredTtlSec);
       const needsMod =
         (typeof meta.supports_vision === 'boolean' && prev.supportsVision !== meta.supports_vision) ||
         (typeof meta.supports_audio === 'boolean' && prev.supportsAudio !== meta.supports_audio) ||
         (typeof meta.supports_video === 'boolean' && prev.supportsVideo !== meta.supports_video) ||
         (typeof meta.supports_pdf === 'boolean' && prev.supportsPdf !== meta.supports_pdf) ||
         (typeof meta.supports_text === 'boolean' && prev.supportsText !== meta.supports_text);
-      if (needsCtx || needsMod) {
+      if (needsCtx || needsTtl || needsMod) {
         next[key] = {
           ...prev,
           ...(needsCtx ? { contextLength: meta.context_length ?? undefined } : {}),
+          ...(needsTtl ? { ttlSec: discoveredTtlSec } : {}),
           ...(needsMod ? mergeModalities(prev) : {}),
           updatedAt: now,
         };
@@ -381,6 +388,7 @@ export function mergeDiscoveredCapabilities(
         supportedLevels,
         source: observedThinking ? 'observed' : 'api_metadata',
         contextLength: meta.context_length ?? prev?.contextLength,
+        ttlSec: discoveredTtlSec ?? prev?.ttlSec,
         ...mergeModalities(prev),
         updatedAt: now,
       };
@@ -389,12 +397,18 @@ export function mergeDiscoveredCapabilities(
       next[key] = {
         ...inferred,
         contextLength: meta.context_length ?? inferred.contextLength,
+        ttlSec: discoveredTtlSec ?? inferred.ttlSec,
         ...mergeModalities(inferred),
       };
-    } else if ((meta.context_length && meta.context_length !== prev.contextLength) || hasMetaModalities) {
+    } else if (
+      (meta.context_length && meta.context_length !== prev.contextLength) ||
+      (discoveredTtlSec && discoveredTtlSec !== prev.ttlSec) ||
+      hasMetaModalities
+    ) {
       next[key] = {
         ...prev,
         contextLength: meta.context_length ?? prev.contextLength,
+        ttlSec: discoveredTtlSec ?? prev.ttlSec,
         ...(hasMetaModalities ? mergeModalities(prev) : {}),
         updatedAt: now,
       };
@@ -495,6 +509,7 @@ export function learnCapabilityFromResponse(
         supportedLevels: levels,
         source: 'observed',
         contextLength: prev?.contextLength,
+        ttlSec: prev?.ttlSec,
         supportsVision: prev?.supportsVision,
         supportsAudio: prev?.supportsAudio,
         supportsVideo: prev?.supportsVideo,
@@ -521,6 +536,7 @@ export function learnCapabilityFromResponse(
         supportedLevels: ['none'],
         source: 'observed',
         contextLength: prev?.contextLength,
+        ttlSec: prev?.ttlSec,
         supportsVision: prev?.supportsVision,
         supportsAudio: prev?.supportsAudio,
         supportsVideo: prev?.supportsVideo,
@@ -760,6 +776,7 @@ export function learnSupportedReasoningLevelsFromError(
       supportedLevels: levels,
       source: 'observed',
       contextLength: prev?.contextLength,
+      ttlSec: prev?.ttlSec,
       supportsVision: prev?.supportsVision,
       supportsAudio: prev?.supportsAudio,
       supportsVideo: prev?.supportsVideo,

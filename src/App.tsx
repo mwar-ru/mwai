@@ -251,6 +251,7 @@ import {
   ensurePollinationsProvider,
   extractRemoteActiveWatchDevices,
   findMissingOsPathAliases,
+  getWatchHeartbeatIntervalMs,
   haveSamePortableContent,
   isPathCompatibleWithPlatform,
   parseAndMergePortableSettings,
@@ -430,17 +431,24 @@ import {
   createDefaultWatchState,
   extractShortAiSummaryForChat,
   formatPlanMarkdown,
+  isLocalProviderConfig,
   isProviderBusyErrorMessage,
   isReadOnlyAgentPolicy,
+  loadRecentLocalTextUsages,
   normalizeRemoteRepoInput,
   normalizeWatchAiAnalysisConfig,
+  parseRunningLocalModelsPayload,
   readKnowledgeDocLocalMirror,
+  recordRecentLocalTextUsage,
   renderWatchDigestMarkdown,
   resolveWatchAiTarget,
   sanitizeProjectSlug,
   saveKnowledgeDocLocalMirror,
+  saveRecentLocalTextUsages,
   shouldRunWatchAiAnalysis,
   waitForWatchAiProviderSlot,
+  type LocalProviderRunningSnapshot,
+  type RecentLocalTextUsage,
 } from './core/watchKnowledge';
 import {
   appendTelegramHookLog,
@@ -1313,6 +1321,29 @@ export default function App() {
   const localOcrConfigRef = useRef<LocalOcrConfig>(localOcrConfig);
   localOcrConfigRef.current = localOcrConfig;
   const [recentModels, setRecentModels] = useState<RecentModelEntry[]>(() => loadRecentModels());
+  const [recentLocalTextUsages, setRecentLocalTextUsages] = useState<
+    Record<string, RecentLocalTextUsage>
+  >(() => loadRecentLocalTextUsages());
+  const recentLocalTextUsagesRef = useRef<Record<string, RecentLocalTextUsage>>(
+    recentLocalTextUsages,
+  );
+  recentLocalTextUsagesRef.current = recentLocalTextUsages;
+
+  const recordLocalTextModelActivity = (
+    provider: Pick<ProviderConfig, 'id' | 'isOnline' | 'baseUrl'>,
+    modelId: string,
+    usedAtMs = Date.now(),
+  ) => {
+    const cap = capabilityCacheRef.current[`${provider.id}::${modelId}`];
+    setRecentLocalTextUsages((prev) => {
+      const next = recordRecentLocalTextUsage(prev, provider, modelId, cap, usedAtMs);
+      if (next === prev) return prev;
+      recentLocalTextUsagesRef.current = next;
+      saveRecentLocalTextUsages(next);
+      return next;
+    });
+  };
+
   const [telegramHookLogs, setTelegramHookLogs] = useState<TelegramHookLogEntry[]>(() =>
     loadTelegramHookLogs(),
   );
@@ -3091,6 +3122,7 @@ export default function App() {
         getOwnPlatformPathsSig(curSettings) !== hydrationBaselinePathsSigRef.current;
 
       let prebuiltWriteJson: string | null = null;
+      let isPureWatchPresenceWrite = false;
       if (!opts?.forceOverwrite && existingDiskRaw && diskPayload) {
         try {
           const localPayload = buildCurrentPortablePayload();
@@ -3154,6 +3186,7 @@ export default function App() {
               if (!ownPathsChanged) {
                 // Pure Watch presence update: write directly without touching unrelated settings or metadata
                 prebuiltWriteJson = guard.mergedJson;
+                isPureWatchPresenceWrite = Boolean(guard.isPureWatchPresenceUpdate);
               }
             } else {
               applyPortablePayload(guard.mergedJson, {
@@ -3189,32 +3222,34 @@ export default function App() {
 
       if (!isTauriRuntime()) {
         try {
-          const prevContent = localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
-          if (prevContent) {
-            const prevParsed = JSON.parse(prevContent) as Partial<PortableSettingsPayload>;
-            const prevDevice = prevParsed.exportedByDevice || deviceName;
-            const prevPlatform = prevParsed.sourcePlatform || latestSettings.platform;
-            const stamp = new Date().toISOString();
-            const id = `preview-bak-${Date.now()}`;
-            const existing = loadPreviewSyncBackups();
-            const prevLatestChange = prevParsed.changeHistory?.[0]?.changes?.join(', ') || '';
-            const nextEntries = [
-              {
-                meta: {
-                  file_name: `${stamp.slice(0, 19).replace(/[:T]/g, '-')}_${prevPlatform}_${prevDevice.slice(0, 18)}.json`,
-                  path: id,
-                  saved_at: prevParsed.exportedAt || stamp,
-                  device_name: prevDevice,
-                  platform: prevPlatform,
-                  size_bytes: prevContent.length,
-                  summary: prevLatestChange || 'Снимок настроек',
+          if (!isPureWatchPresenceWrite) {
+            const prevContent = localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
+            if (prevContent) {
+              const prevParsed = JSON.parse(prevContent) as Partial<PortableSettingsPayload>;
+              const prevDevice = prevParsed.exportedByDevice || deviceName;
+              const prevPlatform = prevParsed.sourcePlatform || latestSettings.platform;
+              const stamp = new Date().toISOString();
+              const id = `preview-bak-${Date.now()}`;
+              const existing = loadPreviewSyncBackups();
+              const prevLatestChange = prevParsed.changeHistory?.[0]?.changes?.join(', ') || '';
+              const nextEntries = [
+                {
+                  meta: {
+                    file_name: `${stamp.slice(0, 19).replace(/[:T]/g, '-')}_${prevPlatform}_${prevDevice.slice(0, 18)}.json`,
+                    path: id,
+                    saved_at: prevParsed.exportedAt || stamp,
+                    device_name: prevDevice,
+                    platform: prevPlatform,
+                    size_bytes: prevContent.length,
+                    summary: prevLatestChange || 'Снимок настроек',
+                  },
+                  content: prevContent,
                 },
-                content: prevContent,
-              },
-              ...existing,
-            ].slice(0, 12);
-            localStorage.setItem(PREVIEW_SYNC_BACKUPS_KEY, JSON.stringify(nextEntries));
-            setSyncBackups(nextEntries.map((e) => e.meta));
+                ...existing,
+              ].slice(0, 12);
+              localStorage.setItem(PREVIEW_SYNC_BACKUPS_KEY, JSON.stringify(nextEntries));
+              setSyncBackups(nextEntries.map((e) => e.meta));
+            }
           }
           localStorage.setItem(PREVIEW_SYNC_FILE_KEY, json);
           lastObservedDiskRawRef.current = json;
@@ -3241,8 +3276,12 @@ export default function App() {
             settingsRef.current = next;
             return next;
           });
-          const summary = `Синхронизировано без секретов (превью-зеркало ${target})`;
-          appendLog('info', 'settings::sync', summary);
+          const summary = isPureWatchPresenceWrite
+            ? 'Статус активности Watch обновлён'
+            : `Синхронизировано без секретов (превью-зеркало ${target})`;
+          if (!isPureWatchPresenceWrite) {
+            appendLog('info', 'settings::sync', summary);
+          }
           return { ok: true, summary };
         } catch (err) {
           return { ok: false, summary: formatError(err, 'Не удалось сохранить превью-конфиг.') };
@@ -3250,16 +3289,21 @@ export default function App() {
       }
 
       try {
-        const backups = await writeSyncSettingsWithBackup({
-          path: target,
-          content: json,
-          deviceName,
-          platform: latestSettings.platform,
-        });
-        if (!backups) {
-          return { ok: false, summary: 'Не удалось записать файл синхронизации.' };
+        let backups: SyncBackupMeta[] | null = null;
+        if (isPureWatchPresenceWrite) {
+          await writeAbsTextFile(target, json);
+        } else {
+          backups = await writeSyncSettingsWithBackup({
+            path: target,
+            content: json,
+            deviceName,
+            platform: latestSettings.platform,
+          });
+          if (!backups) {
+            return { ok: false, summary: 'Не удалось записать файл синхронизации.' };
+          }
+          setSyncBackups(backups);
         }
-        setSyncBackups(backups);
         lastObservedDiskRawRef.current = json;
         hydrationBaselinePayloadRef.current = parsedWritten;
         hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig(latestSettings);
@@ -3284,8 +3328,12 @@ export default function App() {
           settingsRef.current = next;
           return next;
         });
-        const summary = `Синхронизировано без секретов в ${target} (резервных копий: ${backups.length})`;
-        appendLog('info', 'settings::sync', summary);
+        const summary = isPureWatchPresenceWrite
+          ? `Обновлён Watch-пульс устройства в ${target}`
+          : `Синхронизировано без секретов в ${target} (резервных копий: ${backups?.length ?? 0})`;
+        if (!isPureWatchPresenceWrite) {
+          appendLog('info', 'settings::sync', summary);
+        }
         return { ok: true, summary };
       } catch (err) {
         return { ok: false, summary: formatError(err, 'Не удалось записать файл синхронизации.') };
@@ -3531,7 +3579,18 @@ export default function App() {
   const watchPresenceSyncSig = useMemo(
     () =>
       projects
-        .map((p) => `${p.id}:${p.policy === 'watch' && Boolean(p.watchState?.running) ? '1' : '0'}`)
+        .map((p) => {
+          const active = p.policy === 'watch' && Boolean(p.watchState?.running);
+          if (!active) return `${p.id}:0`;
+          const intervalSec = p.watchConfig?.intervalSec ?? 60;
+          const beatMs = getWatchHeartbeatIntervalMs(intervalSec);
+          const lastCheckMs = p.watchState?.lastCheckAt ? Date.parse(p.watchState.lastCheckAt) : 0;
+          const beatBucket =
+            Number.isFinite(lastCheckMs) && lastCheckMs > 0
+              ? Math.floor(lastCheckMs / beatMs)
+              : 0;
+          return `${p.id}:1:${intervalSec}:${beatBucket}`;
+        })
         .join('|'),
     [projects],
   );
@@ -3606,6 +3665,7 @@ export default function App() {
     settings.wallpaper,
     settings.wallpaperIntensity,
     settings.wallpaperSeed,
+    settings.watchAiAnalysis,
     settings.watchKnowledgeFolder,
     settings.webSearchEnabled,
     slashCommands,
@@ -3664,6 +3724,7 @@ export default function App() {
     settings.wallpaper,
     settings.wallpaperIntensity,
     settings.wallpaperSeed,
+    settings.watchAiAnalysis,
     settings.watchKnowledgeFolder,
     settings.webSearchEnabled,
     slashCommands,
@@ -7603,6 +7664,7 @@ export default function App() {
           }).catch(() => null);
           if (!snap) return null;
           if (snap.status === 'done') {
+            recordLocalTextModelActivity(provider, model);
             const text = snap.content.trim();
             return text || null;
           }
@@ -7663,6 +7725,90 @@ export default function App() {
     rawSavedPath: string;
     filename: string;
     rawFilename: string;
+  };
+
+  type RustLocalRunningProbe = {
+    supported: boolean;
+    source?: string | null;
+    models?: Array<{
+      model: string;
+      state?: string | null;
+      expires_at?: string | null;
+      expires_at_ms?: number | null;
+    }>;
+  };
+
+  const probeLocalProviderRunningModels = async (
+    provider: ProviderConfig,
+  ): Promise<LocalProviderRunningSnapshot> => {
+    if (!isLocalProviderConfig(provider)) {
+      return { supported: false, models: [] };
+    }
+    if (isTauriRuntime()) {
+      try {
+        const res = await invokeBackend<RustLocalRunningProbe>(
+          'probe_local_provider_running_models',
+          {
+            providerId: provider.id,
+            baseUrlOverride: provider.baseUrl || null,
+          },
+        );
+        if (!res?.supported) {
+          return { supported: false, models: [] };
+        }
+        const src =
+          res.source === 'llama-swap' || res.source === 'ollama' ? res.source : 'unknown';
+        return {
+          supported: true,
+          source: src,
+          models: (res.models ?? [])
+            .filter((m) => m && typeof m.model === 'string' && m.model.trim())
+            .map((m) => {
+              let expiresAtMs: number | undefined;
+              if (typeof m.expires_at_ms === 'number' && Number.isFinite(m.expires_at_ms)) {
+                expiresAtMs = m.expires_at_ms;
+              } else if (typeof m.expires_at === 'string' && m.expires_at.trim()) {
+                const parsedTs = Date.parse(m.expires_at);
+                if (Number.isFinite(parsedTs)) expiresAtMs = parsedTs;
+              }
+              return {
+                model: m.model.trim(),
+                ...(m.state ? { state: m.state } : {}),
+                ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+              };
+            }),
+        };
+      } catch {
+        return { supported: false, models: [] };
+      }
+    }
+
+    const root = provider.baseUrl
+      .trim()
+      .replace(/\/+$/, '')
+      .replace(/\/openai\/v1$/i, '')
+      .replace(/\/v1$/i, '');
+    if (!root) return { supported: false, models: [] };
+    const previewApiKey = previewKeysRef.current.get(provider.id)?.trim();
+    for (const url of [`${root}/running`, `${root}/api/ps`]) {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 1400);
+      try {
+        const resp = await fetch(url, {
+          headers: previewApiKey ? { Authorization: `Bearer ${previewApiKey}` } : undefined,
+          signal: controller.signal,
+        });
+        if (!resp.ok) continue;
+        const data = await resp.json();
+        const parsed = parseRunningLocalModelsPayload(data);
+        if (parsed.supported) return parsed;
+      } catch {
+        // Ignore unreachable probe endpoint
+      } finally {
+        window.clearTimeout(timer);
+      }
+    }
+    return { supported: false, models: [] };
   };
 
   const runWatchAiAnalysisForEvent = async (params: {
@@ -7729,32 +7875,95 @@ export default function App() {
     });
 
     const executeAndSave = async (waitForSlot: boolean): Promise<WatchAiReportResult | null> => {
-      if (!waitForSlot) {
+      const busyTimeoutMs = busyWaitTimeoutSec * 1000;
+      const waitDeadline = Date.now() + busyTimeoutMs;
+      const checkSlotFree = () =>
+        canAcquireProviderSlot(target.provider, activeSlotsRef.current).allowed;
+      if (waitForSlot && !checkSlotFree()) {
         appendLog(
           'info',
           'watch::ai',
-          `Запускаю первичный ИИ-разбор [${params.eventKind}] для «${params.projectName}» через ${target.label}…`,
+          `Провайдер «${target.provider.name}» занят — Watch ждёт завершения текущего запроса (до ${busyWaitTimeoutSec} с) для ИИ-разбора [${params.eventKind}] проекта «${params.projectName}»…`,
+        );
+        const slotWait = await waitForWatchAiProviderSlot({
+          isSlotAvailable: checkSlotFree,
+          maxWaitMs: busyTimeoutMs,
+          pollIntervalMs: 500,
+        });
+        if (!slotWait.acquired) {
+          appendLog(
+            'warn',
+            'watch::ai',
+            `Не удалось дождаться освобождения «${target.provider.name}» для ИИ-разбора [${params.eventKind}].`,
+          );
+          return null;
+        }
+      }
+
+      let effectiveTarget = target;
+      if (
+        cfg.reuseRecentLocalModel !== false &&
+        isLocalProviderConfig(target.provider) &&
+        recentLocalTextUsagesRef.current[target.provider.id]
+      ) {
+        const liveSnapshot = await probeLocalProviderRunningModels(target.provider);
+        const resolved = resolveWatchAiTarget({
+          config: cfg,
+          providers: providersRef.current,
+          selectedProviderId: selectedProviderIdRef.current,
+          selectedModel: selectedModelRef.current,
+          favoriteModelKeys,
+          defaultModel: defaultModelRef.current,
+          recentLocalTextUsages: recentLocalTextUsagesRef.current,
+          liveRunningModelsByProvider: liveSnapshot.supported
+            ? { [target.provider.id]: liveSnapshot }
+            : undefined,
+          capabilityCache: capabilityCacheRef.current,
+        });
+        if (resolved.ok) {
+          effectiveTarget = resolved;
+        }
+      }
+
+      if (effectiveTarget.source === 'recent_local') {
+        appendLog(
+          'info',
+          'watch::ai',
+          `ИИ-разбор [${params.eventKind}] для «${params.projectName}»: остаюсь на загруженной локальной модели ${effectiveTarget.model} вместо ${effectiveTarget.replacedModel || target.model} (${effectiveTarget.recentReason || 'чтобы не выгружать из памяти'})…`,
+        );
+      } else if (!waitForSlot) {
+        appendLog(
+          'info',
+          'watch::ai',
+          `Запускаю первичный ИИ-разбор [${params.eventKind}] для «${params.projectName}» через ${effectiveTarget.label}…`,
         );
       }
-      const aiText = await runQuickLlmTextCompletion(prompt, target.provider, target.model, 60000, {
-        waitForBusySlot: waitForSlot,
-        busyWaitTimeoutMs: busyWaitTimeoutSec * 1000,
-        onWaitingForSlot: (provName) => {
-          appendLog(
-            'info',
-            'watch::ai',
-            `Провайдер «${provName}» занят — Watch ждёт завершения текущего запроса (до ${busyWaitTimeoutSec} с) для ИИ-разбора [${params.eventKind}] проекта «${params.projectName}»…`,
-          );
+
+      const aiText = await runQuickLlmTextCompletion(
+        prompt,
+        effectiveTarget.provider,
+        effectiveTarget.model,
+        60000,
+        {
+          waitForBusySlot: waitForSlot,
+          busyWaitTimeoutMs: Math.max(1000, waitDeadline - Date.now()),
+          onWaitingForSlot: (provName) => {
+            appendLog(
+              'info',
+              'watch::ai',
+              `Провайдер «${provName}» занят — Watch ждёт завершения текущего запроса (до ${busyWaitTimeoutSec} с) для ИИ-разбора [${params.eventKind}] проекта «${params.projectName}»…`,
+            );
+          },
         },
-      });
+      );
 
       if (!aiText) {
         appendLog(
           'warn',
           'watch::ai',
           waitForSlot
-            ? `Не удалось дождаться или получить отложенный ИИ-разбор [${params.eventKind}] от ${target.label}.`
-            : `Не удалось получить ИИ-разбор [${params.eventKind}] от ${target.label} — использую обычную техническую выжимку.`,
+            ? `Не удалось дождаться или получить отложенный ИИ-разбор [${params.eventKind}] от ${effectiveTarget.label}.`
+            : `Не удалось получить ИИ-разбор [${params.eventKind}] от ${effectiveTarget.label} — использую обычную техническую выжимку.`,
         );
         return null;
       }
@@ -7764,7 +7973,7 @@ export default function App() {
         projectName: params.projectName,
         eventKind: params.eventKind,
         eventTitle: params.eventTitle,
-        modelLabel: target.label,
+        modelLabel: effectiveTarget.label,
         branch: params.branch ?? params.project?.gitBranch,
         runId: params.runId,
         webUrl: params.webUrl,
@@ -7811,14 +8020,14 @@ export default function App() {
       appendLog(
         'info',
         'watch::ai',
-        `Готов${waitForSlot ? ' отложенный' : ''} ИИ-отчёт [${params.eventKind}] для «${params.projectName}» (${target.label}) → ${savedPath}${rawMarkdown ? ` + сырой ${rawSavedPath}` : ''}`,
+        `Готов${waitForSlot ? ' отложенный' : ''} ИИ-отчёт [${params.eventKind}] для «${params.projectName}» (${effectiveTarget.label}) → ${savedPath}${rawMarkdown ? ` + сырой ${rawSavedPath}` : ''}`,
       );
 
       return {
         reportMarkdown,
         rawMarkdown,
         chatSummary,
-        modelLabel: target.label,
+        modelLabel: effectiveTarget.label,
         savedPath,
         rawSavedPath,
         filename: `${slug}-${params.eventKind}-ai.md`,
@@ -8211,6 +8420,9 @@ export default function App() {
               );
               if (cur.status !== 'streaming') {
                 const finalStatus = cur.status;
+                if (finalStatus === 'done') {
+                  recordLocalTextModelActivity(provider, modelId);
+                }
                 setCapabilityCache((prev) =>
                   learnCapabilityFromResponse(prev, {
                     providerId: provider.id,
@@ -12817,6 +13029,7 @@ export default function App() {
       return;
     }
     setRecentModels((prev) => recordRecentModel(prev, provider.id, effectiveModel));
+    recordLocalTextModelActivity(provider, effectiveModel);
 
     const scopeTitle = scopeType === 'chat' ? targetChat.title : targetProject.name;
     taskStartedAtRef.current[getScopeRunKey(scopeType, scopeId)] = Date.now();
@@ -13451,6 +13664,7 @@ export default function App() {
                   status: 'done',
                 }),
               );
+              recordLocalTextModelActivity(provider, effectiveModel);
               setChats((prev) => {
                 const finished = prev.find((c) => c.id === scopeId);
                 if (finished) persistChatToDisk(finished);
@@ -13711,6 +13925,7 @@ export default function App() {
             status: 'done',
           }),
         );
+        recordLocalTextModelActivity(provider, selectedModel);
         playUiSound('response_done', settings.soundsEnabled);
         notifyModelOutcome('result', { scopeType, scopeId });
       }
@@ -13923,6 +14138,7 @@ export default function App() {
               );
               if (snap.status !== 'streaming') {
                 if (snap.status === 'done') {
+                  recordLocalTextModelActivity(provider, selectedModel);
                   playUiSound('response_done', settingsRef.current.soundsEnabled);
                   notifyModelOutcome('result', { scopeType, scopeId });
                 } else if (snap.status === 'error') {
@@ -16246,6 +16462,7 @@ export default function App() {
         capabilityCache={capabilityCache}
         favoriteModelKeys={favoriteModelKeys}
         defaultModel={defaultModel}
+        recentLocalTextUsages={recentLocalTextUsages}
         defaultSttModel={defaultSttModel}
         localWhisperConfig={localWhisperConfig}
         defaultOcrModel={defaultOcrModel}
