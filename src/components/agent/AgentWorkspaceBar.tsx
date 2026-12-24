@@ -1749,21 +1749,55 @@ export function AgentSidePanel({
     if (!host) return;
     e.preventDefault();
     e.stopPropagation();
+    const targetEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      targetEl.setPointerCapture?.(pointerId);
+    } catch {
+      // ignore unsupported capture
+    }
     const rect = host.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
+    const treePane = host.querySelector<HTMLElement>('[data-search-zone="files"]');
     document.body.style.cursor = axis === 'horizontal' ? 'col-resize' : 'row-resize';
     document.body.style.userSelect = 'none';
     let done = false;
+    let rafId = 0;
+    let pendingRatio: number | null = null;
+    let committedRatio = activeFilesSplitRatio;
+
+    const applyDomPreview = (ratio: number) => {
+      if (treePane) {
+        treePane.style.flex = `0 0 ${(ratio * 100).toFixed(2)}%`;
+      }
+    };
+
     const cleanup = () => {
       if (done) return;
       done = true;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingRatio !== null) {
+        committedRatio = clampFilesSplitRatio(pendingRatio);
+        applyDomPreview(committedRatio);
+      }
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      try {
+        targetEl.releasePointerCapture?.(pointerId);
+      } catch {
+        // ignore
+      }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', cleanup);
       window.removeEventListener('pointercancel', cleanup);
       window.removeEventListener('mouseup', cleanup);
       window.removeEventListener('blur', cleanup);
+      if (Math.abs(committedRatio - activeFilesSplitRatio) > 0.001) {
+        handleSetFilesSplitRatio(committedRatio);
+      }
     };
     const onMove = (me: PointerEvent) => {
       if (me.pointerType === 'mouse' && me.buttons === 0) {
@@ -1774,7 +1808,16 @@ export function AgentSidePanel({
         axis === 'horizontal'
           ? (me.clientX - rect.left) / rect.width
           : (me.clientY - rect.top) / rect.height;
-      handleSetFilesSplitRatio(nextRatio);
+      pendingRatio = clampFilesSplitRatio(nextRatio);
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          if (pendingRatio !== null) {
+            committedRatio = pendingRatio;
+            applyDomPreview(committedRatio);
+          }
+        });
+      }
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', cleanup);

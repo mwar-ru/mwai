@@ -263,6 +263,14 @@ export function stripToolCallMarkup(raw: string): string {
     ),
     '',
   );
+  // Strip orphaned <parameter ...>...</parameter> / <atem:parameter ...>...</atem:parameter> blocks when opening <invoke>/<function> was dropped
+  text = text.replace(
+    new RegExp(
+      `<(${XML_NS_PREFIX_SOURCE}parameter)(?:\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+)|\\s+name\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+))[^>]*>[\\s\\S]*?<\\/\\1>`,
+      'gi',
+    ),
+    '',
+  );
   text = text.replace(/\[(?:mcp_call|tool_call)\][\s\S]*?\[\/(?:mcp_call|tool_call)\]/gi, '');
 
   // Strip unclosed trailing tool blocks (truncated streams/history, e.g. ...<parameter=limit>\n3\n</par)
@@ -272,7 +280,7 @@ export function stripToolCallMarkup(raw: string): string {
   );
   text = text.replace(
     new RegExp(
-      `<${XML_NS_PREFIX_SOURCE}(?:function|invoke)(?:\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+)|\\s+name\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+))[^>]*>[\\s\\S]*$`,
+      `<${XML_NS_PREFIX_SOURCE}(?:function|invoke|parameter)(?:\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+)|\\s+name\\s*=\\s*(?:"[^"]+"|'[^']+'|[^\\s/>]+))[^>]*>[\\s\\S]*$`,
       'i',
     ),
     '',
@@ -285,7 +293,7 @@ export function stripToolCallMarkup(raw: string): string {
     '',
   );
   text = text.replace(
-    new RegExp(`<${XML_NS_PREFIX_SOURCE}(?:function|invoke)(?:\\s*=|\\s+name\\s*=)[^\\n<>]*$`, 'i'),
+    new RegExp(`<${XML_NS_PREFIX_SOURCE}(?:function|invoke|parameter)(?:\\s*=|\\s+name\\s*=)[^\\n<>]*$`, 'i'),
     '',
   );
   text = text.replace(

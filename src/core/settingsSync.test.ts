@@ -1337,9 +1337,170 @@ test('changing local provider n_ctx / reasoningEfforts or local model overrides 
   assert.equal(mergeRes.mergedPayload.settings.modelContextOverrides?.['gemini::gemini-2.5-pro'], 1048576);
 });
 
+test('selfLearningRules hitCount/updatedAt bumps and auto-rule updates silently merge without conflict modal', () => {
+  const makeRules = (hitA: number, tsA: string, extraText?: string, extraTs = tsA): SelfLearningRule[] => {
+    const list: SelfLearningRule[] = Array.from({ length: 60 }, (_, idx) => ({
+      id: `mem-global-${idx + 1}`,
+      scope: 'global' as const,
+      category: 'workflow' as const,
+      ruleText: `Rule #${idx + 1}`,
+      source: 'auto' as const,
+      enabled: true,
+      hitCount: idx === 0 ? hitA : 1,
+      updatedAt: idx === 0 ? tsA : '2026-12-23T22:00:00.000Z',
+    }));
+    list.push({
+      id: 'mem-auto-61',
+      scope: 'global',
+      category: 'build',
+      ruleText: extraText ?? 'Always run npm run build before tag',
+      source: 'auto',
+      enabled: true,
+      hitCount: 1,
+      updatedAt: extraTs,
+    });
+    return list;
+  };
 
+  const makePayloadWithRules = (deviceName: string, exportedAt: string, rules: SelfLearningRule[]) => {
+    const p = JSON.parse(
+      buildPortableSettingsJson({
+        appVersion: '0.6.1',
+        deviceName,
+        settings: { ...SEED_SETTINGS, platform: 'windows' },
+        providers: [],
+        mcpServers: [],
+        slashCommands: [],
+        selfLearningRules: rules,
+      }),
+    );
+    p.exportedAt = exportedAt;
+    return p;
+  };
 
+  const base = makePayloadWithRules(
+    'Laptop',
+    '2026-12-24T01:10:00.000Z',
+    makeRules(1, '2026-12-24T01:10:00.000Z'),
+  );
+  // Local device only bumped hitCount/updatedAt at 01:14, incoming added/updated an auto rule at 01:37 (still 61 rules)
+  const localHitOnly = makePayloadWithRules(
+    'Laptop',
+    '2026-12-24T01:14:00.000Z',
+    makeRules(2, '2026-12-24T01:14:00.000Z'),
+  );
+  const incomingSameHit = makePayloadWithRules(
+    'MWAR-T1',
+    '2026-12-24T01:37:00.000Z',
+    makeRules(4, '2026-12-24T01:37:00.000Z'),
+  );
 
+  // Pure hitCount/updatedAt bumps must be treated as identical content -> zero dialog!
+  assert.equal(haveSamePortableContent(localHitOnly, incomingSameHit), true);
+  const identicalMerge = threeWayMergePortablePayloads({
+    basePayload: base,
+    localPayload: localHitOnly,
+    incomingPayload: incomingSameHit,
+    localUpdatedAt: '2026-12-24T01:14:00.000Z',
+    targetPlatform: 'windows',
+  });
+  assert.equal(identicalMerge.status, 'identical');
+  assert.equal(identicalMerge.analysis.hasConflict, false);
 
+  // Even if incoming also updated an auto rule on MWAR-T1 (01:37) while local bumped hitCount (01:14) -> pull_incoming silently!
+  const incomingAutoUpdated = makePayloadWithRules(
+    'MWAR-T1',
+    '2026-12-24T01:37:00.000Z',
+    makeRules(3, '2026-12-24T01:37:00.000Z', 'Always run npm run build and tsx tests', '2026-12-24T01:37:00.000Z'),
+  );
+  const pullRes = threeWayMergePortablePayloads({
+    basePayload: base,
+    localPayload: localHitOnly,
+    incomingPayload: incomingAutoUpdated,
+    localUpdatedAt: '2026-12-24T01:14:00.000Z',
+    targetPlatform: 'windows',
+  });
+  assert.equal(pullRes.status, 'pull_incoming');
+  assert.equal(pullRes.analysis.hasConflict, false);
 
+  // Even if BOTH sides updated an unpinned auto rule with same ID without common base -> silently pick newer (01:37)!
+  const localAutoChanged = makePayloadWithRules(
+    'Laptop',
+    '2026-12-24T01:14:00.000Z',
+    makeRules(2, '2026-12-24T01:14:00.000Z', 'Laptop auto-note', '2026-12-24T01:14:00.000Z'),
+  );
+  const autoConcurrent = threeWayMergePortablePayloads({
+    basePayload: null,
+    localPayload: localAutoChanged,
+    incomingPayload: incomingAutoUpdated,
+    localUpdatedAt: '2026-12-24T01:14:00.000Z',
+    targetPlatform: 'windows',
+  });
+  assert.equal(autoConcurrent.analysis.hasConflict, false);
+  const finalAuto61 = autoConcurrent.mergedPayload.selfLearningRules.find((r) => r.id === 'mem-auto-61');
+  assert.equal(finalAuto61?.ruleText, 'Always run npm run build and tsx tests');
+});
 
+test('real sync conflicts populate concrete per-field and per-item diffs for UI inspection', () => {
+  const baseRule: SelfLearningRule = {
+    id: 'rule-manual-1',
+    scope: 'global',
+    category: 'workflow',
+    ruleText: 'Use strict TypeScript checks',
+    source: 'manual',
+    enabled: true,
+    pinned: true,
+    updatedAt: '2026-12-24T01:00:00.000Z',
+  };
+  const makeSnap = (
+    theme: 'dark' | 'light' | 'system',
+    ruleText: string,
+    agentPrompt: string,
+    exportedAt: string,
+  ) => {
+    const p = JSON.parse(
+      buildPortableSettingsJson({
+        appVersion: '0.6.1',
+        deviceName: 'PC',
+        settings: {
+          ...SEED_SETTINGS,
+          platform: 'windows',
+          theme,
+          promptTemplates: {
+            ...(SEED_SETTINGS.promptTemplates ?? {}),
+            chatBaseTemplate: SEED_SETTINGS.promptTemplates?.chatBaseTemplate ?? 'Chat base template',
+            agentBaseTemplate: agentPrompt,
+          },
+        },
+        providers: [],
+        mcpServers: [],
+        slashCommands: [],
+        selfLearningRules: [{ ...baseRule, ruleText }],
+      }),
+    );
+    p.exportedAt = exportedAt;
+    return p;
+  };
+
+  const base = makeSnap('dark', 'Use strict TypeScript checks', 'Base prompt body line', '2026-12-24T01:00:00.000Z');
+  const local = makeSnap('light', 'Local manual rule text', 'Local prompt body line', '2026-12-24T01:14:00.000Z');
+  const incoming = makeSnap('system', 'Incoming manual rule text', 'Incoming prompt body line', '2026-12-24T01:37:00.000Z');
+
+  const mergeRes = threeWayMergePortablePayloads({
+    basePayload: base,
+    localPayload: local,
+    incomingPayload: incoming,
+    localUpdatedAt: '2026-12-24T01:14:00.000Z',
+    targetPlatform: 'windows',
+  });
+  assert.equal(mergeRes.status, 'conflict');
+
+  const appearanceItem = mergeRes.analysis.items.find((i) => i.id === 'appearance');
+  assert.ok(appearanceItem?.diffs?.some((d) => d.label === 'Тема' && d.localValue === 'light' && d.incomingValue === 'system'));
+
+  const promptsItem = mergeRes.analysis.items.find((i) => i.id === 'prompts');
+  assert.ok(promptsItem?.diffs?.some((d) => d.label === 'Инструкция Агента' && d.localValue.includes('Local') && d.incomingValue.includes('Incoming')));
+
+  const rulesItem = mergeRes.analysis.items.find((i) => i.id === 'rules');
+  assert.ok(rulesItem?.diffs?.some((d) => d.localValue.includes('Local manual rule text') && d.incomingValue.includes('Incoming manual rule text')));
+});

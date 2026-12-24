@@ -94,3 +94,34 @@ test('stale leading step-1 in_progress is flagged in prompt and auto-reconciled 
   assert.equal(summarizePlanProgress(reconciled.plan).percent, 100);
 });
 
+test('Plan mode initializes work-plan steps as pending and prompts research-first planning', () => {
+  assert.match(formatPlanForPrompt(null, 'plan'), /итоговым планом работы/);
+  const created = applyPlanAgentToolCall(
+    null,
+    'plan_create',
+    {
+      title: 'План фикса геймпада',
+      steps: [{ title: 'Исправить prime()' }, { title: 'Обновить тесты' }],
+    },
+    10,
+    'plan',
+  );
+  assert.equal(created.status, 'ok');
+  assert.equal(created.nextPlan?.steps[0].status, 'pending');
+  assert.equal(created.nextPlan?.steps[1].status, 'pending');
+  assert.equal(summarizePlanProgress(created.nextPlan).inProgress, 0);
+
+  // Sequential batched updates (simulating synced projectsRef.current across multiple plan_* calls in one turn)
+  let current: typeof created.nextPlan = created.nextPlan;
+  for (const [tool, args] of [
+    ['plan_update_step', { step_id: 'step-1', status: 'done', note: 'Ок' }],
+    ['plan_update_step', { step_id: 'step-2', status: 'done', note: 'Ок' }],
+    ['plan_add_comment', { text: 'Проверено' }],
+  ] as const) {
+    const out = applyPlanAgentToolCall(current, tool, { ...args }, 11, 'plan');
+    assert.equal(out.status, 'ok');
+    current = out.nextPlan;
+  }
+  assert.equal(summarizePlanProgress(current).done, 2);
+  assert.equal(current?.comments.length, 1);
+});

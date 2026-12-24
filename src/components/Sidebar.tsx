@@ -851,7 +851,7 @@ export function Sidebar({
         createPortal(
           <div
             data-testid="mobile-sidebar-drawer"
-            className={`fixed inset-0 z-50 flex ${pinned ? 'lg:hidden' : ''}`}
+            className={`fixed inset-0 z-[45] flex ${pinned ? 'lg:hidden' : ''}`}
           >
             <div
               className={`fixed inset-0 bg-slate-950/35 backdrop-blur-[1.5px] ${

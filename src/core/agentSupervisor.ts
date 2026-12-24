@@ -1,5 +1,6 @@
 import type { AgentPolicy, ProjectTaskPlan, PromptTemplatesConfig } from '../types/mwai';
 import { summarizePlanProgress } from './agentPlan';
+import { stripThinkBlocks } from './parser';
 import { renderPromptTemplate, resolvePromptTemplate } from './promptMemory';
 
 export type GuardrailId =
@@ -31,15 +32,14 @@ export interface SupervisorNudgeDecision {
 }
 
 const INTENT_PROMISE_RE =
-  /(?:сейчас|далее|теперь|приступаю|начну с|прочитаю|проверю|исправлю|обновлю|создам|запущу|открою|изучу|let me|i will now|next i'll|i'll check|going to inspect)|(?:^|[\s.,;:!?—–(«\[])(?:читаю|проверяю|изучаю|смотрю|открываю|ищу|запускаю|исправляю|обновляю|создаю|выполняю|продолжаю|перехожу|reading|checking|inspecting|searching|opening|running|updating|editing|analyzing)(?=$|[\s.,;:!?—–)»\]])/i;
+  /(?:сейчас|далее|теперь|приступаю|начну с|прочитаю|проверю|исправлю|обновлю|создам|запущу|открою|изучу|let me|i will now|next i'll|i'll check|going to inspect)|(?:^|[\s.,;:!?—–(«\[])(?:читаю|проверяю|изучаю|смотрю|открываю|ищу|запускаю|исправляю|обновлю|обновляю|создаю|выполняю|продолжаю|перехожу|закрываю|фиксирую|завершаю|отмечаю|добавляю|добираю|дополняю|записываю|составляю|reading|checking|inspecting|searching|opening|running|updating|editing|analyzing|closing|finalizing|recording|marking)(?=$|[\s.,;:!?—–)»\]])/i;
 
 const UNPARSED_TOOL_MARKUP_RE =
-  /(?:<(?:[a-z][a-z0-9_-]*:)?(?:function_calls|function_call|tool_call|mcp_call|api_call|invoke|function\s*=)\b|\[(?:tool_call|mcp_call)\])/i;
+  /(?:<(?:[a-z][a-z0-9_-]*:)?(?:function_calls|function_call|tool_call|mcp_call|api_call|invoke|function\s*=)\b|<(?:[a-z][a-z0-9_-]*:)?parameter(?:\s*=|\s+name\s*=)|<\/(?:[a-z][a-z0-9_-]*:)?(?:function_calls|function_call|tool_call|mcp_call|api_call|invoke|function|parameter)>|\[(?:tool_call|mcp_call)\])/i;
 
 export function hasUnparsedToolMarkup(rawContent?: string | null): boolean {
   if (!rawContent) return false;
-  const withoutCode = rawContent
-    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+  const withoutCode = stripThinkBlocks(rawContent)
     .replace(/```[\s\S]*?```/g, '')
     .replace(/`[^`\n]+`/g, '');
   return UNPARSED_TOOL_MARKUP_RE.test(withoutCode);
@@ -274,16 +274,16 @@ export function evaluateNoToolResponse(params: {
     };
   }
 
-  // Guardrail #1b: Unparsed tool-call markup — model emitted tool XML/BBCode in an unknown format
+  // Guardrail #1b: Unparsed tool-call markup — model emitted tool XML/BBCode in an unknown or headless format
   if (hasUnparsedToolMarkup(rawContent)) {
     return {
       shouldContinue: true,
       guardrail: 'unparsed_tool_markup',
       issueLabel: 'неподдерживаемый формат tool_call — повтор',
       summary:
-        '⚙️ Система: Обнаружен вызов инструмента в неподдерживаемой разметке — запрошен повтор в <tool_call>',
+        '⚙️ Система: Обнаружен вызов инструмента в неподдерживаемой или неполной разметке — запрошен повтор в <tool_call>',
       nudgePrompt:
-        'В твоём предыдущем ответе был вызов инструмента в неподдерживаемой разметке — он НЕ выполнился. Повтори нужный вызов строго в формате <tool_call>{"name": "имя_инструмента", "args": {...}}</tool_call> без других XML-обёрток и префиксов.',
+        'В твоём предыдущем ответе был вызов инструмента в неподдерживаемой или неполной разметке (без открывающего тега или имени инструмента) — он НЕ выполнился. Повтори нужный вызов строго в формате <tool_call>{"name": "имя_инструмента", "args": {...}}</tool_call> без других XML-обёрток и префиксов.',
     };
   }
 
@@ -302,23 +302,39 @@ export function evaluateNoToolResponse(params: {
   }
 
   // Guardrail #2b: Unfinished Plan Guard — active task plan still has open steps.
-  // In Plan mode, also enforce once the agent has actively started closing plan steps (done > 0)
-  // so forgotten auto-initialized step-1 (in_progress) is never left hanging.
-  if (plan && planSummary.openCount > 0 && (policy !== 'plan' || planSummary.done > 0)) {
+  // In Plan mode, enforce when the agent either already started closing steps (done > 0)
+  // OR executed investigation/work tools after creating the plan, while still allowing
+  // freshly proposed plans (empty history or last step was solely plan_create).
+  const lastHistoryEntry = history.length > 0 ? history[history.length - 1] : null;
+  const lastStepOnlyCreatedPlan = Boolean(
+    lastHistoryEntry &&
+      lastHistoryEntry.toolSignatures.length > 0 &&
+      lastHistoryEntry.toolSignatures.every((sig) => sig.startsWith('plan_create:')),
+  );
+  const hasPostPlanWorkInRun = history.length > 0 && !lastStepOnlyCreatedPlan;
+  if (
+    plan &&
+    planSummary.openCount > 0 &&
+    (policy !== 'plan' || planSummary.done > 0 || hasPostPlanWorkInRun)
+  ) {
     const openTitles = plan.steps
       .filter((s) => s.status === 'pending' || s.status === 'in_progress' || s.status === 'blocked')
       .slice(0, 4)
       .map((s) => `${s.id} («${s.title}»)`)
       .join(', ');
+    const nudgePrompt =
+      policy === 'plan' && planSummary.done === 0
+        ? `Системный супервизор (PlanGuard): в режиме PLAN в плане остались незакрытые шаги: ${openTitles}. Если это был временный план исследования — замени его через plan_create на итоговый план работы (конкретные шаги будущих правок и проверок для Build/Auto), либо отметь выполненные шаги через plan_update_step (done/skipped) перед финальным ответом.`
+        : renderPromptTemplate(
+            resolvePromptTemplate(promptTemplates, 'planGuardPrompt'),
+            { open_steps: openTitles },
+          );
     return {
       shouldContinue: true,
       guardrail: 'unfinished_plan_guard',
       issueLabel: `незакрытый план (${planSummary.done}/${planSummary.total})`,
       summary: `⚙️ Система: В плане остались незавершённые шаги (${planSummary.openCount}) — продолжение работы`,
-      nudgePrompt: renderPromptTemplate(
-        resolvePromptTemplate(promptTemplates, 'planGuardPrompt'),
-        { open_steps: openTitles },
-      ),
+      nudgePrompt,
     };
   }
 

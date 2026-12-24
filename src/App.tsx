@@ -1375,27 +1375,58 @@ export default function App() {
   useEffect(() => {
     const el = mainWorkspaceRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const sync = () => {
-      const w = el.getBoundingClientRect().width;
-      if (w > 0) setMeasuredWorkspaceWidth(Math.round(w));
+    let rafId = 0;
+    const applyWidth = (rawW: number) => {
+      const next = Math.round(rawW);
+      if (next <= 0) return;
+      setMeasuredWorkspaceWidth((prev) => {
+        if (
+          prev > 0 &&
+          Math.abs(prev - next) < 12 &&
+          getWorkspaceWidthTier(prev) === getWorkspaceWidthTier(next)
+        ) {
+          return prev;
+        }
+        return next;
+      });
     };
-    sync();
+    applyWidth(el.getBoundingClientRect().width);
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect?.width;
-      if (w && w > 0) setMeasuredWorkspaceWidth(Math.round(w));
+      if (!w || w <= 0) return;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        applyWidth(w);
+      });
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [sidebarPinned]);
 
-  // Persist per-viewport-tier column width profiles + legacy key for current tier
+  const latestColumnPersistRef = useRef<{
+    profiles: typeof columnProfiles;
+    widths: typeof columnWidths;
+  } | null>(null);
+  const columnPersistDirtyRef = useRef(false);
+
+  // Persist per-viewport-tier column width profiles + legacy key for current tier (debounced)
   useEffect(() => {
-    try {
-      localStorage.setItem(UI_COLUMNS_PROFILES_STORAGE_KEY, JSON.stringify(columnProfiles));
-      localStorage.setItem(UI_COLUMNS_STORAGE_KEY, JSON.stringify(columnWidths));
-    } catch {
-      // Ignore storage errors
-    }
+    latestColumnPersistRef.current = { profiles: columnProfiles, widths: columnWidths };
+    columnPersistDirtyRef.current = true;
+    const timer = window.setTimeout(() => {
+      columnPersistDirtyRef.current = false;
+      try {
+        localStorage.setItem(UI_COLUMNS_PROFILES_STORAGE_KEY, JSON.stringify(columnProfiles));
+        localStorage.setItem(UI_COLUMNS_STORAGE_KEY, JSON.stringify(columnWidths));
+      } catch {
+        // Ignore storage errors
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
   }, [columnProfiles, columnWidths]);
 
   const startColumnResize = (
@@ -1423,15 +1454,37 @@ export default function App() {
       mode === 'agent' && !isVerticalLayout
         ? getActiveDesktopPanelTabs(desktopPanelsFromSplit, true, agentPanelOrder)
         : [];
+    const sidebarEl =
+      which === 'sidebar'
+        ? document.querySelector<HTMLElement>('[data-testid="desktop-sidebar"]')
+        : null;
 
     setIsResizingColumn(true);
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
 
     let finished = false;
+    let rafId = 0;
+    let pendingVal: number | null = null;
+    let committedSidebarWidth: number | null = null;
+
     const cleanup = () => {
       if (finished) return;
       finished = true;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (which === 'sidebar' && pendingVal !== null) {
+        committedSidebarWidth = clampSidebarWidthForWorkspace(
+          pendingVal,
+          window.innerWidth,
+          minWorkspaceWidthForSidebar,
+        );
+        if (sidebarEl) {
+          sidebarEl.style.width = `${committedSidebarWidth}px`;
+        }
+      }
       setIsResizingColumn(false);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
@@ -1446,6 +1499,10 @@ export default function App() {
       window.removeEventListener('mouseup', onUp);
       window.removeEventListener('blur', onUp);
       document.removeEventListener('visibilitychange', onUp);
+      if (which === 'sidebar' && committedSidebarWidth !== null) {
+        const finalWidth = committedSidebarWidth;
+        setColumnWidths((prev) => ({ ...prev, sidebar: finalWidth }));
+      }
     };
 
     const onMove = (moveEvent: PointerEvent) => {
@@ -1455,24 +1512,36 @@ export default function App() {
       }
       const deltaX = moveEvent.clientX - startX;
       const safeStartWidth = startWidth ?? 320;
-      const nextVal = isRightSidePanel ? safeStartWidth - deltaX : safeStartWidth + deltaX;
-      if (which === 'sidebar') {
-        const clampedSidebar = clampSidebarWidthForWorkspace(
-          nextVal,
-          window.innerWidth,
-          minWorkspaceWidthForSidebar,
-        );
-        setColumnWidths((prev) => ({ ...prev, sidebar: clampedSidebar }));
-        return;
+      pendingVal = isRightSidePanel ? safeStartWidth - deltaX : safeStartWidth + deltaX;
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          if (pendingVal === null) return;
+          const nextVal = pendingVal;
+          if (which === 'sidebar') {
+            const clampedSidebar = clampSidebarWidthForWorkspace(
+              nextVal,
+              window.innerWidth,
+              minWorkspaceWidthForSidebar,
+            );
+            committedSidebarWidth = clampedSidebar;
+            if (sidebarEl) {
+              sidebarEl.style.width = `${clampedSidebar}px`;
+            } else {
+              setColumnWidths((prev) => ({ ...prev, sidebar: clampedSidebar }));
+            }
+            return;
+          }
+          setColumnWidths((prev) =>
+            clampDesktopColumnWidths(
+              { ...prev, [which]: nextVal },
+              window.innerWidth,
+              which,
+              openRightTabs,
+            ),
+          );
+        });
       }
-      setColumnWidths((prev) =>
-        clampDesktopColumnWidths(
-          { ...prev, [which]: nextVal },
-          window.innerWidth,
-          which,
-          openRightTabs,
-        ),
-      );
     };
 
     const onUp = () => cleanup();
@@ -1485,30 +1554,37 @@ export default function App() {
     document.addEventListener('visibilitychange', onUp);
   };
 
-  const latestWorkspaceJsonRef = useRef<string | null>(null);
-  const latestUiNavJsonRef = useRef<string | null>(null);
+  const latestWorkspaceSnapshotRef = useRef<PersistedWorkspace | null>(null);
+  const workspaceDirtyRef = useRef(false);
+  const latestUiNavSnapshotRef = useRef<Record<string, unknown> | null>(null);
+  const uiNavDirtyRef = useRef(false);
 
-  // Persist compact UI navigation state in its own key so mode/chat/project always restore cleanly
+  // Persist compact UI navigation state in its own key (debounced + pagehide flush)
   useEffect(() => {
     if (settingsRef.current.remoteConnectedHost?.trim()) return;
-    try {
-      const uiNavJson = JSON.stringify({
-        mode,
-        activeChatId,
-        activeProjectId,
-        agentSideTabDesktop,
-        agentDesktopPanels,
-        agentPanelOrder,
-        workspaceSplitTree,
-        layoutPresetsByTier,
-        filesPanelLayoutMode,
-        filesPanelSplitRatio,
-      });
-      latestUiNavJsonRef.current = uiNavJson;
-      localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, uiNavJson);
-    } catch {
-      // Ignore storage quota issues
-    }
+    const navPayload = {
+      mode,
+      activeChatId,
+      activeProjectId,
+      agentSideTabDesktop,
+      agentDesktopPanels,
+      agentPanelOrder,
+      workspaceSplitTree,
+      layoutPresetsByTier,
+      filesPanelLayoutMode,
+      filesPanelSplitRatio,
+    };
+    latestUiNavSnapshotRef.current = navPayload;
+    uiNavDirtyRef.current = true;
+    const timer = window.setTimeout(() => {
+      uiNavDirtyRef.current = false;
+      try {
+        localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, JSON.stringify(navPayload));
+      } catch {
+        // Ignore storage quota issues
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
   }, [
     mode,
     activeChatId,
@@ -1522,38 +1598,42 @@ export default function App() {
     filesPanelSplitRatio,
   ]);
 
-  // Persist full workspace to localStorage (+ synchronous pagehide flush)
+  // Persist full workspace to localStorage (debounced so project edits/streaming/resizing never freeze UI + pagehide flush)
   useEffect(() => {
     // Do NOT overwrite local device workspace while viewing a Remote Host workspace!
     if (settings.remoteConnectedHost?.trim()) return;
-    try {
-      const payload: PersistedWorkspace = {
-        mode,
-        chats,
-        activeChatId,
-        projects,
-        activeProjectId,
-        agentSideTabDesktop,
-        agentDesktopPanels,
-        agentPanelOrder,
-        workspaceSplitTree,
-        layoutPresetsByTier,
-        filesPanelLayoutMode,
-        filesPanelSplitRatio,
-        providers,
-        selectedProviderId,
-        selectedModel,
-        reasoningEffort,
-        mcpServers,
-        slashCommands,
-        settings,
-      };
-      const serialized = JSON.stringify(payload);
-      latestWorkspaceJsonRef.current = serialized;
-      localStorage.setItem(STORAGE_KEY, serialized);
-    } catch {
-      // Ignore storage quota issues
-    }
+    const payload: PersistedWorkspace = {
+      mode,
+      chats,
+      activeChatId,
+      projects,
+      activeProjectId,
+      agentSideTabDesktop,
+      agentDesktopPanels,
+      agentPanelOrder,
+      workspaceSplitTree,
+      layoutPresetsByTier,
+      filesPanelLayoutMode,
+      filesPanelSplitRatio,
+      providers,
+      selectedProviderId,
+      selectedModel,
+      reasoningEffort,
+      mcpServers,
+      slashCommands,
+      settings,
+    };
+    latestWorkspaceSnapshotRef.current = payload;
+    workspaceDirtyRef.current = true;
+    const timer = window.setTimeout(() => {
+      workspaceDirtyRef.current = false;
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      } catch {
+        // Ignore storage quota issues
+      }
+    }, 400);
+    return () => window.clearTimeout(timer);
   }, [
     mode,
     chats,
@@ -1578,13 +1658,33 @@ export default function App() {
 
   useEffect(() => {
     const flushWorkspace = () => {
+      try {
+        if (columnPersistDirtyRef.current && latestColumnPersistRef.current) {
+          columnPersistDirtyRef.current = false;
+          localStorage.setItem(
+            UI_COLUMNS_PROFILES_STORAGE_KEY,
+            JSON.stringify(latestColumnPersistRef.current.profiles),
+          );
+          localStorage.setItem(
+            UI_COLUMNS_STORAGE_KEY,
+            JSON.stringify(latestColumnPersistRef.current.widths),
+          );
+        }
+      } catch {
+        // Ignore storage quota issues
+      }
       if (settingsRef.current.remoteConnectedHost?.trim()) return;
       try {
-        if (latestUiNavJsonRef.current) {
-          localStorage.setItem(UI_NAV_STATE_STORAGE_KEY, latestUiNavJsonRef.current);
+        if (uiNavDirtyRef.current && latestUiNavSnapshotRef.current) {
+          uiNavDirtyRef.current = false;
+          localStorage.setItem(
+            UI_NAV_STATE_STORAGE_KEY,
+            JSON.stringify(latestUiNavSnapshotRef.current),
+          );
         }
-        if (latestWorkspaceJsonRef.current) {
-          localStorage.setItem(STORAGE_KEY, latestWorkspaceJsonRef.current);
+        if (workspaceDirtyRef.current && latestWorkspaceSnapshotRef.current) {
+          workspaceDirtyRef.current = false;
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(latestWorkspaceSnapshotRef.current));
         }
       } catch {
         // Ignore storage quota issues
@@ -4906,6 +5006,10 @@ export default function App() {
         return true;
       }
     }
+    if (editingProject) {
+      setEditingProject(null);
+      return true;
+    }
     const action = resolveBackAction(
       {
         releaseNotesOpen,
@@ -7753,10 +7857,20 @@ export default function App() {
           tc.name === 'plan_update_step' ||
           tc.name === 'plan_add_comment'
         ) {
-          const planOutcome = applyPlanAgentToolCall(curProj.plan, tc.name, tc.args, stepNumber);
+          const planOutcome = applyPlanAgentToolCall(
+            curProj.plan,
+            tc.name,
+            tc.args,
+            stepNumber,
+            curProj.policy,
+          );
           if (planOutcome.nextPlan) {
+            const nextPlan = planOutcome.nextPlan;
+            projectsRef.current = projectsRef.current.map((p) =>
+              p.id === scopeId ? { ...p, plan: nextPlan } : p,
+            );
             setProjects((prev) =>
-              prev.map((p) => (p.id === scopeId ? { ...p, plan: planOutcome.nextPlan! } : p)),
+              prev.map((p) => (p.id === scopeId ? { ...p, plan: nextPlan } : p)),
             );
           }
           execResult = {
@@ -7803,6 +7917,7 @@ export default function App() {
                 ruleText: ruleContent,
                 source: 'auto',
               });
+              selfLearningRulesRef.current = res.rules;
               setSelfLearningRules(res.rules);
               execResult = {
                 status: 'ok',
@@ -13205,6 +13320,7 @@ export default function App() {
       isSearchZoneAvailable={isSearchZoneAvailable}
       onOpenSearchForZone={(zone) => triggerContextualSearch(zone)}
     >
+    <>
     <div className="mwai-app-shell mwai-wallpaper-host flex mwai-vvh-shell w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
       <TopBar
         mode={mode}
@@ -13962,6 +14078,7 @@ export default function App() {
           </div>
         </main>
       </div>
+    </div>
 
       {/* Modals & Drawers */}
       <ChatMetaModal
@@ -14574,7 +14691,7 @@ export default function App() {
           {toast}
         </div>
       )}
-    </div>
+    </>
     </ContextMenuProvider>
   );
 }

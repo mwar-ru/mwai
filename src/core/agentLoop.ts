@@ -172,7 +172,9 @@ export function buildAgentToolsSpec(params: {
     resolvedFormatHeader,
     ``,
     `Планирование и контроль задачи:`,
-    `- plan_create: {"title": "Название", "goal": "Цель", "steps": [{"title": "Шаг 1"}, ...]} — создать структурированный план (вызывай первым шагом!)`,
+    policy === 'plan'
+      ? `- plan_create: {"title": "Название", "goal": "Цель", "steps": [{"title": "Шаг 1"}, ...]} — сохранить итоговый ПЛАН РАБОТЫ (конкретные шаги правок и проверок; в режиме PLAN вызывай после изучения кода, заменяя промежуточные заметки)`
+      : `- plan_create: {"title": "Название", "goal": "Цель", "steps": [{"title": "Шаг 1"}, ...]} — создать структурированный план (вызывай первым шагом!)`,
     `- plan_update_step: {"step_id": "step-1", "status": "pending|in_progress|done|blocked|skipped", "note": "краткая заметка"} — обновить статус шага (объединяй в том же ответе со следующим рабочим tool_call)`,
     `- plan_add_comment: {"step_id": "step-1", "text": "заметка или вопрос"} — оставить комментарий ИИ в панели «План»`,
     ...watchToolsBlock,
@@ -340,7 +342,7 @@ export function buildAgentSystemPrompt(params: {
     agents_md: agentsMdContent?.trim()
       ? agentsMdContent.trim().slice(0, 6000)
       : '(AGENTS.md не найден в корне или подпапках проекта.)',
-    active_plan: formatPlanForPrompt(plan),
+    active_plan: formatPlanForPrompt(plan, policy),
     learned_global: formatSelfLearningRulesForPrompt(selfLearningRules, 'global'),
     learned_project: formatSelfLearningRulesForPrompt(selfLearningRules, 'project', projectId),
     tools_spec: toolsSpec,

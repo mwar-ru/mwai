@@ -426,5 +426,36 @@ test('parseAssistantPayload extracts and unwraps namespaced <atem:function_calls
   );
 });
 
+test('stripToolCallMarkup cleans orphaned <atem:parameter>...</atem:invoke></atem:function_calls> (glimmer15 step 1075) without guessing tools', () => {
+  const step1075 =
+    'Да, по геймпаду правки нужны. Добираю последние детали и закрываю план диагностики.' +
+    '<atem:parameter name="step_id">step-1</atem:parameter>\n' +
+    '<atem:parameter name="status">done</atem:parameter>\n' +
+    '<atem:parameter name="note">Лог: prime #1 нашёл 1</atem:parameter>\n' +
+    '</atem:invoke>\n' +
+    '</atem:function_calls><atem:parameter name="step_id">step-2</atem:parameter>\n' +
+    '<atem:parameter name="text">План фикса</atem:parameter>\n' +
+    '</atem:invoke>\n' +
+    '</atem:function_calls>';
+
+  const parsed = parseAssistantPayload(step1075);
+  assert.equal(parsed.toolCalls.length, 0);
+  assert.equal(
+    parsed.visibleText,
+    'Да, по геймпаду правки нужны. Добираю последние детали и закрываю план диагностики.',
+  );
+
+  // Unclosed trailing orphaned parameter during streaming is stripped too
+  assert.equal(
+    stripToolCallMarkup('Закрываю план.<atem:parameter name="note">незакрытый хвост'),
+    'Закрываю план.',
+  );
+
+  // Code examples mentioning <atem:parameter> stay untouched
+  const codeExample = 'Пример: `<atem:parameter name="id">1</atem:parameter>`\n```xml\n<parameter name="x">y</parameter>\n```';
+  assert.equal(stripToolCallMarkup(codeExample), codeExample);
+});
+
+
 
 

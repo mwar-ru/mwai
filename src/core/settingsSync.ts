@@ -555,7 +555,10 @@ export function computePortableSettingsDiff(
   }
 
   const prevRules = Array.isArray(prev.selfLearningRules) ? prev.selfLearningRules : [];
-  if (stableJson(prevRules) !== stableJson(next.selfLearningRules)) {
+  if (
+    stableJson(prevRules.map(normalizeRuleForSyncCompare)) !==
+    stableJson(next.selfLearningRules.map(normalizeRuleForSyncCompare))
+  ) {
     changes.push(`Правила памяти (${next.selfLearningRules.length})`);
   }
 
@@ -1483,11 +1486,20 @@ export type SyncConflictSectionId =
   | 'rules'
   | 'projects';
 
+export interface SyncConflictDiffEntry {
+  key: string;
+  label: string;
+  kind: 'changed' | 'added_local' | 'added_incoming' | 'removed_local' | 'removed_incoming';
+  localValue: string;
+  incomingValue: string;
+}
+
 export interface SyncConflictItem {
   id: SyncConflictSectionId;
   title: string;
   localSummary: string;
   incomingSummary: string;
+  diffs?: SyncConflictDiffEntry[];
   defaultChoice: 'local' | 'incoming';
 }
 
@@ -1498,6 +1510,52 @@ export interface SyncConflictAnalysis {
   incomingDevice: string;
   incomingPlatform?: PlatformKind;
   items: SyncConflictItem[];
+}
+
+function normalizeRuleTextForSync(raw: string | undefined): string {
+  return (raw ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function normalizeRuleForSyncCompare(rule: SelfLearningRule): Omit<SelfLearningRule, 'hitCount' | 'updatedAt'> {
+  return {
+    id: rule.id,
+    scope: rule.scope,
+    ...(rule.scope === 'project' && rule.projectId ? { projectId: rule.projectId } : {}),
+    category: rule.category,
+    ruleText: normalizeRuleTextForSync(rule.ruleText),
+    source: rule.source,
+    enabled: Boolean(rule.enabled),
+    ...(rule.pinned ? { pinned: true } : {}),
+  };
+}
+
+function deduplicateSelfLearningRulesForSync(rules: SelfLearningRule[]): SelfLearningRule[] {
+  const seen = new Map<string, number>();
+  const out: SelfLearningRule[] = [];
+  for (const rule of rules) {
+    const dedupKey = `${rule.scope}::${rule.scope === 'project' ? (rule.projectId ?? '') : ''}::${normalizeRuleTextForSync(rule.ruleText).toLowerCase()}`;
+    const existingIdx = seen.get(dedupKey);
+    if (existingIdx === undefined) {
+      seen.set(dedupKey, out.length);
+      out.push(rule);
+      continue;
+    }
+    const existing = out[existingIdx];
+    const preferIncoming =
+      (Boolean(rule.pinned) && !existing.pinned) ||
+      (Boolean(rule.pinned) === Boolean(existing.pinned) &&
+        (rule.updatedAt || '') > (existing.updatedAt || ''));
+    const chosen = preferIncoming ? rule : existing;
+    out[existingIdx] = {
+      ...chosen,
+      hitCount: Math.max(existing.hitCount ?? 1, rule.hitCount ?? 1),
+      updatedAt:
+        (rule.updatedAt || '') >= (existing.updatedAt || '')
+          ? rule.updatedAt
+          : existing.updatedAt,
+    };
+  }
+  return out;
 }
 
 function extractSectionValue(
@@ -1572,7 +1630,7 @@ function extractSectionValue(
     case 'commands':
       return payload?.slashCommands ?? [];
     case 'rules':
-      return payload?.selfLearningRules ?? [];
+      return (payload?.selfLearningRules ?? []).map(normalizeRuleForSyncCompare);
     case 'projects':
       return (payload?.projects ?? []).map((p) => ({
         ...p,
@@ -1680,6 +1738,448 @@ const CONFLICT_SECTION_TITLES: Record<SyncConflictSectionId, string> = {
   projects: 'Список проектов и политики',
 };
 
+function formatSyncDiffValue(val: unknown): string {
+  if (val === undefined || val === null || val === '') return 'не задано';
+  if (typeof val === 'boolean') return val ? 'вкл' : 'выкл';
+  if (typeof val === 'number') return String(val);
+  if (typeof val === 'string') {
+    const clean = val.replace(/\s+/g, ' ').trim();
+    return clean.length > 140 ? `${clean.slice(0, 137)}…` : clean;
+  }
+  const serialized = stableJson(val);
+  return serialized.length > 140 ? `${serialized.slice(0, 137)}…` : serialized;
+}
+
+function formatStringDiffExcerpts(
+  localRaw: string | undefined,
+  incomingRaw: string | undefined,
+): { localValue: string; incomingValue: string } {
+  const a = localRaw ?? '';
+  const b = incomingRaw ?? '';
+  if (!a && !b) return { localValue: 'пусто', incomingValue: 'пусто' };
+  if (!a) return { localValue: 'не задано (по умолчанию)', incomingValue: formatSyncDiffValue(b) };
+  if (!b) return { localValue: formatSyncDiffValue(a), incomingValue: 'не задано (по умолчанию)' };
+
+  let prefix = 0;
+  const maxCommon = Math.min(a.length, b.length);
+  while (prefix < maxCommon && a[prefix] === b[prefix]) {
+    prefix += 1;
+  }
+  const snippetStart = Math.max(0, prefix - 24);
+  const clip = (str: string): string => {
+    const slice = str.slice(snippetStart, snippetStart + 120).replace(/\s+/g, ' ').trim();
+    const head = snippetStart > 0 ? '…' : '';
+    const tail = snippetStart + 120 < str.length ? '…' : '';
+    return `${head}${slice}${tail} (${str.length} симв.)`;
+  };
+  return {
+    localValue: clip(a),
+    incomingValue: clip(b),
+  };
+}
+
+function formatRuleDiffSummary(rule: SelfLearningRule): string {
+  const flags = [
+    rule.enabled ? 'вкл' : 'выкл',
+    rule.pinned ? 'закреплено' : null,
+    rule.source === 'manual' ? 'вручную' : 'авто',
+  ]
+    .filter(Boolean)
+    .join(', ');
+  return `[${flags}] ${normalizeRuleTextForSync(rule.ruleText)}`;
+}
+
+export function buildConflictSectionDiffs(input: {
+  id: SyncConflictSectionId;
+  localPayload: Partial<PortableSettingsPayload> | null | undefined;
+  incomingPayload: Partial<PortableSettingsPayload> | null | undefined;
+  basePayload?: Partial<PortableSettingsPayload> | null | undefined;
+  allKnownProviders?: readonly ProviderConfig[];
+}): SyncConflictDiffEntry[] {
+  const diffs: SyncConflictDiffEntry[] = [];
+  const ls = input.localPayload?.settings ?? {};
+  const is = input.incomingPayload?.settings ?? {};
+  const knownProviders = input.allKnownProviders ?? [
+    ...(input.basePayload?.providers ?? []),
+    ...(input.localPayload?.providers ?? []),
+    ...(input.incomingPayload?.providers ?? []),
+  ];
+
+  const pushFieldDiff = (key: string, label: string, localVal: unknown, incomingVal: unknown) => {
+    if (stableJson(localVal ?? null) === stableJson(incomingVal ?? null)) return;
+    diffs.push({
+      key,
+      label,
+      kind: 'changed',
+      localValue: formatSyncDiffValue(localVal),
+      incomingValue: formatSyncDiffValue(incomingVal),
+    });
+  };
+
+  switch (input.id) {
+    case 'appearance': {
+      const fields: Array<[keyof SettingsState, string]> = [
+        ['theme', 'Тема'],
+        ['wallpaper', 'Обои'],
+        ['wallpaperSeed', 'Вариант узора'],
+        ['accentColor', 'Акцентный цвет'],
+        ['accentIntensity', 'Насыщенность акцента'],
+        ['wallpaperIntensity', 'Интенсивность обоев'],
+        ['bubbleSurfaceMode', 'Стиль сообщений'],
+        ['bubbleOpacity', 'Прозрачность сообщений'],
+        ['gradientEnabled', 'Градиент'],
+        ['uiScaleLandscape', 'Масштаб (гориз.)'],
+        ['uiScalePortrait', 'Масштаб (верт.)'],
+      ];
+      for (const [f, label] of fields) pushFieldDiff(String(f), label, ls[f], is[f]);
+      break;
+    }
+    case 'agent': {
+      const fields: Array<[keyof SettingsState, string]> = [
+        ['maxAgentSteps', 'Макс. шагов агента'],
+        ['unlimitedAgentSteps', 'Без лимита шагов'],
+        ['allowLocalShellTool', 'Локальный shell'],
+        ['autoSelfLearn', 'Авто-самообучение'],
+        ['autoCompactThresholdPct', 'Порог сжатия (%)'],
+        ['webSearchEnabled', 'Веб-поиск'],
+        ['syncPlansToKnowledgeFolder', 'Синк планов в Знания'],
+        ['watchAiAnalysis', 'ИИ-анализ Watch'],
+        ['generationParams', 'Параметры генерации'],
+      ];
+      for (const [f, label] of fields) pushFieldDiff(String(f), label, ls[f], is[f]);
+      if ((ls.watchDigestTemplate ?? '') !== (is.watchDigestTemplate ?? '')) {
+        const ex = formatStringDiffExcerpts(ls.watchDigestTemplate, is.watchDigestTemplate);
+        diffs.push({
+          key: 'watchDigestTemplate',
+          label: 'Шаблон сводки Watch',
+          kind: 'changed',
+          localValue: ex.localValue,
+          incomingValue: ex.incomingValue,
+        });
+      }
+      break;
+    }
+    case 'git': {
+      pushFieldDiff('gitAuthorName', 'Имя автора Git', ls.gitAuthorName ?? '', is.gitAuthorName ?? '');
+      pushFieldDiff('gitAuthorEmail', 'Email автора Git', ls.gitAuthorEmail ?? '', is.gitAuthorEmail ?? '');
+      pushFieldDiff('gitService', 'Git-хостинг', ls.gitService ?? 'github', is.gitService ?? 'github');
+      pushFieldDiff('gitServiceUrl', 'URL Git-сервиса', ls.gitServiceUrl ?? '', is.gitServiceUrl ?? '');
+      break;
+    }
+    case 'prompts': {
+      const lpt = (ls.promptTemplates ?? {}) as Partial<Record<string, string>>;
+      const ipt = (is.promptTemplates ?? {}) as Partial<Record<string, string>>;
+      const labels: Array<[string, string]> = [
+        ['agentBaseTemplate', 'Инструкция Агента'],
+        ['chatBaseTemplate', 'Инструкция Чата'],
+        ['toolFormatHeader', 'Формат инструментов'],
+        ['truncatedToolRetryPrompt', 'Обрыв tool-вызова'],
+        ['streamContinuationPrompt', 'Продолжение потока'],
+        ['intentNudgePrompt', 'Переход к действию'],
+        ['planGuardPrompt', 'Контроль плана'],
+        ['selfCheckGuardPrompt', 'Самопроверка'],
+        ['hallucinationGuardPrompt', 'Защита от выдумок'],
+        ['reasoningLoopPrompt', 'Контроль зацикливания'],
+      ];
+      for (const [key, label] of labels) {
+        if ((lpt[key] ?? '') !== (ipt[key] ?? '')) {
+          const ex = formatStringDiffExcerpts(lpt[key], ipt[key]);
+          diffs.push({
+            key,
+            label,
+            kind: 'changed',
+            localValue: ex.localValue,
+            incomingValue: ex.incomingValue,
+          });
+        }
+      }
+      break;
+    }
+    case 'telegram': {
+      const ltg = ls.telegramConfig ? { ...ls.telegramConfig, botToken: undefined, relayAuthToken: undefined } : null;
+      const itg = is.telegramConfig ? { ...is.telegramConfig, botToken: undefined, relayAuthToken: undefined } : null;
+      if (stableJson(ltg) !== stableJson(itg)) {
+        const lObj = (ltg ?? {}) as Record<string, unknown>;
+        const iObj = (itg ?? {}) as Record<string, unknown>;
+        const tgKeys = new Set([...Object.keys(lObj), ...Object.keys(iObj)]);
+        for (const k of tgKeys) {
+          pushFieldDiff(`tg.${k}`, `Telegram: ${k}`, lObj[k], iObj[k]);
+        }
+      }
+      const lChs = (ls.notificationChannels ?? []).map((c) => ({ ...c, webhookAuthHeaderValue: undefined }));
+      const iChs = (is.notificationChannels ?? []).map((c) => ({ ...c, webhookAuthHeaderValue: undefined }));
+      const lMap = new Map(lChs.map((c) => [c.id, c]));
+      const iMap = new Map(iChs.map((c) => [c.id, c]));
+      for (const id of new Set([...lMap.keys(), ...iMap.keys()])) {
+        const lc = lMap.get(id);
+        const ic = iMap.get(id);
+        if (lc && !ic) {
+          diffs.push({
+            key: `ch:${id}`,
+            label: `Канал уведомлений «${lc.name || id}»`,
+            kind: 'added_local',
+            localValue: `${lc.type} (${lc.enabled ? 'вкл' : 'выкл'})`,
+            incomingValue: 'отсутствует в файле',
+          });
+        } else if (!lc && ic) {
+          diffs.push({
+            key: `ch:${id}`,
+            label: `Канал уведомлений «${ic.name || id}»`,
+            kind: 'added_incoming',
+            localValue: 'отсутствует на устройстве',
+            incomingValue: `${ic.type} (${ic.enabled ? 'вкл' : 'выкл'})`,
+          });
+        } else if (lc && ic && stableJson(lc) !== stableJson(ic)) {
+          diffs.push({
+            key: `ch:${id}`,
+            label: `Канал «${ic.name || lc.name || id}»`,
+            kind: 'changed',
+            localValue: `${lc.type}, ${lc.enabled ? 'вкл' : 'выкл'}`,
+            incomingValue: `${ic.type}, ${ic.enabled ? 'вкл' : 'выкл'}`,
+          });
+        }
+      }
+      break;
+    }
+    case 'providers': {
+      const normKey = (p: ProviderConfig) => normalizeProviderBaseUrl(p.baseUrl || '') || p.id;
+      const normVal = (p: ProviderConfig) => stripProviderSyncMetadata([p])[0];
+      const lMap = new Map((input.localPayload?.providers ?? []).map((p) => [normKey(p), p]));
+      const iMap = new Map((input.incomingPayload?.providers ?? []).map((p) => [normKey(p), p]));
+      for (const k of new Set([...lMap.keys(), ...iMap.keys()])) {
+        const lp = lMap.get(k);
+        const ip = iMap.get(k);
+        if (lp && !ip) {
+          diffs.push({
+            key: k,
+            label: `Провайдер «${lp.name}»`,
+            kind: 'added_local',
+            localValue: `${lp.baseUrl} (${lp.isOnline ? 'облако' : 'локальный'})`,
+            incomingValue: 'отсутствует в файле',
+          });
+        } else if (!lp && ip) {
+          diffs.push({
+            key: k,
+            label: `Провайдер «${ip.name}»`,
+            kind: 'added_incoming',
+            localValue: 'отсутствует на устройстве',
+            incomingValue: `${ip.baseUrl} (${ip.isOnline ? 'облако' : 'локальный'})`,
+          });
+        } else if (lp && ip && stableJson(normVal(lp)) !== stableJson(normVal(ip))) {
+          const describeProv = (p: ProviderConfig) =>
+            `${p.name}, паралл.: ${p.allowParallel ? `да (${p.maxConcurrent})` : 'нет'}, таймаут ${p.timeoutSec}с${p.isOnline ? `, n_ctx ${p.contextLength}` : ''}`;
+          diffs.push({
+            key: k,
+            label: `Провайдер «${ip.name || lp.name}»`,
+            kind: 'changed',
+            localValue: describeProv(lp),
+            incomingValue: describeProv(ip),
+          });
+        }
+      }
+      break;
+    }
+    case 'overrides': {
+      const lCtx = filterPortableModelOverrides(ls.modelContextOverrides, knownProviders);
+      const iCtx = filterPortableModelOverrides(is.modelContextOverrides, knownProviders);
+      for (const k of new Set([...Object.keys(lCtx), ...Object.keys(iCtx)])) {
+        pushFieldDiff(`ctx:${k}`, `${k} (n_ctx)`, lCtx[k], iCtx[k]);
+      }
+      const lReas = filterPortableModelOverrides(ls.modelReasoningOverrides, knownProviders);
+      const iReas = filterPortableModelOverrides(is.modelReasoningOverrides, knownProviders);
+      for (const k of new Set([...Object.keys(lReas), ...Object.keys(iReas)])) {
+        pushFieldDiff(`reas:${k}`, `${k} (рассуждения)`, lReas[k], iReas[k]);
+      }
+      break;
+    }
+    case 'mcp': {
+      const keyOf = (s: McpServerConfig) => s.id || `${s.transport}:${(s.target || '').trim().toLowerCase()}`;
+      const normMcp = (s: McpServerConfig) => ({ ...s, authToken: undefined });
+      const lMap = new Map((input.localPayload?.mcpServers ?? []).map((s) => [keyOf(s), s]));
+      const iMap = new Map((input.incomingPayload?.mcpServers ?? []).map((s) => [keyOf(s), s]));
+      for (const k of new Set([...lMap.keys(), ...iMap.keys()])) {
+        const lsrv = lMap.get(k);
+        const isrv = iMap.get(k);
+        if (lsrv && !isrv) {
+          diffs.push({
+            key: k,
+            label: `MCP «${lsrv.name || lsrv.target}»`,
+            kind: 'added_local',
+            localValue: `${lsrv.transport}: ${lsrv.target}`,
+            incomingValue: 'отсутствует в файле',
+          });
+        } else if (!lsrv && isrv) {
+          diffs.push({
+            key: k,
+            label: `MCP «${isrv.name || isrv.target}»`,
+            kind: 'added_incoming',
+            localValue: 'отсутствует на устройстве',
+            incomingValue: `${isrv.transport}: ${isrv.target}`,
+          });
+        } else if (lsrv && isrv && stableJson(normMcp(lsrv)) !== stableJson(normMcp(isrv))) {
+          diffs.push({
+            key: k,
+            label: `MCP «${isrv.name || lsrv.name}»`,
+            kind: 'changed',
+            localValue: `${lsrv.enabled ? 'вкл' : 'выкл'} · ${lsrv.target}`,
+            incomingValue: `${isrv.enabled ? 'вкл' : 'выкл'} · ${isrv.target}`,
+          });
+        }
+      }
+      break;
+    }
+    case 'commands': {
+      const keyOf = (c: SlashCommandConfig) => c.command.trim().toLowerCase();
+      const lMap = new Map((input.localPayload?.slashCommands ?? []).map((c) => [keyOf(c), c]));
+      const iMap = new Map((input.incomingPayload?.slashCommands ?? []).map((c) => [keyOf(c), c]));
+      for (const k of new Set([...lMap.keys(), ...iMap.keys()])) {
+        const lc = lMap.get(k);
+        const ic = iMap.get(k);
+        if (lc && !ic) {
+          diffs.push({
+            key: k,
+            label: `Команда ${lc.command}`,
+            kind: 'added_local',
+            localValue: `${lc.description || 'без описания'}${lc.script ? ` · ${lc.script}` : ''}`,
+            incomingValue: 'отсутствует в файле',
+          });
+        } else if (!lc && ic) {
+          diffs.push({
+            key: k,
+            label: `Команда ${ic.command}`,
+            kind: 'added_incoming',
+            localValue: 'отсутствует на устройстве',
+            incomingValue: `${ic.description || 'без описания'}${ic.script ? ` · ${ic.script}` : ''}`,
+          });
+        } else if (lc && ic && stableJson(lc) !== stableJson(ic)) {
+          const describeCmd = (c: SlashCommandConfig) =>
+            `${c.description || '—'}${c.script ? ` · ${c.script}` : ''} (${c.executionMode || 'background'})`;
+          diffs.push({
+            key: k,
+            label: `Команда ${ic.command || lc.command}`,
+            kind: 'changed',
+            localValue: describeCmd(lc),
+            incomingValue: describeCmd(ic),
+          });
+        }
+      }
+      break;
+    }
+    case 'rules': {
+      const lRules = input.localPayload?.selfLearningRules ?? [];
+      const iRules = input.incomingPayload?.selfLearningRules ?? [];
+      const lById = new Map(lRules.map((r) => [r.id, r]));
+      const iById = new Map(iRules.map((r) => [r.id, r]));
+      const matchedLocalIds = new Set<string>();
+      const matchedIncomingIds = new Set<string>();
+
+      for (const [id, lr] of lById.entries()) {
+        const ir = iById.get(id);
+        if (!ir) continue;
+        matchedLocalIds.add(id);
+        matchedIncomingIds.add(id);
+        if (stableJson(normalizeRuleForSyncCompare(lr)) !== stableJson(normalizeRuleForSyncCompare(ir))) {
+          diffs.push({
+            key: id,
+            label: `Правило · ${ir.scope === 'project' ? `проект ${ir.projectId || ''}` : 'глобально'} · ${ir.category}`,
+            kind: 'changed',
+            localValue: formatRuleDiffSummary(lr),
+            incomingValue: formatRuleDiffSummary(ir),
+          });
+        }
+      }
+
+      const textKey = (r: SelfLearningRule) =>
+        `${r.scope}::${r.scope === 'project' ? (r.projectId ?? '') : ''}::${normalizeRuleTextForSync(r.ruleText).toLowerCase()}`;
+      const unmatchedIncoming = iRules.filter((r) => !matchedIncomingIds.has(r.id));
+      const incByText = new Map(unmatchedIncoming.map((r) => [textKey(r), r]));
+
+      for (const lr of lRules) {
+        if (matchedLocalIds.has(lr.id)) continue;
+        const matchedByText = incByText.get(textKey(lr));
+        if (matchedByText) {
+          matchedLocalIds.add(lr.id);
+          matchedIncomingIds.add(matchedByText.id);
+          incByText.delete(textKey(lr));
+          if (
+            stableJson({ ...normalizeRuleForSyncCompare(lr), id: '' }) !==
+            stableJson({ ...normalizeRuleForSyncCompare(matchedByText), id: '' })
+          ) {
+            diffs.push({
+              key: lr.id,
+              label: `Правило · ${lr.scope === 'project' ? `проект ${lr.projectId || ''}` : 'глобально'} · ${lr.category}`,
+              kind: 'changed',
+              localValue: formatRuleDiffSummary(lr),
+              incomingValue: formatRuleDiffSummary(matchedByText),
+            });
+          }
+          continue;
+        }
+        diffs.push({
+          key: lr.id,
+          label: `Правило · ${lr.scope === 'project' ? `проект ${lr.projectId || ''}` : 'глобально'} · ${lr.category}`,
+          kind: 'added_local',
+          localValue: formatRuleDiffSummary(lr),
+          incomingValue: 'отсутствует в файле',
+        });
+      }
+
+      for (const ir of iRules) {
+        if (matchedIncomingIds.has(ir.id)) continue;
+        diffs.push({
+          key: ir.id,
+          label: `Правило · ${ir.scope === 'project' ? `проект ${ir.projectId || ''}` : 'глобально'} · ${ir.category}`,
+          kind: 'added_incoming',
+          localValue: 'отсутствует на устройстве',
+          incomingValue: formatRuleDiffSummary(ir),
+        });
+      }
+      break;
+    }
+    case 'projects': {
+      const keyOf = (p: PortableProjectSyncEntry) =>
+        p.id || normalizeRepoMatchKey(p.remoteRepo) || p.name.trim().toLowerCase();
+      const normProj = (p: PortableProjectSyncEntry) => ({ ...p, platformPaths: undefined });
+      const lMap = new Map((input.localPayload?.projects ?? []).map((p) => [keyOf(p), p]));
+      const iMap = new Map((input.incomingPayload?.projects ?? []).map((p) => [keyOf(p), p]));
+      for (const k of new Set([...lMap.keys(), ...iMap.keys()])) {
+        const lp = lMap.get(k);
+        const ip = iMap.get(k);
+        if (lp && !ip) {
+          diffs.push({
+            key: k,
+            label: `Проект «${lp.name}»`,
+            kind: 'added_local',
+            localValue: `${lp.policy}${lp.remoteRepo ? ` · ${lp.remoteRepo}` : ''}`,
+            incomingValue: 'отсутствует в файле',
+          });
+        } else if (!lp && ip) {
+          diffs.push({
+            key: k,
+            label: `Проект «${ip.name}»`,
+            kind: 'added_incoming',
+            localValue: 'отсутствует на устройстве',
+            incomingValue: `${ip.policy}${ip.remoteRepo ? ` · ${ip.remoteRepo}` : ''}`,
+          });
+        } else if (lp && ip && stableJson(normProj(lp)) !== stableJson(normProj(ip))) {
+          const describeProj = (p: PortableProjectSyncEntry) =>
+            `политика: ${p.policy}${p.trustedAutoRelease ? ', авто-релиз' : ''}${p.remoteRepo ? `, ${p.remoteRepo}` : ''}${p.description ? `, ${p.description}` : ''}`;
+          diffs.push({
+            key: k,
+            label: `Проект «${ip.name || lp.name}»`,
+            kind: 'changed',
+            localValue: describeProj(lp),
+            incomingValue: describeProj(ip),
+          });
+        }
+      }
+      break;
+    }
+  }
+
+  return diffs;
+}
+
 /**
  * 3-way sync divergence check:
  * Compares agreed `basePayload` (e.g. 11:43) against current device `localPayload` (e.g. 11:45)
@@ -1763,11 +2263,20 @@ export function analyzeSyncConflict(input: {
       if (!localChanged) continue;
     }
 
+    const diffs = buildConflictSectionDiffs({
+      id,
+      localPayload: input.localPayload,
+      incomingPayload: input.incomingPayload,
+      basePayload: input.basePayload,
+      allKnownProviders,
+    });
+
     items.push({
       id,
       title: CONFLICT_SECTION_TITLES[id],
       localSummary: summarizeConflictSection(input.localPayload, id),
       incomingSummary: summarizeConflictSection(input.incomingPayload, id),
+      ...(diffs.length > 0 ? { diffs } : {}),
       defaultChoice: defaultNewerChoice,
     });
   }
@@ -2081,6 +2590,12 @@ function threeWayMergeKeyedItems<T>(input: {
   normalizeForCompare?: (item: T) => unknown;
   mergeTwo?: (preferred: T, secondary: T) => T;
   isIgnoredSeed?: (item: T) => boolean;
+  autoResolveConflict?: (args: {
+    key: string;
+    base?: T;
+    local?: T;
+    incoming?: T;
+  }) => { handled: boolean; resolved?: T };
 }): { items: T[]; hasConflict: boolean } {
   const norm = input.normalizeForCompare ?? ((item: T) => item);
   const mergePair = input.mergeTwo ?? ((preferred: T) => preferred);
@@ -2136,6 +2651,11 @@ function threeWayMergeKeyedItems<T>(input: {
           continue;
         }
       }
+      const autoRes = input.autoResolveConflict?.({ key, base: b, local: l, incoming: r });
+      if (autoRes?.handled) {
+        if (autoRes.resolved !== undefined) out.push(autoRes.resolved);
+        continue;
+      }
       // Both sides added or modified the exact same key differently
       hasConflict = true;
       out.push(mergePair(r, l));
@@ -2151,6 +2671,11 @@ function threeWayMergeKeyedItems<T>(input: {
         const lStr = stableJson(norm(l));
         if (lStr === bStr) {
           // Remote deleted an untouched item
+          continue;
+        }
+        const autoRes = input.autoResolveConflict?.({ key, base: b, local: l });
+        if (autoRes?.handled) {
+          if (autoRes.resolved !== undefined) out.push(autoRes.resolved);
           continue;
         }
         // Local edited while remote deleted
@@ -2169,6 +2694,11 @@ function threeWayMergeKeyedItems<T>(input: {
         const rStr = stableJson(norm(r));
         if (rStr === bStr) {
           // Local deleted an untouched item
+          continue;
+        }
+        const autoRes = input.autoResolveConflict?.({ key, base: b, incoming: r });
+        if (autoRes?.handled) {
+          if (autoRes.resolved !== undefined) out.push(autoRes.resolved);
           continue;
         }
         // Remote edited while local deleted
@@ -2378,6 +2908,24 @@ export function threeWayMergePortablePayloads(input: {
     ...(input.incomingPayload.providers ?? []),
   ];
 
+  const pushConflictItem = (id: SyncConflictSectionId) => {
+    const diffs = buildConflictSectionDiffs({
+      id,
+      localPayload: input.localPayload,
+      incomingPayload: input.incomingPayload,
+      basePayload,
+      allKnownProviders,
+    });
+    conflictItems.push({
+      id,
+      title: CONFLICT_SECTION_TITLES[id],
+      localSummary: summarizeConflictSection(input.localPayload, id),
+      incomingSummary: summarizeConflictSection(input.incomingPayload, id),
+      ...(diffs.length > 0 ? { diffs } : {}),
+      defaultChoice: defaultNewerChoice,
+    });
+  };
+
   for (const id of scalarSections) {
     const lVal = stableJson(extractSectionValue(input.localPayload, id, allKnownProviders));
     const rVal = stableJson(extractSectionValue(input.incomingPayload, id, allKnownProviders));
@@ -2400,13 +2948,7 @@ export function threeWayMergePortablePayloads(input: {
     }
     // Both changed differently (or diverged with no common base and explicit localUpdatedAt)
     scalarChoices[id] = defaultNewerChoice;
-    conflictItems.push({
-      id,
-      title: CONFLICT_SECTION_TITLES[id],
-      localSummary: summarizeConflictSection(input.localPayload, id),
-      incomingSummary: summarizeConflictSection(input.incomingPayload, id),
-      defaultChoice: defaultNewerChoice,
-    });
+    pushConflictItem(id);
   }
 
   // Item-level 3-way merge for collections
@@ -2417,13 +2959,7 @@ export function threeWayMergePortablePayloads(input: {
     getKey: (c) => c.command.trim().toLowerCase(),
   });
   if (mergedCommands.hasConflict) {
-    conflictItems.push({
-      id: 'commands',
-      title: CONFLICT_SECTION_TITLES.commands,
-      localSummary: summarizeConflictSection(input.localPayload, 'commands'),
-      incomingSummary: summarizeConflictSection(input.incomingPayload, 'commands'),
-      defaultChoice: defaultNewerChoice,
-    });
+    pushConflictItem('commands');
   }
 
   const mergedMcp = threeWayMergeKeyedItems<McpServerConfig>({
@@ -2433,29 +2969,60 @@ export function threeWayMergePortablePayloads(input: {
     getKey: (s) => s.id || `${s.transport}:${(s.target || '').trim().toLowerCase()}`,
   });
   if (mergedMcp.hasConflict) {
-    conflictItems.push({
-      id: 'mcp',
-      title: CONFLICT_SECTION_TITLES.mcp,
-      localSummary: summarizeConflictSection(input.localPayload, 'mcp'),
-      incomingSummary: summarizeConflictSection(input.incomingPayload, 'mcp'),
-      defaultChoice: defaultNewerChoice,
-    });
+    pushConflictItem('mcp');
   }
 
-  const mergedRules = threeWayMergeKeyedItems<SelfLearningRule>({
+  const mergedRulesRaw = threeWayMergeKeyedItems<SelfLearningRule>({
     baseItems: hasBase ? (basePayload?.selfLearningRules ?? []) : null,
     localItems: input.localPayload.selfLearningRules ?? [],
     incomingItems: input.incomingPayload.selfLearningRules ?? [],
     getKey: (r) => r.id,
+    normalizeForCompare: normalizeRuleForSyncCompare,
+    mergeTwo: (preferred, secondary) => {
+      const prefTs = Date.parse(preferred.updatedAt || '') || 0;
+      const secTs = Date.parse(secondary.updatedAt || '') || 0;
+      return {
+        ...preferred,
+        hitCount: Math.max(preferred.hitCount ?? 1, secondary.hitCount ?? 1),
+        updatedAt: prefTs >= secTs ? preferred.updatedAt : secondary.updatedAt,
+      };
+    },
+    autoResolveConflict: ({ local, incoming }) => {
+      const lAuto = local ? local.source === 'auto' && !local.pinned : true;
+      const rAuto = incoming ? incoming.source === 'auto' && !incoming.pinned : true;
+      if (!lAuto || !rAuto) return { handled: false };
+      if (local && incoming) {
+        const lTs = Date.parse(local.updatedAt || '') || localMs;
+        const rTs = Date.parse(incoming.updatedAt || '') || incomingMs;
+        const preferIncoming = rTs !== lTs ? rTs > lTs : defaultNewerChoice === 'incoming';
+        const chosen = preferIncoming ? incoming : local;
+        return {
+          handled: true,
+          resolved: {
+            ...chosen,
+            hitCount: Math.max(local.hitCount ?? 1, incoming.hitCount ?? 1),
+          },
+        };
+      }
+      if (local && !incoming) {
+        // Evicted/removed on incoming (e.g. auto-rule 30-item cap); prefer fresher side
+        return {
+          handled: true,
+          resolved: defaultNewerChoice === 'incoming' ? undefined : local,
+        };
+      }
+      if (incoming && !local) {
+        return {
+          handled: true,
+          resolved: defaultNewerChoice === 'incoming' ? incoming : undefined,
+        };
+      }
+      return { handled: false };
+    },
   });
-  if (mergedRules.hasConflict) {
-    conflictItems.push({
-      id: 'rules',
-      title: CONFLICT_SECTION_TITLES.rules,
-      localSummary: summarizeConflictSection(input.localPayload, 'rules'),
-      incomingSummary: summarizeConflictSection(input.incomingPayload, 'rules'),
-      defaultChoice: defaultNewerChoice,
-    });
+  const mergedRulesItems = deduplicateSelfLearningRulesForSync(mergedRulesRaw.items);
+  if (mergedRulesRaw.hasConflict) {
+    pushConflictItem('rules');
   }
 
   const getProjKey = (p: PortableProjectSyncEntry): string =>
@@ -2472,13 +3039,7 @@ export function threeWayMergePortablePayloads(input: {
       (p.id === 'proj-mwai' && p.platformPaths?.windows?.rootPath === 'C:\\Projects\\mwai'),
   });
   if (mergedProjectsRes.hasConflict) {
-    conflictItems.push({
-      id: 'projects',
-      title: CONFLICT_SECTION_TITLES.projects,
-      localSummary: summarizeConflictSection(input.localPayload, 'projects'),
-      incomingSummary: summarizeConflictSection(input.incomingPayload, 'projects'),
-      defaultChoice: defaultNewerChoice,
-    });
+    pushConflictItem('projects');
   }
 
   const getProvKey = (p: ProviderConfig): string =>
@@ -2531,13 +3092,7 @@ export function threeWayMergePortablePayloads(input: {
     },
   });
   if (mergedProvidersRes.hasConflict) {
-    conflictItems.push({
-      id: 'providers',
-      title: CONFLICT_SECTION_TITLES.providers,
-      localSummary: summarizeConflictSection(input.localPayload, 'providers'),
-      incomingSummary: summarizeConflictSection(input.incomingPayload, 'providers'),
-      defaultChoice: defaultNewerChoice,
-    });
+    pushConflictItem('providers');
   }
 
   // Build base merged payload using scalar choices + item-merged collections
@@ -2552,7 +3107,7 @@ export function threeWayMergePortablePayloads(input: {
     providers: mergedProvidersRes.items,
     mcpServers: mergedMcp.items,
     slashCommands: mergedCommands.items,
-    selfLearningRules: mergedRules.items,
+    selfLearningRules: mergedRulesItems,
     projects: mergedProjectsRes.items,
   };
 

@@ -1,4 +1,5 @@
 import type {
+  AgentPolicy,
   PlanComment,
   PlanStep,
   PlanStepStatus,
@@ -38,11 +39,13 @@ export function createProjectPlan(input: {
   title: string;
   goal?: string;
   steps: Array<string | { id?: string; title: string; status?: PlanStepStatus; aiNote?: string; verificationHint?: string }>;
+  initialFirstStepStatus?: PlanStepStatus;
   nowIso?: string;
 }): ProjectTaskPlan {
   const now = input.nowIso ?? new Date().toISOString();
   const title = input.title.trim() || 'План задачи';
   const goal = (input.goal ?? input.title).trim() || title;
+  const firstStepStatus: PlanStepStatus = input.initialFirstStepStatus ?? 'in_progress';
 
   const steps: PlanStep[] = input.steps
     .map((item, idx) => {
@@ -52,7 +55,7 @@ export function createProjectPlan(input: {
         return {
           id: `step-${idx + 1}`,
           title: clean,
-          status: idx === 0 ? ('in_progress' as const) : ('pending' as const),
+          status: idx === 0 ? firstStepStatus : ('pending' as const),
         };
       }
       const clean = String(item.title ?? '').trim();
@@ -60,7 +63,7 @@ export function createProjectPlan(input: {
       return {
         id: (item.id && String(item.id).trim()) || `step-${idx + 1}`,
         title: clean,
-        status: item.status ? normalizePlanStatus(item.status) : idx === 0 ? 'in_progress' : 'pending',
+        status: item.status ? normalizePlanStatus(item.status) : idx === 0 ? firstStepStatus : 'pending',
         aiNote: item.aiNote ? String(item.aiNote).trim() : undefined,
         verificationHint: item.verificationHint ? String(item.verificationHint).trim() : undefined,
       };
@@ -211,8 +214,11 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
   return { total, done, inProgress, blocked, pending, skipped, openCount, percent };
 }
 
-export function formatPlanForPrompt(plan?: ProjectTaskPlan | null): string {
+export function formatPlanForPrompt(plan?: ProjectTaskPlan | null, policy?: AgentPolicy): string {
   if (!plan || plan.steps.length === 0) {
+    if (policy === 'plan') {
+      return '(План ещё не создан — в режиме PLAN сначала изучи нужные файлы и логи read-only инструментами, а по итогам исследования вызови plan_create с итоговым планом работы: конкретными шагами правок, файлов и проверок для реализации.)';
+    }
     return '(План текущей задачи ещё не создан — первым шагом вызови plan_create и сразу приступай к выполнению шага 1.)';
   }
   const summary = summarizePlanProgress(plan);
@@ -344,6 +350,7 @@ export function applyPlanAgentToolCall(
   toolName: string,
   args: Record<string, unknown>,
   stepNumber?: number,
+  policy?: AgentPolicy,
 ): { nextPlan: ProjectTaskPlan | null; status: 'ok' | 'error'; summary: string; output: string } {
   const normalized = toolName.trim();
 
@@ -363,12 +370,13 @@ export function applyPlanAgentToolCall(
       title,
       goal,
       steps: rawSteps as Array<string | { id?: string; title: string; status?: PlanStepStatus; aiNote?: string }>,
+      initialFirstStepStatus: policy === 'plan' ? 'pending' : 'in_progress',
     });
     return {
       nextPlan: created,
       status: 'ok',
       summary: `Создан план «${created.title}» (${created.steps.length} шагов)`,
-      output: formatPlanForPrompt(created),
+      output: formatPlanForPrompt(created, policy),
     };
   }
 

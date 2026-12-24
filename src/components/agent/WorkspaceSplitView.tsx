@@ -73,21 +73,35 @@ function SplitLeafContainer({
   useEffect(() => {
     const el = containerRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const sync = () => {
-      const rect = el.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        setBounds({ w: Math.round(rect.width), h: Math.round(rect.height) });
-      }
+    let rafId = 0;
+    const applyDims = (rawW: number, rawH: number) => {
+      const nextW = Math.round(rawW);
+      const nextH = Math.round(rawH);
+      if (nextW <= 0 || nextH <= 0) return;
+      setBounds((prev) => {
+        if (Math.abs(prev.w - nextW) < 4 && Math.abs(prev.h - nextH) < 4) {
+          return prev;
+        }
+        return { w: nextW, h: nextH };
+      });
     };
-    sync();
+    const rect = el.getBoundingClientRect();
+    applyDims(rect.width, rect.height);
     const ro = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (rect && rect.width > 0 && rect.height > 0) {
-        setBounds({ w: Math.round(rect.width), h: Math.round(rect.height) });
-      }
+      const cr = entries[0]?.contentRect;
+      if (!cr || cr.width <= 0 || cr.height <= 0) return;
+      const { width, height } = cr;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        applyDims(width, height);
+      });
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, []);
 
   const underLimit = totalLeaves < MAX_SPLIT_LEAVES;
@@ -142,26 +156,44 @@ function SplitBranchContainer({
   renderPane: (ctx: WorkspacePaneRenderContext) => React.ReactNode;
 }) {
   const branchRef = useRef<HTMLDivElement | null>(null);
+  const firstPaneRef = useRef<HTMLDivElement | null>(null);
+  const secondPaneRef = useRef<HTMLDivElement | null>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
   const [containerPx, setContainerPx] = useState<number>(0);
   const isHorizontal = node.direction === 'horizontal';
 
   useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+    };
+  }, []);
+
+  useEffect(() => {
     const el = branchRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
-    const sync = () => {
-      const rect = el.getBoundingClientRect();
-      const dim = isHorizontal ? rect.width : rect.height;
-      if (dim > 0) setContainerPx(Math.round(dim));
+    let rafId = 0;
+    const syncDim = (rawDim: number) => {
+      const next = Math.round(rawDim);
+      if (next <= 0) return;
+      setContainerPx((prev) => (Math.abs(prev - next) < 4 ? prev : next));
     };
-    sync();
+    const rect = el.getBoundingClientRect();
+    syncDim(isHorizontal ? rect.width : rect.height);
     const ro = new ResizeObserver((entries) => {
-      const rect = entries[0]?.contentRect;
-      if (!rect) return;
-      const dim = isHorizontal ? rect.width : rect.height;
-      if (dim > 0) setContainerPx(Math.round(dim));
+      const cr = entries[0]?.contentRect;
+      if (!cr) return;
+      const dim = isHorizontal ? cr.width : cr.height;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        syncDim(dim);
+      });
     });
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
   }, [isHorizontal]);
 
   const effectiveRatio =
@@ -190,6 +222,13 @@ function SplitBranchContainer({
     if (!host) return;
     e.preventDefault();
     e.stopPropagation();
+    const targetEl = e.currentTarget;
+    const pointerId = e.pointerId;
+    try {
+      targetEl.setPointerCapture?.(pointerId);
+    } catch {
+      // ignore unsupported capture
+    }
     const rect = host.getBoundingClientRect();
     const axisPx = isHorizontal ? rect.width : rect.height;
     if (axisPx <= SPLITTER_SIZE_PX) return;
@@ -199,18 +238,52 @@ function SplitBranchContainer({
     document.body.style.userSelect = 'none';
 
     let finished = false;
+    let rafId = 0;
+    let pendingRatio: number | null = null;
+    let committedRatio = effectiveRatio;
+
+    const applyDomPreview = (ratio: number) => {
+      if (branchRef.current) {
+        branchRef.current.dataset.splitRatio = ratio.toFixed(3);
+      }
+      if (firstPaneRef.current) {
+        firstPaneRef.current.style.flex = `0 0 calc((100% - ${SPLITTER_SIZE_PX}px) * ${ratio})`;
+      }
+      if (secondPaneRef.current) {
+        secondPaneRef.current.style.flex = `1 1 calc((100% - ${SPLITTER_SIZE_PX}px) * ${1 - ratio})`;
+      }
+    };
+
     const cleanup = () => {
       if (finished) return;
       finished = true;
+      dragCleanupRef.current = null;
+      if (rafId) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingRatio !== null) {
+        committedRatio = pendingRatio;
+        applyDomPreview(committedRatio);
+      }
       onResizeStateChange?.(false);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
+      try {
+        targetEl.releasePointerCapture?.(pointerId);
+      } catch {
+        // ignore if already released
+      }
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', cleanup);
       window.removeEventListener('pointercancel', cleanup);
       window.removeEventListener('mouseup', cleanup);
       window.removeEventListener('blur', cleanup);
+      if (Math.abs(committedRatio - node.ratio) > 0.0005) {
+        onUpdateRatio(node.id, committedRatio);
+      }
     };
+    dragCleanupRef.current = cleanup;
 
     const onMove = (me: PointerEvent) => {
       if (me.pointerType === 'mouse' && me.buttons === 0) {
@@ -218,10 +291,18 @@ function SplitBranchContainer({
         return;
       }
       const offsetPx = isHorizontal ? me.clientX - rect.left : me.clientY - rect.top;
-      const availablePx = Math.max(1, axisPx - SPLITTER_SIZE_PX);
-      const proposed = (offsetPx - SPLITTER_SIZE_PX / 2) / availablePx;
-      const clamped = clampSplitRatioForContainer(node, axisPx, proposed);
-      onUpdateRatio(node.id, clamped);
+      const axisAvail = Math.max(1, axisPx - SPLITTER_SIZE_PX);
+      const proposed = (offsetPx - SPLITTER_SIZE_PX / 2) / axisAvail;
+      pendingRatio = clampSplitRatioForContainer(node, axisPx, proposed);
+      if (!rafId) {
+        rafId = window.requestAnimationFrame(() => {
+          rafId = 0;
+          if (pendingRatio !== null) {
+            committedRatio = pendingRatio;
+            applyDomPreview(committedRatio);
+          }
+        });
+      }
     };
 
     window.addEventListener('pointermove', onMove);
@@ -256,6 +337,7 @@ function SplitBranchContainer({
       }`}
     >
       <div
+        ref={firstPaneRef}
         style={
           isHorizontal
             ? {
@@ -312,6 +394,7 @@ function SplitBranchContainer({
       </div>
 
       <div
+        ref={secondPaneRef}
         style={
           isHorizontal
             ? {

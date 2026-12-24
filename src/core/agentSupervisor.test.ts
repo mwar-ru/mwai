@@ -199,7 +199,112 @@ test('unparsed_tool_markup guardrail and present-tense intent_nudge catch stalle
   });
   assert.equal(presentIntent.shouldContinue, true);
   assert.equal(presentIntent.guardrail, 'intent_nudge');
+
+  // Step 1075 regression: model dropped opening <atem:function_calls><atem:invoke> and emitted orphaned <atem:parameter>...</atem:invoke></atem:function_calls>
+  const headlessStep1075 =
+    'Да, по геймпаду правки нужны. Добираю последние детали и закрываю план диагностики.' +
+    '<atem:parameter name="step_id">step-1</atem:parameter>\n' +
+    '<atem:parameter name="status">done</atem:parameter>\n' +
+    '</atem:invoke>\n</atem:function_calls>';
+  assert.equal(hasUnparsedToolMarkup(headlessStep1075), true);
+  const headlessDecision = evaluateNoToolResponse({
+    visibleText: 'Да, по геймпаду правки нужны. Добираю последние детали и закрываю план диагностики.',
+    rawContent: headlessStep1075,
+    policy: 'plan',
+    plan: null,
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(headlessDecision.shouldContinue, true);
+  assert.equal(headlessDecision.guardrail, 'unparsed_tool_markup');
 });
+
+test('Plan mode catches Step 1085 closing announcement and stale diagnostic plans while allowing finished work plans', () => {
+  const diagnosticPlan = createProjectPlan({
+    title: 'Диагностика геймпада',
+    steps: [
+      'Сопоставить лог с gamepad_source.dart',
+      'Изучить обработку событий',
+      'Проверить gamepad_test.dart',
+      'Составить план исправления',
+    ],
+  });
+
+  // Step 1085 regression: present-tense closing/finalizing announcement without tool calls
+  const step1085Decision = evaluateNoToolResponse({
+    visibleText:
+      'Парсер и тесты корректны — баг именно в PluginGamepadSource. Закрываю план диагностики с планом фикса.Диагностика геймпада завершена. Закрываю шаги плана и фиксирую план исправления.',
+    policy: 'plan',
+    plan: diagnosticPlan,
+    history: [
+      {
+        stepNumber: 1084,
+        toolSignatures: ['project_read_file:{"path":"lib/gamepad.dart"}'],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+    ],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(step1085Decision.shouldContinue, true);
+  assert.equal(step1085Decision.guardrail, 'intent_nudge');
+
+  // Even without present-tense verbs, stopping after read-only investigation with 0/4 open diagnostic steps triggers unfinished_plan_guard
+  const stalledAfterResearch = evaluateNoToolResponse({
+    visibleText: 'Диагностика геймпада завершена. Причина бага найдена в PluginGamepadSource.',
+    policy: 'plan',
+    plan: diagnosticPlan,
+    history: [
+      {
+        stepNumber: 1084,
+        toolSignatures: ['project_read_file:{"path":"lib/gamepad.dart"}'],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+    ],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(stalledAfterResearch.shouldContinue, true);
+  assert.equal(stalledAfterResearch.guardrail, 'unfinished_plan_guard');
+  assert.match(stalledAfterResearch.nudgePrompt ?? '', /plan_create/);
+
+  // Once the agent replaces the diagnostic plan via plan_create with the final actionable work plan, stopping cleanly is allowed
+  const workPlan = createProjectPlan({
+    title: 'План исправления PluginGamepadSource',
+    steps: ['Исправить порядок dispose в prime()', 'Обновить gamepad_test.dart'],
+    initialFirstStepStatus: 'pending',
+  });
+  const finishedWorkPlan = evaluateNoToolResponse({
+    visibleText: 'Готов итоговый план исправления геймпада — можно переходить в Build.',
+    policy: 'plan',
+    plan: workPlan,
+    history: [
+      {
+        stepNumber: 1084,
+        toolSignatures: ['project_read_file:{"path":"lib/gamepad.dart"}'],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+      {
+        stepNumber: 1085,
+        toolSignatures: ['plan_create:{"title":"План исправления PluginGamepadSource"}'],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+    ],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(finishedWorkPlan.shouldContinue, false);
+});
+
 
 
 
