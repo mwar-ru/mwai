@@ -21,6 +21,7 @@ import {
   filterTelegramHookLogs,
   forgetTelegramUser,
   formatTelegramTriggerMessage,
+  formatTelegramTriggerMessageHtml,
   generateTelegramRelaySecret,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
@@ -679,6 +680,39 @@ test('multi-device Telegram /to, /devices, #tag routing and device cards work wi
   assert.equal(card.replyMarkup.inline_keyboard[0][0].callback_data, `mw@${pcTag}:menu`);
 });
 
+test('formatTelegramTriggerMessageHtml links project name to repoUrl, adds clickable CI & repo links, and escapes HTML', () => {
+  const html = formatTelegramTriggerMessageHtml({
+    kind: 'ci_failed',
+    projectName: 'mwai <prod>',
+    deviceName: 'MWAR-T1 (Windows)',
+    title: 'Watch обнаружил падение <CI>',
+    summary: 'Job "build & test" failed > 0',
+    url: 'https://github.com/mwar-ru/mwai/actions/runs/51554213821',
+    repoUrl: 'https://github.com/mwar-ru/mwai',
+  });
 
+  assert.match(
+    html,
+    /<a href="https:\/\/github\.com\/mwar-ru\/mwai">mwai &lt;prod&gt;<\/a>/,
+  );
+  assert.match(
+    html,
+    /🔗 <a href="https:\/\/github\.com\/mwar-ru\/mwai\/actions\/runs\/51554213821">Открыть запуск на GitHub<\/a>/,
+  );
+  assert.match(
+    html,
+    /📦 Репозиторий: <a href="https:\/\/github\.com\/mwar-ru\/mwai">mwar-ru\/mwai<\/a>/,
+  );
+  assert.match(html, /Watch обнаружил падение &lt;CI&gt;/);
+  assert.match(html, /Job &quot;build &amp; test&quot; failed &gt; 0/);
 
-
+  const plain = formatTelegramTriggerMessage({
+    kind: 'watch_alert',
+    projectName: 'mwai',
+    title: 'Watch: запущен новый CI',
+    summary: 'queued',
+    url: 'https://github.com/mwar-ru/mwai/actions/runs/51554213821',
+    repoUrl: 'https://github.com/mwar-ru/mwai',
+  });
+  assert.match(plain, /📦 Репозиторий: https:\/\/github\.com\/mwar-ru\/mwai/);
+});

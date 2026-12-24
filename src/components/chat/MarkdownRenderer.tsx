@@ -50,6 +50,7 @@ interface MarkdownRendererProps {
   content: string;
   showReplaceSourceAction?: boolean;
   onReplaceSource?: (filename: string, code: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
   highlightQuery?: string;
   activeHighlightOccurrence?: number | null;
 }
@@ -89,7 +90,17 @@ export function renderHighlightedPlainText(
   });
 }
 
-function InlineTokens({ text, cursor }: { text: string; cursor?: HighlightCursor | null }) {
+function InlineTokens({
+  text,
+  cursor,
+  onOpenExternalUrl,
+  allowBold = true,
+}: {
+  text: string;
+  cursor?: HighlightCursor | null;
+  onOpenExternalUrl?: (url: string) => void;
+  allowBold?: boolean;
+}) {
   const tokens = tokenizeInline(text);
   return (
     <>
@@ -105,9 +116,21 @@ function InlineTokens({ text, cursor }: { text: string; cursor?: HighlightCursor
           );
         }
         if (tok.type === 'bold') {
+          if (!allowBold) {
+            return (
+              <React.Fragment key={idx}>
+                {renderHighlightedPlainText(tok.value, cursor)}
+              </React.Fragment>
+            );
+          }
           return (
             <strong key={idx} className="font-semibold text-slate-900 dark:text-slate-50">
-              {renderHighlightedPlainText(tok.value, cursor)}
+              <InlineTokens
+                text={tok.value}
+                cursor={cursor}
+                onOpenExternalUrl={onOpenExternalUrl}
+                allowBold={false}
+              />
             </strong>
           );
         }
@@ -118,6 +141,12 @@ function InlineTokens({ text, cursor }: { text: string; cursor?: HighlightCursor
               href={tok.href}
               target="_blank"
               rel="noopener noreferrer"
+              onClick={(e) => {
+                if (onOpenExternalUrl) {
+                  e.preventDefault();
+                  onOpenExternalUrl(tok.href);
+                }
+              }}
               className="text-sky-600 underline decoration-sky-500/40 underline-offset-2 hover:text-sky-500 dark:text-sky-400 break-all"
             >
               {renderHighlightedPlainText(tok.label, cursor)}
@@ -299,9 +328,11 @@ function CodeBlockView({
 function TableBlockView({
   block,
   cursor,
+  onOpenExternalUrl,
 }: {
   block: Extract<MarkdownBlock, { type: 'table' }>;
   cursor?: HighlightCursor | null;
+  onOpenExternalUrl?: (url: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -331,7 +362,7 @@ function TableBlockView({
             <tr className="border-b border-slate-300/50 bg-slate-100/65 text-slate-700 dark:border-slate-800/80 dark:bg-slate-900/55 dark:text-slate-200">
               {block.headers.map((header, idx) => (
                 <th key={idx} className="px-2.5 py-1.5 font-semibold whitespace-nowrap">
-                  <InlineTokens text={header} cursor={cursor} />
+                  <InlineTokens text={header} cursor={cursor} onOpenExternalUrl={onOpenExternalUrl} />
                 </th>
               ))}
             </tr>
@@ -344,7 +375,7 @@ function TableBlockView({
               >
                 {row.map((cell, cIdx) => (
                   <td key={cIdx} className="px-2.5 py-1.5 align-top text-slate-700 dark:text-slate-300">
-                    <InlineTokens text={cell} cursor={cursor} />
+                    <InlineTokens text={cell} cursor={cursor} onOpenExternalUrl={onOpenExternalUrl} />
                   </td>
                 ))}
               </tr>
@@ -360,6 +391,7 @@ export function MarkdownRenderer({
   content,
   showReplaceSourceAction,
   onReplaceSource,
+  onOpenExternalUrl,
   highlightQuery,
   activeHighlightOccurrence = null,
 }: MarkdownRendererProps) {
@@ -381,7 +413,7 @@ export function MarkdownRenderer({
           ];
           return (
             <h3 key={idx} className={sizes[Math.min(block.level - 1, 3)]}>
-              <InlineTokens text={block.text} cursor={cursor} />
+              <InlineTokens text={block.text} cursor={cursor} onOpenExternalUrl={onOpenExternalUrl} />
             </h3>
           );
         }
@@ -397,7 +429,14 @@ export function MarkdownRenderer({
           );
         }
         if (block.type === 'table') {
-          return <TableBlockView key={idx} block={block} cursor={cursor} />;
+          return (
+            <TableBlockView
+              key={idx}
+              block={block}
+              cursor={cursor}
+              onOpenExternalUrl={onOpenExternalUrl}
+            />
+          );
         }
         if (block.type === 'list') {
           const ListTag = block.ordered ? 'ol' : 'ul';
@@ -408,7 +447,7 @@ export function MarkdownRenderer({
             >
               {block.items.map((item, iIdx) => (
                 <li key={iIdx}>
-                  <InlineTokens text={item} cursor={cursor} />
+                  <InlineTokens text={item} cursor={cursor} onOpenExternalUrl={onOpenExternalUrl} />
                 </li>
               ))}
             </ListTag>
@@ -416,7 +455,7 @@ export function MarkdownRenderer({
         }
         return (
           <p key={idx} className="whitespace-pre-wrap">
-            <InlineTokens text={block.text} cursor={cursor} />
+            <InlineTokens text={block.text} cursor={cursor} onOpenExternalUrl={onOpenExternalUrl} />
           </p>
         );
       })}

@@ -172,7 +172,7 @@ export function runThreeStageCompaction(params: {
 }): CompactionResult {
   const { messages, plan, llmSummaryText } = params;
   const keepRecent = Math.max(2, Math.min(16, params.keepRecent ?? 6));
-  const nowTime = params.nowTime ?? new Date().toTimeString().slice(0, 5);
+  const nowTime = params.nowTime ?? new Date().toISOString();
   const estimatedTokensBefore = estimateContextTokens(messages);
 
   const inContextIndices = messages
@@ -387,5 +387,63 @@ export function resolvePostCompactionTurn(
     userPrompt: fallbackResumeInstruction,
     attachments: undefined,
   };
+}
+
+/**
+ * Splits a post-compaction message list into:
+ * - `archived`: older out-of-context messages strictly before the latest compaction summary checkpoint
+ *   (safe to offload into a separate archive file so active chat/project files stay slim).
+ * - `active`: the compaction summary checkpoint and everything after it (plus any still-pinned
+ *   in-context messages before it so nothing active is ever dropped).
+ */
+export function partitionCompactedMessagesForArchive(messages: MessageItem[]): {
+  archived: MessageItem[];
+  active: MessageItem[];
+} {
+  let latestCompactIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m.id.startsWith('compact-') || m.stepIssueLabel?.startsWith('компактификация:')) {
+      latestCompactIdx = i;
+      break;
+    }
+  }
+  if (latestCompactIdx <= 0) {
+    return { archived: [], active: messages };
+  }
+  const archived: MessageItem[] = [];
+  const active: MessageItem[] = [];
+  for (let i = 0; i < latestCompactIdx; i++) {
+    const m = messages[i];
+    if (m.inContext || m.temporaryContext) {
+      active.push(m);
+    } else {
+      archived.push(m);
+    }
+  }
+  for (let i = latestCompactIdx; i < messages.length; i++) {
+    active.push(messages[i]);
+  }
+  return { archived, active };
+}
+
+/**
+ * Combines lazily loaded archived messages ahead of active messages with strict ID deduplication.
+ * Preserves chronological archive order without mutating persisted active messages.
+ */
+export function mergeArchivedWithActiveMessages(
+  archivedMessages: MessageItem[],
+  activeMessages: MessageItem[],
+): MessageItem[] {
+  if (archivedMessages.length === 0) return activeMessages;
+  const activeIds = new Set(activeMessages.map((m) => m.id));
+  const seen = new Set<string>();
+  const prefix: MessageItem[] = [];
+  for (const m of archivedMessages) {
+    if (activeIds.has(m.id) || seen.has(m.id)) continue;
+    seen.add(m.id);
+    prefix.push(m);
+  }
+  return prefix.length > 0 ? [...prefix, ...activeMessages] : activeMessages;
 }
 

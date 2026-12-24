@@ -20,6 +20,7 @@ export interface TriggerEventPayload {
   rawDetailsMarkdown?: string;
   rawAttachmentFilename?: string;
   url?: string;
+  repoUrl?: string;
   timestampIso?: string;
   deviceName?: string;
   aiAnalyzed?: boolean;
@@ -1200,6 +1201,35 @@ const DEFAULT_EXPECTED_ACTION: Partial<Record<TriggerEventKind, string>> = {
   agent_error: 'уточните задачу или проверьте провайдера/доступ.',
 };
 
+function escapeTelegramHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function sanitizeHttpLink(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (!/^https?:\/\//i.test(trimmed)) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : '';
+  } catch {
+    return '';
+  }
+}
+
+function extractRepoDisplayLabel(repoUrl: string): string {
+  try {
+    const parsed = new URL(repoUrl);
+    const cleaned = parsed.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+    return cleaned || repoUrl;
+  } catch {
+    return repoUrl;
+  }
+}
+
 export function formatTelegramTriggerMessage(
   payload: TriggerEventPayload,
   customTemplate?: string | null,
@@ -1214,6 +1244,9 @@ export function formatTelegramTriggerMessage(
   const deviceName = (payload.deviceName || '').trim();
   const deviceLine = formatTelegramDeviceLine(payload.deviceName);
   const url = (payload.url || '').trim();
+  const repoUrl = (payload.repoUrl || '').trim();
+  const effectiveRepoLine =
+    repoUrl && repoUrl !== url ? `📦 Репозиторий: ${repoUrl}` : '';
   const title = payload.title.trim();
   const nowTime = new Date().toLocaleTimeString('ru-RU', {
     hour: '2-digit',
@@ -1237,11 +1270,93 @@ export function formatTelegramTriggerMessage(
       device_line: deviceLine,
       url,
       url_line: url ? `🔗 ${url}` : '',
+      repo_url: repoUrl,
+      repo_url_line: effectiveRepoLine,
       timestamp: nowTime,
     },
     { dropEmptyTokenLines: true },
   );
   return rendered.slice(0, 1500);
+}
+
+/**
+ * Formats a trigger notification using Telegram Bot API HTML parse_mode so the project name
+ * links directly to the repository (when `repoUrl` is known) and CI / repository links are clickable.
+ */
+export function formatTelegramTriggerMessageHtml(
+  payload: TriggerEventPayload,
+  customTemplate?: string | null,
+): string {
+  const emoji = KIND_EMOJI[payload.kind] || '🔔';
+  const shortSummary = summarizeForTelegramMessage(payload.summary, 420);
+  const expected =
+    payload.actionRequired !== undefined
+      ? payload.actionRequired.trim()
+      : DEFAULT_EXPECTED_ACTION[payload.kind] || '';
+
+  const deviceName = (payload.deviceName || '').trim();
+  const deviceLine = formatTelegramDeviceLine(payload.deviceName);
+  const url = sanitizeHttpLink(payload.url);
+  const repoUrl = sanitizeHttpLink(payload.repoUrl);
+  const title = payload.title.trim();
+  const nowTime = new Date().toLocaleTimeString('ru-RU', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+
+  const escapedProject = escapeTelegramHtml(payload.projectName);
+  const linkedProject = repoUrl
+    ? `<a href="${escapeTelegramHtml(repoUrl)}">${escapedProject}</a>`
+    : escapedProject;
+
+  const isGitLabUrl = /gitlab/i.test(url) || /\/-\/pipelines/i.test(url);
+  const urlLinkLabel =
+    repoUrl && url === repoUrl
+      ? 'Открыть репозиторий'
+      : /\/actions\/|\/pipelines/i.test(url)
+        ? isGitLabUrl
+          ? 'Открыть пайплайн в GitLab'
+          : 'Открыть запуск на GitHub'
+        : 'Открыть событие';
+
+  const urlLineHtml = url
+    ? `🔗 <a href="${escapeTelegramHtml(url)}">${escapeTelegramHtml(urlLinkLabel)}</a>`
+    : '';
+  const repoLineHtml =
+    repoUrl && repoUrl !== url
+      ? `📦 Репозиторий: <a href="${escapeTelegramHtml(repoUrl)}">${escapeTelegramHtml(extractRepoDisplayLabel(repoUrl))}</a>`
+      : '';
+
+  // Escape literal HTML in template first while preserving {{token}} placeholders
+  const rawTemplate = customTemplate?.trim() || DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE;
+  const escapedTemplate = rawTemplate
+    .split(/(\{\{\s*[a-z0-9_]+\s*\}\})/gi)
+    .map((part, idx) => (idx % 2 === 1 ? part : escapeTelegramHtml(part)))
+    .join('');
+
+  const rendered = renderTemplateString(
+    escapedTemplate,
+    {
+      emoji: escapeTelegramHtml(emoji),
+      project_name: linkedProject,
+      event_kind: escapeTelegramHtml(payload.kind),
+      title: escapeTelegramHtml(title),
+      summary: escapeTelegramHtml(shortSummary),
+      summary_line: shortSummary ? `Итог: ${escapeTelegramHtml(shortSummary)}` : '',
+      action_required: escapeTelegramHtml(expected),
+      action_line: expected ? `Ожидается от вас: ${escapeTelegramHtml(expected)}` : '',
+      device_name: escapeTelegramHtml(deviceName),
+      device_line: escapeTelegramHtml(deviceLine),
+      url: url ? escapeTelegramHtml(url) : '',
+      url_line: urlLineHtml,
+      repo_url: repoUrl ? escapeTelegramHtml(repoUrl) : '',
+      repo_url_line: repoLineHtml,
+      timestamp: escapeTelegramHtml(nowTime),
+    },
+    { dropEmptyTokenLines: true },
+  );
+  return rendered.slice(0, 3800);
 }
 
 export function buildCiFailureDigestMarkdown(params: {

@@ -566,6 +566,7 @@ fn quit_app(app: AppHandle) {
 struct SetChatsDirResult {
     chats_dir: String,
     chats: Vec<app_state::ChatSession>,
+    projects: Vec<ProjectEntry>,
 }
 
 #[tauri::command]
@@ -575,7 +576,12 @@ async fn set_chats_dir(
 ) -> Result<SetChatsDirResult, String> {
     let mut guard = state.write().await;
     let (chats_dir, chats) = guard.set_chats_dir(&chats_dir)?;
-    Ok(SetChatsDirResult { chats_dir, chats })
+    let projects = guard.projects.clone();
+    Ok(SetChatsDirResult {
+        chats_dir,
+        chats,
+        projects,
+    })
 }
 
 #[tauri::command]
@@ -649,6 +655,39 @@ async fn save_project_messages(
 ) -> Result<usize, String> {
     let mut guard = state.write().await;
     guard.save_project_messages(&project_id, messages)
+}
+
+#[tauri::command]
+async fn archive_scope_messages(
+    state: State<'_, SharedState>,
+    scope_type: String,
+    scope_id: String,
+    messages: Vec<app_state::ChatMessage>,
+) -> Result<usize, String> {
+    let guard = state.read().await;
+    guard.archive_scope_messages(&scope_type, &scope_id, messages)
+}
+
+#[tauri::command]
+async fn load_archived_scope_messages(
+    state: State<'_, SharedState>,
+    scope_type: String,
+    scope_id: String,
+    before_count: Option<usize>,
+    limit: Option<usize>,
+) -> Result<app_state::ArchivedMessagesPage, String> {
+    let guard = state.read().await;
+    guard.load_archived_scope_messages(&scope_type, &scope_id, before_count, limit)
+}
+
+#[tauri::command]
+async fn get_archived_scope_count(
+    state: State<'_, SharedState>,
+    scope_type: String,
+    scope_id: String,
+) -> Result<usize, String> {
+    let guard = state.read().await;
+    Ok(guard.get_archived_scope_count(&scope_type, &scope_id))
 }
 
 #[tauri::command]
@@ -2937,8 +2976,9 @@ async fn telegram_send_message(
     chat_id: String,
     text: String,
     reply_markup: Option<serde_json::Value>,
+    parse_mode: Option<String>,
 ) -> Result<i64, String> {
-    telegram::send_message(&bot_token, &chat_id, &text, reply_markup).await
+    telegram::send_message(&bot_token, &chat_id, &text, reply_markup, parse_mode.as_deref()).await
 }
 
 #[tauri::command]
@@ -3130,6 +3170,9 @@ pub fn run() {
             update_project,
             remove_project,
             save_project_messages,
+            archive_scope_messages,
+            load_archived_scope_messages,
+            get_archived_scope_count,
             set_project_policy,
             list_project_files,
             read_project_file,

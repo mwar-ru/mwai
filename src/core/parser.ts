@@ -807,7 +807,13 @@ export function buildRawAssistantMessageText(msg: {
 
   const runBadges: string[] = [];
   if (msg.stepNumber !== undefined) runBadges.push(`шаг ${msg.stepNumber}`);
-  if (msg.createdAt) runBadges.push(`время ${msg.createdAt}`);
+  if (msg.createdAt) {
+    const ms = Date.parse(msg.createdAt);
+    const label = !/^\d{1,2}:\d{2}(:\d{2})?$/.test(msg.createdAt.trim()) && !Number.isNaN(ms)
+      ? new Date(ms).toLocaleString('ru-RU')
+      : msg.createdAt;
+    runBadges.push(`время ${label}`);
+  }
   if (msg.sourceDevice) runBadges.push(`устройство: ${msg.sourceDevice}`);
   if (msg.usage?.finishReason) runBadges.push(`finish_reason=${msg.usage.finishReason}`);
   if (msg.stepIssueLabel) runBadges.push(msg.stepIssueLabel);
@@ -894,7 +900,7 @@ export function isSafeHttpUrl(url: string): boolean {
 
 export function tokenizeInline(text: string): InlineToken[] {
   const tokens: InlineToken[] = [];
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\[([^\]]+)\]\(([^)\s]+(?:\([^)]*\)[^)\s]*)*)\)|(https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*))/g;
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\[([^[\]]+)\]\(([^)\s]+(?:\([^)]*\)[^)\s]*)*)\)|(https?:\/\/[^\s<>()]+(?:\([^\s<>()]*\)[^\s<>()]*)*))/g;
 
   let lastIndex = 0;
   let match: RegExpExecArray | null;

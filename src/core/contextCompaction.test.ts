@@ -5,7 +5,9 @@ import {
   buildCompactionSummaryPrompt,
   estimateContextTokens,
   extractCompactionCandidates,
+  mergeArchivedWithActiveMessages,
   mergeCompactedMessagesPreservingNewer,
+  partitionCompactedMessagesForArchive,
   resolvePostCompactionTurn,
   runThreeStageCompaction,
   shouldTriggerAutoCompact,
@@ -224,3 +226,33 @@ test('mergeCompactedMessagesPreservingNewer and resolvePostCompactionTurn never 
   assert.ok(!turn.history.some((m) => m.id === 'u-fresh-1'));
 });
 
+test('partitionCompactedMessagesForArchive offloads only old out-of-context messages and mergeArchivedWithActiveMessages deduplicates', () => {
+  const olderHistory: MessageItem[] = Array.from({ length: 10 }, (_, i) => ({
+    ...makeMsg(i + 1),
+    createdAt: new Date(Date.UTC(2026, 11, 20, 10, i, 0)).toISOString(),
+  }));
+  const compactRes = runThreeStageCompaction({
+    messages: olderHistory,
+    keepRecent: 3,
+    nowTime: '2026-12-20T10:30:00.000Z',
+  });
+  // Pin one old message back into context to ensure partition never drops pinned items
+  const withPinned = compactRes.messages.map((m) =>
+    m.id === 'm-2' ? { ...m, inContext: true } : m,
+  );
+  const { archived, active } = partitionCompactedMessagesForArchive(withPinned);
+  assert.ok(archived.length >= 5);
+  assert.ok(archived.every((m) => !m.inContext && !m.temporaryContext));
+  assert.ok(active.some((m) => m.id === 'm-2'));
+  assert.ok(active.some((m) => m.id.startsWith('compact-')));
+  assert.ok(active.some((m) => m.id === 'm-10'));
+
+  const mergedDisplay = mergeArchivedWithActiveMessages(
+    [...archived, active[0]], // includes duplicate that is already active
+    active,
+  );
+  const uniqueIds = new Set(mergedDisplay.map((m) => m.id));
+  assert.equal(mergedDisplay.length, uniqueIds.size);
+  assert.equal(mergedDisplay[0].id, archived[0].id);
+  assert.equal(mergedDisplay[mergedDisplay.length - 1].id, 'm-10');
+});

@@ -1775,4 +1775,139 @@ test('per-project Watch activation stays strictly local while sharing non-confli
   assert.equal(guard.action, 'merge_and_write');
 });
 
+test('older app version never overwrites newer shared config, unknown fields, or watchDevices', () => {
+  const newerDiskPayload = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.6.4',
+      deviceName: 'MainPC (Windows)',
+      settings: { ...SEED_SETTINGS, platform: 'windows', theme: 'light' },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+      projects: [
+        {
+          ...SEED_PROJECTS[0],
+          id: 'proj-mwai',
+          name: 'mwai',
+          remoteRepo: 'mwar-ru/mwai',
+          rootPath: 'C:\\Projects\\mwai',
+          policy: 'watch',
+          portablePolicy: 'auto',
+          watchState: { running: true, checkCount: 3 },
+        },
+      ],
+    }),
+  );
+  // Simulate future schema fields added by a newer version
+  newerDiskPayload.futureTopLevelFlag = { v: 2 };
+  newerDiskPayload.settings.futureSetting = 'keep-me';
+  newerDiskPayload.projects[0].futureProjectOption = true;
+  newerDiskPayload.exportedAt = '2026-12-24T10:00:00.000Z';
+
+  // Simulate an older device (e.g. 0.5.5) that thinks its local config is newer or changed OS path aliases
+  const olderLocalPayload = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.5.5',
+      deviceName: 'Laptop (Linux)',
+      settings: {
+        ...SEED_SETTINGS,
+        platform: 'linux',
+        theme: 'dark',
+        chatsFolder: '/home/user/mwai-chats',
+      },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+      projects: [
+        {
+          ...SEED_PROJECTS[0],
+          id: 'proj-mwai',
+          name: 'mwai',
+          remoteRepo: 'mwar-ru/mwai',
+          rootPath: '/home/user/mwai',
+          policy: 'auto',
+          watchState: { running: false, checkCount: 0 },
+        },
+      ],
+    }),
+  );
+  olderLocalPayload.exportedAt = '2026-12-24T12:00:00.000Z';
+
+  const guard = analyzeSyncWriteGuard({
+    basePayload: null,
+    localPayload: olderLocalPayload,
+    diskPayload: newerDiskPayload,
+    localUpdatedAt: '2026-12-24T12:00:00.000Z',
+    currentDeviceName: 'Laptop (Linux)',
+    targetPlatform: 'linux',
+  });
+  assert.equal(guard.action, 'pull_only');
+  assert.equal(guard.blockedByNewerAppVersion, true);
+
+  const mergeRes = threeWayMergePortablePayloads({
+    basePayload: olderLocalPayload,
+    localPayload: olderLocalPayload,
+    incomingPayload: newerDiskPayload,
+    localUpdatedAt: '2026-12-24T12:00:00.000Z',
+    targetPlatform: 'linux',
+  });
+  assert.equal(mergeRes.status, 'pull_incoming');
+  assert.equal(mergeRes.needsWriteBackToDisk, false);
+  assert.equal(mergeRes.incomingIsNewerAppVersion, true);
+  assert.equal(mergeRes.mergedPayload.appVersion, '0.6.4');
+  assert.deepEqual(mergeRes.mergedPayload.futureTopLevelFlag, { v: 2 });
+  assert.equal((mergeRes.mergedPayload.settings as Record<string, unknown>).futureSetting, 'keep-me');
+  assert.equal(mergeRes.mergedPayload.projects?.[0]?.watchDevices?.[0]?.deviceName, 'MainPC (Windows)');
+  assert.equal(mergeRes.mergedPayload.projects?.[0]?.watchDevices?.[0]?.active, true);
+  assert.equal(mergeRes.mergedPayload.platformPaths?.linux?.chatsFolder, '/home/user/mwai-chats');
+
+  // Rebuilding JSON with previousPayload preserves unknown fields & remote watchDevices
+  // even when the local device has empty remoteWatchDevices (e.g. right after OS path alias setup)
+  const parsed = parseAndMergePortableSettings(JSON.stringify(newerDiskPayload), {
+    settings: { ...SEED_SETTINGS, platform: 'linux', chatsFolder: '/home/user/mwai-chats' },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [
+      {
+        ...SEED_PROJECTS[0],
+        id: 'proj-mwai',
+        name: 'mwai',
+        remoteRepo: 'mwar-ru/mwai',
+        rootPath: '/home/user/mwai',
+        policy: 'auto',
+      },
+    ],
+    deviceName: 'Laptop (Linux)',
+  });
+  assert.equal((parsed.rawPayload.settings as Record<string, unknown>).futureSetting, 'keep-me');
+  assert.deepEqual(parsed.rawPayload.futureTopLevelFlag, { v: 2 });
+
+  const rebuilt = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.6.4',
+      deviceName: 'Laptop (Linux)',
+      settings: parsed.settings,
+      providers: parsed.providers,
+      mcpServers: parsed.mcpServers,
+      slashCommands: parsed.slashCommands,
+      selfLearningRules: parsed.selfLearningRules,
+      projects: parsed.projects?.map((p) => ({ ...p, remoteWatchDevices: undefined })),
+      previousPayload: parsed.rawPayload,
+    }),
+  );
+  assert.deepEqual(rebuilt.futureTopLevelFlag, { v: 2 });
+  assert.equal(rebuilt.settings.futureSetting, 'keep-me');
+  assert.equal(rebuilt.projects[0].futureProjectOption, true);
+  assert.equal(rebuilt.projects[0].watchDevices?.[0]?.deviceName, 'MainPC (Windows)');
+  assert.equal(rebuilt.projects[0].watchDevices?.[0]?.active, true);
+  // Device-local keys must never leak back through preserveUnknownFields
+  assert.equal(rebuilt.settings.keepAwakeMode, undefined);
+  assert.equal(rebuilt.settings.autoCheckUpdates, undefined);
+});
+
+
 

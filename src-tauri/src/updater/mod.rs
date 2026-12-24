@@ -916,19 +916,61 @@ pub fn parse_releases_atom_xml(xml: &str, repo: &str) -> Vec<ReleaseHistoryItem>
     items
 }
 
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status.is_server_error()
+}
+
+fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
+    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() || err.is_decode()
+}
+
+async fn send_get_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    accept: Option<&str>,
+    label: &str,
+) -> Result<reqwest::Response, String> {
+    const MAX_ATTEMPTS: usize = 3;
+    let mut last_err = String::new();
+    for attempt in 1..=MAX_ATTEMPTS {
+        let mut req = client.get(url);
+        if let Some(acc) = accept {
+            req = req.header("Accept", acc);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status.is_success() {
+                    return Ok(resp);
+                }
+                last_err = format!("{label} HTTP {status}");
+                if attempt < MAX_ATTEMPTS && is_retryable_status(status) {
+                    tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(e) => {
+                last_err = format!("{label} unreachable: {e}");
+                if attempt < MAX_ATTEMPTS && is_retryable_reqwest_error(&e) {
+                    tokio::time::sleep(Duration::from_millis(500 * attempt as u64)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
+}
+
 async fn fetch_raw_changelog_history(
     client: &reqwest::Client,
     repo: &str,
 ) -> Result<Vec<ReleaseHistoryItem>, String> {
     let url = format!("https://raw.githubusercontent.com/{repo}/main/CHANGELOG.md");
-    let response = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("raw CHANGELOG.md unreachable: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("raw CHANGELOG.md HTTP {}", response.status()));
-    }
+    let response = send_get_with_retry(client, &url, None, "raw CHANGELOG.md").await?;
     let text = response
         .text()
         .await
@@ -971,15 +1013,7 @@ async fn fetch_release_via_manifest_cdn(
     platform_key: &str,
 ) -> Result<UpdateCheckResult, String> {
     let manifest_url = format!("https://github.com/{repo}/releases/latest/download/release-manifest.json");
-    let response = client
-        .get(&manifest_url)
-        .send()
-        .await
-        .map_err(|e| format!("GitHub CDN manifest unreachable: {e}"))?;
-
-    if !response.status().is_success() {
-        return Err(format!("GitHub CDN manifest HTTP {}", response.status()));
-    }
+    let response = send_get_with_retry(client, &manifest_url, None, "GitHub CDN manifest").await?;
 
     let manifest: ReleaseManifest = response
         .json()
@@ -1013,14 +1047,7 @@ async fn fetch_release_via_web_redirect(
     platform_key: &str,
 ) -> Result<UpdateCheckResult, String> {
     let latest_url = format!("https://github.com/{repo}/releases/latest");
-    let response = client
-        .get(&latest_url)
-        .send()
-        .await
-        .map_err(|e| format!("GitHub releases page unreachable: {e}"))?;
-    if !response.status().is_success() {
-        return Err(format!("GitHub releases page HTTP {}", response.status()));
-    }
+    let response = send_get_with_retry(client, &latest_url, None, "GitHub releases page").await?;
     let final_url = response.url().as_str().to_string();
     let tag = extract_tag_from_release_url(&final_url)
         .ok_or_else(|| "Не удалось определить тег последнего релиза по URL".to_string())?;
@@ -1029,18 +1056,18 @@ async fn fetch_release_via_web_redirect(
     // Try version-pinned manifest CDN URL first
     let pinned_manifest_url =
         format!("https://github.com/{repo}/releases/download/{tag}/release-manifest.json");
-    if let Ok(m_resp) = client.get(&pinned_manifest_url).send().await {
-        if m_resp.status().is_success() {
-            if let Ok(manifest) = m_resp.json::<ReleaseManifest>().await {
-                let mut result =
-                    build_result_from_manifest(manifest, repo, CURRENT_VERSION, platform_key);
-                if let Ok(history) = fetch_raw_changelog_history(client, repo).await {
-                    if let Some(entry) = history.into_iter().find(|h| h.version == result.latest_version) {
-                        result.notes = entry.body;
-                    }
+    if let Ok(m_resp) =
+        send_get_with_retry(client, &pinned_manifest_url, None, "GitHub pinned manifest").await
+    {
+        if let Ok(manifest) = m_resp.json::<ReleaseManifest>().await {
+            let mut result =
+                build_result_from_manifest(manifest, repo, CURRENT_VERSION, platform_key);
+            if let Ok(history) = fetch_raw_changelog_history(client, repo).await {
+                if let Some(entry) = history.into_iter().find(|h| h.version == result.latest_version) {
+                    result.notes = entry.body;
                 }
-                return Ok(result);
             }
+            return Ok(result);
         }
     }
 
@@ -1066,17 +1093,67 @@ async fn fetch_release_via_web_redirect(
     })
 }
 
+async fn fetch_release_via_raw_repo(
+    client: &reqwest::Client,
+    repo: &str,
+    platform_key: &str,
+) -> Result<UpdateCheckResult, String> {
+    let history = fetch_raw_changelog_history(client, repo).await?;
+    let top = history
+        .into_iter()
+        .next()
+        .ok_or_else(|| "raw CHANGELOG.md contains no releases".to_string())?;
+    let latest_version = top.version.clone();
+    let tag = if top.tag.trim().is_empty() {
+        format!("v{latest_version}")
+    } else {
+        top.tag
+    };
+
+    // Best-effort attach SHA-256 manifest for the resolved tag if GitHub CDN is reachable now
+    let pinned_manifest_url =
+        format!("https://github.com/{repo}/releases/download/{tag}/release-manifest.json");
+    if let Ok(m_resp) = client.get(&pinned_manifest_url).send().await {
+        if m_resp.status().is_success() {
+            if let Ok(manifest) = m_resp.json::<ReleaseManifest>().await {
+                let mut res =
+                    build_result_from_manifest(manifest, repo, CURRENT_VERSION, platform_key);
+                if !top.body.trim().is_empty() {
+                    res.notes = top.body;
+                }
+                if res.published_at.trim().is_empty() && !top.published_at.trim().is_empty() {
+                    res.published_at = top.published_at;
+                }
+                return Ok(res);
+            }
+        }
+    }
+
+    Ok(UpdateCheckResult {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: latest_version.clone(),
+        tag: tag.clone(),
+        has_update: compare_semver(&latest_version, CURRENT_VERSION) == Ordering::Greater,
+        release_url: format!("https://github.com/{repo}/releases/tag/{tag}"),
+        published_at: top.published_at,
+        notes: top.body,
+        platform_key: platform_key.to_string(),
+        matched_asset: None,
+    })
+}
+
 pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<UpdateCheckResult, String> {
     let repo = sanitize_repo(repo_opt.as_deref());
     let platform_key = detect_platform_key(std::env::consts::OS, std::env::consts::ARCH).to_string();
 
     let client = reqwest::Client::builder()
         .user_agent(USER_AGENT)
+        .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| format!("HTTP client init failed: {e}"))?;
 
-    // 1. Primary (zero GitHub API rate limit): direct release-manifest.json on GitHub Releases CDN
+    // 1. Primary (zero GitHub API rate limit): direct release-manifest.json on GitHub Releases CDN (with retry)
     let cdn_err = match fetch_release_via_manifest_cdn(&client, &repo, &platform_key).await {
         Ok(res) => return Ok(res),
         Err(err) => err,
@@ -1088,10 +1165,16 @@ pub async fn check_for_updates_remote(repo_opt: Option<String>) -> Result<Update
         Err(err) => err,
     };
 
-    // 3. Last resort: GitHub REST API
-    match fetch_release_via_api(&client, &repo, &platform_key).await {
+    // 3. Tertiary: GitHub REST API (still provides direct assets even if CDN manifest URL lagged)
+    let api_err = match fetch_release_via_api(&client, &repo, &platform_key).await {
+        Ok(res) => return Ok(res),
+        Err(err) => err,
+    };
+
+    // 4. Last resort (zero GitHub API rate limit): raw CHANGELOG.md on raw.githubusercontent.com
+    match fetch_release_via_raw_repo(&client, &repo, &platform_key).await {
         Ok(res) => Ok(res),
-        Err(api_err) => Err(format!("{cdn_err}; {web_err}; {api_err}")),
+        Err(raw_err) => Err(format!("{cdn_err}; {web_err}; {api_err}; {raw_err}")),
     }
 }
 

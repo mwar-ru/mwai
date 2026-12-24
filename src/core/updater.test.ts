@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   compareSemver,
   formatBytes,
+  isTransientUpdaterError,
   isTrustedDownloadUrl,
   parseChangelogHistoryFromRaw,
   parseGitHubReleaseCheck,
   parseReleaseManifestCheck,
+  runUpdaterCheckWithRetry,
   sanitizeRepo,
   selectAssetForPlatform,
 } from './updater';
@@ -111,4 +113,44 @@ test('API-free manifest and raw CHANGELOG parsers resolve latest update and hist
   assert.equal(hist.length, 2);
   assert.equal(hist[0].version, '0.1.16');
   assert.equal(hist[0].html_url, 'https://github.com/mwar-ru/mwai/releases/tag/v0.1.16');
+});
+
+test('isTransientUpdaterError and runUpdaterCheckWithRetry handle cold-start manifest glitches', async () => {
+  assert.equal(isTransientUpdaterError(new Error('GitHub CDN manifest unreachable: dns error')), true);
+  assert.equal(isTransientUpdaterError(new Error('GitHub CDN manifest HTTP 503')), true);
+  assert.equal(isTransientUpdaterError(new Error('GitHub API HTTP 404')), false);
+
+  let attempts = 0;
+  const sleeps: number[] = [];
+  const res = await runUpdaterCheckWithRetry(
+    async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('GitHub CDN manifest unreachable: connection reset');
+      return 'ok';
+    },
+    {
+      maxAttempts: 2,
+      delayMs: 500,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    },
+  );
+  assert.equal(res, 'ok');
+  assert.equal(attempts, 2);
+  assert.deepEqual(sleeps, [500]);
+
+  let nonTransientAttempts = 0;
+  await assert.rejects(
+    () =>
+      runUpdaterCheckWithRetry(
+        async () => {
+          nonTransientAttempts += 1;
+          throw new Error('GitHub API HTTP 404');
+        },
+        { maxAttempts: 3, delayMs: 100, sleep: async () => {} },
+      ),
+    /404/,
+  );
+  assert.equal(nonTransientAttempts, 1);
 });

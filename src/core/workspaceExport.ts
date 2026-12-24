@@ -7,6 +7,7 @@ import type {
   SettingsState,
   SlashCommandConfig,
 } from '../types/mwai';
+import { formatMessageTimestampFull } from './persistence';
 
 export interface WorkspaceBackupPayload {
   format: 'mwai-backup-v2';
@@ -34,7 +35,7 @@ export function exportChatToMarkdown(chat: ChatSession): string {
   const lines: string[] = [
     `# ${chat.title}`,
     '',
-    `- Обновлён: ${chat.updatedAt}`,
+    `- Обновлён: ${formatMessageTimestampFull(chat.updatedAt) || chat.updatedAt}`,
     `- Сообщений: ${chat.messages.length}`,
   ];
   if (chat.systemPrompt?.trim()) {
@@ -44,7 +45,7 @@ export function exportChatToMarkdown(chat: ChatSession): string {
 
   for (const m of chat.messages) {
     const roleLabel = m.role === 'user' ? 'Вы' : m.model ? `ИИ (${m.model})` : 'ИИ';
-    lines.push(`## ${roleLabel} · ${m.createdAt}`, '');
+    lines.push(`## ${roleLabel} · ${formatMessageTimestampFull(m.createdAt) || m.createdAt}`, '');
     if (m.thinking?.trim()) {
       lines.push('<details><summary>Размышления модели</summary>', '', m.thinking.trim(), '', '</details>', '');
     }
@@ -91,7 +92,7 @@ export function exportProjectToMarkdown(project: ProjectSession): string {
         ? 'Система'
         : 'Вы'
       : `Агент${m.stepNumber ? ` (шаг ${m.stepNumber})` : ''}`;
-    lines.push(`## ${label} · ${m.createdAt}`, '');
+    lines.push(`## ${label} · ${formatMessageTimestampFull(m.createdAt) || m.createdAt}`, '');
     if (m.toolCalls?.length) {
       for (const tc of m.toolCalls) {
         lines.push(`- Инструмент \`${tc.toolName}\` [${tc.status}]: ${tc.summary}`);

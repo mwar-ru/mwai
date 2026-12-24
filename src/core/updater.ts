@@ -2,7 +2,7 @@ import type { PlatformKind } from '../types/mwai';
 import { parseChangelogMarkdownSections, type ReleaseHistoryItem } from './patchNotes';
 
 export const DEFAULT_GITHUB_REPO = 'mwar-ru/mwai';
-export const FALLBACK_APP_VERSION = '0.6.3';
+export const FALLBACK_APP_VERSION = '0.6.4';
 
 export interface AppVersionInfo {
   version: string;
@@ -263,6 +263,44 @@ export function parseChangelogHistoryFromRaw(
     html_url: `https://github.com/${safeRepo}/releases/tag/${item.tag}`,
     source: 'github' as const,
   }));
+}
+
+export function isTransientUpdaterError(err: unknown): boolean {
+  const msg = (err instanceof Error ? err.message : String(err ?? '')).toLowerCase();
+  if (!msg) return false;
+  return (
+    /unreachable|timeout|timed out|network|dns|connect|connection|reset|eof|tls|ssl|socket|broken pipe|http\s*(408|425|429|5\d\d)|manifest.*(unreachable|http\s*5\d\d|http\s*429|parse|read error)|failed to fetch|temporarily|bad gateway|service unavailable|gateway timeout/.test(
+      msg,
+    )
+  );
+}
+
+export async function runUpdaterCheckWithRetry<T>(
+  fn: () => Promise<T>,
+  opts?: {
+    maxAttempts?: number;
+    delayMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+  },
+): Promise<T> {
+  const maxAttempts = Math.max(1, opts?.maxAttempts ?? 2);
+  const baseDelayMs = Math.max(0, opts?.delayMs ?? 1200);
+  const sleep =
+    opts?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= maxAttempts || !isTransientUpdaterError(err)) {
+        throw err;
+      }
+      await sleep(baseDelayMs * attempt);
+    }
+  }
+  throw lastErr;
 }
 
 export async function checkForUpdatesWeb(

@@ -153,6 +153,45 @@ pub struct WorkspaceSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchivedMessagesPage {
+    pub messages: Vec<ChatMessage>,
+    pub total_archived: usize,
+    pub remaining: usize,
+}
+
+fn sanitize_storage_id(raw: &str, fallback: &str) -> String {
+    let safe: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    if safe.is_empty() {
+        fallback.to_string()
+    } else {
+        safe
+    }
+}
+
+fn copy_json_dir_if_missing(src_dir: &std::path::Path, dest_dir: &std::path::Path) {
+    if !src_dir.is_dir() {
+        return;
+    }
+    let _ = fs::create_dir_all(dest_dir);
+    if let Ok(entries) = fs::read_dir(src_dir) {
+        for entry in entries.flatten() {
+            let src_path = entry.path();
+            if src_path.is_file() && src_path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Some(name) = src_path.file_name() {
+                    let dest_path = dest_dir.join(name);
+                    if !dest_path.exists() {
+                        let _ = fs::copy(&src_path, &dest_path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedDesktopPrefs {
     #[serde(default = "default_true")]
     minimize_to_tray: bool,
@@ -252,7 +291,7 @@ impl AppState {
         if let Ok(entries) = fs::read_dir(&chats_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json") {
                     if let Ok(raw) = fs::read_to_string(&path) {
                         if let Ok(session) = serde_json::from_str::<ChatSession>(&raw) {
                             chats.push(session);
@@ -280,8 +319,11 @@ impl AppState {
             });
         }
 
-        let project_chats_dir = base_dir.join("project_chats");
-        let _ = fs::create_dir_all(&project_chats_dir);
+        let legacy_project_chats_dir = base_dir.join("project_chats");
+        let shared_project_chats_dir = chats_dir.join("projects");
+        let _ = fs::create_dir_all(&shared_project_chats_dir);
+        let _ = fs::create_dir_all(chats_dir.join("archive"));
+        copy_json_dir_if_missing(&legacy_project_chats_dir, &shared_project_chats_dir);
 
         let projects_path = base_dir.join("projects.json");
         let mut projects: Vec<ProjectEntry> = fs::read_to_string(&projects_path)
@@ -290,15 +332,17 @@ impl AppState {
             .unwrap_or_default();
 
         for proj in &mut projects {
-            let safe_id: String = proj
-                .id
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
+            let safe_id = sanitize_storage_id(&proj.id, "");
             if safe_id.is_empty() {
                 continue;
             }
-            let chat_path = project_chats_dir.join(format!("{safe_id}.json"));
+            let shared_path = shared_project_chats_dir.join(format!("{safe_id}.json"));
+            let legacy_path = legacy_project_chats_dir.join(format!("{safe_id}.json"));
+            let chat_path = if shared_path.is_file() {
+                shared_path
+            } else {
+                legacy_path
+            };
             if let Ok(raw) = fs::read_to_string(&chat_path) {
                 if let Ok(msgs) = serde_json::from_str::<Vec<ChatMessage>>(&raw) {
                     proj.messages = msgs;
@@ -423,6 +467,10 @@ impl AppState {
             if path.exists() {
                 let _ = fs::remove_file(path);
             }
+            let archive_path = self.archive_file("chat", chat_id);
+            if archive_path.exists() {
+                let _ = fs::remove_file(archive_path);
+            }
             Ok(())
         } else {
             Err(format!("Chat not found: {chat_id}"))
@@ -454,7 +502,16 @@ impl AppState {
                 .to_string_lossy()
                 .into_owned();
         }
-        chat.updated_at = Utc::now();
+        if let Some(earliest_msg_ts) = chat.messages.iter().map(|m| m.created_at).min() {
+            if earliest_msg_ts < chat.created_at {
+                chat.created_at = earliest_msg_ts;
+            }
+        }
+        if let Some(latest_msg_ts) = chat.messages.iter().map(|m| m.created_at).max() {
+            if latest_msg_ts > chat.updated_at {
+                chat.updated_at = latest_msg_ts;
+            }
+        }
         self.persist_chat(&chat)?;
         if let Some(existing) = self.chats.iter_mut().find(|c| c.id == chat.id) {
             *existing = chat.clone();
@@ -653,13 +710,88 @@ impl AppState {
     }
 
     fn project_chat_file(&self, project_id: &str) -> PathBuf {
-        let safe_id: String = project_id
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-            .collect();
-        let dir = self.data_dir.join("project_chats");
+        let safe_id = sanitize_storage_id(project_id, "default");
+        let dir = self.chats_dir.join("projects");
         let _ = fs::create_dir_all(&dir);
-        dir.join(format!("{}.json", if safe_id.is_empty() { "default" } else { &safe_id }))
+        dir.join(format!("{safe_id}.json"))
+    }
+
+    fn legacy_project_chat_file(&self, project_id: &str) -> PathBuf {
+        let safe_id = sanitize_storage_id(project_id, "default");
+        self.data_dir
+            .join("project_chats")
+            .join(format!("{safe_id}.json"))
+    }
+
+    fn archive_file(&self, scope_type: &str, scope_id: &str) -> PathBuf {
+        let safe_scope = if scope_type.eq_ignore_ascii_case("agent") {
+            "agent"
+        } else {
+            "chat"
+        };
+        let safe_id = sanitize_storage_id(scope_id, "default");
+        let dir = self.chats_dir.join("archive");
+        let _ = fs::create_dir_all(&dir);
+        dir.join(format!("{safe_scope}_{safe_id}.json"))
+    }
+
+    fn load_archive_vec(&self, scope_type: &str, scope_id: &str) -> Vec<ChatMessage> {
+        let path = self.archive_file(scope_type, scope_id);
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Vec<ChatMessage>>(&raw).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn archive_scope_messages(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        new_messages: Vec<ChatMessage>,
+    ) -> Result<usize, String> {
+        if new_messages.is_empty() {
+            return Ok(self.get_archived_scope_count(scope_type, scope_id));
+        }
+        let mut by_id: HashMap<String, ChatMessage> = self
+            .load_archive_vec(scope_type, scope_id)
+            .into_iter()
+            .map(|m| (m.id.clone(), m))
+            .collect();
+        for msg in new_messages {
+            by_id.entry(msg.id.clone()).or_insert(msg);
+        }
+        let mut combined: Vec<ChatMessage> = by_id.into_values().collect();
+        combined.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+        let total = combined.len();
+        let path = self.archive_file(scope_type, scope_id);
+        let serialized = serde_json::to_string_pretty(&combined).map_err(|e| e.to_string())?;
+        fs::write(&path, serialized).map_err(|e| e.to_string())?;
+        Ok(total)
+    }
+
+    pub fn load_archived_scope_messages(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        before_count: Option<usize>,
+        limit: Option<usize>,
+    ) -> Result<ArchivedMessagesPage, String> {
+        let all = self.load_archive_vec(scope_type, scope_id);
+        let total_archived = all.len();
+        let already_loaded = before_count.unwrap_or(0).min(total_archived);
+        let end = total_archived.saturating_sub(already_loaded);
+        let page_size = limit.unwrap_or(40).clamp(1, 200);
+        let start = end.saturating_sub(page_size);
+        let messages = all[start..end].to_vec();
+        Ok(ArchivedMessagesPage {
+            messages,
+            total_archived,
+            remaining: start,
+        })
+    }
+
+    pub fn get_archived_scope_count(&self, scope_type: &str, scope_id: &str) -> usize {
+        self.load_archive_vec(scope_type, scope_id).len()
     }
 
     pub fn save_project_messages(
@@ -689,6 +821,14 @@ impl AppState {
         let chat_path = self.project_chat_file(project_id);
         if chat_path.exists() {
             let _ = fs::remove_file(chat_path);
+        }
+        let legacy_path = self.legacy_project_chat_file(project_id);
+        if legacy_path.exists() {
+            let _ = fs::remove_file(legacy_path);
+        }
+        let archive_path = self.archive_file("agent", project_id);
+        if archive_path.exists() {
+            let _ = fs::remove_file(archive_path);
         }
         self.save_projects()
     }
@@ -814,17 +954,18 @@ impl AppState {
             )
         })?;
 
+        let target_projects_dir = target_dir.join("projects");
+        let target_archive_dir = target_dir.join("archive");
+        let _ = fs::create_dir_all(&target_projects_dir);
+        let _ = fs::create_dir_all(&target_archive_dir);
+
         if target_dir != self.chats_dir {
             // Migrate existing chats into the target folder if they are not already present there
             for chat in &self.chats {
                 if chat.messages.is_empty() && chat.id == "chat-default" {
                     continue;
                 }
-                let safe_id: String = chat
-                    .id
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                    .collect();
+                let safe_id = sanitize_storage_id(&chat.id, "");
                 if safe_id.is_empty() {
                     continue;
                 }
@@ -837,6 +978,9 @@ impl AppState {
                     }
                 }
             }
+            copy_json_dir_if_missing(&self.chats_dir.join("projects"), &target_projects_dir);
+            copy_json_dir_if_missing(&self.data_dir.join("project_chats"), &target_projects_dir);
+            copy_json_dir_if_missing(&self.chats_dir.join("archive"), &target_archive_dir);
         }
 
         // Load all chat sessions present in the selected directory
@@ -844,7 +988,7 @@ impl AppState {
         if let Ok(entries) = fs::read_dir(&target_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                if path.is_file() && path.extension().and_then(|e| e.to_str()) == Some("json") {
                     if let Ok(raw) = fs::read_to_string(&path) {
                         if let Ok(mut session) = serde_json::from_str::<ChatSession>(&raw) {
                             session.storage_file = path.to_string_lossy().into_owned();
@@ -857,6 +1001,26 @@ impl AppState {
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // Reload project histories from the shared chats_dir/projects folder (fallback legacy)
+        for proj in &mut self.projects {
+            let safe_id = sanitize_storage_id(&proj.id, "");
+            if safe_id.is_empty() {
+                continue;
+            }
+            let shared_path = target_projects_dir.join(format!("{safe_id}.json"));
+            let legacy_path = self.data_dir.join("project_chats").join(format!("{safe_id}.json"));
+            let chat_path = if shared_path.is_file() {
+                shared_path
+            } else {
+                legacy_path
+            };
+            if let Ok(raw) = fs::read_to_string(&chat_path) {
+                if let Ok(msgs) = serde_json::from_str::<Vec<ChatMessage>>(&raw) {
+                    proj.messages = msgs;
                 }
             }
         }

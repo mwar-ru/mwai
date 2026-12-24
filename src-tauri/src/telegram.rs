@@ -208,6 +208,7 @@ pub async fn send_message(
     chat_id: &str,
     text: &str,
     reply_markup: Option<Value>,
+    parse_mode: Option<&str>,
 ) -> Result<i64, String> {
     let token = clean_token(bot_token)?;
     let chat = chat_id.trim();
@@ -221,6 +222,9 @@ pub async fn send_message(
         "text": text,
         "disable_web_page_preview": true
     });
+    if let Some(mode) = parse_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["parse_mode"] = serde_json::json!(mode);
+    }
     if let Some(markup) = reply_markup {
         if !markup.is_null() {
             payload["reply_markup"] = markup;

@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildCiResumePrompt, parseCiToolOutcome } from './ciWatcher';
+import {
+  buildCiResumePrompt,
+  buildWatchCiNotificationMarkdown,
+  parseCiToolOutcome,
+  resolveProjectRepoWebUrl,
+} from './ciWatcher';
 
 test('parseCiToolOutcome classifies pending, failure, and success CI states reliably', () => {
   const pending = parseCiToolOutcome(
@@ -67,4 +72,61 @@ test('buildCiResumePrompt generates clear continuation prompts for both failure 
   });
   assert.match(okPrompt, /УСПЕШНО/);
   assert.match(okPrompt, /#9002/);
+});
+
+test('resolveProjectRepoWebUrl resolves direct repo links from CI runs, remotes, and summaries', () => {
+  assert.equal(
+    resolveProjectRepoWebUrl({
+      ciRunUrl: 'https://github.com/mwar-ru/mwai/actions/runs/51554213821',
+    }),
+    'https://github.com/mwar-ru/mwai',
+  );
+  assert.equal(
+    resolveProjectRepoWebUrl({
+      ciRunUrl: 'https://gitlab.company.internal/team/backend/-/pipelines/9876',
+    }),
+    'https://gitlab.company.internal/team/backend',
+  );
+  assert.equal(
+    resolveProjectRepoWebUrl({
+      remoteRepo: 'git@github.com:mwar-ru/mwai.git',
+    }),
+    'https://github.com/mwar-ru/mwai',
+  );
+  assert.equal(
+    resolveProjectRepoWebUrl({
+      remoteRepo: 'mwar-ru/mwai',
+      gitService: 'gitea',
+      gitServiceUrl: 'https://git.example.org/',
+    }),
+    'https://git.example.org/mwar-ru/mwai',
+  );
+  assert.equal(
+    resolveProjectRepoWebUrl({
+      ciSummaryText: 'В очереди / выполняется — CI (mwar-ru/mwai): #51554213821 · v0.6.3 — queued',
+    }),
+    'https://github.com/mwar-ru/mwai',
+  );
+});
+
+test('buildWatchCiNotificationMarkdown renders linked project name, CI run link, and direct repo link without duplicates', () => {
+  const md = buildWatchCiNotificationMarkdown({
+    prefixLabel: 'Watch',
+    projectName: 'mwai',
+    summary: 'запущен новый Actions/CI — CI (mwar-ru/mwai): #51554213821',
+    runUrl: 'https://github.com/mwar-ru/mwai/actions/runs/51554213821',
+    repoUrl: 'https://github.com/mwar-ru/mwai',
+  });
+  assert.match(md, /\*\*Watch \[\[mwai\]\(https:\/\/github\.com\/mwar-ru\/mwai\)\]\*\*/);
+  assert.match(md, /\[Открыть запуск на GitHub\]\(https:\/\/github\.com\/mwar-ru\/mwai\/actions\/runs\/51554213821\)/);
+  assert.match(md, /\[Открыть репозиторий\]\(https:\/\/github\.com\/mwar-ru\/mwai\)/);
+
+  const deduped = buildWatchCiNotificationMarkdown({
+    prefixLabel: 'Watch',
+    projectName: 'mwai',
+    summary: 'готово',
+    runUrl: 'https://github.com/mwar-ru/mwai',
+    repoUrl: 'https://github.com/mwar-ru/mwai',
+  });
+  assert.equal((deduped.match(/Открыть репозиторий/g) || []).length, 0);
 });

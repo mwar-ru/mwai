@@ -92,18 +92,94 @@ export interface RustGitSyncStatus {
   output: string;
 }
 
-function formatDisplayTime(isoOrShort: string): string {
-  if (/^\d{2}:\d{2}$/.test(isoOrShort)) return isoOrShort;
-  const parsed = Date.parse(isoOrShort);
-  if (Number.isNaN(parsed)) return isoOrShort || '';
-  return new Date(parsed).toTimeString().slice(0, 5);
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
 }
 
-export function ensureIsoTimestamp(raw?: string): string {
-  if (raw && !Number.isNaN(Date.parse(raw))) {
-    return new Date(raw).toISOString();
+/**
+ * Extracts a plausible epoch ISO timestamp embedded in generated message IDs
+ * (e.g. `u-1766570400000`, `a-1766570400000-0`, `sys-1766570400000-abc`, `compact-1766570400000`).
+ * Returns null if no realistic timestamp (2020..now+1d) is found.
+ */
+export function extractTimestampFromMessageId(id?: string | null): string | null {
+  if (!id) return null;
+  const match = id.match(/(?:^|[-_])(1[5-9]\d{11})(?:$|[-_])/);
+  if (!match) return null;
+  const ms = Number(match[1]);
+  const minMs = Date.UTC(2020, 0, 1);
+  const maxMs = Date.now() + 86_400_000;
+  if (!Number.isFinite(ms) || ms < minMs || ms > maxMs) return null;
+  return new Date(ms).toISOString();
+}
+
+/**
+ * Ensures a valid ISO-8601 timestamp string while preserving real historical dates verbatim.
+ * If the stored value is a legacy bare `HH:MM` or invalid string, attempts recovery from `fallbackId`
+ * before falling back to `nowIso`.
+ */
+export function ensureIsoTimestamp(
+  raw?: string | null,
+  fallbackId?: string | null,
+  nowIso: string = new Date().toISOString(),
+): string {
+  const trimmed = (raw ?? '').trim();
+  if (trimmed && !/^\d{1,2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+    const parsed = Date.parse(trimmed);
+    if (!Number.isNaN(parsed)) {
+      return new Date(parsed).toISOString();
+    }
   }
-  return new Date().toISOString();
+  const recovered = extractTimestampFromMessageId(fallbackId);
+  if (recovered) {
+    return recovered;
+  }
+  if (trimmed && !Number.isNaN(Date.parse(trimmed))) {
+    return new Date(trimmed).toISOString();
+  }
+  return nowIso;
+}
+
+/**
+ * Compact display timestamp for message feed headers:
+ * - Same local day: `HH:MM`
+ * - Same year, earlier day: `DD.MM HH:MM`
+ * - Previous year: `DD.MM.YY HH:MM`
+ * - Legacy bare `HH:MM`: preserved as-is.
+ */
+export function formatMessageTimestampLabel(
+  raw?: string | null,
+  now: Date = new Date(),
+): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(trimmed)) return trimmed;
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) return trimmed;
+  const d = new Date(ms);
+  const hh = pad2(d.getHours());
+  const min = pad2(d.getMinutes());
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) return `${hh}:${min}`;
+  const dd = pad2(d.getDate());
+  const mm = pad2(d.getMonth() + 1);
+  if (d.getFullYear() === now.getFullYear()) {
+    return `${dd}.${mm} ${hh}:${min}`;
+  }
+  return `${dd}.${mm}.${String(d.getFullYear()).slice(-2)} ${hh}:${min}`;
+}
+
+/** Full local date & time string for tooltips, raw copies, and markdown exports. */
+export function formatMessageTimestampFull(raw?: string | null): string {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return '';
+  if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(trimmed)) return trimmed;
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) return trimmed;
+  const d = new Date(ms);
+  return `${pad2(d.getDate())}.${pad2(d.getMonth() + 1)}.${d.getFullYear()} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 function normalizeToolStatus(raw: string): ToolCallTrace['status'] {
@@ -120,7 +196,7 @@ export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): Messag
     content: m.content,
     rawContent: m.raw_content ?? undefined,
     thinking: m.thinking ?? undefined,
-    createdAt: formatDisplayTime(m.created_at),
+    createdAt: ensureIsoTimestamp(m.created_at, m.id),
     model: m.model ?? undefined,
     providerId: m.provider_id ?? undefined,
     tokensUsed: typeof m.tokens_used === 'number' ? m.tokens_used : undefined,
@@ -161,7 +237,7 @@ export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] 
     is_system_trigger: Boolean(m.isSystemTrigger),
     step_number: typeof m.stepNumber === 'number' ? m.stepNumber : null,
     step_issue_label: m.stepIssueLabel ?? null,
-    created_at: ensureIsoTimestamp(m.createdAt || nowIso),
+    created_at: ensureIsoTimestamp(m.createdAt, m.id, nowIso),
     model: m.model ?? null,
     provider_id: m.providerId ?? null,
     tokens_used: typeof m.tokensUsed === 'number' ? Math.round(m.tokensUsed) : null,
@@ -185,14 +261,22 @@ export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] 
 }
 
 export function mapRustChatToUi(rust: RustChatSession): ChatSession {
+  const messages = mapRustMessagesToUi(rust.messages);
+  const latestMsgTs = messages.reduce<string | undefined>((best, m) => {
+    const ms = Date.parse(m.createdAt);
+    if (Number.isNaN(ms)) return best;
+    if (!best || ms > Date.parse(best)) return m.createdAt;
+    return best;
+  }, undefined);
   return {
     id: rust.id,
     title: rust.title,
     autoTitled: Boolean(rust.auto_titled),
     systemPrompt: rust.system_prompt ?? '',
     storageFile: rust.storage_file ?? '',
-    updatedAt: formatDisplayTime(rust.updated_at),
-    messages: mapRustMessagesToUi(rust.messages),
+    createdAt: ensureIsoTimestamp(rust.created_at, rust.id),
+    updatedAt: ensureIsoTimestamp(rust.updated_at || latestMsgTs, rust.id),
+    messages,
   };
 }
 
@@ -200,6 +284,25 @@ export function mapUiChatToRust(chat: ChatSession): RustChatSession {
   const nowIso = new Date().toISOString();
   const safeStorage =
     chat.storageFile && !chat.storageFile.includes('<AppData>') ? chat.storageFile : '';
+  const rustMessages = mapUiMessagesToRust(chat.messages);
+  const earliestMsgTs = rustMessages.reduce<string | undefined>((best, m) => {
+    const ms = Date.parse(m.created_at);
+    if (Number.isNaN(ms)) return best;
+    if (!best || ms < Date.parse(best)) return m.created_at;
+    return best;
+  }, undefined);
+  const latestMsgTs = rustMessages.reduce<string | undefined>((best, m) => {
+    const ms = Date.parse(m.created_at);
+    if (Number.isNaN(ms)) return best;
+    if (!best || ms > Date.parse(best)) return m.created_at;
+    return best;
+  }, undefined);
+  const rawCreated = chat.createdAt ? ensureIsoTimestamp(chat.createdAt, chat.id, nowIso) : undefined;
+  const resolvedCreated =
+    rawCreated && earliestMsgTs && Date.parse(earliestMsgTs) < Date.parse(rawCreated)
+      ? earliestMsgTs
+      : (rawCreated ?? earliestMsgTs ?? nowIso);
+  const resolvedUpdated = ensureIsoTimestamp(chat.updatedAt || latestMsgTs, chat.id, latestMsgTs ?? nowIso);
 
   return {
     id: chat.id,
@@ -207,9 +310,9 @@ export function mapUiChatToRust(chat: ChatSession): RustChatSession {
     auto_titled: Boolean(chat.autoTitled),
     system_prompt: chat.systemPrompt ?? '',
     storage_file: safeStorage,
-    created_at: ensureIsoTimestamp(undefined),
-    updated_at: ensureIsoTimestamp(chat.updatedAt || nowIso),
-    messages: mapUiMessagesToRust(chat.messages),
+    created_at: resolvedCreated,
+    updated_at: resolvedUpdated,
+    messages: rustMessages,
   };
 }
 

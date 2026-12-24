@@ -16,6 +16,7 @@ export const DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE = [
   '{{summary_line}}',
   '{{action_line}}',
   '{{url_line}}',
+  '{{repo_url_line}}',
   '💡 Напишите /help (или /manual), и я пришлю доступные команды с примерами.',
 ].join('\n');
 
@@ -29,7 +30,7 @@ export const TEMPLATE_VARIABLE_SETS: Record<TemplateContextKey, {
     description: 'Пустые необязательные строки автоматически убираются при отправке.',
     variables: [
       { token: '{{emoji}}', key: 'emoji', label: 'Эмодзи типа события', example: '🚨' },
-      { token: '{{project_name}}', key: 'project_name', label: 'Название проекта', example: 'mwai' },
+      { token: '{{project_name}}', key: 'project_name', label: 'Название проекта (ссылка на репозиторий в Telegram)', example: 'mwai' },
       { token: '{{event_kind}}', key: 'event_kind', label: 'Код события', example: 'ci_failed' },
       { token: '{{title}}', key: 'title', label: 'Заголовок события', example: 'Сборка CI #508 упала' },
       { token: '{{summary}}', key: 'summary', label: 'Краткий итог (без префикса)', example: 'Job build-windows failed' },
@@ -39,7 +40,9 @@ export const TEMPLATE_VARIABLE_SETS: Record<TemplateContextKey, {
       { token: '{{device_name}}', key: 'device_name', label: 'Имя устройства', example: 'Windows 11 · HOME-PC' },
       { token: '{{device_line}}', key: 'device_line', label: 'Строка «💻 Устройство: …» (если есть)', example: '💻 Устройство: Windows 11 · HOME-PC' },
       { token: '{{url}}', key: 'url', label: 'Ссылка на событие / CI run', example: 'https://github.com/...' },
-      { token: '{{url_line}}', key: 'url_line', label: 'Строка «🔗 https://…» (если есть ссылка)', example: '🔗 https://github.com/...' },
+      { token: '{{url_line}}', key: 'url_line', label: 'Строка со ссылкой на событие / CI run', example: '🔗 https://github.com/...' },
+      { token: '{{repo_url}}', key: 'repo_url', label: 'Прямая ссылка на репозиторий', example: 'https://github.com/mwar-ru/mwai' },
+      { token: '{{repo_url_line}}', key: 'repo_url_line', label: 'Строка с прямой ссылкой на репозиторий', example: '📦 Репозиторий: https://github.com/mwar-ru/mwai' },
       { token: '{{timestamp}}', key: 'timestamp', label: 'Время отправки (ЧЧ:ММ:СС)', example: '15:42:10' },
     ],
   },

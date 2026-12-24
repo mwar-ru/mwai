@@ -214,13 +214,12 @@ export function TopBar({
   const showTitleInline = headerWidth >= 520;
   const showPolicyInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 820;
   const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
-  const showPanelLabelsInline = headerWidth >= 1380;
   const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1260;
   const planActive = mode === 'agent' && agentControls?.project.policy === 'plan';
   const watchActive = mode === 'agent' && agentControls?.project.policy === 'watch';
   const ciWatchActive = mode === 'agent' && Boolean(agentControls?.project.ciWatch);
   const showPlanInline = planActive && headerWidth >= 860;
-  const showPlanFull = planActive && headerWidth >= 1320;
+  const showPlanFull = planActive && headerWidth >= 1340;
   const showWatchInline = watchActive && headerWidth >= 1040;
   const showWatchFull = watchActive && headerWidth >= 1340;
   const showCiWatchInline = ciWatchActive && headerWidth >= 1080;
@@ -231,6 +230,7 @@ export function TopBar({
     (showCiWatchInline && Boolean(agentControls?.project.ciWatch)) ||
     keepAwakeActive ||
     activeRequestCount > 0;
+  const showPanelLabelsInline = headerWidth >= (showPlanInline || showWatchInline || showCiWatchInline ? 1560 : 1400);
 
   useEffect(() => {
     agentControls?.onWatchInlineChange?.(showWatchInline);
@@ -898,7 +898,9 @@ export function TopBar({
                   · {chatInfo.messageCount} сообщ.
                 </span>
               )}
-              {mode === 'agent' && agentControls && headerWidth >= 1420 && (
+              {mode === 'agent' &&
+                agentControls &&
+                headerWidth >= (showWatchInline || showPlanInline || showCiWatchInline ? 1500 : 1420) && (
                 <>
                   <span aria-hidden="true" className="shrink-0 text-slate-400">
                     ·
@@ -912,35 +914,34 @@ export function TopBar({
           )}
         </div>
 
-        {/* Middle gap: flattened drawn drawer chevron centered in remaining free space + right-aligned live statuses */}
-        <div className="flex min-w-4 flex-1 items-center gap-1.5 px-1">
-          <div className="flex min-w-0 flex-1 items-center justify-center overflow-hidden">
-            {hasDrawerContent && (
-              <svg
-                data-testid="topbar-drawer-indicator"
-                aria-hidden="true"
-                viewBox="0 0 32 10"
-                fill="none"
-                className={`pointer-events-none h-2.5 w-8 max-w-full shrink-0 text-slate-500/70 transition-all duration-200 group-hover/topbar:text-slate-700 dark:text-slate-400/70 dark:group-hover/topbar:text-slate-200 ${
-                  isDrawerOpen ? 'rotate-180' : ''
-                }`}
-              >
-                <path
-                  d="M3 2.5L16 7.5L29 2.5"
-                  stroke="currentColor"
-                  strokeWidth="1.75"
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              </svg>
-            )}
-          </div>
-
-          {hasInlineStatuses && (
-            <div
-              data-testid="topbar-middle-statuses"
-              className="flex shrink-0 items-center justify-end gap-1 sm:gap-1.5"
+        {/* Middle gap: flattened drawn drawer chevron centered in remaining free space */}
+        <div className="flex min-w-2 flex-1 items-center justify-center overflow-hidden px-1">
+          {hasDrawerContent && (
+            <svg
+              data-testid="topbar-drawer-indicator"
+              aria-hidden="true"
+              viewBox="0 0 32 10"
+              fill="none"
+              className={`pointer-events-none h-2.5 w-8 max-w-full shrink-0 text-slate-500/70 transition-all duration-200 group-hover/topbar:text-slate-700 dark:text-slate-400/70 dark:group-hover/topbar:text-slate-200 ${
+                isDrawerOpen ? 'rotate-180' : ''
+              }`}
             >
+              <path
+                d="M3 2.5L16 7.5L29 2.5"
+                stroke="currentColor"
+                strokeWidth="1.75"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          )}
+        </div>
+
+        {hasInlineStatuses && (
+          <div
+            data-testid="topbar-middle-statuses"
+            className="flex shrink-0 items-center justify-end gap-1 sm:gap-1.5"
+          >
               {showPlanInline && (
                 <span
                   data-testid="topbar-plan-inline"
@@ -1053,9 +1054,8 @@ export function TopBar({
                   {activeRequestCount}
                 </span>
               )}
-            </div>
-          )}
-        </div>
+          </div>
+        )}
 
         {/* Right: inline agent controls (on wide desktop) + analytics + Search + Updates + Settings */}
         <div className="flex shrink-0 flex-nowrap items-center gap-1 sm:gap-1.5">

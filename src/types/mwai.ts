@@ -133,6 +133,7 @@ export interface ChatSession {
   autoTitled: boolean;
   systemPrompt: string;
   storageFile: string;
+  createdAt?: string;
   updatedAt: string;
   lastReplyAt?: string;
   messages: MessageItem[];

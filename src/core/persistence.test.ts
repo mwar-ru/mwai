@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   buildProjectFileTree,
   ensureIsoTimestamp,
+  extractTimestampFromMessageId,
+  formatMessageTimestampFull,
+  formatMessageTimestampLabel,
   mapRustChatToUi,
   mapRustProjectToUi,
   mapUiChatToRust,
@@ -65,7 +68,9 @@ test('mapRustChatToUi converts snake_case payload cleanly', () => {
   assert.equal(ui.autoTitled, true);
   assert.equal(ui.messages[0].thinking, 'Мысль');
   assert.equal(ui.messages[0].stepNumber, 2);
-  assert.ok(/^\d{2}:\d{2}$/.test(ui.updatedAt));
+  assert.equal(ui.createdAt, '2026-12-20T10:00:00.000Z');
+  assert.equal(ui.updatedAt, '2026-12-20T10:05:00.000Z');
+  assert.equal(ui.messages[0].createdAt, '2026-12-20T10:05:00.000Z');
 });
 
 test('buildProjectFileTree nests directories and sorts folders before files', () => {
@@ -188,3 +193,77 @@ test('mergeProjectsOnHydration preserves local project history when backend proj
   assert.equal(merged[0].messages[0].content, 'Сохранённый запрос');
 });
 
+test('ISO timestamps survive load/save roundtrip without being overwritten by current time', () => {
+  const olderIso = '2026-03-14T08:15:30.000Z';
+  const newerIso = '2026-03-16T19:42:00.000Z';
+  const loaded = mapRustChatToUi({
+    id: 'chat-iso',
+    title: 'История',
+    auto_titled: false,
+    system_prompt: '',
+    storage_file: '/shared/chats/chat-iso.json',
+    created_at: olderIso,
+    updated_at: newerIso,
+    messages: [
+      {
+        id: 'u-1',
+        role: 'user',
+        content: 'Первое сообщение',
+        thinking: null,
+        in_context: true,
+        temporary_context: false,
+        is_system_trigger: false,
+        step_number: null,
+        step_issue_label: null,
+        created_at: olderIso,
+      },
+      {
+        id: 'a-2',
+        role: 'assistant',
+        content: 'Второй ответ',
+        thinking: null,
+        in_context: true,
+        temporary_context: false,
+        is_system_trigger: false,
+        step_number: null,
+        step_issue_label: null,
+        created_at: newerIso,
+      },
+    ],
+  });
+
+  const savedBack = mapUiChatToRust(loaded);
+  assert.equal(savedBack.created_at, olderIso);
+  assert.equal(savedBack.updated_at, newerIso);
+  assert.equal(savedBack.messages[0].created_at, olderIso);
+  assert.equal(savedBack.messages[1].created_at, newerIso);
+
+  // If createdAt is omitted on the UI chat, earliest message timestamp is preserved
+  const { createdAt: _omit, ...withoutCreatedAt } = loaded;
+  void _omit;
+  const savedWithoutCreatedAt = mapUiChatToRust(withoutCreatedAt);
+  assert.equal(savedWithoutCreatedAt.created_at, olderIso);
+});
+
+test('extractTimestampFromMessageId recovers real epoch timestamps for legacy bare HH:MM entries', () => {
+  const realIso = '2026-05-10T11:22:33.000Z';
+  const ms = Date.parse(realIso);
+  assert.equal(extractTimestampFromMessageId(`u-${ms}`), realIso);
+  assert.equal(extractTimestampFromMessageId(`a-${ms}-2`), realIso);
+  assert.equal(extractTimestampFromMessageId('u-short'), null);
+  assert.equal(ensureIsoTimestamp('09:41', `sys-${ms}-watch`), realIso);
+});
+
+test('formatMessageTimestampLabel and formatMessageTimestampFull render chronology cleanly', () => {
+  const now = new Date(2026, 11, 24, 15, 30, 0);
+  const sameDay = new Date(2026, 11, 24, 9, 5, 0).toISOString();
+  const earlierDay = new Date(2026, 10, 3, 21, 14, 0).toISOString();
+  const prevYear = new Date(2025, 0, 7, 4, 8, 9).toISOString();
+
+  assert.equal(formatMessageTimestampLabel(sameDay, now), '09:05');
+  assert.equal(formatMessageTimestampLabel(earlierDay, now), '03.11 21:14');
+  assert.equal(formatMessageTimestampLabel(prevYear, now), '07.01.25 04:08');
+  assert.equal(formatMessageTimestampLabel('12:34', now), '12:34');
+  assert.equal(formatMessageTimestampFull(prevYear), '07.01.2025 04:08:09');
+  assert.equal(formatMessageTimestampFull('12:34'), '12:34');
+});

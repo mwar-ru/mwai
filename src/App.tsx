@@ -146,7 +146,9 @@ import {
 import { stripToolCallMarkup } from './core/parser';
 import {
   buildCiResumePrompt,
+  buildWatchCiNotificationMarkdown,
   parseCiToolOutcome,
+  resolveProjectRepoWebUrl,
   type ProjectCiWatch,
 } from './core/ciWatcher';
 import {
@@ -207,7 +209,9 @@ import {
   buildCompactionSummaryPrompt,
   estimateConversationTokens,
   extractCompactionCandidates,
+  mergeArchivedWithActiveMessages,
   mergeCompactedMessagesPreservingNewer,
+  partitionCompactedMessagesForArchive,
   resolvePostCompactionTurn,
   runThreeStageCompaction,
   shouldTriggerAutoCompact,
@@ -294,10 +298,12 @@ import {
 import {
   buildProjectFileTree,
   mapRustChatToUi,
+  mapRustMessagesToUi,
   mapRustProjectToUi,
   mapUiChatToRust,
   mapUiMessagesToRust,
   mergeProjectsOnHydration,
+  type RustChatMessage,
   type RustChatSession,
   type RustGitStatusSummary,
   type RustGitSyncStatus,
@@ -313,6 +319,7 @@ import {
   fetchAllReleasesWeb,
   installAndroidApk,
   isTrustedDownloadUrl,
+  runUpdaterCheckWithRetry,
   setNativeSystemBarTheme,
   type AppVersionInfo,
   type InstallOutcome,
@@ -401,6 +408,7 @@ import {
   evaluateTelegramUpdateTarget,
   forgetTelegramUser,
   formatTelegramTriggerMessage,
+  formatTelegramTriggerMessageHtml,
   isAuthorizedTelegramChat,
   loadSavedRelayOffset,
   loadSavedTelegramOffset,
@@ -774,8 +782,40 @@ function formatTime(): string {
   return now.toTimeString().slice(0, 5);
 }
 
+function nowIsoTimestamp(): string {
+  return new Date().toISOString();
+}
+
 function formatFullTime(): string {
   return new Date().toTimeString().slice(0, 8);
+}
+
+const PREVIEW_ARCHIVE_STORAGE_KEY = 'mwai_preview_archive_v1';
+const ARCHIVE_PAGE_SIZE = 40;
+
+function archiveScopeKey(scopeType: AppMode, scopeId: string): string {
+  return `${scopeType}:${scopeId}`;
+}
+
+function readPreviewArchiveMap(): Record<string, MessageItem[]> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(PREVIEW_ARCHIVE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, MessageItem[]>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function writePreviewArchiveMap(next: Record<string, MessageItem[]>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PREVIEW_ARCHIVE_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // ignore quota errors in preview fallback
+  }
 }
 
 export default function App() {
@@ -1023,6 +1063,12 @@ export default function App() {
   const [lastReplyAtByScope, setLastReplyAtByScope] = useState<ScopeLastReplyMap>(() =>
     loadScopeLastReplyMap(),
   );
+  const [archivedCountByScope, setArchivedCountByScope] = useState<Record<string, number>>({});
+  const [archivedMessagesByScope, setArchivedMessagesByScope] = useState<
+    Record<string, MessageItem[]>
+  >({});
+  const archivedMessagesByScopeRef = useRef<Record<string, MessageItem[]>>({});
+  const [loadingArchiveScope, setLoadingArchiveScope] = useState<string | null>(null);
   const [migrationOpen, setMigrationOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('hub');
@@ -1134,6 +1180,7 @@ export default function App() {
   const previewKeysRef = useRef<Map<string, string>>(new Map());
   const ptyCursorRef = useRef<Map<string, number>>(new Map());
   const autoCheckRanRef = useRef(false);
+  const notifiedNewerSyncVersionRef = useRef<string | null>(null);
   const startupSlashRanRef = useRef(false);
   const [ptySessions, setPtySessions] = useState<
     Record<string, { running: boolean; shellName: string }>
@@ -1841,6 +1888,145 @@ export default function App() {
     });
   };
 
+  const refreshArchivedScopeCount = (scopeType: AppMode, scopeId: string) => {
+    if (!scopeId) return;
+    const key = archiveScopeKey(scopeType, scopeId);
+    const loadedLen = archivedMessagesByScopeRef.current[key]?.length ?? 0;
+    if (!isTauriRuntime()) {
+      const total = readPreviewArchiveMap()[key]?.length ?? 0;
+      setArchivedCountByScope((prev) => ({
+        ...prev,
+        [key]: Math.max(0, total - loadedLen),
+      }));
+      return;
+    }
+    void invokeBackend<number>('get_archived_scope_count', {
+      scopeType,
+      scopeId,
+    })
+      .then((total) => {
+        if (typeof total === 'number' && Number.isFinite(total)) {
+          setArchivedCountByScope((prev) => ({
+            ...prev,
+            [key]: Math.max(0, total - (archivedMessagesByScopeRef.current[key]?.length ?? 0)),
+          }));
+        }
+      })
+      .catch(() => {
+        // archive is optional
+      });
+  };
+
+  const archiveOldCompactedMessages = (
+    scopeType: AppMode,
+    scopeId: string,
+    messages: MessageItem[],
+  ): MessageItem[] => {
+    const { archived, active } = partitionCompactedMessagesForArchive(messages);
+    if (archived.length === 0) return messages;
+    const key = archiveScopeKey(scopeType, scopeId);
+    if (!isTauriRuntime()) {
+      const map = readPreviewArchiveMap();
+      const existing = Array.isArray(map[key]) ? map[key] : [];
+      const seen = new Set(existing.map((m) => m.id));
+      const nextList = [...existing, ...archived.filter((m) => !seen.has(m.id))];
+      map[key] = nextList;
+      writePreviewArchiveMap(map);
+      setArchivedCountByScope((prev) => ({
+        ...prev,
+        [key]: Math.max(0, nextList.length - (archivedMessagesByScopeRef.current[key]?.length ?? 0)),
+      }));
+      return active;
+    }
+    setArchivedCountByScope((prev) => ({
+      ...prev,
+      [key]: (prev[key] ?? 0) + archived.length,
+    }));
+    void invokeBackend<number>('archive_scope_messages', {
+      scopeType,
+      scopeId,
+      messages: mapUiMessagesToRust(archived),
+    })
+      .then((total) => {
+        if (typeof total === 'number' && Number.isFinite(total)) {
+          setArchivedCountByScope((prev) => ({
+            ...prev,
+            [key]: Math.max(0, total - (archivedMessagesByScopeRef.current[key]?.length ?? 0)),
+          }));
+        }
+      })
+      .catch((err) => {
+        appendLog(
+          'warn',
+          'archive::disk',
+          `Не удалось записать архив компактификации: ${formatError(err, 'error')}`,
+        );
+      });
+    return active;
+  };
+
+  const handleLoadOlderArchive = (scopeType: AppMode, scopeId: string) => {
+    if (!scopeId) return;
+    const key = archiveScopeKey(scopeType, scopeId);
+    if (loadingArchiveScope === key) return;
+    const alreadyLoaded = archivedMessagesByScopeRef.current[key]?.length ?? 0;
+    setLoadingArchiveScope(key);
+
+    if (!isTauriRuntime()) {
+      const map = readPreviewArchiveMap();
+      const all = Array.isArray(map[key]) ? map[key] : [];
+      const end = Math.max(0, all.length - alreadyLoaded);
+      const start = Math.max(0, end - ARCHIVE_PAGE_SIZE);
+      const slice = all.slice(start, end);
+      const prevLoaded = archivedMessagesByScopeRef.current[key] ?? [];
+      const merged = mergeArchivedWithActiveMessages(slice, prevLoaded);
+      archivedMessagesByScopeRef.current = {
+        ...archivedMessagesByScopeRef.current,
+        [key]: merged,
+      };
+      setArchivedMessagesByScope(archivedMessagesByScopeRef.current);
+      setArchivedCountByScope((prev) => ({ ...prev, [key]: start }));
+      setLoadingArchiveScope(null);
+      return;
+    }
+
+    void invokeBackend<{
+      messages: RustChatMessage[];
+      total_archived: number;
+      remaining: number;
+    }>('load_archived_scope_messages', {
+      scopeType,
+      scopeId,
+      beforeCount: alreadyLoaded,
+      limit: ARCHIVE_PAGE_SIZE,
+    })
+      .then((page) => {
+        const mapped = mapRustMessagesToUi(Array.isArray(page?.messages) ? page.messages : []);
+        const prevLoaded = archivedMessagesByScopeRef.current[key] ?? [];
+        const merged = mergeArchivedWithActiveMessages(mapped, prevLoaded);
+        archivedMessagesByScopeRef.current = {
+          ...archivedMessagesByScopeRef.current,
+          [key]: merged,
+        };
+        setArchivedMessagesByScope(archivedMessagesByScopeRef.current);
+        setArchivedCountByScope((prev) => ({
+          ...prev,
+          [key]: Math.max(0, Number(page?.remaining ?? 0)),
+        }));
+      })
+      .catch((err) => {
+        appendLog(
+          'warn',
+          'archive::load',
+          `Не удалось догрузить архивные события: ${formatError(err, 'error')}`,
+        );
+        showToast('Не удалось догрузить старые события');
+      })
+      .finally(() => {
+        setLoadingArchiveScope((prev) => (prev === key ? null : prev));
+      });
+  };
+
   const getDetectedDeviceDefaultLabel = () =>
     detectClientDeviceLabel({
       nativeDeviceName: nativeDeviceLabelRef.current,
@@ -2072,10 +2258,11 @@ export default function App() {
       return { ok: true, summary, appliedPath: trimmed };
     }
     try {
-      const res = await invokeBackend<{ chats_dir: string; chats: RustChatSession[] }>(
-        'set_chats_dir',
-        { chatsDir: trimmed },
-      );
+      const res = await invokeBackend<{
+        chats_dir: string;
+        chats: RustChatSession[];
+        projects?: RustProjectEntry[];
+      }>('set_chats_dir', { chatsDir: trimmed });
       if (!res) {
         throw new Error('Не получен ответ от бэкенда для смены папки чатов.');
       }
@@ -2103,6 +2290,19 @@ export default function App() {
           prev.map((c) => ({ ...c, storageFile: `${cleanDir}${sep}${c.id}.json` })),
         );
       }
+      if (Array.isArray(res.projects) && res.projects.length > 0) {
+        const byId = new Map(res.projects.map((rp) => [rp.id, mapRustMessagesToUi(rp.messages || [])]));
+        setProjects((prev) =>
+          prev.map((p) => {
+            const loadedMsgs = byId.get(p.id);
+            if (!loadedMsgs || loadedMsgs.length === 0) return p;
+            return { ...p, messages: loadedMsgs };
+          }),
+        );
+      }
+      archivedMessagesByScopeRef.current = {};
+      setArchivedMessagesByScope({});
+      setArchivedCountByScope({});
       const summary = `Папка чатов сохранена и применена: ${res.chats_dir}`;
       appendLog('info', 'chats::dir', `${summary} (чатов: ${nextChats.length})`);
       showToast(summary);
@@ -2460,6 +2660,19 @@ export default function App() {
     return parsed;
   };
 
+  const notifyNewerSyncAppVersion = (remoteVersion: string, message: string) => {
+    const cleanVer = (remoteVersion || '').trim();
+    if (!cleanVer || notifiedNewerSyncVersionRef.current === cleanVer) return;
+    notifiedNewerSyncVersionRef.current = cleanVer;
+    appendLog('warn', 'settings::sync', message);
+    showToast(message);
+    if (!updateChecking && !updateInstalling && !updateResult?.has_update) {
+      window.setTimeout(() => {
+        void runUpdateCheck(true);
+      }, 400);
+    }
+  };
+
   const importOrCheckConflict = (
     rawJson: string,
     opts: { filePath: string; source: 'sync' | 'import'; silentIfUnchanged?: boolean },
@@ -2479,6 +2692,24 @@ export default function App() {
         localUpdatedAt: localPortableModifiedAtRef.current,
         targetPlatform: settingsRef.current.platform,
       });
+
+      if (mergeRes.incomingIsNewerAppVersion) {
+        const notice = `Общий конфиг создан более новой версией mwai v${incomingParsed.appVersion} (текущая v${currentVersion}). Перезапись заблокирована — совместимые настройки подтянуты локально; обновите приложение.`;
+        if (mergeRes.status === 'identical') {
+          syncRemoteWatchDevicesFromPayload(mergeRes.mergedPayload.projects);
+          lastSyncPayloadRef.current = mergeRes.mergedPayload;
+          hydrationBaselinePayloadRef.current = localPayload;
+          hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig();
+          notifyNewerSyncAppVersion(incomingParsed.appVersion, notice);
+          return { ok: true, summary: notice };
+        }
+        const applied = applyPortablePayload(rawJson, {
+          markAsBaseSync: true,
+          suppressToast: true,
+        });
+        notifyNewerSyncAppVersion(incomingParsed.appVersion, notice);
+        return { ok: applied.ok, summary: notice };
+      }
 
       if (mergeRes.status === 'identical') {
         syncRemoteWatchDevicesFromPayload(mergeRes.mergedPayload.projects);
@@ -2636,7 +2867,8 @@ export default function App() {
           : localStorage.getItem(PREVIEW_SYNC_FILE_KEY);
         if (existingDiskRaw && existingDiskRaw.trim()) {
           diskPayload = JSON.parse(existingDiskRaw) as PortableSettingsPayload;
-          if (!previousPayload) {
+          // Always merge against the freshest disk snapshot (preserves watchDevices & unknown fields from other devices)
+          if (!opts?.forceOverwrite || !previousPayload) {
             previousPayload = diskPayload;
           }
         }
@@ -2660,6 +2892,7 @@ export default function App() {
         hydrationBaselinePathsSigRef.current !== '' &&
         getOwnPlatformPathsSig(curSettings) !== hydrationBaselinePathsSigRef.current;
 
+      let prebuiltWriteJson: string | null = null;
       if (!opts?.forceOverwrite && existingDiskRaw && diskPayload) {
         try {
           const localPayload = buildCurrentPortablePayload();
@@ -2705,14 +2938,24 @@ export default function App() {
 
           if (guard.action === 'pull_only') {
             lastObservedDiskRawRef.current = existingDiskRaw;
-            const pulled = applyPortablePayload(existingDiskRaw);
-            appendLog('info', 'settings::sync', `${guard.reason} (${pulled.summary})`);
+            const pulled = applyPortablePayload(existingDiskRaw, {
+              suppressToast: Boolean(guard.blockedByNewerAppVersion),
+            });
+            if (guard.blockedByNewerAppVersion) {
+              notifyNewerSyncAppVersion(diskPayload.appVersion, guard.reason);
+            } else {
+              appendLog('info', 'settings::sync', `${guard.reason} (${pulled.summary})`);
+            }
             return { ok: pulled.ok, summary: guard.reason };
           }
 
           if (guard.action === 'merge_and_write') {
             if (haveSamePortableContent(localPayload, diskPayload)) {
               syncRemoteWatchDevicesFromPayload(diskPayload.projects);
+              if (!ownPathsChanged) {
+                // Pure Watch presence update: write directly without touching unrelated settings or metadata
+                prebuiltWriteJson = guard.mergedJson;
+              }
             } else {
               applyPortablePayload(guard.mergedJson, {
                 markAsBaseSync: false,
@@ -2728,18 +2971,20 @@ export default function App() {
       }
 
       const latestSettings = settingsRef.current;
-      const json = buildPortableSettingsJson({
-        appVersion: currentVersion,
-        settings: latestSettings,
-        providers: providersRef.current,
-        mcpServers: mcpServersRef.current,
-        slashCommands: slashCommandsRef.current,
-        selfLearningRules: selfLearningRulesRef.current,
-        projects: projectsRef.current,
-        deviceName,
-        previousPayload,
-        changeSummaryOverride,
-      });
+      const json =
+        prebuiltWriteJson ??
+        buildPortableSettingsJson({
+          appVersion: currentVersion,
+          settings: latestSettings,
+          providers: providersRef.current,
+          mcpServers: mcpServersRef.current,
+          slashCommands: slashCommandsRef.current,
+          selfLearningRules: selfLearningRulesRef.current,
+          projects: projectsRef.current,
+          deviceName,
+          previousPayload,
+          changeSummaryOverride,
+        });
       const parsedWritten = JSON.parse(json) as PortableSettingsPayload;
       lastSyncPayloadRef.current = parsedWritten;
 
@@ -3647,10 +3892,15 @@ export default function App() {
       if (!cancelled && settings.autoCheckUpdates) {
         const repo = settings.updateRepo || DEFAULT_GITHUB_REPO;
         try {
-          const result = isTauriRuntime()
-            ? await invokeBackend<UpdateCheckResult>('check_for_updates', { repo })
-            : await checkForUpdatesWeb(repo, resolvedVersion, settings.platform);
+          const result = await runUpdaterCheckWithRetry(
+            () =>
+              isTauriRuntime()
+                ? invokeBackend<UpdateCheckResult>('check_for_updates', { repo })
+                : checkForUpdatesWeb(repo, resolvedVersion, settings.platform),
+            { maxAttempts: 2, delayMs: 2200 },
+          );
           if (!cancelled && result) {
+            setUpdateError(null);
             setUpdateResult(result);
             if (result.has_update) {
               void loadReleaseHistory(repo);
@@ -3678,7 +3928,7 @@ export default function App() {
   }, [settings.autoCheckUpdates, settings.platform, settings.updateRepo]);
 
   const handleOpenExternalUrl = async (url: string) => {
-    if (!url.startsWith('https://')) return;
+    if (!/^https?:\/\//i.test(url)) return;
     if (isTauriRuntime()) {
       try {
         await invokeBackend('open_external_url', { url });
@@ -4266,6 +4516,10 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [projects, activeSlots]);
 
+  useEffect(() => {
+    refreshArchivedScopeCount(mode, currentScopeId);
+  }, [mode, currentScopeId, settings.chatsFolder]);
+
   const updateMessagesForScope = (
     scopeType: AppMode,
     scopeId: string,
@@ -4275,7 +4529,7 @@ export default function App() {
       setChats((prev) =>
         prev.map((c) =>
           c.id === scopeId
-            ? { ...c, updatedAt: formatTime(), messages: updater(c.messages) }
+            ? { ...c, updatedAt: nowIsoTimestamp(), messages: updater(c.messages) }
             : c,
         ),
       );
@@ -4748,7 +5002,7 @@ export default function App() {
       autoTitled: true,
       systemPrompt: '',
       storageFile: `${settings.chatsFolder}/${id}.json`,
-      updatedAt: formatTime(),
+      updatedAt: nowIsoTimestamp(),
       messages: [],
     };
     setChats((prev) => [nextChat, ...prev]);
@@ -6441,7 +6695,7 @@ export default function App() {
         id: msgId,
         role: 'assistant',
         model: 'mwai-system',
-        createdAt: formatTime(),
+        createdAt: nowIsoTimestamp(),
         inContext: false,
         temporaryContext: false,
         content,
@@ -6517,21 +6771,38 @@ export default function App() {
     const dynamicKeepRecent = Math.max(2, Math.min(6, activeCount - 2));
 
     const applyCompact = (llmSummaryText?: string | null) => {
-      let summaryNote = 'Контекст уже компактен';
-      updateMessagesForScope(targetMode, targetScopeId, (msgs) => {
-        const res = runThreeStageCompaction({
-          messages: msgs,
-          keepRecent: dynamicKeepRecent,
-          plan: targetPlan,
-          llmSummaryText: llmSummaryText || undefined,
-          nowTime: formatTime(),
-        });
-        summaryNote =
-          res.stats.summarizedMessages > 0
-            ? `${llmSummaryText ? 'ИИ-компактификация' : '3-этапное сжатие'}: ~${res.stats.estimatedTokensBefore} → ~${res.stats.estimatedTokensAfter} ток. (свёрнуто ${res.stats.summarizedMessages} сообщ.)`
-            : 'Контекст уже компактен';
-        return res.messages;
+      const preCompactIds = new Set(sourceMsgs.map((m) => m.id));
+      const res = runThreeStageCompaction({
+        messages: sourceMsgs,
+        keepRecent: dynamicKeepRecent,
+        plan: targetPlan,
+        llmSummaryText: llmSummaryText || undefined,
+        nowTime: nowIsoTimestamp(),
       });
+      const summaryNote =
+        res.stats.summarizedMessages > 0
+          ? `${llmSummaryText ? 'ИИ-компактификация' : '3-этапное сжатие'}: ~${res.stats.estimatedTokensBefore} → ~${res.stats.estimatedTokensAfter} ток. (свёрнуто ${res.stats.summarizedMessages} сообщ.)`
+          : 'Контекст уже компактен';
+      if (res.stats.summarizedMessages > 0) {
+        const slimActive = archiveOldCompactedMessages(targetMode, targetScopeId, res.messages);
+        updateMessagesForScope(targetMode, targetScopeId, (prev) =>
+          mergeCompactedMessagesPreservingNewer(prev, slimActive, preCompactIds),
+        );
+        if (targetMode === 'chat') {
+          const baseChat = chatsRef.current.find((c) => c.id === targetScopeId);
+          if (baseChat) {
+            persistChatToDisk({
+              ...baseChat,
+              updatedAt: nowIsoTimestamp(),
+              messages: mergeCompactedMessagesPreservingNewer(
+                baseChat.messages,
+                slimActive,
+                preCompactIds,
+              ),
+            });
+          }
+        }
+      }
       showToast(summaryNote);
     };
 
@@ -7247,32 +7518,31 @@ export default function App() {
         keepRecent: dynamicKeepRecent,
         plan: proj.plan,
         llmSummaryText: llmSummary || undefined,
-        nowTime: formatTime(),
+        nowTime: nowIsoTimestamp(),
       });
       if (compactRes.stats.summarizedMessages > 0) {
         lastObservedInputTokens = 0;
         const liveProjAfterSummary = projectsRef.current.find((p) => p.id === scopeId) || proj;
-        const mergedForConv = mergeCompactedMessagesPreservingNewer(
+        const mergedWithNewer = mergeCompactedMessagesPreservingNewer(
           liveProjAfterSummary.messages,
           compactRes.messages,
           preCompactIds,
         );
+        const slimActive = archiveOldCompactedMessages(scopeType, scopeId, mergedWithNewer);
         updateMessagesForScope(scopeType, scopeId, (prev) =>
-          mergeCompactedMessagesPreservingNewer(prev, compactRes.messages, preCompactIds),
+          partitionCompactedMessagesForArchive(
+            mergeCompactedMessagesPreservingNewer(prev, compactRes.messages, preCompactIds),
+          ).active,
         );
         projectsRef.current = projectsRef.current.map((p) =>
           p.id === scopeId
             ? {
                 ...p,
-                messages: mergeCompactedMessagesPreservingNewer(
-                  p.messages,
-                  compactRes.messages,
-                  preCompactIds,
-                ),
+                messages: slimActive,
               }
             : p,
         );
-        const postTurn = resolvePostCompactionTurn(mergedForConv, resumeInstruction);
+        const postTurn = resolvePostCompactionTurn(slimActive, resumeInstruction);
         const rebuilt = buildOpenAiMessages(
           postTurn.history,
           postTurn.userPrompt,
@@ -7329,7 +7599,7 @@ export default function App() {
             isSystemTrigger: true,
             systemTriggerSummary: `💬 Вклинена правка пользователя из панели «План» (${unreadPlanComments.length})`,
             content: directive,
-            createdAt: formatTime(),
+            createdAt: nowIsoTimestamp(),
             inContext: true,
             temporaryContext: false,
           },
@@ -7356,7 +7626,7 @@ export default function App() {
         role: 'assistant',
         model: modelId,
         providerId: provider.id,
-        createdAt: formatTime(),
+        createdAt: nowIsoTimestamp(),
         inContext: !noContext,
         temporaryContext: tempContext,
         stepNumber,
@@ -7686,7 +7956,7 @@ export default function App() {
               isSystemTrigger: true,
               systemTriggerSummary: '⚙️ Система: Обнаружен оборванный вызов инструмента — запрошен повторный валидный вызов',
               content: triggerText,
-              createdAt: formatTime(),
+              createdAt: nowIsoTimestamp(),
               inContext: false,
               temporaryContext: false,
             },
@@ -7738,7 +8008,7 @@ export default function App() {
               systemTriggerSummary:
                 completeness.summary || '⚙️ Система: Обрыв вывода — запрошено продолжение',
               content: completeness.nudgePrompt!,
-              createdAt: formatTime(),
+              createdAt: nowIsoTimestamp(),
               inContext: false,
               temporaryContext: false,
             },
@@ -7811,7 +8081,7 @@ export default function App() {
               systemTriggerSummary:
                 nudge.summary || '⚙️ Супервизор: продолжение задачи до полного завершения',
               content: nudge.nudgePrompt!,
-              createdAt: formatTime(),
+              createdAt: nowIsoTimestamp(),
               inContext: false,
               temporaryContext: false,
             },
@@ -8857,7 +9127,7 @@ export default function App() {
                 isSystemTrigger: true,
                 systemTriggerSummary: `⏳ Фоновое ожидание CI${watch.runId ? ` #${watch.runId}` : ''} (каждые ${watch.pollIntervalSec}с) — слот ИИ освобождён, продолжит автоматически`,
                 content: `Сборка CI ещё выполняется (${watch.statusText}). Агент приостановлен и не занимает слот модели; фоновая задача проверяет статус каждые ${watch.pollIntervalSec} сек и автоматически возобновит работу сразу после завершения сборки.`,
-                createdAt: formatTime(),
+                createdAt: nowIsoTimestamp(),
                 inContext: false,
                 temporaryContext: false,
               },
@@ -9040,7 +9310,7 @@ export default function App() {
           isSystemTrigger: true,
           systemTriggerSummary: '▶ Продолжение выполнения задачи (новый пакет шагов агента)',
           content: continuePrompt,
-          createdAt: formatTime(),
+          createdAt: nowIsoTimestamp(),
           inContext: true,
           temporaryContext: false,
         },
@@ -9278,7 +9548,7 @@ export default function App() {
             ? `✓ Фоновый CI: сборка${watch.runId ? ` #${watch.runId}` : ''} успешна — агент продолжает работу`
             : `✗ Фоновый CI: сборка${watch.runId ? ` #${watch.runId}` : ''} упала — агент анализирует и чинит ошибку`,
           content: resumePrompt,
-          createdAt: formatTime(),
+          createdAt: nowIsoTimestamp(),
           inContext: true,
           temporaryContext: false,
         },
@@ -9432,16 +9702,29 @@ export default function App() {
   const dispatchTriggerEvent = async (payload: TriggerEventPayload): Promise<boolean> => {
     const cfg = settingsRef.current.telegramConfig;
     const deviceName = payload.deviceName || getClientDeviceLabel();
-    let effectivePayload: TriggerEventPayload = { ...payload, deviceName };
+    const targetProj = payload.projectId
+      ? projectsRef.current.find((p) => p.id === payload.projectId) ?? null
+      : null;
+    const resolvedRepoUrl =
+      payload.repoUrl?.trim() ||
+      resolveProjectRepoWebUrl({
+        remoteRepo: targetProj?.remoteRepo,
+        gitService: settingsRef.current.gitService,
+        gitServiceUrl: settingsRef.current.gitServiceUrl,
+        ciRunUrl: payload.url,
+        ciSummaryText: `${payload.title} ${payload.summary}`,
+      });
+    let effectivePayload: TriggerEventPayload = {
+      ...payload,
+      deviceName,
+      ...(resolvedRepoUrl ? { repoUrl: resolvedRepoUrl } : {}),
+    };
     appendLog('info', 'trigger::event', `[${payload.kind}] ${payload.projectName}: ${payload.title}`);
 
     if (
       !payload.aiAnalyzed &&
       shouldRunWatchAiAnalysis(settingsRef.current.watchAiAnalysis, payload.kind)
     ) {
-      const targetProj = payload.projectId
-        ? projectsRef.current.find((p) => p.id === payload.projectId) ?? null
-        : null;
       let deferredProviderName: string | null = null;
       const aiRes = await runWatchAiAnalysisForEvent({
         project: targetProj,
@@ -9457,7 +9740,7 @@ export default function App() {
         },
         onDeferredResult: (deferredAi) => {
           void dispatchTriggerEvent({
-            ...payload,
+            ...effectivePayload,
             title: `${payload.title} · ИИ-выжимка`,
             summary: `ИИ-разбор (${deferredAi.modelLabel}):\n${deferredAi.chatSummary.slice(0, 750)}`,
             detailsMarkdown: deferredAi.reportMarkdown,
@@ -9510,7 +9793,8 @@ export default function App() {
         const msgPayload = ch.includeDeviceSignature
           ? signedPayload
           : { ...effectivePayload, deviceName: undefined };
-        const text = formatTelegramTriggerMessage(msgPayload, cfg?.notificationTemplate);
+        const plainText = formatTelegramTriggerMessage(msgPayload, cfg?.notificationTemplate);
+        const htmlText = formatTelegramTriggerMessageHtml(msgPayload, cfg?.notificationTemplate);
 
         if (!isTauriRuntime()) {
           const previewDocs = ch.attachMarkdownDigest
@@ -9532,21 +9816,37 @@ export default function App() {
             chatId,
             action: payload.kind,
             summary: `[Превью · ${ch.name}] ${payload.projectName}: ${payload.title}`,
-            rawPreview: `${text}${docsHint}`,
+            rawPreview: `${plainText}${docsHint}`,
           });
           deliveredAny = true;
           continue;
         }
         if (!token) continue;
         try {
-          await invokeBackend('telegram_send_message', {
-            botToken: token,
-            chatId,
-            text,
-            replyMarkup: buildTriggerQuickActionsMarkup(
-              ch.includeDeviceSignature ? deviceName : undefined,
-            ),
-          });
+          const markup = buildTriggerQuickActionsMarkup(
+            ch.includeDeviceSignature ? deviceName : undefined,
+          );
+          try {
+            await invokeBackend('telegram_send_message', {
+              botToken: token,
+              chatId,
+              text: htmlText,
+              parseMode: 'HTML',
+              replyMarkup: markup,
+            });
+          } catch (htmlErr) {
+            const msg = formatError(htmlErr, '');
+            if (/can't parse entities/i.test(msg)) {
+              await invokeBackend('telegram_send_message', {
+                botToken: token,
+                chatId,
+                text: plainText,
+                replyMarkup: markup,
+              });
+            } else {
+              throw htmlErr;
+            }
+          }
           recordTelegramHookLog({
             category: 'outgoing',
             status: 'sent',
@@ -9554,7 +9854,7 @@ export default function App() {
             chatId,
             action: payload.kind,
             summary: `[${ch.name}] ${payload.projectName}: ${payload.title}`,
-            rawPreview: text,
+            rawPreview: plainText,
           });
           const shouldAttachMd =
             Boolean(ch.attachMarkdownDigest) &&
@@ -9707,11 +10007,18 @@ export default function App() {
     channel: NotificationChannelConfig,
   ): Promise<string> => {
     const deviceName = getClientDeviceLabel();
+    const sampleRepoUrl = resolveProjectRepoWebUrl({
+      remoteRepo: activeProject.remoteRepo,
+      gitService: settingsRef.current.gitService,
+      gitServiceUrl: settingsRef.current.gitServiceUrl,
+      ciRunUrl: activeProject.ciWatch?.webUrl,
+    });
     const samplePayload: TriggerEventPayload = {
       kind: 'watch_alert',
       projectId: activeProject.id,
       projectName: activeProject.name,
       deviceName,
+      ...(sampleRepoUrl ? { repoUrl: sampleRepoUrl } : {}),
       title: `Тест канала «${channel.name}» · mwai v${currentVersion}`,
       summary: 'Проверка единого формата уведомлений (mwai-event-v1).',
       detailsMarkdown: renderWatchDigestMarkdown({
@@ -9745,18 +10052,41 @@ export default function App() {
         return `В веб-превью сформировано тестовое уведомление для «${channel.name}» (chat ${chatId}).`;
       }
       if (!token) throw new Error('Укажите токен Telegram-бота (@BotFather).');
+      const channelPayload = channel.includeDeviceSignature
+        ? samplePayload
+        : { ...samplePayload, deviceName: undefined };
       const text = formatTelegramTriggerMessage(
-        channel.includeDeviceSignature ? samplePayload : { ...samplePayload, deviceName: undefined },
+        channelPayload,
         settingsRef.current.telegramConfig?.notificationTemplate,
       );
-      await invokeBackend('telegram_send_message', {
-        botToken: token,
-        chatId,
-        text,
-        replyMarkup: buildTriggerQuickActionsMarkup(
-          channel.includeDeviceSignature ? deviceName : undefined,
-        ),
-      });
+      const htmlText = formatTelegramTriggerMessageHtml(
+        channelPayload,
+        settingsRef.current.telegramConfig?.notificationTemplate,
+      );
+      const markup = buildTriggerQuickActionsMarkup(
+        channel.includeDeviceSignature ? deviceName : undefined,
+      );
+      try {
+        await invokeBackend('telegram_send_message', {
+          botToken: token,
+          chatId,
+          text: htmlText,
+          parseMode: 'HTML',
+          replyMarkup: markup,
+        });
+      } catch (htmlErr) {
+        const msg = formatError(htmlErr, '');
+        if (/can't parse entities/i.test(msg)) {
+          await invokeBackend('telegram_send_message', {
+            botToken: token,
+            chatId,
+            text,
+            replyMarkup: markup,
+          });
+        } else {
+          throw htmlErr;
+        }
+      }
       recordTelegramHookLog({
         category: 'outgoing',
         status: 'sent',
@@ -9844,11 +10174,18 @@ export default function App() {
     if (!chatId) throw new Error('Укажите ID пользователя или чата Telegram.');
 
     const deviceName = getClientDeviceLabel();
+    const sampleRepoUrl = resolveProjectRepoWebUrl({
+      remoteRepo: activeProject.remoteRepo,
+      gitService: settingsRef.current.gitService,
+      gitServiceUrl: settingsRef.current.gitServiceUrl,
+      ciRunUrl: activeProject.ciWatch?.webUrl,
+    });
     const samplePayload: TriggerEventPayload = {
       kind: 'watch_alert',
       projectId: activeProject.id,
       projectName: activeProject.name,
       deviceName,
+      ...(sampleRepoUrl ? { repoUrl: sampleRepoUrl } : {}),
       title: `Тестовое уведомление mwai v${currentVersion}`,
       summary:
         'Связь с Telegram-ботом работает. Используйте кнопки ниже, команду /menu или ответьте текстом для управления проектами, режимами и агентом.',
@@ -9861,6 +10198,7 @@ export default function App() {
     };
 
     const sampleText = formatTelegramTriggerMessage(samplePayload, cfg?.notificationTemplate);
+    const sampleHtmlText = formatTelegramTriggerMessageHtml(samplePayload, cfg?.notificationTemplate);
     if (!isTauriRuntime()) {
       appendLog('info', 'telegram::test', `Тестовое сообщение и .md-файл сформированы для чата ${chatId} (веб-превью).`);
       recordTelegramHookLog({
@@ -9876,12 +10214,28 @@ export default function App() {
     }
 
     await handleSyncTelegramCommands(token).catch(() => {});
-    await invokeBackend('telegram_send_message', {
-      botToken: token,
-      chatId,
-      text: sampleText,
-      replyMarkup: buildTriggerQuickActionsMarkup(deviceName),
-    });
+    const quickMarkup = buildTriggerQuickActionsMarkup(deviceName);
+    try {
+      await invokeBackend('telegram_send_message', {
+        botToken: token,
+        chatId,
+        text: sampleHtmlText,
+        parseMode: 'HTML',
+        replyMarkup: quickMarkup,
+      });
+    } catch (htmlErr) {
+      const msg = formatError(htmlErr, '');
+      if (/can't parse entities/i.test(msg)) {
+        await invokeBackend('telegram_send_message', {
+          botToken: token,
+          chatId,
+          text: sampleText,
+          replyMarkup: quickMarkup,
+        });
+      } else {
+        throw htmlErr;
+      }
+    }
     recordTelegramHookLog({
       category: 'outgoing',
       status: 'sent',
@@ -10122,6 +10476,14 @@ export default function App() {
         }
       };
 
+      const ciRepoUrl = resolveProjectRepoWebUrl({
+        remoteRepo: proj.remoteRepo,
+        gitService: settingsRef.current.gitService,
+        gitServiceUrl: settingsRef.current.gitServiceUrl,
+        ciRunUrl: ciAlertUrl,
+        ciSummaryText: ciSummary,
+      });
+
       const shouldPostToChat = settingsRef.current.watchPostToChat ?? true;
       const prevCi = watchLastCiStateRef.current.get(proj.id);
       const hadBaseline = Boolean(prevCi);
@@ -10187,6 +10549,13 @@ export default function App() {
             onDeferredResult: (deferredReport) => {
               applyFailOverview(deferredReport);
               if (shouldPostToChat) {
+                const linkedProj = ciRepoUrl ? `[${proj.name}](${ciRepoUrl})` : proj.name;
+                const aiLinks = [
+                  ciAlertUrl ? `[Открыть запуск на GitHub](${ciAlertUrl})` : '',
+                  ciRepoUrl && ciRepoUrl !== ciAlertUrl ? `[Открыть репозиторий](${ciRepoUrl})` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
                 updateMessagesForScope('agent', proj.id, (prev) => [
                   ...prev,
                   {
@@ -10194,8 +10563,8 @@ export default function App() {
                     role: 'assistant',
                     isSystemTrigger: true,
                     systemTriggerSummary: `Watch: отложенная ИИ-выжимка по сбою CI (${deferredReport.modelLabel})`,
-                    content: `**ИИ-выжимка Watch [${proj.name}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}\n\n_Отчёты .md сохранены: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
-                    createdAt: formatTime(),
+                    content: `**ИИ-выжимка Watch [${linkedProj}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}${aiLinks ? `\n\n${aiLinks}` : ''}\n\n_Отчёты .md сохранены: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
+                    createdAt: nowIsoTimestamp(),
                     inContext: false,
                     temporaryContext: false,
                   },
@@ -10214,6 +10583,7 @@ export default function App() {
                 rawDetailsMarkdown: deferredReport.rawMarkdown || undefined,
                 rawAttachmentFilename: deferredReport.rawFilename,
                 url: ciAlertUrl,
+                repoUrl: ciRepoUrl,
                 aiAnalyzed: true,
               });
             },
@@ -10234,8 +10604,15 @@ export default function App() {
                 role: 'assistant',
                 isSystemTrigger: true,
                 systemTriggerSummary: `Watch: обнаружен сбой CI — ${ciSummary}`,
-                content: `**Watch [${proj.name}]**: ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}${aiChatBlock}`,
-                createdAt: formatTime(),
+                content: buildWatchCiNotificationMarkdown({
+                  prefixLabel: 'Watch',
+                  projectName: proj.name,
+                  summary: ciSummary,
+                  runUrl: ciAlertUrl,
+                  repoUrl: ciRepoUrl,
+                  aiChatBlock,
+                }),
+                createdAt: nowIsoTimestamp(),
                 inContext: false,
                 temporaryContext: false,
               },
@@ -10257,6 +10634,7 @@ export default function App() {
             rawDetailsMarkdown: aiFailReport?.rawMarkdown || undefined,
             rawAttachmentFilename: aiFailReport?.rawFilename,
             url: ciAlertUrl,
+            repoUrl: ciRepoUrl,
             aiAnalyzed: true,
           });
         }
@@ -10284,6 +10662,13 @@ export default function App() {
             },
             onDeferredResult: (deferredReport) => {
               if (shouldPostToChat) {
+                const linkedProj = ciRepoUrl ? `[${proj.name}](${ciRepoUrl})` : proj.name;
+                const aiLinks = [
+                  ciAlertUrl ? `[Открыть запуск на GitHub](${ciAlertUrl})` : '',
+                  ciRepoUrl && ciRepoUrl !== ciAlertUrl ? `[Открыть репозиторий](${ciRepoUrl})` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
                 updateMessagesForScope('agent', proj.id, (prev) => [
                   ...prev,
                   {
@@ -10291,8 +10676,8 @@ export default function App() {
                     role: 'assistant',
                     isSystemTrigger: true,
                     systemTriggerSummary: `Watch: отложенные замечания наблюдателя (${deferredReport.modelLabel})`,
-                    content: `**Замечания наблюдателя [${proj.name}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}\n\n_Отчёты .md: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
-                    createdAt: formatTime(),
+                    content: `**Замечания наблюдателя [${linkedProj}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}${aiLinks ? `\n\n${aiLinks}` : ''}\n\n_Отчёты .md: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
+                    createdAt: nowIsoTimestamp(),
                     inContext: false,
                     temporaryContext: false,
                   },
@@ -10309,6 +10694,7 @@ export default function App() {
                 rawDetailsMarkdown: deferredReport.rawMarkdown || undefined,
                 rawAttachmentFilename: deferredReport.rawFilename,
                 url: ciAlertUrl,
+                repoUrl: ciRepoUrl,
                 aiAnalyzed: true,
               });
             },
@@ -10326,8 +10712,15 @@ export default function App() {
                 role: 'assistant',
                 isSystemTrigger: true,
                 systemTriggerSummary: `Watch: выполняется CI — ${ciSummary}`,
-                content: `**Watch [${proj.name}]**: запущен новый Actions/CI — ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}${aiChatBlock}`,
-                createdAt: formatTime(),
+                content: buildWatchCiNotificationMarkdown({
+                  prefixLabel: 'Watch',
+                  projectName: proj.name,
+                  summary: `запущен новый Actions/CI — ${ciSummary}`,
+                  runUrl: ciAlertUrl,
+                  repoUrl: ciRepoUrl,
+                  aiChatBlock,
+                }),
+                createdAt: nowIsoTimestamp(),
                 inContext: false,
                 temporaryContext: false,
               },
@@ -10348,6 +10741,7 @@ export default function App() {
             rawDetailsMarkdown: aiPendingReport?.rawMarkdown || undefined,
             rawAttachmentFilename: aiPendingReport?.rawFilename,
             url: ciAlertUrl,
+            repoUrl: ciRepoUrl,
             aiAnalyzed: true,
           });
         }
@@ -10387,6 +10781,13 @@ export default function App() {
             },
             onDeferredResult: (deferredReport) => {
               if (shouldPostToChat) {
+                const linkedProj = ciRepoUrl ? `[${proj.name}](${ciRepoUrl})` : proj.name;
+                const aiLinks = [
+                  ciAlertUrl ? `[Открыть запуск на GitHub](${ciAlertUrl})` : '',
+                  ciRepoUrl && ciRepoUrl !== ciAlertUrl ? `[Открыть репозиторий](${ciRepoUrl})` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
                 updateMessagesForScope('agent', proj.id, (prev) => [
                   ...prev,
                   {
@@ -10394,8 +10795,8 @@ export default function App() {
                     role: 'assistant',
                     isSystemTrigger: true,
                     systemTriggerSummary: `Watch: отложенный ИИ-отчёт по сборке (${deferredReport.modelLabel})`,
-                    content: `**Отчёт наблюдателя [${proj.name}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}\n\n_Отчёты .md: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
-                    createdAt: formatTime(),
+                    content: `**Отчёт наблюдателя [${linkedProj}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}${aiLinks ? `\n\n${aiLinks}` : ''}\n\n_Отчёты .md: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
+                    createdAt: nowIsoTimestamp(),
                     inContext: false,
                     temporaryContext: false,
                   },
@@ -10412,6 +10813,7 @@ export default function App() {
                 rawDetailsMarkdown: deferredReport.rawMarkdown || undefined,
                 rawAttachmentFilename: deferredReport.rawFilename,
                 url: ciAlertUrl,
+                repoUrl: ciRepoUrl,
                 aiAnalyzed: true,
               });
             },
@@ -10429,8 +10831,15 @@ export default function App() {
                 role: 'assistant',
                 isSystemTrigger: true,
                 systemTriggerSummary: `${title} — ${ciSummary}`,
-                content: `**${title} [${proj.name}]**: ${ciSummary}${ciAlertUrl ? `\n\n[Открыть запуск на GitHub](${ciAlertUrl})` : ''}${aiChatBlock}`,
-                createdAt: formatTime(),
+                content: buildWatchCiNotificationMarkdown({
+                  prefixLabel: title,
+                  projectName: proj.name,
+                  summary: ciSummary,
+                  runUrl: ciAlertUrl,
+                  repoUrl: ciRepoUrl,
+                  aiChatBlock,
+                }),
+                createdAt: nowIsoTimestamp(),
                 inContext: false,
                 temporaryContext: false,
               },
@@ -10451,6 +10860,7 @@ export default function App() {
             rawDetailsMarkdown: aiSuccessReport?.rawMarkdown || undefined,
             rawAttachmentFilename: aiSuccessReport?.rawFilename,
             url: ciAlertUrl,
+            repoUrl: ciRepoUrl,
             aiAnalyzed: true,
           });
         }
@@ -11198,7 +11608,7 @@ export default function App() {
                   autoTitled: !parsed.title?.trim(),
                   systemPrompt: '',
                   storageFile: `${settingsRef.current.chatsFolder}/${newId}.json`,
-                  updatedAt: formatTime(),
+                  updatedAt: nowIsoTimestamp(),
                   messages: [],
                 };
                 const nextChats = [nextChat, ...chatsRef.current];
@@ -11714,7 +12124,7 @@ export default function App() {
         id: userMsgId,
         role: 'user',
         content: effectiveText,
-        createdAt: formatTime(),
+        createdAt: nowIsoTimestamp(),
         inContext: !payload.noContext && !payload.tempContext,
         temporaryContext: payload.tempContext,
         attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
@@ -11815,7 +12225,7 @@ export default function App() {
       id: userMsgId,
       role: 'user',
       content: effectiveText,
-      createdAt: formatTime(),
+      createdAt: nowIsoTimestamp(),
       inContext: !payload.noContext && !payload.tempContext,
       temporaryContext: payload.tempContext,
       attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
@@ -11906,7 +12316,7 @@ export default function App() {
       role: 'assistant',
       model: effectiveModel,
       providerId: provider.id,
-      createdAt: formatTime(),
+      createdAt: nowIsoTimestamp(),
       inContext: !payload.noContext,
       temporaryContext: payload.tempContext,
       thinking: thinkingText,
@@ -12143,16 +12553,21 @@ export default function App() {
                 messages: workingChatMessages,
                 keepRecent: dynamicKeepRecent,
                 llmSummaryText: llmSummary || undefined,
-                nowTime: formatTime(),
+                nowTime: nowIsoTimestamp(),
               });
               if (compactRes.stats.summarizedMessages > 0) {
-                workingChatMessages = compactRes.messages;
+                const slimActive = archiveOldCompactedMessages(
+                  scopeType,
+                  scopeId,
+                  compactRes.messages,
+                );
+                workingChatMessages = slimActive;
                 updateMessagesForScope(scopeType, scopeId, (prev) => [
-                  ...compactRes.messages,
+                  ...slimActive,
                   ...prev.filter((m) => m.id === userMsgId || m.id === assistantMsgId),
                 ]);
                 conversation = buildOpenAiMessages(
-                  compactRes.messages,
+                  slimActive,
                   modelUserText,
                   chatSystemPrompt,
                   {
@@ -12682,6 +13097,7 @@ export default function App() {
 
   const handleToggleContext = (msgId: string, kind: 'permanent' | 'temporary') => {
     updateMessagesForScope(mode, currentScopeId, (prev) => {
+      if (!prev.some((m) => m.id === msgId)) return prev;
       const next = prev.map((m) => {
         if (m.id !== msgId) return m;
         if (kind === 'permanent') {
@@ -12697,6 +13113,17 @@ export default function App() {
   };
 
   const handleDeleteMessage = (msgId: string) => {
+    const key = archiveScopeKey(mode, currentScopeId);
+    const loadedArchive = archivedMessagesByScopeRef.current[key];
+    if (loadedArchive?.some((m) => m.id === msgId)) {
+      const nextArchive = loadedArchive.filter((m) => m.id !== msgId);
+      archivedMessagesByScopeRef.current = {
+        ...archivedMessagesByScopeRef.current,
+        [key]: nextArchive,
+      };
+      setArchivedMessagesByScope(archivedMessagesByScopeRef.current);
+      return;
+    }
     updateMessagesForScope(mode, currentScopeId, (prev) => {
       const next = prev.filter((m) => m.id !== msgId);
       if (mode === 'chat') {
@@ -13281,7 +13708,7 @@ export default function App() {
                   isSystemTrigger: true,
                   systemTriggerSummary: `⚙️ Система: Решение пользователя по «${target?.command || 'Git'}» — ${decision === 'approved' ? 'Одобрено' : 'Отклонено'}`,
                   content: `RepoBoundaryLock: команда \`${target?.command}\` ${decision === 'approved' ? 'разрешена пользователем' : 'отклонена пользователем'}.`,
-                  createdAt: formatTime(),
+                  createdAt: nowIsoTimestamp(),
                   inContext: false,
                   temporaryContext: false,
                 },
@@ -13383,7 +13810,7 @@ export default function App() {
                         isSystemTrigger: true,
                         systemTriggerSummary: `⚙️ Результат одобренного действия (${approvedTool.name}): ${summary}`,
                         content: output ? `${summary}\n\n\`\`\`\n${output.slice(0, 4000)}\n\`\`\`` : summary,
-                        createdAt: formatTime(),
+                        createdAt: nowIsoTimestamp(),
                         inContext: true,
                         temporaryContext: false,
                       },
@@ -14244,7 +14671,17 @@ export default function App() {
                         />
                         <MessageFeed
                           scopeKey={buildFeedScopeKey(mode, activeProject.id)}
-                          messages={currentMessages}
+                          messages={mergeArchivedWithActiveMessages(
+                            archivedMessagesByScope[archiveScopeKey(mode, activeProject.id)] ?? [],
+                            currentMessages,
+                          )}
+                          archivedCount={
+                            archivedCountByScope[archiveScopeKey(mode, activeProject.id)] ?? 0
+                          }
+                          loadingArchive={
+                            loadingArchiveScope === archiveScopeKey(mode, activeProject.id)
+                          }
+                          onLoadOlderArchive={() => handleLoadOlderArchive(mode, activeProject.id)}
                           isChatMode={false}
                           isStreaming={isCurrentScopeBusy}
                           activeRequestStartedAt={
@@ -14263,6 +14700,9 @@ export default function App() {
                           findFocusNonce={feedFindFocusNonce}
                           onFindOpenChange={setFindOpen}
                           platform={settings.platform}
+                          onOpenExternalUrl={(url) => {
+                            void handleOpenExternalUrl(url);
+                          }}
                           onReplaceSource={(filename, code) => {
                             if (isTauriRuntime()) {
                               void (async () => {
@@ -14466,7 +14906,13 @@ export default function App() {
                       mode,
                       mode === 'chat' ? activeChat.id : activeProject.id,
                     )}
-                    messages={currentMessages}
+                    messages={mergeArchivedWithActiveMessages(
+                      archivedMessagesByScope[archiveScopeKey(mode, currentScopeId)] ?? [],
+                      currentMessages,
+                    )}
+                    archivedCount={archivedCountByScope[archiveScopeKey(mode, currentScopeId)] ?? 0}
+                    loadingArchive={loadingArchiveScope === archiveScopeKey(mode, currentScopeId)}
+                    onLoadOlderArchive={() => handleLoadOlderArchive(mode, currentScopeId)}
                     isChatMode={mode === 'chat'}
                     isStreaming={isCurrentScopeBusy}
                     activeRequestStartedAt={
@@ -14495,6 +14941,9 @@ export default function App() {
                     findFocusNonce={feedFindFocusNonce}
                     onFindOpenChange={setFindOpen}
                     platform={settings.platform}
+                    onOpenExternalUrl={(url) => {
+                      void handleOpenExternalUrl(url);
+                    }}
                     onReplaceSource={(filename, code) => {
                       if (isTauriRuntime()) {
                         void (async () => {
@@ -15144,7 +15593,17 @@ export default function App() {
             if (corePaths.watchKnowledgeFolder) {
               nextSettingsPatch.watchKnowledgeFolder = corePaths.watchKnowledgeFolder;
             }
-            setSettings((prev) => ({ ...prev, ...nextSettingsPatch }));
+            if (corePaths.defaultProjectsDir) {
+              nextSettingsPatch.defaultProjectsDir = corePaths.defaultProjectsDir;
+            }
+            if (corePaths.defaultSeparateGitDir) {
+              nextSettingsPatch.defaultSeparateGitDir = corePaths.defaultSeparateGitDir;
+            }
+            setSettings((prev) => {
+              const next = { ...prev, ...nextSettingsPatch };
+              settingsRef.current = next;
+              return next;
+            });
             if (
               corePaths.chatsFolder &&
               isTauriRuntime() &&
@@ -15156,8 +15615,8 @@ export default function App() {
           const projEntries = Object.entries(projectPaths);
           if (projEntries.length > 0) {
             const updatedProjIds: string[] = [];
-            setProjects((prev) =>
-              prev.map((p) => {
+            setProjects((prev) => {
+              const next = prev.map((p) => {
                 const match = projectPaths[p.id];
                 if (!match || !match.rootPath.trim()) return p;
                 updatedProjIds.push(p.id);
@@ -15173,8 +15632,10 @@ export default function App() {
                     },
                   },
                 };
-              }),
-            );
+              });
+              projectsRef.current = next;
+              return next;
+            });
             if (isTauriRuntime() && !isRemoteClientConnected()) {
               for (const [pid, paths] of projEntries) {
                 const cur = projectsRef.current.find((x) => x.id === pid);

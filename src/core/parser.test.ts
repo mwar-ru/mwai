@@ -207,6 +207,12 @@ test('URL safety blocks javascript: links in inline tokens', () => {
   if (links[0].type === 'link') {
     assert.equal(links[0].href, 'https://github.com/mwar-ru/mwai');
   }
+
+  const bracketed = tokenizeInline('Watch [[mwai](https://github.com/mwar-ru/mwai)]');
+  const bracketLink = bracketed.find((t) => t.type === 'link');
+  assert.ok(bracketLink && bracketLink.type === 'link');
+  assert.equal(bracketLink.label, 'mwai');
+  assert.equal(bracketLink.href, 'https://github.com/mwar-ru/mwai');
 });
 
 test('parseAssistantPayload parses ► / ▶ / ▸ bullet tool calls from post-compaction drift without breaking prose bullets', () => {

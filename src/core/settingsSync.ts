@@ -15,6 +15,7 @@ import type {
   SettingsSyncHistoryEntry,
   SlashCommandConfig,
 } from '../types/mwai';
+import { compareSemver } from './updater';
 
 export const POLLINATIONS_PROVIDER_ID = 'pollinations';
 export const POLLINATIONS_DEFAULT_MODEL = 'openai-fast';
@@ -73,6 +74,75 @@ export interface PortableSettingsPayload {
   slashCommands: SlashCommandConfig[];
   selfLearningRules: SelfLearningRule[];
   projects?: PortableProjectSyncEntry[];
+  [key: string]: unknown;
+}
+
+const LOCAL_ONLY_SETTINGS_KEYS = new Set<string>([
+  'gitServiceToken',
+  'settingsSyncFilePath',
+  'settingsSyncEnabled',
+  'settingsSyncLastSyncedAt',
+  'settingsSyncHistory',
+  'remoteHostEnabled',
+  'remoteHostAutoStart',
+  'remoteHostPort',
+  'remoteHostToken',
+  'remoteHostAllowRememberToken',
+  'remoteConnectedHost',
+  'remoteClientDeviceName',
+  'minimizeToTray',
+  'autostartEnabled',
+  'keepAwakeMode',
+  'keepAwakeDesktop',
+  'autoCheckUpdates',
+]);
+
+const LOCAL_ONLY_PROJECT_KEYS = new Set<string>([
+  'rootPath',
+  'gitDirOverride',
+  'watchState',
+  'remoteWatchDevices',
+  'messages',
+  'files',
+  'approvals',
+  'ptyLines',
+  'plan',
+  'ciWatch',
+]);
+
+function isValidSemverLike(raw?: string | null): raw is string {
+  if (typeof raw !== 'string') return false;
+  return /^[vV]?\d+\.\d+/.test(raw.trim());
+}
+
+/**
+ * Returns true when `candidateVersion` is strictly newer than `referenceVersion`.
+ * Safely returns false if either value is missing or unparseable.
+ */
+export function isNewerAppVersion(
+  candidateVersion?: string | null,
+  referenceVersion?: string | null,
+): boolean {
+  if (!isValidSemverLike(candidateVersion) || !isValidSemverLike(referenceVersion)) {
+    return false;
+  }
+  return compareSemver(candidateVersion, referenceVersion) === 1;
+}
+
+function preserveUnknownFields<T extends Record<string, unknown>>(
+  target: T,
+  previous?: Record<string, unknown> | null,
+  excludedKeys?: ReadonlySet<string>,
+): T {
+  if (!previous || typeof previous !== 'object') return target;
+  for (const [key, value] of Object.entries(previous)) {
+    if (value === undefined) continue;
+    if (excludedKeys?.has(key)) continue;
+    if (!(key in target) || target[key] === undefined) {
+      (target as Record<string, unknown>)[key] = value;
+    }
+  }
+  return target;
 }
 
 export function isPortablePlaceholderPath(rawPath?: string | null): boolean {
@@ -349,12 +419,20 @@ export function buildPortableProjectsList(
   currentDeviceName?: string | null,
 ): PortableProjectSyncEntry[] {
   const prevById = new Map((previousProjects ?? []).map((p) => [p.id, p]));
+  const prevByRepo = new Map<string, PortableProjectSyncEntry>();
+  for (const pp of previousProjects ?? []) {
+    const repoKey = normalizeRepoMatchKey(pp.remoteRepo);
+    if (repoKey && !prevByRepo.has(repoKey)) {
+      prevByRepo.set(repoKey, pp);
+    }
+  }
   const cleanOwnName = (currentDeviceName ?? '').replace(/\s+/g, ' ').trim();
   const ownKey = normalizeWatchDeviceKey(cleanOwnName);
   const nowIso = new Date().toISOString();
 
   return projects.map((proj) => {
-    const prev = prevById.get(proj.id);
+    const repoKey = normalizeRepoMatchKey(proj.remoteRepo);
+    const prev = prevById.get(proj.id) ?? (repoKey ? prevByRepo.get(repoKey) : undefined);
     const platformPaths = extractProjectPlatformPaths(
       proj,
       currentPlatform,
@@ -400,7 +478,7 @@ export function buildPortableProjectsList(
       }
     }
 
-    return {
+    const entry: PortableProjectSyncEntry = {
       id: proj.id,
       name: proj.name,
       description: proj.description,
@@ -413,6 +491,12 @@ export function buildPortableProjectsList(
       platformPaths: Object.keys(platformPaths).length > 0 ? platformPaths : undefined,
       ...(mergedDevices.length > 0 ? { watchDevices: mergedDevices } : {}),
     };
+
+    return preserveUnknownFields(
+      entry as unknown as Record<string, unknown>,
+      prev as unknown as Record<string, unknown> | undefined,
+      LOCAL_ONLY_PROJECT_KEYS,
+    ) as unknown as PortableProjectSyncEntry;
   });
 }
 
@@ -1173,6 +1257,13 @@ export function buildPortableSettingsJson(input: {
   // Also keep strippedSettings.platformPaths in sync so older readers preserve it
   strippedSettings.platformPaths = mergedPlatformPaths;
 
+  // Preserve any unknown fields added by newer app versions inside settings / top-level payload
+  preserveUnknownFields(
+    strippedSettings as unknown as Record<string, unknown>,
+    input.previousPayload?.settings as unknown as Record<string, unknown> | undefined,
+    LOCAL_ONLY_SETTINGS_KEYS,
+  );
+
   const payload: PortableSettingsPayload = {
     format: 'mwai-settings-v2',
     exportedAt: nowIso,
@@ -1188,6 +1279,10 @@ export function buildPortableSettingsJson(input: {
     selfLearningRules: clonedRules,
     ...(portableProjects ? { projects: portableProjects } : {}),
   };
+  preserveUnknownFields(
+    payload as unknown as Record<string, unknown>,
+    input.previousPayload as unknown as Record<string, unknown> | undefined,
+  );
   return JSON.stringify(payload, null, 2);
 }
 
@@ -1509,6 +1604,15 @@ export function parseAndMergePortableSettings(
     selfLearningRules: mergedRules,
     ...(Array.isArray(obj.projects) ? { projects: obj.projects } : {}),
   };
+  preserveUnknownFields(
+    normalizedPayload.settings as unknown as Record<string, unknown>,
+    incomingSettings as unknown as Record<string, unknown>,
+    LOCAL_ONLY_SETTINGS_KEYS,
+  );
+  preserveUnknownFields(
+    normalizedPayload as unknown as Record<string, unknown>,
+    obj as unknown as Record<string, unknown>,
+  );
 
   return {
     appVersion: obj.appVersion || '0.0.0',
@@ -2971,6 +3075,7 @@ export interface ThreeWayMergeResult {
   mergedPayload: PortableSettingsPayload;
   needsApplyLocally: boolean;
   needsWriteBackToDisk: boolean;
+  incomingIsNewerAppVersion?: boolean;
   analysis: SyncConflictAnalysis;
   baseUsed: PortableSettingsPayload | null;
 }
@@ -3019,6 +3124,54 @@ export function threeWayMergePortablePayloads(input: {
     incomingPlatform: input.incomingPayload.sourcePlatform,
     items: [],
   };
+
+  const incomingIsNewerAppVersion = isNewerAppVersion(
+    input.incomingPayload.appVersion,
+    input.localPayload.appVersion,
+  );
+
+  // If the shared file was written by a strictly newer app version, NEVER overwrite or downgrade it.
+  // Only pull compatible fields locally while preserving all incoming metadata, unknown fields, and watchDevices.
+  if (incomingIsNewerAppVersion) {
+    const mergedPlatformPaths = mergePlatformPathsUnion(
+      input.incomingPayload.platformPaths,
+      input.localPayload.platformPaths,
+      input.targetPlatform,
+    );
+    const mergedHistory = mergeSyncHistoriesChronologically(
+      input.localPayload.changeHistory,
+      input.incomingPayload.changeHistory,
+    );
+    const localProjById = new Map((input.localPayload.projects ?? []).map((p) => [p.id, p]));
+    const mergedProjectsWatch = input.incomingPayload.projects?.map((incProj) => {
+      const locProj = localProjById.get(incProj.id);
+      if (!locProj) return incProj;
+      const mergedDevices = mergeWatchDevicesLists(incProj.watchDevices, locProj.watchDevices);
+      return mergedDevices.length > 0
+        ? { ...incProj, watchDevices: mergedDevices }
+        : incProj;
+    });
+    const pulled: PortableSettingsPayload = {
+      ...input.incomingPayload,
+      platformPaths: mergedPlatformPaths,
+      changeHistory: mergedHistory,
+      settings: {
+        ...input.incomingPayload.settings,
+        platformPaths: mergedPlatformPaths,
+      },
+      ...(mergedProjectsWatch ? { projects: mergedProjectsWatch } : {}),
+    };
+    const isSameContent = haveSamePortableContent(input.localPayload, input.incomingPayload);
+    return {
+      status: isSameContent ? 'identical' : 'pull_incoming',
+      mergedPayload: pulled,
+      needsApplyLocally: !isSameContent,
+      needsWriteBackToDisk: false,
+      incomingIsNewerAppVersion: true,
+      analysis: emptyAnalysis,
+      baseUsed: basePayload,
+    };
+  }
 
   if (ancestor.incomingIsStaleAncestor) {
     return {
@@ -3393,12 +3546,13 @@ export function threeWayMergePortablePayloads(input: {
 export type SyncWriteGuardAction =
   | { action: 'write'; reason: string }
   | { action: 'noop'; reason: string }
-  | { action: 'pull_only'; reason: string }
+  | { action: 'pull_only'; reason: string; blockedByNewerAppVersion?: boolean }
   | { action: 'merge_and_write'; mergedJson: string; reason: string }
   | { action: 'conflict'; analysis: SyncConflictAnalysis; reason: string };
 
 /**
  * Decides whether a pending write to the shared sync file (`mwai-settings.json`) is safe:
+ * - Never overwrites or downgrades a shared file created by a strictly newer app version (`pull_only`).
  * - Never overwrites newer changes made by another device when local has no edits (`pull_only`).
  * - Never performs redundant writes + backups when portable content is already identical (`noop`).
  * - Resolves concurrent additions & disjoint changes via 3-way merge (`merge_and_write`) or escalates overlapping edits (`conflict`).
@@ -3414,6 +3568,16 @@ export function analyzeSyncWriteGuard(input: {
 }): SyncWriteGuardAction {
   if (!input.diskPayload || !input.diskPayload.settings) {
     return { action: 'write', reason: 'Файл синхронизации на диске ещё отсутствует.' };
+  }
+
+  // Hard downgrade protection: older app versions may only pull compatible settings locally
+  // and must never overwrite a newer app version's shared config, watchDevices, or schema fields.
+  if (isNewerAppVersion(input.diskPayload.appVersion, input.localPayload.appVersion)) {
+    return {
+      action: 'pull_only',
+      blockedByNewerAppVersion: true,
+      reason: `Файл синхронизации создан более новой версией mwai v${input.diskPayload.appVersion} (текущая v${input.localPayload.appVersion}). Перезапись заблокирована — совместимые настройки подтянуты локально; обновите приложение для отправки изменений.`,
+    };
   }
 
   if (haveSamePortableContent(input.localPayload, input.diskPayload)) {

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -37,6 +37,10 @@ import { matchGlobalHotkey } from '../../core/hotkeys';
 import { getFeedSearchAriaLabel } from '../../core/platformCopy';
 import { shouldCollapseShellOutput } from '../../core/shellGuard';
 import { buildRawAssistantMessageText, stripToolCallMarkup } from '../../core/parser';
+import {
+  formatMessageTimestampFull,
+  formatMessageTimestampLabel,
+} from '../../core/persistence';
 import { formatElapsedCompact } from '../../core/telemetryAnalytics';
 import { MarkdownRenderer, renderHighlightedPlainText } from './MarkdownRenderer';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
@@ -55,10 +59,14 @@ interface MessageFeedProps {
   canContinueAgentTask?: boolean;
   onContinueAgentTask?: () => void;
   onReplaceSource?: (filename: string, code: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
   findOpen?: boolean;
   findFocusNonce?: number;
   onFindOpenChange?: (open: boolean) => void;
   platform?: PlatformKind;
+  archivedCount?: number;
+  loadingArchive?: boolean;
+  onLoadOlderArchive?: () => void;
 }
 
 function formatDurationMs(ms?: number): string {
@@ -133,10 +141,14 @@ export function MessageFeed({
   canContinueAgentTask = false,
   onContinueAgentTask,
   onReplaceSource,
+  onOpenExternalUrl,
   findOpen: controlledFindOpen,
   findFocusNonce = 0,
   onFindOpenChange,
   platform = 'windows',
+  archivedCount = 0,
+  loadingArchive = false,
+  onLoadOlderArchive,
 }: MessageFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -149,6 +161,13 @@ export function MessageFeed({
   const lastProgrammaticTopRef = useRef(0);
   const userScrollCooldownUntilRef = useRef(0);
   const touchStartYRef = useRef<number | null>(null);
+  const pendingPrependRef = useRef<{
+    scrollHeight: number;
+    scrollTop: number;
+    prevLen: number;
+    prevFirstId: string | null;
+  } | null>(null);
+  const [isNearTop, setIsNearTop] = useState(true);
   const lastUserMsgIdRef = useRef<string | null>(
     [...messages].reverse().find((m) => m.role === 'user')?.id ?? null,
   );
@@ -363,6 +382,9 @@ export function MessageFeed({
     if (!restoringScopeRef.current) {
       schedulePersistScroll(activeScopeKeyRef.current);
     }
+    const nonScrollable = el.scrollHeight <= el.clientHeight + 24;
+    const nearTop = nonScrollable || el.scrollTop <= 64;
+    setIsNearTop((prev) => (prev === nearTop ? prev : nearTop));
     const items = collectMessageBounds();
     setNavState(
       computeFeedNavState({
@@ -546,6 +568,26 @@ export function MessageFeed({
   const lastContentLen = lastMsg?.content.length ?? 0;
   const lastThinkingLen = lastMsg?.thinking?.length ?? 0;
 
+  const firstMsgId = messages[0]?.id ?? null;
+
+  useLayoutEffect(() => {
+    const pending = pendingPrependRef.current;
+    const el = scrollRef.current;
+    if (!pending || !el) return;
+    if (messages.length > pending.prevLen && firstMsgId !== pending.prevFirstId) {
+      const delta = el.scrollHeight - pending.scrollHeight;
+      isPinnedToBottomRef.current = false;
+      programmaticScrollUntilRef.current = Date.now() + 120;
+      const targetTop = Math.max(0, pending.scrollTop + delta);
+      lastProgrammaticTopRef.current = targetTop;
+      el.scrollTop = targetTop;
+      pendingPrependRef.current = null;
+      updateScrollState();
+    } else if (!loadingArchive) {
+      pendingPrependRef.current = null;
+    }
+  }, [messages.length, firstMsgId, loadingArchive, updateScrollState]);
+
   useEffect(() => {
     const added = messages.length > prevCountRef.current;
     prevCountRef.current = messages.length;
@@ -553,6 +595,7 @@ export function MessageFeed({
       lastUserMsgId !== null && lastUserMsgId !== lastUserMsgIdRef.current && added;
     lastUserMsgIdRef.current = lastUserMsgId;
 
+    if (pendingPrependRef.current) return;
     if (newUserMessageSent) {
       isPinnedToBottomRef.current = true;
       userScrollCooldownUntilRef.current = 0;
@@ -739,6 +782,35 @@ export function MessageFeed({
         data-testid="message-feed"
       >
         <div ref={contentRef} className="mx-auto max-w-4xl space-y-2.5">
+          {archivedCount > 0 && onLoadOlderArchive && (isNearTop || loadingArchive) && (
+            <div className="flex justify-center pb-1">
+              <button
+                type="button"
+                data-testid="load-older-archive-btn"
+                disabled={loadingArchive}
+                onClick={() => {
+                  const el = scrollRef.current;
+                  if (el) {
+                    pendingPrependRef.current = {
+                      scrollHeight: el.scrollHeight,
+                      scrollTop: el.scrollTop,
+                      prevLen: messages.length,
+                      prevFirstId: messages[0]?.id ?? null,
+                    };
+                  }
+                  onLoadOlderArchive();
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg border mwai-chrome px-3 py-1.5 text-xs font-medium text-slate-700 shadow-sm transition-colors hover:bg-slate-200/70 disabled:opacity-60 dark:text-slate-200 dark:hover:bg-slate-800/80"
+              >
+                <ArrowUp className="h-3.5 w-3.5 opacity-80" />
+                <span>
+                  {loadingArchive
+                    ? 'Загрузка старых событий…'
+                    : `Догрузить старые события (${archivedCount})`}
+                </span>
+              </button>
+            </div>
+          )}
           {messages.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-400/50 mwai-glass-card px-5 py-10 text-center dark:border-slate-700/80">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -877,7 +949,12 @@ export function MessageFeed({
                         </>
                       )}
                       <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{msg.createdAt}</span>
+                      <span
+                        className="tabular-nums"
+                        title={formatMessageTimestampFull(msg.createdAt) || msg.createdAt}
+                      >
+                        {formatMessageTimestampLabel(msg.createdAt)}
+                      </span>
                       {isStreaming &&
                       idx === messages.length - 1 &&
                       !isUser &&
@@ -1077,7 +1154,16 @@ export function MessageFeed({
                       <div className="mwai-collapse" data-open={isTriggerOpen ? 'true' : 'false'}>
                         <div>
                           <div className="mt-2.5 border-t border-amber-300/50 pt-2.5 text-xs leading-relaxed text-slate-700 dark:border-amber-500/30 dark:text-slate-300">
-                            {msg.content}
+                            <MarkdownRenderer
+                              content={msg.content}
+                              onOpenExternalUrl={onOpenExternalUrl}
+                              highlightQuery={findQuery.trim() || undefined}
+                              activeHighlightOccurrence={
+                                activeMatch?.messageId === msg.id && activeMatch.field === 'content'
+                                  ? activeMatch.occurrenceInField
+                                  : null
+                              }
+                            />
                           </div>
                         </div>
                       </div>
@@ -1305,6 +1391,7 @@ export function MessageFeed({
                             content={displayContent}
                             showReplaceSourceAction={isChatMode && !isUser}
                             onReplaceSource={onReplaceSource}
+                            onOpenExternalUrl={onOpenExternalUrl}
                             highlightQuery={findQuery.trim() || undefined}
                             activeHighlightOccurrence={
                               activeMatch?.messageId === msg.id && activeMatch.field === 'content'
