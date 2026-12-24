@@ -30,6 +30,18 @@ pub struct TelegramIncomingMessage {
     pub reply_to_text: Option<String>,
     pub callback_message_text: Option<String>,
     pub raw_json: Option<String>,
+    pub voice_file_id: Option<String>,
+    pub voice_mime_type: Option<String>,
+    pub voice_duration_secs: Option<i64>,
+    pub voice_file_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TelegramDownloadedFile {
+    pub file_name: String,
+    pub mime_type: String,
+    pub base64: String,
+    pub size_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -618,15 +630,78 @@ pub async fn poll_updates(
                     reply_to_text: None,
                     callback_message_text,
                     raw_json,
+                    voice_file_id: None,
+                    voice_mime_type: None,
+                    voice_duration_secs: None,
+                    voice_file_name: None,
                 });
                 continue;
             }
             let Some(msg) = item.get("message") else {
                 continue;
             };
-            let Some(text) = msg.get("text").and_then(|v| v.as_str()) else {
+            let message_id = msg.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let text_opt = msg
+                .get("text")
+                .or_else(|| msg.get("caption"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let (voice_file_id, voice_mime_type, voice_duration_secs, voice_file_name) =
+                if let Some(voice) = msg.get("voice") {
+                    let fid = voice.get("file_id").and_then(|v| v.as_str()).map(ToString::to_string);
+                    let mime = voice
+                        .get("mime_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("audio/ogg")
+                        .to_string();
+                    let dur = voice.get("duration").and_then(|v| v.as_i64());
+                    let ext = if mime.contains("mp4") || mime.contains("m4a") {
+                        "m4a"
+                    } else if mime.contains("mpeg") || mime.contains("mp3") {
+                        "mp3"
+                    } else if mime.contains("wav") {
+                        "wav"
+                    } else {
+                        "ogg"
+                    };
+                    (
+                        fid,
+                        Some(mime),
+                        dur,
+                        Some(format!("telegram-voice-{message_id}.{ext}")),
+                    )
+                } else if let Some(audio) = msg.get("audio") {
+                    let fid = audio.get("file_id").and_then(|v| v.as_str()).map(ToString::to_string);
+                    let mime = audio
+                        .get("mime_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("audio/mpeg")
+                        .to_string();
+                    let dur = audio.get("duration").and_then(|v| v.as_i64());
+                    let fname = audio
+                        .get("file_name")
+                        .and_then(|v| v.as_str())
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| format!("telegram-audio-{message_id}.mp3"));
+                    (fid, Some(mime), dur, Some(fname))
+                } else if let Some(vnote) = msg.get("video_note") {
+                    let fid = vnote.get("file_id").and_then(|v| v.as_str()).map(ToString::to_string);
+                    let dur = vnote.get("duration").and_then(|v| v.as_i64());
+                    (
+                        fid,
+                        Some("video/mp4".to_string()),
+                        dur,
+                        Some(format!("telegram-videonote-{message_id}.mp4")),
+                    )
+                } else {
+                    (None, None, None, None)
+                };
+
+            if text_opt.is_none() && voice_file_id.is_none() {
                 continue;
-            };
+            }
+            let text = text_opt.unwrap_or_default();
             let chat_id = msg
                 .get("chat")
                 .and_then(|c| c.get("id"))
@@ -647,7 +722,6 @@ pub async fn poll_updates(
                     .map(|u| format!("@{u}"))
                     .or_else(|| f.get("first_name").and_then(|v| v.as_str()).map(ToString::to_string))
             });
-            let message_id = msg.get("message_id").and_then(|v| v.as_i64()).unwrap_or(0);
             let date_unix = msg.get("date").and_then(|v| v.as_i64()).unwrap_or(0);
             let reply_msg = msg.get("reply_to_message");
             let reply_to_message_id = reply_msg
@@ -662,21 +736,30 @@ pub async fn poll_updates(
             let raw_json = serde_json::to_string_pretty(item)
                 .ok()
                 .map(|s| s.chars().take(4000).collect::<String>());
+            let update_kind = if voice_file_id.is_some() {
+                "voice".to_string()
+            } else {
+                "message".to_string()
+            };
             messages.push(TelegramIncomingMessage {
                 update_id,
                 message_id,
                 chat_id,
                 from_id,
                 from_name,
-                text: text.to_string(),
+                text,
                 date_unix,
                 callback_query_id: None,
                 is_callback: false,
-                update_kind: "message".to_string(),
+                update_kind,
                 reply_to_message_id,
                 reply_to_text,
                 callback_message_text: None,
                 raw_json,
+                voice_file_id,
+                voice_mime_type,
+                voice_duration_secs,
+                voice_file_name,
             });
         }
     }
@@ -684,6 +767,87 @@ pub async fn poll_updates(
     Ok(TelegramPollResult {
         next_offset,
         messages,
+    })
+}
+
+/// Downloads a Telegram file (voice note, audio attachment, etc.) via `getFile` and returns it as base64.
+pub async fn download_file_base64(
+    bot_token: &str,
+    file_id: &str,
+) -> Result<TelegramDownloadedFile, String> {
+    use base64::Engine as _;
+    let token = clean_token(bot_token)?;
+    let fid = file_id.trim();
+    if fid.is_empty() {
+        return Err("Пустой file_id для скачивания файла из Telegram.".to_string());
+    }
+    let client = build_client(45)?;
+    let get_file_url = format!("https://api.telegram.org/bot{token}/getFile");
+    let resp = client
+        .post(&get_file_url)
+        .json(&serde_json::json!({ "file_id": fid }))
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка Telegram getFile: {e}"))?;
+    let json: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("Некорректный ответ Telegram getFile: {e}"))?;
+    let result = check_telegram_json(&json, "getFile")?;
+    let file_path = result
+        .get("file_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Telegram getFile не вернул file_path.".to_string())?;
+
+    let download_url = format!("https://api.telegram.org/file/bot{token}/{file_path}");
+    let file_resp = client
+        .get(&download_url)
+        .send()
+        .await
+        .map_err(|e| format!("Ошибка скачивания файла из Telegram: {e}"))?;
+    if !file_resp.status().is_success() {
+        return Err(format!(
+            "Telegram вернул HTTP {} при скачивании файла.",
+            file_resp.status()
+        ));
+    }
+    let bytes = file_resp
+        .bytes()
+        .await
+        .map_err(|e| format!("Ошибка чтения файла из Telegram: {e}"))?;
+    const MAX_BYTES: usize = 25 * 1024 * 1024;
+    if bytes.len() > MAX_BYTES {
+        return Err("Аудиофайл из Telegram превышает лимит 25 МБ.".to_string());
+    }
+    let file_name = std::path::Path::new(file_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("telegram-voice.ogg")
+        .to_string();
+    let lower = file_name.to_ascii_lowercase();
+    let mime_type = if lower.ends_with(".ogg") || lower.ends_with(".oga") || lower.ends_with(".opus") {
+        "audio/ogg"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".m4a") {
+        "audio/mp4"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else {
+        "application/octet-stream"
+    }
+    .to_string();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(TelegramDownloadedFile {
+        file_name,
+        mime_type,
+        base64: encoded,
+        size_bytes: bytes.len(),
     })
 }
 

@@ -139,7 +139,7 @@ import {
   normalizeHexColor,
 } from '../../core/themeEngine';
 import { MarkdownRenderer } from '../chat/MarkdownRenderer';
-import { AnimatedSelect } from '../ui/AnimatedSelect';
+import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect';
 import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
 import { DeferredNumberInput } from '../ui/DeferredNumberInput';
 import { PathPickerInput } from '../ui/PathPickerInput';
@@ -1583,11 +1583,15 @@ export function SettingsDrawer({
                 {(onSetDefaultOcrModel || onUpdateLocalOcrConfig) &&
                   (() => {
                     const resolvedOcr = resolveDefaultOcrModel(defaultOcrModel, providers);
-                    const ocrSelectValue = resolvedOcr
-                      ? `${resolvedOcr.provider.id}::${resolvedOcr.modelId}`
-                      : '';
                     const cliReady = isLocalTesseractCliConfigured(localOcrConfig);
                     const browserReady = isBrowserTesseractReady(localOcrConfig);
+                    const ocrSelectValue = resolvedOcr
+                      ? `${resolvedOcr.provider.id}::${resolvedOcr.modelId}`
+                      : cliReady
+                        ? '__local_tesseract_cli__'
+                        : browserReady
+                          ? '__builtin_tesseract__'
+                          : '';
                     return (
                       <div
                         data-testid="default-ocr-card"
@@ -1643,10 +1647,27 @@ export function SettingsDrawer({
                               testId="default-ocr-model-select"
                               value={ocrSelectValue}
                               mono
-                              placeholder="— Не выбрана (встроенный OCR / нативное зрение) —"
-                              searchPlaceholder="Поиск OCR / Vision-модели (например glm-ocr)…"
+                              placeholder="— Не выбран (только нативное зрение модели) —"
+                              searchPlaceholder="Поиск OCR / Vision-модели (Tesseract, glm-ocr…)"
                               className="min-w-[220px] flex-1"
                               options={(() => {
+                                const builtinOptions: AnimatedSelectOption[] = [];
+                                if (localOcrConfig.browserPackInstalled) {
+                                  builtinOptions.push({
+                                    value: '__builtin_tesseract__',
+                                    label: `Встроенный OCR · Tesseract.js (${localOcrConfig.language || 'rus+eng'})`,
+                                    hint: 'Локальный оффлайн-пакет на этом устройстве (ПК и Android)',
+                                    group: 'Встроенный и локальный OCR',
+                                  });
+                                }
+                                if (localOcrConfig.enginePath.trim()) {
+                                  builtinOptions.push({
+                                    value: '__local_tesseract_cli__',
+                                    label: `Локальный Tesseract CLI (${localOcrConfig.language || 'rus+eng'})`,
+                                    hint: localOcrConfig.enginePath.trim(),
+                                    group: 'Встроенный и локальный OCR',
+                                  });
+                                }
                                 const ocrItems = providers.flatMap((p) =>
                                   p.models
                                     .filter((m) => {
@@ -1669,18 +1690,36 @@ export function SettingsDrawer({
                                 return [
                                   {
                                     value: '',
-                                    label: '— Не выбрана —',
+                                    label: '— Не выбран (отключить OCR) —',
                                     hint:
-                                      ocrItems.length === 0
-                                        ? 'Нет Vision/OCR-моделей — доустановите встроенный OCR ниже или обновите список'
-                                        : 'Использовать встроенный OCR (Tesseract) или нативное зрение модели',
+                                      builtinOptions.length === 0 && ocrItems.length === 0
+                                        ? 'Установите встроенный Tesseract ниже или подключите Vision/OCR-модель'
+                                        : 'Отключить авто-OCR и использовать только нативное зрение модели',
                                   },
+                                  ...builtinOptions,
                                   ...ocrItems,
                                 ];
                               })()}
                               onChange={(val) => {
                                 if (!val) {
                                   onSetDefaultOcrModel(null);
+                                  onUpdateLocalOcrConfig?.({ enabled: false });
+                                  return;
+                                }
+                                if (val === '__builtin_tesseract__') {
+                                  onSetDefaultOcrModel(null);
+                                  onUpdateLocalOcrConfig?.({
+                                    enabled: true,
+                                    engine: 'browser_tesseract',
+                                  });
+                                  return;
+                                }
+                                if (val === '__local_tesseract_cli__') {
+                                  onSetDefaultOcrModel(null);
+                                  onUpdateLocalOcrConfig?.({
+                                    enabled: true,
+                                    engine: 'tesseract_cli',
+                                  });
                                   return;
                                 }
                                 const sepIdx = val.indexOf('::');
@@ -1692,11 +1731,14 @@ export function SettingsDrawer({
                                 }
                               }}
                             />
-                            {resolvedOcr && (
+                            {ocrSelectValue && (
                               <button
                                 type="button"
                                 data-testid="default-ocr-model-clear"
-                                onClick={() => onSetDefaultOcrModel(null)}
+                                onClick={() => {
+                                  onSetDefaultOcrModel(null);
+                                  onUpdateLocalOcrConfig?.({ enabled: false });
+                                }}
                                 className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                               >
                                 Сбросить
@@ -1714,7 +1756,8 @@ export function SettingsDrawer({
                                 </div>
                                 <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
                                   Не раздувает установщик (~10 МБ): языковой пакет скачивается один
-                                  раз в кэш устройства и работает без локальных LLM, включая Android.
+                                  раз в кэш устройства и сразу появляется в списке OCR выше (ПК и
+                                  Android).
                                 </div>
                               </div>
                               <div className="flex flex-wrap items-center gap-1.5">
@@ -1762,6 +1805,7 @@ export function SettingsDrawer({
                                           });
                                         },
                                       });
+                                      onSetDefaultOcrModel?.(null);
                                       onUpdateLocalOcrConfig({
                                         enabled: true,
                                         engine: 'browser_tesseract',
@@ -1794,21 +1838,30 @@ export function SettingsDrawer({
                                   <button
                                     type="button"
                                     data-testid="toggle-browser-ocr-enabled"
-                                    onClick={() =>
-                                      onUpdateLocalOcrConfig({
-                                        enabled: !(
-                                          localOcrConfig.enabled &&
-                                          localOcrConfig.engine === 'browser_tesseract'
-                                        ),
-                                        engine: 'browser_tesseract',
-                                      })
-                                    }
-                                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                                    onClick={() => {
+                                      const currentlyActive = !resolvedOcr && browserReady;
+                                      if (currentlyActive) {
+                                        onUpdateLocalOcrConfig({
+                                          enabled: false,
+                                          engine: 'browser_tesseract',
+                                        });
+                                      } else {
+                                        onSetDefaultOcrModel?.(null);
+                                        onUpdateLocalOcrConfig({
+                                          enabled: true,
+                                          engine: 'browser_tesseract',
+                                        });
+                                      }
+                                    }}
+                                    className={`rounded-lg border px-2 py-1 text-[0.6875rem] font-medium transition-colors ${
+                                      !resolvedOcr && browserReady
+                                        ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-800 hover:bg-emerald-500/25 dark:border-emerald-400/40 dark:text-emerald-200'
+                                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200'
+                                    }`}
                                   >
-                                    {localOcrConfig.enabled &&
-                                    localOcrConfig.engine === 'browser_tesseract'
-                                      ? 'Отключить'
-                                      : 'Включить'}
+                                    {!resolvedOcr && browserReady
+                                      ? 'Активен (отключить)'
+                                      : 'Выбрать Tesseract'}
                                   </button>
                                 )}
                               </div>
@@ -1858,7 +1911,10 @@ export function SettingsDrawer({
                                         localOcrConfig.engine === 'tesseract_cli'
                                       }
                                       data-testid="local-ocr-cli-enabled"
-                                      onChange={(e) =>
+                                      onChange={(e) => {
+                                        if (e.target.checked) {
+                                          onSetDefaultOcrModel?.(null);
+                                        }
                                         onUpdateLocalOcrConfig({
                                           enabled: e.target.checked,
                                           engine: e.target.checked
@@ -1866,8 +1922,8 @@ export function SettingsDrawer({
                                             : localOcrConfig.browserPackInstalled
                                               ? 'browser_tesseract'
                                               : 'off',
-                                        })
-                                      }
+                                        });
+                                      }}
                                       className="rounded border-slate-300 dark:border-slate-700"
                                     />
                                     <span>
@@ -2422,7 +2478,7 @@ export function SettingsDrawer({
                               />
                             </div>
 
-                            <div className="max-h-48 space-y-1 overflow-y-auto pr-0.5">
+                            <div className="max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
                               {filteredModels.length === 0 ? (
                                 <div className="py-3 text-center text-[0.65625rem] text-slate-500 dark:text-slate-400">
                                   Подходящих моделей не найдено.
@@ -2432,6 +2488,8 @@ export function SettingsDrawer({
                                   const key = `${prov.id}::${modelId}`;
                                   const fav = isModelFav(modelId);
                                   const isDef = isModelDefault(modelId);
+                                  const isStt = isDefaultSttModel(defaultSttModel, prov.id, modelId);
+                                  const isOcr = isDefaultOcrModel(defaultOcrModel, prov.id, modelId);
                                   const forcedEffort = modelReasoningOverrides?.[key] ?? '';
                                   const ctxOvr = modelContextOverrides?.[key];
                                   const modOvr = modelModalityOverrides?.[key];
@@ -2444,240 +2502,260 @@ export function SettingsDrawer({
                                     <div
                                       key={modelId}
                                       data-testid={`provider-model-row-${prov.id}-${modelId}`}
-                                      className={`flex flex-wrap items-center justify-between gap-1.5 rounded-md border px-2 py-1 ${
+                                      className={`flex flex-col gap-1.5 rounded-lg border px-2.5 py-2 transition-colors ${
                                         isDef
                                           ? 'border-sky-500/50 bg-sky-500/[0.08] dark:border-sky-400/40 dark:bg-sky-500/15'
-                                          : 'border-slate-200/70 bg-white/85 dark:border-slate-800/80 dark:bg-slate-900/70'
+                                          : 'border-slate-200/80 bg-white/90 dark:border-slate-800/80 dark:bg-slate-900/75'
                                       }`}
                                     >
-                                      <button
-                                        type="button"
-                                        onClick={() => onToggleFavoriteModel?.(prov.id, modelId)}
-                                        data-testid={`provider-model-fav-${prov.id}-${modelId}`}
-                                        aria-label={
-                                          fav
-                                            ? `Убрать ${modelId} из избранного`
-                                            : `Добавить ${modelId} в избранное`
-                                        }
-                                        title={fav ? 'Убрать из избранного' : 'Добавить в избранное'}
-                                        className="shrink-0 rounded p-0.5 text-slate-400 hover:text-amber-500"
-                                      >
-                                        <Star
-                                          className={`h-3.5 w-3.5 ${
-                                            fav ? 'fill-amber-400 text-amber-400' : ''
-                                          }`}
-                                        />
-                                      </button>
-                                      {!specializedOnly && (
+                                      {/* Row 1: Full readable model name + status badges */}
+                                      <div className="flex items-center justify-between gap-2 min-w-0">
                                         <button
                                           type="button"
-                                          onClick={() => onToggleDefaultModel?.(prov.id, modelId)}
-                                          data-testid={`provider-model-default-${prov.id}-${modelId}`}
-                                          aria-label={
-                                            isDef
-                                              ? `Снять ${modelId} с модели по умолчанию`
-                                              : `Сделать ${modelId} моделью по умолчанию`
+                                          onClick={() =>
+                                            setCtxOverrideModelByProv((prev) => ({
+                                              ...prev,
+                                              [prov.id]: modelId,
+                                            }))
                                           }
-                                          title={
-                                            isDef
-                                              ? 'Модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
-                                              : 'Сделать моделью по умолчанию на этом устройстве'
-                                          }
-                                          className={`shrink-0 rounded p-0.5 transition-colors ${
-                                            isDef
-                                              ? 'text-sky-600 dark:text-sky-400'
-                                              : 'text-slate-400 hover:text-sky-500'
-                                          }`}
+                                          title={`${modelId} (нажмите чтобы настроить лимит контекста)`}
+                                          className="min-w-0 flex-1 truncate text-left font-mono text-[0.71875rem] font-medium text-slate-900 hover:underline dark:text-slate-100"
                                         >
-                                          <Pin
-                                            className={`h-3.5 w-3.5 ${
-                                              isDef ? 'fill-sky-500/30 text-sky-600 dark:text-sky-400' : ''
-                                            }`}
-                                          />
+                                          {modelId}
                                         </button>
-                                      )}
-                                      {onToggleDefaultSttModel && (() => {
-                                        const isStt = isDefaultSttModel(defaultSttModel, prov.id, modelId);
-                                        return (
-                                          <button
-                                            type="button"
-                                            onClick={() => onToggleDefaultSttModel(prov.id, modelId)}
-                                            data-testid={`provider-model-stt-${prov.id}-${modelId}`}
-                                            aria-pressed={isStt}
-                                            aria-label={
-                                              isStt
-                                                ? `Снять ${modelId} как модель распознавания речи (STT)`
-                                                : `Сделать ${modelId} моделью распознавания речи (STT) по умолчанию`
-                                            }
-                                            title={
-                                              isStt
-                                                ? 'Модель распознавания речи (STT) по умолчанию на этом устройстве (нажмите чтобы сбросить)'
-                                                : 'Сделать моделью распознавания речи (STT / Whisper) по умолчанию на этом устройстве'
-                                            }
-                                            className={`shrink-0 rounded p-0.5 transition-colors ${
-                                              isStt
-                                                ? 'bg-teal-500/15 text-teal-600 dark:text-teal-400'
-                                                : 'text-slate-400 hover:text-teal-500'
-                                            }`}
-                                          >
-                                            <AudioLines className="h-3.5 w-3.5" />
-                                          </button>
-                                        );
-                                      })()}
-                                      {onToggleDefaultOcrModel && (() => {
-                                        const isOcr = isDefaultOcrModel(defaultOcrModel, prov.id, modelId);
-                                        return (
-                                          <button
-                                            type="button"
-                                            onClick={() => onToggleDefaultOcrModel(prov.id, modelId)}
-                                            data-testid={`provider-model-ocr-${prov.id}-${modelId}`}
-                                            aria-pressed={isOcr}
-                                            aria-label={
-                                              isOcr
-                                                ? `Снять ${modelId} как OCR-модель`
-                                                : `Сделать ${modelId} OCR-моделью по умолчанию`
-                                            }
-                                            title={
-                                              isOcr
-                                                ? 'OCR-модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
-                                                : 'Сделать OCR-моделью по умолчанию на этом устройстве'
-                                            }
-                                            className={`shrink-0 rounded p-0.5 transition-colors ${
-                                              isOcr
-                                                ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
-                                                : 'text-slate-400 hover:text-violet-500'
-                                            }`}
-                                          >
-                                            <ScanText className="h-3.5 w-3.5" />
-                                          </button>
-                                        );
-                                      })()}
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setCtxOverrideModelByProv((prev) => ({
-                                            ...prev,
-                                            [prov.id]: modelId,
-                                          }))
-                                        }
-                                        title={`${modelId} (нажмите чтобы настроить лимит контекста)`}
-                                        className="min-w-0 flex-1 truncate text-left font-mono text-[0.65625rem] text-slate-800 hover:underline dark:text-slate-200"
-                                      >
-                                        {modelId}
-                                      </button>
-                                      {isDef && (
-                                        <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-sky-700 dark:text-sky-300">
-                                          По умолч.
-                                        </span>
-                                      )}
-                                      {isDefaultSttModel(defaultSttModel, prov.id, modelId) && (
-                                        <span className="shrink-0 rounded bg-teal-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-teal-700 dark:text-teal-300">
-                                          STT
-                                        </span>
-                                      )}
-                                      {isDefaultOcrModel(defaultOcrModel, prov.id, modelId) && (
-                                        <span className="shrink-0 rounded bg-violet-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-violet-700 dark:text-violet-300">
-                                          OCR
-                                        </span>
-                                      )}
-                                      {typeof ctxOvr === 'number' && (
-                                        <span className="shrink-0 rounded bg-sky-500/15 px-1 py-0.5 font-mono text-[0.59375rem] text-sky-700 dark:text-sky-300">
-                                          {Math.round(ctxOvr / 1000)}k
-                                        </span>
-                                      )}
-                                      {onUpdateModelModalityOverride && (
-                                        <div
-                                          role="group"
-                                          aria-label={`Модальности модели ${modelId}`}
-                                          className="flex shrink-0 items-center gap-0.5"
-                                        >
-                                          {(
-                                            [
-                                              { mod: 'vision', icon: ImageIcon },
-                                              { mod: 'audio', icon: Mic },
-                                              { mod: 'video', icon: Film },
-                                              { mod: 'pdf', icon: FileText },
-                                            ] as Array<{ mod: ModelModality; icon: typeof Mic }>
-                                          ).map(({ mod, icon: Icon }) => {
-                                            const manualVal = modOvr?.[mod];
-                                            const enabled = resolvedMod[mod];
-                                            const src = resolvedMod.sources[mod];
-                                            const nextVal: boolean | null =
-                                              manualVal === undefined
-                                                ? true
-                                                : manualVal === true
-                                                  ? false
-                                                  : null;
-                                            const stateText =
-                                              manualVal === true
-                                                ? 'вручную: ВКЛ'
-                                                : manualVal === false
-                                                  ? 'вручную: ВЫКЛ'
-                                                  : src === 'auto'
-                                                    ? enabled
-                                                      ? 'авто: ВКЛ'
-                                                      : 'авто: ВЫКЛ'
-                                                    : 'авто: неизвестно';
-                                            return (
-                                              <button
-                                                key={mod}
-                                                type="button"
-                                                data-testid={`provider-model-modality-${prov.id}-${modelId}-${mod}`}
-                                                aria-pressed={enabled}
-                                                aria-label={`${MODEL_MODALITY_LABELS[mod]} для ${modelId}: ${stateText}`}
-                                                title={`${MODEL_MODALITY_LABELS[mod]} (${stateText}) — клик: авто → вкл → выкл`}
-                                                onClick={() =>
-                                                  onUpdateModelModalityOverride(
-                                                    prov.id,
-                                                    modelId,
-                                                    mod,
-                                                    nextVal,
-                                                  )
-                                                }
-                                                className={`inline-flex h-5 w-5 items-center justify-center rounded border transition-colors ${
-                                                  manualVal === true
-                                                    ? 'border-teal-500/70 bg-teal-500/20 text-teal-800 dark:border-teal-400/60 dark:text-teal-200'
-                                                    : manualVal === false
-                                                      ? 'border-rose-400/50 bg-rose-500/10 text-rose-500/80 line-through dark:border-rose-500/40 dark:text-rose-300/70'
-                                                      : enabled
-                                                        ? 'border-sky-400/45 bg-sky-500/10 text-sky-700 dark:border-sky-500/40 dark:text-sky-300'
-                                                        : 'border-slate-200/80 bg-transparent text-slate-400/70 hover:text-slate-600 dark:border-slate-800 dark:text-slate-500/70 dark:hover:text-slate-300'
-                                                }`}
-                                              >
-                                                <Icon className="h-3 w-3" />
-                                              </button>
-                                            );
-                                          })}
+                                        <div className="flex shrink-0 items-center gap-1">
+                                          {isDef && (
+                                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-sky-700 dark:text-sky-300">
+                                              По умолч.
+                                            </span>
+                                          )}
+                                          {isStt ? (
+                                            <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-teal-700 dark:text-teal-300">
+                                              STT
+                                            </span>
+                                          ) : sttOnly ? (
+                                            <span className="rounded bg-slate-200/75 px-1.5 py-0.5 text-[0.59375rem] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                              STT-only
+                                            </span>
+                                          ) : null}
+                                          {isOcr ? (
+                                            <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-violet-700 dark:text-violet-300">
+                                              OCR
+                                            </span>
+                                          ) : ocrOnly ? (
+                                            <span className="rounded bg-slate-200/75 px-1.5 py-0.5 text-[0.59375rem] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                              OCR-only
+                                            </span>
+                                          ) : null}
+                                          {typeof ctxOvr === 'number' && (
+                                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[0.59375rem] text-sky-700 dark:text-sky-300">
+                                              {Math.round(ctxOvr / 1000)}k
+                                            </span>
+                                          )}
                                         </div>
-                                      )}
-                                      {onUpdateModelReasoningOverride && !specializedOnly && (
-                                        <AnimatedSelect
-                                          size="xs"
-                                          align="right"
-                                          value={forcedEffort}
-                                          testId={`provider-model-reasoning-${prov.id}-${modelId}`}
-                                          ariaLabel={`Форсированный уровень рассуждения для ${modelId}`}
-                                          title="Форсированный уровень рассуждения (reasoning_effort) для этой модели"
-                                          searchPlaceholder="Уровень рассуждения…"
-                                          className="shrink-0 w-[138px]"
-                                          options={[
-                                            { value: '', label: 'Рассужд.: авто' },
-                                            { value: 'none', label: 'Выкл (none)' },
-                                            { value: 'minimal', label: 'Мин (minimal)' },
-                                            { value: 'low', label: 'Низкий (low)' },
-                                            { value: 'medium', label: 'Средний (med)' },
-                                            { value: 'high', label: 'Высокий (high)' },
-                                            { value: 'xhigh', label: 'Макс (xhigh)' },
-                                          ]}
-                                          onChange={(val) => {
-                                            onUpdateModelReasoningOverride(
-                                              prov.id,
-                                              modelId,
-                                              val ? (val as ReasoningEffort) : null,
-                                            );
-                                          }}
-                                        />
-                                      )}
+                                      </div>
+
+                                      {/* Row 2: Aligned role & modality toggles + reasoning dropdown */}
+                                      <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                        <div className="flex items-center gap-0.5">
+                                          <button
+                                            type="button"
+                                            onClick={() => onToggleFavoriteModel?.(prov.id, modelId)}
+                                            data-testid={`provider-model-fav-${prov.id}-${modelId}`}
+                                            aria-label={
+                                              fav
+                                                ? `Убрать ${modelId} из избранного`
+                                                : `Добавить ${modelId} в избранное`
+                                            }
+                                            title={fav ? 'Убрать из избранного' : 'Добавить в избранное'}
+                                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-amber-500 dark:hover:bg-slate-800"
+                                          >
+                                            <Star
+                                              className={`h-3.5 w-3.5 ${
+                                                fav ? 'fill-amber-400 text-amber-400' : ''
+                                              }`}
+                                            />
+                                          </button>
+                                          {!specializedOnly && (
+                                            <button
+                                              type="button"
+                                              onClick={() => onToggleDefaultModel?.(prov.id, modelId)}
+                                              data-testid={`provider-model-default-${prov.id}-${modelId}`}
+                                              aria-label={
+                                                isDef
+                                                  ? `Снять ${modelId} с модели по умолчанию`
+                                                  : `Сделать ${modelId} моделью по умолчанию`
+                                              }
+                                              title={
+                                                isDef
+                                                  ? 'Модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
+                                                  : 'Сделать моделью по умолчанию на этом устройстве'
+                                              }
+                                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                                                isDef
+                                                  ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                                                  : 'text-slate-400 hover:bg-slate-100 hover:text-sky-500 dark:hover:bg-slate-800'
+                                              }`}
+                                            >
+                                              <Pin
+                                                className={`h-3.5 w-3.5 ${
+                                                  isDef ? 'fill-sky-500/30 text-sky-600 dark:text-sky-400' : ''
+                                                }`}
+                                              />
+                                            </button>
+                                          )}
+                                          {onToggleDefaultSttModel && (
+                                            <button
+                                              type="button"
+                                              onClick={() => onToggleDefaultSttModel(prov.id, modelId)}
+                                              data-testid={`provider-model-stt-${prov.id}-${modelId}`}
+                                              aria-pressed={isStt}
+                                              aria-label={
+                                                isStt
+                                                  ? `Снять ${modelId} как модель распознавания речи (STT)`
+                                                  : `Сделать ${modelId} моделью распознавания речи (STT) по умолчанию`
+                                              }
+                                              title={
+                                                isStt
+                                                  ? 'Модель распознавания речи (STT) по умолчанию на этом устройстве (нажмите чтобы сбросить)'
+                                                  : 'Сделать моделью распознавания речи (STT / Whisper) по умолчанию на этом устройстве'
+                                              }
+                                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                                                isStt
+                                                  ? 'bg-teal-500/15 text-teal-600 dark:text-teal-400'
+                                                  : 'text-slate-400 hover:bg-slate-100 hover:text-teal-500 dark:hover:bg-slate-800'
+                                              }`}
+                                            >
+                                              <AudioLines className="h-3.5 w-3.5" />
+                                            </button>
+                                          )}
+                                          {onToggleDefaultOcrModel && (
+                                            <button
+                                              type="button"
+                                              onClick={() => onToggleDefaultOcrModel(prov.id, modelId)}
+                                              data-testid={`provider-model-ocr-${prov.id}-${modelId}`}
+                                              aria-pressed={isOcr}
+                                              aria-label={
+                                                isOcr
+                                                  ? `Снять ${modelId} как OCR-модель`
+                                                  : `Сделать ${modelId} OCR-моделью по умолчанию`
+                                              }
+                                              title={
+                                                isOcr
+                                                  ? 'OCR-модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
+                                                  : 'Сделать OCR-моделью по умолчанию на этом устройстве'
+                                              }
+                                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                                                isOcr
+                                                  ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
+                                                  : 'text-slate-400 hover:bg-slate-100 hover:text-violet-500 dark:hover:bg-slate-800'
+                                              }`}
+                                            >
+                                              <ScanText className="h-3.5 w-3.5" />
+                                            </button>
+                                          )}
+                                          {onUpdateModelModalityOverride && (
+                                            <>
+                                              <span
+                                                aria-hidden="true"
+                                                className="mx-1 h-4 w-px shrink-0 bg-slate-200 dark:bg-slate-700/80"
+                                              />
+                                              <div
+                                                role="group"
+                                                aria-label={`Модальности модели ${modelId}`}
+                                                className="flex shrink-0 items-center gap-0.5"
+                                              >
+                                                {(
+                                                  [
+                                                    { mod: 'vision', icon: ImageIcon },
+                                                    { mod: 'audio', icon: Mic },
+                                                    { mod: 'video', icon: Film },
+                                                    { mod: 'pdf', icon: FileText },
+                                                  ] as Array<{ mod: ModelModality; icon: typeof Mic }>
+                                                ).map(({ mod, icon: Icon }) => {
+                                                  const manualVal = modOvr?.[mod];
+                                                  const enabled = resolvedMod[mod];
+                                                  const src = resolvedMod.sources[mod];
+                                                  const nextVal: boolean | null =
+                                                    manualVal === undefined
+                                                      ? true
+                                                      : manualVal === true
+                                                        ? false
+                                                        : null;
+                                                  const stateText =
+                                                    manualVal === true
+                                                      ? 'вручную: ВКЛ'
+                                                      : manualVal === false
+                                                        ? 'вручную: ВЫКЛ'
+                                                        : src === 'auto'
+                                                          ? enabled
+                                                            ? 'авто: ВКЛ'
+                                                            : 'авто: ВЫКЛ'
+                                                          : 'авто: неизвестно';
+                                                  return (
+                                                    <button
+                                                      key={mod}
+                                                      type="button"
+                                                      data-testid={`provider-model-modality-${prov.id}-${modelId}-${mod}`}
+                                                      aria-pressed={enabled}
+                                                      aria-label={`${MODEL_MODALITY_LABELS[mod]} для ${modelId}: ${stateText}`}
+                                                      title={`${MODEL_MODALITY_LABELS[mod]} (${stateText}) — клик: авто → вкл → выкл`}
+                                                      onClick={() =>
+                                                        onUpdateModelModalityOverride(
+                                                          prov.id,
+                                                          modelId,
+                                                          mod,
+                                                          nextVal,
+                                                        )
+                                                      }
+                                                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+                                                        manualVal === true
+                                                          ? 'border-teal-500/70 bg-teal-500/20 text-teal-800 dark:border-teal-400/60 dark:text-teal-200'
+                                                          : manualVal === false
+                                                            ? 'border-rose-400/50 bg-rose-500/10 text-rose-500/80 line-through dark:border-rose-500/40 dark:text-rose-300/70'
+                                                            : enabled
+                                                              ? 'border-sky-400/45 bg-sky-500/10 text-sky-700 dark:border-sky-500/40 dark:text-sky-300'
+                                                              : 'border-slate-200/80 bg-transparent text-slate-400/70 hover:text-slate-600 dark:border-slate-800 dark:text-slate-500/70 dark:hover:text-slate-300'
+                                                      }`}
+                                                    >
+                                                      <Icon className="h-3 w-3" />
+                                                    </button>
+                                                  );
+                                                })}
+                                              </div>
+                                            </>
+                                          )}
+                                        </div>
+
+                                        {onUpdateModelReasoningOverride && !specializedOnly && (
+                                          <AnimatedSelect
+                                            size="xs"
+                                            align="right"
+                                            value={forcedEffort}
+                                            testId={`provider-model-reasoning-${prov.id}-${modelId}`}
+                                            ariaLabel={`Форсированный уровень рассуждения для ${modelId}`}
+                                            title="Форсированный уровень рассуждения (reasoning_effort) для этой модели"
+                                            searchPlaceholder="Уровень рассуждения…"
+                                            className="shrink-0 w-[132px]"
+                                            options={[
+                                              { value: '', label: 'Рассужд.: авто' },
+                                              { value: 'none', label: 'Выкл (none)' },
+                                              { value: 'minimal', label: 'Мин (minimal)' },
+                                              { value: 'low', label: 'Низкий (low)' },
+                                              { value: 'medium', label: 'Средний (med)' },
+                                              { value: 'high', label: 'Высокий (high)' },
+                                              { value: 'xhigh', label: 'Макс (xhigh)' },
+                                            ]}
+                                            onChange={(val) => {
+                                              onUpdateModelReasoningOverride(
+                                                prov.id,
+                                                modelId,
+                                                val ? (val as ReasoningEffort) : null,
+                                              );
+                                            }}
+                                          />
+                                        )}
+                                      </div>
                                     </div>
                                   );
                                 })

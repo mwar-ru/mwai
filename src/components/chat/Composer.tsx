@@ -32,6 +32,7 @@ import {
 } from '../../core/modelCapabilities';
 import {
   DEFAULT_LOCAL_WHISPER_CONFIG,
+  mergeVoiceTranscriptIntoDraft,
   resolveAudioInputStrategy,
   type DefaultSttModelRef,
   type LocalWhisperConfig,
@@ -339,6 +340,25 @@ export function Composer({
     };
   }, [matchingSlash.length]);
 
+  interface BackgroundVoiceJob {
+    id: string;
+    promise: Promise<string>;
+    claimedBySend: boolean;
+  }
+
+  const [bgVoiceCount, setBgVoiceCount] = useState(0);
+  const bgVoiceJobsRef = useRef<BackgroundVoiceJob[]>([]);
+
+  const claimAndAwaitPendingVoiceJobs = async (): Promise<string[]> => {
+    const pending = bgVoiceJobsRef.current.filter((job) => !job.claimedBySend);
+    if (pending.length === 0) return [];
+    for (const job of pending) {
+      job.claimedBySend = true;
+    }
+    const results = await Promise.all(pending.map((job) => job.promise));
+    return results.map((r) => r.trim()).filter(Boolean);
+  };
+
   const transcribeAndSend = async (
     baseText: string,
     items: AttachmentItem[],
@@ -347,7 +367,8 @@ export function Composer({
     setVoiceError(null);
     setIsTranscribing(true);
     try {
-      const transcripts: string[] = [];
+      const pendingBgTranscripts = await claimAndAwaitPendingVoiceJobs();
+      const transcripts: string[] = [...pendingBgTranscripts];
       const prepared: AttachmentItem[] = [];
       let requiredItemHadText = !opts.requireTranscriptForItemId;
 
@@ -399,7 +420,7 @@ export function Composer({
         }
       }
 
-      if (!requiredItemHadText) {
+      if (!requiredItemHadText && pendingBgTranscripts.length === 0 && !baseText.trim()) {
         setVoiceError(`STT (${audioStrategy.label}): речь не распознана.`);
         if (opts.fallbackAttachOnError) {
           setAttachments((prev) =>
@@ -442,7 +463,8 @@ export function Composer({
 
   const handleSubmit = (interrupt = false) => {
     const trimmed = text.trim();
-    if (!trimmed && attachments.length === 0) return;
+    const hasPendingBgVoice = bgVoiceJobsRef.current.some((j) => !j.claimedBySend);
+    if (!trimmed && attachments.length === 0 && !hasPendingBgVoice) return;
     if (isTranscribing) return;
     if (!concurrencyCheck.allowed && !isCurrentScopeStreaming) return;
 
@@ -456,7 +478,7 @@ export function Composer({
       isOcrFallbackActive &&
       attachments.some((a) => a.kind === 'image' && Boolean(a.dataBase64));
 
-    if (!needsAudioStt && !needsImageOcr) {
+    if (!needsAudioStt && !needsImageOcr && !hasPendingBgVoice) {
       onSend({
         text: trimmed,
         noContext,
@@ -481,6 +503,16 @@ export function Composer({
   const audioChunksRef = useRef<Blob[]>([]);
   const recordingTimerRef = useRef<number | null>(null);
   const recordingStartedAtRef = useRef<number>(0);
+  const cancelRecordingRef = useRef<boolean>(false);
+  const stopActionRef = useRef<'draft' | 'send'>('draft');
+  const isRecordingRef = useRef(isRecording);
+  isRecordingRef.current = isRecording;
+  const isTranscribingRef = useRef(isTranscribing);
+  isTranscribingRef.current = isTranscribing;
+  const audioStrategyRef = useRef(audioStrategy);
+  audioStrategyRef.current = audioStrategy;
+  const isCurrentScopeStreamingRef = useRef(isCurrentScopeStreaming);
+  isCurrentScopeStreamingRef.current = isCurrentScopeStreaming;
 
   const cleanupRecordingResources = () => {
     if (recordingTimerRef.current !== null) {
@@ -496,8 +528,254 @@ export function Composer({
     mediaRecorderRef.current = null;
   };
 
+  const handleCancelVoiceRecording = () => {
+    cancelRecordingRef.current = true;
+    stopActionRef.current = 'draft';
+    audioChunksRef.current = [];
+    setVoiceError(null);
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    } else {
+      cleanupRecordingResources();
+      setIsRecording(false);
+      setRecordingSec(0);
+      cancelRecordingRef.current = false;
+    }
+  };
+
+  const handleStopVoiceRecording = (action: 'draft' | 'send') => {
+    setVoiceError(null);
+    stopActionRef.current = action;
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      recorder.stop();
+    } else {
+      cleanupRecordingResources();
+      setIsRecording(false);
+      setRecordingSec(0);
+    }
+  };
+
+  const startBackgroundVoiceTranscription = (
+    rawBlob: Blob,
+    stem: string,
+    durationSec: number,
+  ) => {
+    const jobId = `bg-voice-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const job: BackgroundVoiceJob = {
+      id: jobId,
+      claimedBySend: false,
+      promise: Promise.resolve(''),
+    };
+    setBgVoiceCount((c) => c + 1);
+    job.promise = (async () => {
+      try {
+        const audioFile = await convertBlobToWavFile(rawBlob, stem);
+        const att = await readBrowserFileAsAttachment(audioFile, Date.now() % 1000);
+        att.durationSec = durationSec;
+        att.previewText = `${formatRecordingDuration(durationSec)} · ${formatAttachmentSize(att.sizeBytes)}`;
+        if (!onTranscribeAudio) return '';
+        const recognized = (await onTranscribeAudio(att)).trim();
+        if (!job.claimedBySend) {
+          if (recognized) {
+            setText((prev) => mergeVoiceTranscriptIntoDraft(prev, recognized));
+          } else {
+            setVoiceError(`STT (${audioStrategyRef.current.label}): речь не распознана.`);
+          }
+        }
+        return recognized;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Ошибка распознавания речи (STT).';
+        setVoiceError(`STT: ${msg}`);
+        return '';
+      } finally {
+        bgVoiceJobsRef.current = bgVoiceJobsRef.current.filter((j) => j.id !== jobId);
+        setBgVoiceCount((c) => Math.max(0, c - 1));
+      }
+    })();
+    bgVoiceJobsRef.current = [...bgVoiceJobsRef.current, job];
+  };
+
+  const handleStartVoiceRecording = async () => {
+    setVoiceError(null);
+    if (isRecordingRef.current || isTranscribingRef.current) return;
+    if (audioStrategyRef.current.mode === 'none') return;
+
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setVoiceError('Запись с микрофона недоступна в этом окружении.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      audioChunksRef.current = [];
+      cancelRecordingRef.current = false;
+      stopActionRef.current = 'draft';
+      const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'].find(
+        (m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m),
+      );
+      const recorder = preferredMime
+        ? new MediaRecorder(stream, { mimeType: preferredMime })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      recordingStartedAtRef.current = Date.now();
+      setRecordingSec(0);
+      setIsRecording(true);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0 && !cancelRecordingRef.current) {
+          audioChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = () => {
+        const wasCancelled = cancelRecordingRef.current;
+        const stopAction = stopActionRef.current;
+        cancelRecordingRef.current = false;
+        stopActionRef.current = 'draft';
+        const durationSec = Math.max(1, Math.round((Date.now() - recordingStartedAtRef.current) / 1000));
+        const blobType = recorder.mimeType || preferredMime || 'audio/webm';
+        const rawBlob = new Blob(audioChunksRef.current, { type: blobType });
+        audioChunksRef.current = [];
+        cleanupRecordingResources();
+        setIsRecording(false);
+        setRecordingSec(0);
+        if (wasCancelled || rawBlob.size === 0) return;
+
+        const now = new Date();
+        const pad = (n: number) => String(n).padStart(2, '0');
+        const stem = `voice-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+        const strategyMode = audioStrategyRef.current.mode;
+        const isSttMode =
+          Boolean(onTranscribeAudio) && (strategyMode === 'stt_api' || strategyMode === 'stt_local');
+
+        if (stopAction === 'draft') {
+          if (isSttMode) {
+            // Non-blocking background transcription: mic is free immediately for more clips / typing / files
+            startBackgroundVoiceTranscription(rawBlob, stem, durationSec);
+            return;
+          }
+          void (async () => {
+            const audioFile = await convertBlobToWavFile(rawBlob, stem);
+            const att = await readBrowserFileAsAttachment(audioFile, Date.now() % 1000);
+            att.durationSec = durationSec;
+            att.previewText = `${formatRecordingDuration(durationSec)} · ${formatAttachmentSize(att.sizeBytes)}`;
+            setAttachments((prev) => [...prev, att]);
+          })();
+          return;
+        }
+
+        // Instant send mode ('send'): stop recording and immediately dispatch to chat
+        void (async () => {
+          const audioFile = await convertBlobToWavFile(rawBlob, stem);
+          const att = await readBrowserFileAsAttachment(audioFile, Date.now() % 1000);
+          att.durationSec = durationSec;
+          att.previewText = `${formatRecordingDuration(durationSec)} · ${formatAttachmentSize(att.sizeBytes)}`;
+          if (isSttMode) {
+            await transcribeAndSend(textRef.current, [...attachmentsRef.current, att], {
+              interrupt: isCurrentScopeStreamingRef.current,
+              fallbackAttachOnError: att,
+              requireTranscriptForItemId: att.id,
+            });
+            return;
+          }
+          const pendingBg = await claimAndAwaitPendingVoiceJobs();
+          const mergedText = [textRef.current.trim(), ...pendingBg].filter(Boolean).join('\n\n');
+          onSend({
+            text: mergedText,
+            noContext: noContextRef.current,
+            tempContext: tempContextRef.current,
+            attachments: [...attachmentsRef.current, att],
+            interrupt: isCurrentScopeStreamingRef.current,
+          });
+          setText('');
+          setAttachments([]);
+        })();
+      };
+
+      recorder.start(250);
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingSec(Math.floor((Date.now() - recordingStartedAtRef.current) / 1000));
+      }, 250);
+    } catch (err) {
+      cleanupRecordingResources();
+      setIsRecording(false);
+      setRecordingSec(0);
+      const msg = err instanceof Error ? err.message : 'Нет доступа к микрофону.';
+      setVoiceError(`Не удалось начать запись: ${msg}`);
+    }
+  };
+
+  const handleToggleVoiceRecording = async () => {
+    if (isRecordingRef.current) {
+      handleStopVoiceRecording('draft');
+      return;
+    }
+    await handleStartVoiceRecording();
+  };
+
+  const voiceHotkeysRef = useRef({
+    start: handleStartVoiceRecording,
+    stop: handleStopVoiceRecording,
+    cancel: handleCancelVoiceRecording,
+  });
+  voiceHotkeysRef.current = {
+    start: handleStartVoiceRecording,
+    stop: handleStopVoiceRecording,
+    cancel: handleCancelVoiceRecording,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+      // Ctrl+R (EN or RU layout): toggle voice recording (prevents browser/WebView reload)
+      if (
+        e.ctrlKey &&
+        !e.altKey &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.code === 'KeyR' || e.key.toLowerCase() === 'r' || e.key.toLowerCase() === 'к')
+      ) {
+        if (audioStrategyRef.current.mode === 'none') return;
+        e.preventDefault();
+        if (isRecordingRef.current) {
+          voiceHotkeysRef.current.stop('draft');
+        } else if (!isTranscribingRef.current) {
+          void voiceHotkeysRef.current.start();
+        }
+        return;
+      }
+
+      if (!isRecordingRef.current) return;
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        voiceHotkeysRef.current.cancel();
+        return;
+      }
+
+      if (
+        e.key === 'Enter' &&
+        !e.shiftKey &&
+        (e.ctrlKey ||
+          document.activeElement !== textareaRef.current ||
+          !textRef.current.trim())
+      ) {
+        e.preventDefault();
+        voiceHotkeysRef.current.stop('send');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
+
   useEffect(() => {
     return () => {
+      cancelRecordingRef.current = true;
       cleanupRecordingResources();
     };
   }, []);
@@ -539,93 +817,6 @@ export function Composer({
       return new File([rawBlob], `${fileStem}.${ext}`, { type: rawBlob.type || 'audio/webm' });
     } finally {
       void ctx.close().catch(() => {});
-    }
-  };
-
-  const handleToggleVoiceRecording = async () => {
-    setVoiceError(null);
-    if (isRecording) {
-      const recorder = mediaRecorderRef.current;
-      if (recorder && recorder.state !== 'inactive') {
-        recorder.stop();
-      } else {
-        cleanupRecordingResources();
-        setIsRecording(false);
-        setRecordingSec(0);
-      }
-      return;
-    }
-
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
-      setVoiceError('Запись с микрофона недоступна в этом окружении.');
-      return;
-    }
-
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      mediaStreamRef.current = stream;
-      audioChunksRef.current = [];
-      const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'].find(
-        (m) => typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(m),
-      );
-      const recorder = preferredMime
-        ? new MediaRecorder(stream, { mimeType: preferredMime })
-        : new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-      recordingStartedAtRef.current = Date.now();
-      setRecordingSec(0);
-      setIsRecording(true);
-
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          audioChunksRef.current.push(ev.data);
-        }
-      };
-
-      recorder.onstop = () => {
-        const durationSec = Math.max(1, Math.round((Date.now() - recordingStartedAtRef.current) / 1000));
-        const blobType = recorder.mimeType || preferredMime || 'audio/webm';
-        const rawBlob = new Blob(audioChunksRef.current, { type: blobType });
-        audioChunksRef.current = [];
-        cleanupRecordingResources();
-        setIsRecording(false);
-        setRecordingSec(0);
-        if (rawBlob.size === 0) return;
-
-        const now = new Date();
-        const pad = (n: number) => String(n).padStart(2, '0');
-        const stem = `voice-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
-        void (async () => {
-          const audioFile = await convertBlobToWavFile(rawBlob, stem);
-          const att = await readBrowserFileAsAttachment(audioFile, Date.now() % 1000);
-          att.durationSec = durationSec;
-          att.previewText = `${formatRecordingDuration(durationSec)} · ${formatAttachmentSize(att.sizeBytes)}`;
-          if (
-            onTranscribeAudio &&
-            (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local')
-          ) {
-            // Immediately transcribe voice + any pending audio attachments, then auto-send
-            // together with current typed text and all other attached files (images/docs/etc.)
-            await transcribeAndSend(textRef.current, [...attachmentsRef.current, att], {
-              fallbackAttachOnError: att,
-              requireTranscriptForItemId: att.id,
-            });
-            return;
-          }
-          setAttachments((prev) => [...prev, att]);
-        })();
-      };
-
-      recorder.start(250);
-      recordingTimerRef.current = window.setInterval(() => {
-        setRecordingSec(Math.floor((Date.now() - recordingStartedAtRef.current) / 1000));
-      }, 250);
-    } catch (err) {
-      cleanupRecordingResources();
-      setIsRecording(false);
-      setRecordingSec(0);
-      const msg = err instanceof Error ? err.message : 'Нет доступа к микрофону.';
-      setVoiceError(`Не удалось начать запись: ${msg}`);
     }
   };
 
@@ -964,7 +1155,20 @@ export function Composer({
                 ? `Обработка вложений (${audioStrategy.label} · ${imageStrategy.label})…`
                 : hasImageAttachmentForOcr
                   ? `Распознавание текста с изображений (${imageStrategy.label})…`
-                  : `Распознавание речи (${audioStrategy.label})…`}
+                  : `Распознавание речи и отправка (${audioStrategy.label})…`}
+            </span>
+          </div>
+        )}
+
+        {!isTranscribing && bgVoiceCount > 0 && (
+          <div
+            data-testid="composer-bg-stt-status"
+            className="mb-2 flex items-center gap-2 rounded-lg border border-teal-500/30 bg-teal-500/8 px-2.5 py-1 text-[0.6875rem] text-teal-800 dark:border-teal-400/30 dark:bg-teal-950/30 dark:text-teal-200"
+          >
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            <span>
+              Фоновая расшифровка голоса ({bgVoiceCount}) — текст добавится в поле автоматически.
+              Можно печатать, прикреплять файлы или записать ещё (Ctrl+R).
             </span>
           </div>
         )}
@@ -1039,41 +1243,81 @@ export function Composer({
             <Paperclip className="h-4 w-4" />
           </button>
           {audioStrategy.mode !== 'none' && (
-            <button
-              type="button"
-              data-testid="composer-voice-input-btn"
-              disabled={isTranscribing}
-              onClick={() => void handleToggleVoiceRecording()}
-              aria-pressed={isRecording}
-              aria-label={isRecording ? 'Остановить запись голоса' : 'Записать голосовое сообщение'}
-              title={
-                isRecording
-                  ? `Остановить запись (${formatRecordingDuration(recordingSec)})`
-                  : audioStrategy.mode === 'native'
-                    ? 'Голосовой ввод (запись WAV 16 кГц для аудио-модели)'
-                    : `Голосовой ввод через ${audioStrategy.label} (отправится сразу)`
-              }
-              className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs transition-colors disabled:opacity-50 ${
-                isRecording
-                  ? 'bg-rose-600 text-white hover:bg-rose-500 animate-pulse'
-                  : audioStrategy.mode !== 'native'
-                    ? 'w-8 px-0 text-teal-600 hover:bg-teal-500/15 hover:text-teal-700 dark:text-teal-400 dark:hover:text-teal-300'
-                    : 'w-8 px-0 text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
-              }`}
-            >
-              {isTranscribing ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : isRecording ? (
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-testid="composer-voice-input-btn"
+                disabled={isTranscribing}
+                onClick={() => void handleToggleVoiceRecording()}
+                aria-pressed={isRecording}
+                aria-label={
+                  isRecording
+                    ? 'Остановить запись и расшифровать в черновик'
+                    : 'Записать голосовое сообщение (Ctrl+R)'
+                }
+                title={
+                  isRecording
+                    ? audioStrategy.mode === 'native'
+                      ? `Остановить и прикрепить к черновику (${formatRecordingDuration(recordingSec)} · Ctrl+R)`
+                      : `Остановить и расшифровать в поле ввода в фоне (${formatRecordingDuration(recordingSec)} · Ctrl+R)`
+                    : audioStrategy.mode === 'native'
+                      ? 'Голосовой ввод (Ctrl+R · запись WAV 16 кГц для аудио-модели)'
+                      : `Голосовой ввод (Ctrl+R · ${audioStrategy.label} — можно в черновик или сразу отправить)`
+                }
+                className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs transition-colors disabled:opacity-50 ${
+                  isRecording
+                    ? 'bg-rose-600 text-white hover:bg-rose-500 animate-pulse'
+                    : audioStrategy.mode !== 'native'
+                      ? 'relative w-8 px-0 text-teal-600 hover:bg-teal-500/15 hover:text-teal-700 dark:text-teal-400 dark:hover:text-teal-300'
+                      : 'w-8 px-0 text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
+                }`}
+              >
+                {isTranscribing ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : isRecording ? (
+                  <>
+                    <Square className="h-3 w-3 fill-current" />
+                    <span className="font-mono text-[0.6875rem] tabular-nums">
+                      {formatRecordingDuration(recordingSec)}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="h-4 w-4" />
+                    {bgVoiceCount > 0 && (
+                      <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-teal-600 px-0.5 text-[0.5625rem] font-bold text-white">
+                        {bgVoiceCount}
+                      </span>
+                    )}
+                  </>
+                )}
+              </button>
+              {isRecording && (
                 <>
-                  <Square className="h-3 w-3 fill-current" />
-                  <span className="font-mono text-[0.6875rem] tabular-nums">
-                    {formatRecordingDuration(recordingSec)}
-                  </span>
+                  <button
+                    type="button"
+                    data-testid="composer-voice-send-btn"
+                    onClick={() => handleStopVoiceRecording('send')}
+                    aria-label="Остановить запись и сразу отправить в чат"
+                    title="Остановить запись и сразу отправить в чат (Enter / Ctrl+Enter)"
+                    className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    <span className="hidden sm:inline">Отправить</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="composer-voice-cancel-btn"
+                    onClick={handleCancelVoiceRecording}
+                    aria-label="Отменить запись голоса"
+                    title="Отменить запись голоса (Esc)"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-300/80 bg-white/90 text-slate-600 transition-colors hover:border-rose-400 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-rose-500/60 dark:hover:bg-rose-950/50 dark:hover:text-rose-300"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
                 </>
-              ) : (
-                <Mic className="h-4 w-4" />
               )}
-            </button>
+            </div>
           )}
 
           <textarea
@@ -1154,7 +1398,7 @@ export function Composer({
                 <button
                   type="button"
                   onClick={() => handleSubmit(true)}
-                  disabled={!text.trim() && attachments.length === 0}
+                  disabled={!text.trim() && attachments.length === 0 && bgVoiceCount === 0}
                   title="Прервать текущий шаг или ожидание и вклиниться с новым сообщением"
                   className="inline-flex h-9 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-40 dark:text-amber-300 whitespace-nowrap"
                 >
@@ -1176,7 +1420,10 @@ export function Composer({
               <button
                 type="button"
                 onClick={() => handleSubmit(false)}
-                disabled={!concurrencyCheck.allowed || (!text.trim() && attachments.length === 0)}
+                disabled={
+                  !concurrencyCheck.allowed ||
+                  (!text.trim() && attachments.length === 0 && bgVoiceCount === 0)
+                }
                 aria-label="Отправить сообщение"
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg mwai-accent-btn px-4 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
               >

@@ -4,6 +4,7 @@ import {
   isDefaultSttModel,
   isLocalWhisperConfigured,
   LLAMA_SWAP_CONFIG_EXAMPLE_YAML,
+  mergeVoiceTranscriptIntoDraft,
   normalizeTranscriptionsEndpoint,
   resolveAudioInputStrategy,
   resolveDefaultSttModel,
@@ -117,3 +118,18 @@ test('normalizeTranscriptionsEndpoint and stripWhisperTimestamps handle common f
   assert.match(LLAMA_SWAP_CONFIG_EXAMPLE_YAML, /persistent:\s*true/);
   assert.match(LLAMA_SWAP_CONFIG_EXAMPLE_YAML, /\/v1\/audio\/transcriptions/);
 });
+
+test('mergeVoiceTranscriptIntoDraft appends sequential voice transcripts cleanly', () => {
+  assert.equal(mergeVoiceTranscriptIntoDraft('', 'Первое голосовое.'), 'Первое голосовое.');
+  assert.equal(
+    mergeVoiceTranscriptIntoDraft('Первое голосовое.', 'Второе голосовое.'),
+    'Первое голосовое. Второе голосовое.',
+  );
+  assert.equal(
+    mergeVoiceTranscriptIntoDraft('Заголовок:\n', 'Детали задачи'),
+    'Заголовок:\nДетали задачи',
+  );
+  assert.equal(mergeVoiceTranscriptIntoDraft('Черновик ', 'продолжение'), 'Черновик продолжение');
+  assert.equal(mergeVoiceTranscriptIntoDraft('Черновик', '   '), 'Черновик');
+});
+

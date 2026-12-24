@@ -8,6 +8,7 @@ import {
   buildTelegramInteractiveMenu,
   buildTelegramManual,
   buildTelegramOffsetStorageKey,
+  buildTelegramVoicePromptText,
   buildTriggerDigestAttachment,
   buildTriggerDigestAttachments,
   buildTriggerQuickActionsMarkup,
@@ -716,3 +717,39 @@ test('formatTelegramTriggerMessageHtml links project name to repoUrl, adds click
   });
   assert.match(plain, /📦 Репозиторий: https:\/\/github\.com\/mwar-ru\/mwai/);
 });
+
+test('Telegram voice helpers combine caption with transcript and preserve relay voice fields', () => {
+  assert.equal(buildTelegramVoicePromptText('', 'Проверь логи сборки'), 'Проверь логи сборки');
+  assert.equal(
+    buildTelegramVoicePromptText('Контекст: прод', 'Проверь логи сборки'),
+    'Контекст: прод\n\nПроверь логи сборки',
+  );
+  assert.equal(buildTelegramVoicePromptText('  Только подпись ', '   '), 'Только подпись');
+
+  const relay = parseRelayPollResponse(
+    JSON.stringify({
+      next_offset: 42,
+      events: [
+        {
+          update_id: 41,
+          message_id: 900,
+          chat_id: '12345',
+          from_name: '@alex',
+          text: '',
+          update_kind: 'voice',
+          voice_file_id: 'AwACAgIAAxkBAAI',
+          voice_mime_type: 'audio/ogg',
+          voice_duration_secs: 6,
+          voice_file_name: 'telegram-voice.ogg',
+        },
+      ],
+    }),
+  );
+  assert.equal(relay.next_offset, 42);
+  assert.equal(relay.messages.length, 1);
+  assert.equal(relay.messages[0].voice_file_id, 'AwACAgIAAxkBAAI');
+  assert.equal(relay.messages[0].voice_mime_type, 'audio/ogg');
+  assert.equal(relay.messages[0].voice_duration_secs, 6);
+  assert.equal(relay.messages[0].voice_file_name, 'telegram-voice.ogg');
+});
+

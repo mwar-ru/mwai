@@ -434,6 +434,7 @@ import {
   buildTelegramDeviceTag,
   buildTelegramInteractiveMenu,
   buildTelegramManual,
+  buildTelegramVoicePromptText,
   buildTriggerDigestAttachment,
   buildTriggerDigestAttachments,
   buildTriggerQuickActionsMarkup,
@@ -11646,7 +11647,116 @@ export default function App() {
                 continue;
               }
 
-              const effectiveIncomingText = routing.effectiveText ?? upd.text ?? '';
+              let effectiveIncomingText = routing.effectiveText ?? upd.text ?? '';
+              let wasTelegramVoice = false;
+
+              if (!upd.is_callback && upd.voice_file_id) {
+                wasTelegramVoice = true;
+                if (!token) {
+                  continue;
+                }
+                const tgSttStrategy = resolveAudioInputStrategy({
+                  activeModelSupportsAudio: false,
+                  defaultSttModel: defaultSttModelRef.current,
+                  localWhisperConfig: localWhisperConfigRef.current,
+                  providers: providersRef.current,
+                });
+                if (tgSttStrategy.mode === 'none') {
+                  recordTelegramHookLog({
+                    updateId: upd.update_id,
+                    category: 'message',
+                    status: 'skipped',
+                    direction: 'in',
+                    targetDevice: routing.targetLabel || ownDeviceName,
+                    chatId: upd.chat_id,
+                    fromName: upd.from_name,
+                    fromId: upd.from_id,
+                    action: 'voice',
+                    summary: 'Голосовое из Telegram пропущено: не настроена STT-модель',
+                    rawPreview: upd.raw_json || undefined,
+                  });
+                  await sendSigned(
+                    upd.chat_id,
+                    '🎙 Получено голосовое сообщение, но на этом устройстве не настроена модель распознавания речи (STT). Выберите STT-модель или локальный Whisper в «Настройки → Провайдеры».',
+                  );
+                  continue;
+                }
+
+                try {
+                  const downloaded = await invokeBackend<{
+                    file_name: string;
+                    mime_type: string;
+                    base64: string;
+                    size_bytes: number;
+                  }>('telegram_download_file', {
+                    botToken: token,
+                    fileId: upd.voice_file_id,
+                  });
+                  if (!downloaded || !downloaded.base64) {
+                    throw new Error('Не удалось скачать аудиофайл из Telegram.');
+                  }
+                  const voiceAttachment: AttachmentItem = {
+                    id: `tg-voice-${upd.update_id}-${Date.now()}`,
+                    name: upd.voice_file_name || downloaded.file_name || 'telegram-voice.ogg',
+                    kind: 'audio',
+                    mimeType: upd.voice_mime_type || downloaded.mime_type || 'audio/ogg',
+                    sizeBytes: downloaded.size_bytes,
+                    dataBase64: downloaded.base64,
+                    durationSec: upd.voice_duration_secs ?? undefined,
+                  };
+                  const transcript = (await handleTranscribeAudio(voiceAttachment)).trim();
+                  if (!transcript && !effectiveIncomingText.trim()) {
+                    recordTelegramHookLog({
+                      updateId: upd.update_id,
+                      category: 'message',
+                      status: 'skipped',
+                      direction: 'in',
+                      targetDevice: routing.targetLabel || ownDeviceName,
+                      chatId: upd.chat_id,
+                      fromName: upd.from_name,
+                      fromId: upd.from_id,
+                      action: 'voice',
+                      summary: `Голосовое из Telegram не распознано (${tgSttStrategy.label})`,
+                      rawPreview: upd.raw_json || undefined,
+                    });
+                    await sendSigned(
+                      upd.chat_id,
+                      `🎙 Речь не распознана (${tgSttStrategy.label}). Попробуйте записать ещё раз.`,
+                    );
+                    continue;
+                  }
+                  if (transcript) {
+                    const preview =
+                      transcript.length > 600 ? `${transcript.slice(0, 600)}…` : transcript;
+                    await sendSigned(upd.chat_id, `🎙 «${preview}»`);
+                  }
+                  effectiveIncomingText = buildTelegramVoicePromptText(
+                    effectiveIncomingText,
+                    transcript,
+                  );
+                } catch (voiceErr) {
+                  const errMsg = formatError(voiceErr, 'ошибка распознавания голоса');
+                  recordTelegramHookLog({
+                    updateId: upd.update_id,
+                    category: 'error',
+                    status: 'error',
+                    direction: 'in',
+                    targetDevice: routing.targetLabel || ownDeviceName,
+                    chatId: upd.chat_id,
+                    fromName: upd.from_name,
+                    fromId: upd.from_id,
+                    action: 'voice',
+                    summary: `Ошибка STT для голосового из Telegram: ${errMsg}`,
+                    rawPreview: upd.raw_json || undefined,
+                  });
+                  await sendSigned(
+                    upd.chat_id,
+                    `⚠️ Не удалось распознать голосовое (${tgSttStrategy.label}): ${errMsg}`,
+                  );
+                  continue;
+                }
+              }
+
               const parsed = parseIncomingTelegramReply(effectiveIncomingText);
               const hookCategory = classifyTelegramHookCategory({
                 text: effectiveIncomingText,
@@ -11658,7 +11768,11 @@ export default function App() {
                 chatId: upd.chat_id,
                 fromId: upd.from_id,
                 fromName: upd.from_name,
-                action: parsed.type === 'prompt' ? 'message' : effectiveIncomingText.slice(0, 64),
+                action: wasTelegramVoice
+                  ? 'voice'
+                  : parsed.type === 'prompt'
+                    ? 'message'
+                    : effectiveIncomingText.slice(0, 64),
                 category: hookCategory,
                 isAuthorized: true,
               });
@@ -11671,9 +11785,14 @@ export default function App() {
                 chatId: upd.chat_id,
                 fromName: upd.from_name,
                 fromId: upd.from_id,
-                action: parsed.type === 'prompt' ? 'message' : effectiveIncomingText.slice(0, 64),
-                summary:
-                  hookCategory === 'bot_start'
+                action: wasTelegramVoice
+                  ? 'voice'
+                  : parsed.type === 'prompt'
+                    ? 'message'
+                    : effectiveIncomingText.slice(0, 64),
+                summary: wasTelegramVoice
+                  ? `Голосовое (STT): ${effectiveIncomingText.slice(0, 120)}`
+                  : hookCategory === 'bot_start'
                     ? 'Запуск бота (/start) — открыто меню'
                     : hookCategory === 'button_click'
                       ? `Нажата кнопка: ${effectiveIncomingText || parsed.type}`

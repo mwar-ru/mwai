@@ -255,6 +255,21 @@ export function stripWhisperTimestamps(raw: string): string {
     .trim();
 }
 
+/**
+ * Cleanly appends a background-transcribed voice snippet into the user's current composer draft
+ * without clobbering what they typed in the meantime.
+ */
+export function mergeVoiceTranscriptIntoDraft(existingDraft: string, transcript: string): string {
+  const cleanTranscript = transcript.trim();
+  if (!cleanTranscript) return existingDraft;
+  if (!existingDraft.trim()) return cleanTranscript;
+  const endsWithWhitespace = /\s$/.test(existingDraft);
+  if (endsWithWhitespace) {
+    return `${existingDraft}${cleanTranscript}`;
+  }
+  return `${existingDraft} ${cleanTranscript}`;
+}
+
 export function loadDefaultSttModel(): DefaultSttModelRef | null {
   if (typeof window === 'undefined') return null;
   try {

@@ -1956,6 +1956,23 @@ export interface NormalizedTelegramUpdateItem {
   reply_to_text?: string | null;
   callback_message_text?: string | null;
   raw_json?: string | null;
+  voice_file_id?: string | null;
+  voice_mime_type?: string | null;
+  voice_duration_secs?: number | null;
+  voice_file_name?: string | null;
+}
+
+/**
+ * Combines an optional Telegram voice caption with its STT transcript so the
+ * resulting text flows directly into Telegram command / prompt handling.
+ */
+export function buildTelegramVoicePromptText(caption: string, transcript: string): string {
+  const cleanCaption = caption.trim();
+  const cleanTranscript = transcript.trim();
+  if (cleanCaption && cleanTranscript) {
+    return `${cleanCaption}\n\n${cleanTranscript}`;
+  }
+  return cleanTranscript || cleanCaption;
 }
 
 /**
@@ -1992,6 +2009,29 @@ export function parseRelayPollResponse(bodyText: string): {
     const updateId = Number(ev.update_id ?? ev.updateId ?? 0);
     const chatId = String(ev.chat_id ?? ev.chatId ?? '').trim();
     if (!chatId) continue;
+    const voiceFileId =
+      typeof ev.voice_file_id === 'string'
+        ? ev.voice_file_id
+        : typeof ev.voiceFileId === 'string'
+          ? ev.voiceFileId
+          : null;
+    const voiceMimeType =
+      typeof ev.voice_mime_type === 'string'
+        ? ev.voice_mime_type
+        : typeof ev.voiceMimeType === 'string'
+          ? ev.voiceMimeType
+          : null;
+    const voiceDurationRaw = ev.voice_duration_secs ?? ev.voiceDurationSecs;
+    const voiceDurationSecs =
+      typeof voiceDurationRaw === 'number' && Number.isFinite(voiceDurationRaw)
+        ? voiceDurationRaw
+        : null;
+    const voiceFileName =
+      typeof ev.voice_file_name === 'string'
+        ? ev.voice_file_name
+        : typeof ev.voiceFileName === 'string'
+          ? ev.voiceFileName
+          : null;
     messages.push({
       update_id: Number.isFinite(updateId) ? updateId : 0,
       message_id: Number(ev.message_id ?? ev.messageId ?? 0) || 0,
@@ -2017,8 +2057,13 @@ export function parseRelayPollResponse(bodyText: string): {
         typeof ev.raw_json === 'string'
           ? ev.raw_json
           : JSON.stringify(ev, null, 2).slice(0, 4000),
+      voice_file_id: voiceFileId,
+      voice_mime_type: voiceMimeType,
+      voice_duration_secs: voiceDurationSecs,
+      voice_file_name: voiceFileName,
     });
   }
   return { next_offset: nextOffset, messages };
 }
+
 

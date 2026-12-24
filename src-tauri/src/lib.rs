@@ -3325,6 +3325,14 @@ async fn telegram_poll_updates(
 }
 
 #[tauri::command]
+async fn telegram_download_file(
+    bot_token: String,
+    file_id: String,
+) -> Result<telegram::TelegramDownloadedFile, String> {
+    telegram::download_file_base64(&bot_token, &file_id).await
+}
+
+#[tauri::command]
 async fn http_webhook_request(
     url: String,
     method: Option<String>,
@@ -3573,6 +3581,7 @@ pub fn run() {
             telegram_send_document,
             telegram_send_documents_group,
             telegram_poll_updates,
+            telegram_download_file,
             http_webhook_request,
         ]);
 
