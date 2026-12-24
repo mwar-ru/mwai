@@ -20,7 +20,8 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
-import type { MessageItem, MessageUsageDetails, PlatformKind } from '../../types/mwai';
+import type { AttachmentItem, MessageItem, MessageUsageDetails, PlatformKind } from '../../types/mwai';
+import { base64ToBytes } from '../../core/officeDocuments';
 import {
   computeFeedNavState,
   type FeedMessageBounds,
@@ -1371,6 +1372,19 @@ export function MessageFeed({
                                   <FileText className="h-4 w-4" />
                                 </span>
                               )}
+                              {att.kind === 'document' && (
+                                <span
+                                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded ${
+                                    /\.xlsx?$/i.test(att.name) || /\.ods$/i.test(att.name) || /\.csv$/i.test(att.name)
+                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : /\.pptx?$/i.test(att.name) || /\.odp$/i.test(att.name)
+                                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                  }`}
+                                >
+                                  <FileText className="h-4 w-4" />
+                                </span>
+                              )}
                               <div className="min-w-0">
                                 <div className="max-w-[200px] truncate font-mono text-[0.71875rem] font-medium text-slate-800 dark:text-slate-100">
                                   {att.name}
@@ -1379,6 +1393,50 @@ export function MessageFeed({
                                   {att.previewText || `${Math.max(1, Math.round(att.sizeBytes / 1024))} КБ`}
                                 </div>
                               </div>
+                              {(att.dataUrl || att.dataBase64 || att.textContent) && (
+                                <button
+                                  type="button"
+                                  data-testid="message-attachment-download"
+                                  title={`Скачать ${att.name}`}
+                                  aria-label={`Скачать ${att.name}`}
+                                  onClick={() => {
+                                    const downloadAttachment = (item: AttachmentItem) => {
+                                      let blob: Blob;
+                                      if (item.dataBase64) {
+                                        const bytes = base64ToBytes(item.dataBase64);
+                                        const safeCopy = new Uint8Array(bytes.byteLength);
+                                        safeCopy.set(bytes);
+                                        blob = new Blob([safeCopy.buffer], {
+                                          type: item.mimeType || 'application/octet-stream',
+                                        });
+                                      } else if (item.dataUrl) {
+                                        const bytes = base64ToBytes(item.dataUrl);
+                                        const safeCopy = new Uint8Array(bytes.byteLength);
+                                        safeCopy.set(bytes);
+                                        blob = new Blob([safeCopy.buffer], {
+                                          type: item.mimeType || 'application/octet-stream',
+                                        });
+                                      } else {
+                                        blob = new Blob([item.textContent || ''], {
+                                          type: item.mimeType || 'text/plain;charset=utf-8',
+                                        });
+                                      }
+                                      const url = URL.createObjectURL(blob);
+                                      const a = document.createElement('a');
+                                      a.href = url;
+                                      a.download = item.name || 'document';
+                                      document.body.appendChild(a);
+                                      a.click();
+                                      a.remove();
+                                      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                                    };
+                                    downloadAttachment(att);
+                                  }}
+                                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                                >
+                                  <ArrowDownToLine className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                               {att.kind === 'audio' && att.dataUrl && (
                                 <audio
                                   controls

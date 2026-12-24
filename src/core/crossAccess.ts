@@ -218,6 +218,7 @@ const READ_ONLY_LOCAL_PROJECT_TOOLS = new Set([
   'project_list_files',
   'project_glob',
   'project_read_file',
+  'project_read_document',
   'project_grep',
   'project_search_text',
   'git_status',

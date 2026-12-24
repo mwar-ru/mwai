@@ -64,6 +64,7 @@ const MUTATING_FILE_TOOLS = new Set([
   'project_edit_file',
   'project_multi_edit',
   'project_delete_file',
+  'project_generate_document',
   'git_init',
   'git_remote',
   'git_branch',
@@ -82,6 +83,7 @@ const READ_ONLY_AGENT_TOOLS = new Set([
   'project_list_files',
   'project_glob',
   'project_read_file',
+  'project_read_document',
   'project_grep',
   'project_search_text',
   'git_status',
@@ -112,6 +114,7 @@ export function hasMutatingFileTool(calls: Array<{ toolName: string; status: str
 export function buildAgentToolsSpec(params: {
   policy: AgentPolicy;
   allowLocalShellTool?: boolean;
+  officeDocumentToolsEnabled?: boolean;
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
@@ -124,6 +127,7 @@ export function buildAgentToolsSpec(params: {
   const {
     policy,
     allowLocalShellTool,
+    officeDocumentToolsEnabled = true,
     webSearchEnabled,
     trustedAutoRelease,
     permissions,
@@ -195,6 +199,11 @@ export function buildAgentToolsSpec(params: {
     `- project_list_files: {"project": "опц."} — получить список файлов и папок проекта`,
     `- project_glob: {"pattern": "**/*.ts", "max_results": 100, "project": "опц."} — найти файлы по glob-маске`,
     `- project_read_file: {"path": "относительный/путь", "offset": 1, "limit": 200, "project": "опц."} — прочитать файл (или диапазон строк с нумерацией)`,
+    ...(officeDocumentToolsEnabled
+      ? [
+          `- project_read_document: {"path": "docs/file.pdf|docx|xlsx|pptx|odt|ods|odp|rtf|epub", "pages": "1-10 (опц.)", "sheet": "имя (опц.)", "max_chars": 24000, "project": "опц."} — извлечь текст и таблицы из PDF и офисных документов (работает для любых моделей)`,
+        ]
+      : []),
     `- project_grep: {"pattern": "regex", "glob": "*.rs", "context_lines": 2, "max_results": 50, "project": "опц."} — regex-поиск по коду с контекстом`,
     `- project_search_text: {"query": "текст", "max_results": 40, "project": "опц."} — быстрый текстовый поиск`,
     ...(isReadOnly
@@ -204,6 +213,11 @@ export function buildAgentToolsSpec(params: {
           `- project_edit_file: {"path": "относительный/путь", "old_text": "точный фрагмент", "new_text": "новый фрагмент"${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — точечная замена (1 совпадение)`,
           `- project_multi_edit: {"path": "относительный/путь", "edits": [{"old_text": "...", "new_text": "..."}]${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — атомарная серия замен в файле`,
           `- project_delete_file: {"path": "относительный/путь"${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — удалить файл`,
+          ...(officeDocumentToolsEnabled
+            ? [
+                `- project_generate_document: {"path": "docs/report.docx|xlsx|pptx|pdf|csv", "title": "Заголовок", "markdown": "опц. Markdown", "sections": [{"heading": "...", "paragraphs": [...], "bullets": [...], "table": {"headers": [...], "rows": [...]}}], "sheets": [{"name": "Лист1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]} — создать Word, Excel, PowerPoint, PDF или CSV файл`,
+              ]
+            : []),
           `- project_generate_svg: {"path": "assets/logo.svg", "svg": "<svg ...>...</svg>"} — создать векторный SVG-ассет`,
           `- project_generate_icon / project_generate_image: {"path": "assets/icon.png | icon.ico", "width": 256, "shape": "squircle|circle|rect|diamond|ring", "background": "#0ea5e9", "gradient_to": "#2563eb", "foreground": "#ffffff", "symbol": "MW", "shapes": [...]} — сгенерировать PNG или мульти-размерный ICO (также принимает base64)`,
           `- project_generate_audio: {"path": "assets/notify.wav", "preset": "chime|success|error|click|notification|levelup|beep", "notes": [{"freq": 523.25, "duration_ms": 140, "wave": "sine|triangle|square|sawtooth", "gain": 0.45}]} — сгенерировать WAV-звук`,
@@ -268,7 +282,8 @@ export function isAssetGeneratorTool(name: string): boolean {
     name === 'project_generate_png' ||
     name === 'project_generate_ico' ||
     name === 'project_generate_audio' ||
-    name === 'project_generate_wav'
+    name === 'project_generate_wav' ||
+    name === 'project_generate_document'
   );
 }
 
@@ -280,6 +295,7 @@ export function buildAgentSystemPrompt(params: {
   policy: AgentPolicy;
   filesSummary: string[];
   allowLocalShellTool?: boolean;
+  officeDocumentToolsEnabled?: boolean;
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
@@ -307,6 +323,7 @@ export function buildAgentSystemPrompt(params: {
     policy,
     filesSummary,
     allowLocalShellTool,
+    officeDocumentToolsEnabled = true,
     webSearchEnabled,
     trustedAutoRelease,
     permissions,
@@ -335,6 +352,7 @@ export function buildAgentSystemPrompt(params: {
   const toolsSpec = buildAgentToolsSpec({
     policy,
     allowLocalShellTool,
+    officeDocumentToolsEnabled,
     webSearchEnabled,
     trustedAutoRelease,
     permissions,

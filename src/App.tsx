@@ -420,6 +420,13 @@ import {
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
 import { SyncConflictModal } from './components/modals/SyncConflictModal';
 import { WatchDigestModal } from './components/modals/WatchDigestModal';
+import {
+  buildChatOfficeToolPromptLine,
+  executeOfficeGenerateDocumentTool,
+  executeOfficeReadDocumentTool,
+  isOfficeGenerateToolName,
+  isOfficeReadToolCall,
+} from './core/officeToolRunner';
 import { buildFeedScopeKey } from './core/feedScrollMemory';
 import {
   DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
@@ -8093,6 +8100,7 @@ export default function App() {
       policy: proj.policy,
       filesSummary,
       allowLocalShellTool: curSettings.allowLocalShellTool,
+      officeDocumentToolsEnabled: curSettings.officeDocumentToolsEnabled !== false,
       webSearchEnabled: curSettings.webSearchEnabled,
       mcpPromptSection: buildMcpPromptSection(mcpServersRef.current, toolsByServer),
       customCommandsPromptSection: buildCustomCommandsPromptSection(slashCommands),
@@ -9011,6 +9019,10 @@ export default function App() {
                 return;
               }
 
+              if (isOfficeReadToolCall(tcItem.name, tcItem.args)) {
+                // Handled in main loop by the JS office/PDF document extractor.
+                return;
+              }
               const cacheKey = `${execTargetProj.id}::${buildToolCallSignature(tcItem.name, tcItem.args)}`;
               if (tcItem.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
                 const cached = readOnlyCache.get(cacheKey)!;
@@ -9603,14 +9615,90 @@ export default function App() {
               } else {
                 const cacheKey = `${execTargetProj.id}::${buildToolCallSignature(tc.name, effectiveArgs)}`;
                 const prefetched = prefetchedReadOnly.get(tIdx);
+                const officeToolsOn = settingsRef.current.officeDocumentToolsEnabled !== false;
                 if (prefetched) {
                   execResult = prefetched;
-                } else if (tc.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
+                } else if (
+                  (tc.name === 'project_read_file' || tc.name === 'project_read_document') &&
+                  readOnlyCache.has(cacheKey)
+                ) {
                   const cached = readOnlyCache.get(cacheKey)!;
                   execResult = {
                     ...cached,
                     summary: `${cached.summary} (кэш текущего прогона)`,
                   };
+                } else if (officeToolsOn && isOfficeReadToolCall(tc.name, effectiveArgs)) {
+                  execResult = await executeOfficeReadDocumentTool({
+                    toolName: tc.name,
+                    args: effectiveArgs,
+                    readBinaryBase64: async (relPath) => {
+                      if (!isTauriRuntime()) {
+                        return null;
+                      }
+                      const bin = await invokeBackend<{ data_base64: string; size_bytes: number }>(
+                        'read_project_binary_file',
+                        {
+                          projectId: execTargetProj.id,
+                          relativePath: relPath,
+                        },
+                      );
+                      return bin
+                        ? { base64: bin.data_base64, sizeBytes: bin.size_bytes }
+                        : null;
+                    },
+                  });
+                  if (execResult.status === 'ok') {
+                    readOnlyCache.set(cacheKey, execResult);
+                  }
+                } else if (isOfficeGenerateToolName(tc.name)) {
+                  if (!officeToolsOn) {
+                    execResult = {
+                      status: 'blocked',
+                      tool_name: tc.name,
+                      summary: 'Инструменты PDF/Office отключены в настройках',
+                      output:
+                        'Включите «Инструменты PDF и офисных документов» в Настройках, чтобы генерировать файлы DOCX/XLSX/PPTX/PDF.',
+                    };
+                  } else {
+                    const outcome = await executeOfficeGenerateDocumentTool({
+                      toolName: tc.name,
+                      args: effectiveArgs,
+                      writeBinaryBase64: isTauriRuntime()
+                        ? async (relPath, dataBase64) => {
+                            await invokeBackend<number>('write_project_binary_file', {
+                              projectId: execTargetProj.id,
+                              relativePath: relPath,
+                              dataBase64,
+                            });
+                          }
+                        : undefined,
+                    });
+                    execResult = outcome.result;
+                    if (outcome.result.status === 'ok') {
+                      if (isTauriRuntime()) {
+                        void hydrateProjectDetails(execTargetProj.id);
+                      }
+                      if (outcome.attachment) {
+                        const [persistedAtt] = await persistAttachmentsToMediaCache({
+                          scopeType,
+                          scopeId,
+                          attachments: [outcome.attachment],
+                          settings: settingsRef.current,
+                        });
+                        const finalAtt = persistedAtt || outcome.attachment;
+                        updateMessagesForScope(scopeType, scopeId, (prev) =>
+                          prev.map((m) =>
+                            m.id === stepMsgId
+                              ? {
+                                  ...m,
+                                  attachments: [...(m.attachments ?? []), finalAtt],
+                                }
+                              : m,
+                          ),
+                        );
+                      }
+                    }
+                  }
                 } else if (!isTauriRuntime()) {
                   if (isRemoteOnlyTool) {
                     execResult = await executeRemoteRepoToolWeb({
@@ -13253,6 +13341,9 @@ export default function App() {
               'Доступен живой веб-поиск: <tool_call>{"name": "web_search", "args": {"query": "поисковый запрос"}}</tool_call> — используй только для актуальных новостей и публичных данных из интернета.',
             );
           }
+          if (curSettings.officeDocumentToolsEnabled !== false) {
+            chatToolsParts.push(buildChatOfficeToolPromptLine());
+          }
           if (mcpSection) {
             chatToolsParts.push(mcpSection);
           }
@@ -13768,12 +13859,48 @@ export default function App() {
                     };
                   }
                 }
+              } else if (isOfficeGenerateToolName(tc.name)) {
+                if (settingsRef.current.officeDocumentToolsEnabled === false) {
+                  execResult = {
+                    status: 'blocked',
+                    tool_name: tc.name,
+                    summary: 'Инструменты PDF/Office отключены в настройках',
+                    output:
+                      'Включите «Инструменты PDF и офисных документов» в Настройках для генерации файлов.',
+                  };
+                } else {
+                  const outcome = await executeOfficeGenerateDocumentTool({
+                    toolName: tc.name,
+                    args: tc.args ?? {},
+                  });
+                  execResult = outcome.result;
+                  if (outcome.result.status === 'ok' && outcome.attachment) {
+                    const [persistedAtt] = await persistAttachmentsToMediaCache({
+                      scopeType,
+                      scopeId,
+                      attachments: [outcome.attachment],
+                      settings: settingsRef.current,
+                    });
+                    const finalAtt = persistedAtt || outcome.attachment;
+                    updateMessagesForScope(scopeType, scopeId, (prev) =>
+                      prev.map((m) =>
+                        m.id === assistantMsgId
+                          ? {
+                              ...m,
+                              attachments: [...(m.attachments ?? []), finalAtt],
+                            }
+                          : m,
+                      ),
+                    );
+                  }
+                }
               } else {
                 execResult = {
                   status: 'blocked',
                   tool_name: tc.name,
                   summary: 'Инструмент недоступен в режиме Чат',
-                  output: 'В режиме Чат доступны только подключённые MCP-инструменты и web_search.',
+                  output:
+                    'В режиме Чат доступны только подключённые MCP-инструменты, web_search и generate_document.',
                 };
               }
 

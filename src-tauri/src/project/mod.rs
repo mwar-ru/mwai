@@ -2,6 +2,7 @@ pub mod assets;
 pub mod preview;
 pub mod pty;
 
+use base64::Engine as _;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -344,6 +345,61 @@ pub fn write_project_file_sandboxed(
         fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {e}"))?;
     }
     fs::write(&target, content).map_err(|e| format!("Ошибка записи файла: {e}"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectBinaryFilePayload {
+    pub data_base64: String,
+    pub size_bytes: u64,
+}
+
+const MAX_PROJECT_BINARY_BYTES: u64 = 24 * 1024 * 1024;
+
+pub fn read_project_binary_file_sandboxed(
+    root_path: &str,
+    relative_path: &str,
+) -> Result<ProjectBinaryFilePayload, String> {
+    let target = resolve_sandboxed_path(Path::new(root_path), relative_path)?;
+    let meta = fs::metadata(&target).map_err(|e| format!("Не удалось прочитать файл: {e}"))?;
+    if !meta.is_file() {
+        return Err("Указанный путь не является файлом".to_string());
+    }
+    if meta.len() > MAX_PROJECT_BINARY_BYTES {
+        return Err(format!(
+            "Файл превышает лимит 24 МБ ({} МБ)",
+            meta.len() / (1024 * 1024)
+        ));
+    }
+    let bytes = fs::read(&target).map_err(|e| format!("Ошибка чтения бинарного файла: {e}"))?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(ProjectBinaryFilePayload {
+        data_base64: encoded,
+        size_bytes: bytes.len() as u64,
+    })
+}
+
+pub fn write_project_binary_file_sandboxed(
+    root_path: &str,
+    relative_path: &str,
+    data_base64: &str,
+) -> Result<u64, String> {
+    let cleaned = data_base64.trim();
+    let payload_b64 = match cleaned.find(',') {
+        Some(idx) if cleaned.starts_with("data:") => &cleaned[idx + 1..],
+        _ => cleaned,
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(payload_b64.replace(['\r', '\n', ' '], ""))
+        .map_err(|e| format!("Некорректный base64: {e}"))?;
+    if bytes.len() as u64 > MAX_PROJECT_BINARY_BYTES {
+        return Err("Размер генерируемого файла превышает лимит 24 МБ".to_string());
+    }
+    let target = resolve_sandboxed_path(Path::new(root_path), relative_path)?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Не удалось создать папку: {e}"))?;
+    }
+    fs::write(&target, &bytes).map_err(|e| format!("Ошибка записи бинарного файла: {e}"))?;
+    Ok(bytes.len() as u64)
 }
 
 pub fn edit_project_file_sandboxed(

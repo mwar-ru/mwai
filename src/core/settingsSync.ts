@@ -849,6 +849,7 @@ export function computePortableSettingsDiff(
   }
   if (
     ps.allowLocalShellTool !== ns.allowLocalShellTool ||
+    ps.officeDocumentToolsEnabled !== ns.officeDocumentToolsEnabled ||
     ps.maxAgentSteps !== ns.maxAgentSteps ||
     ps.unlimitedAgentSteps !== ns.unlimitedAgentSteps ||
     ps.autoSelfLearn !== ns.autoSelfLearn ||
@@ -2056,6 +2057,7 @@ function extractSectionValue(
         maxAgentSteps: s.maxAgentSteps,
         unlimitedAgentSteps: s.unlimitedAgentSteps,
         allowLocalShellTool: s.allowLocalShellTool,
+        officeDocumentToolsEnabled: s.officeDocumentToolsEnabled,
         autoSelfLearn: s.autoSelfLearn,
         autoCompactThresholdPct: s.autoCompactThresholdPct,
         generationParams: s.generationParams,
@@ -2317,6 +2319,7 @@ export function buildConflictSectionDiffs(input: {
         ['maxAgentSteps', 'Макс. шагов агента'],
         ['unlimitedAgentSteps', 'Без лимита шагов'],
         ['allowLocalShellTool', 'Локальный shell'],
+        ['officeDocumentToolsEnabled', 'Инструменты PDF/Office'],
         ['autoSelfLearn', 'Авто-самообучение'],
         ['autoCompactThresholdPct', 'Порог сжатия (%)'],
         ['webSearchEnabled', 'Веб-поиск'],
@@ -2814,6 +2817,7 @@ export function resolveSyncConflictSelections(input: {
       maxAgentSteps: ls.maxAgentSteps,
       unlimitedAgentSteps: ls.unlimitedAgentSteps,
       allowLocalShellTool: ls.allowLocalShellTool,
+      officeDocumentToolsEnabled: ls.officeDocumentToolsEnabled,
       autoSelfLearn: ls.autoSelfLearn,
       autoCompactThresholdPct: ls.autoCompactThresholdPct,
       generationParams: ls.generationParams,

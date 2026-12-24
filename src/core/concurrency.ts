@@ -278,6 +278,7 @@ export function isAgentToolAllowed(policy: AgentPolicy, toolName: string): boole
     'project_generate_image',
     'project_generate_icon',
     'project_generate_audio',
+    'project_generate_document',
     'project_run_command',
     'git_commit',
     'git_push',

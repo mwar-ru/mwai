@@ -1,7 +1,7 @@
 {
   "name": "mwai",
   "private": true,
-  "version": "0.7.4",
+  "version": "0.7.5",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -15,8 +15,11 @@
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.3",
+    "@types/pdfmake": "^0.3.6",
     "@vitejs/plugin-react": "^6.1.1",
     "lucide-react": "^0.546.0",
+    "pdfjs-dist": "^6.5.438",
+    "pdfmake": "^0.3.16",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",
     "tesseract.js": "^7.0.0",

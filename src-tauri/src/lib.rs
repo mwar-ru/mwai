@@ -1104,6 +1104,51 @@ async fn write_project_file(
 }
 
 #[tauri::command]
+async fn read_project_binary_file(
+    state: State<'_, SharedState>,
+    project_id: String,
+    relative_path: String,
+) -> Result<project::ProjectBinaryFilePayload, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    tokio::task::spawn_blocking(move || {
+        project::read_project_binary_file_sandboxed(&root_path, &relative_path)
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения бинарного файла: {e}"))?
+}
+
+#[tauri::command]
+async fn write_project_binary_file(
+    state: State<'_, SharedState>,
+    project_id: String,
+    relative_path: String,
+    data_base64: String,
+) -> Result<u64, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    tokio::task::spawn_blocking(move || {
+        project::write_project_binary_file_sandboxed(&root_path, &relative_path, &data_base64)
+    })
+    .await
+    .map_err(|e| format!("Ошибка записи бинарного файла: {e}"))?
+}
+
+#[tauri::command]
 async fn get_project_git_status(
     state: State<'_, SharedState>,
     project_id: String,
@@ -3598,7 +3643,9 @@ pub fn run() {
             list_project_files,
             read_project_file,
             read_project_file_preview,
+            read_project_binary_file,
             write_project_file,
+            write_project_binary_file,
             search_project_text,
             execute_agent_tool,
             get_project_agents_md,

@@ -595,6 +595,7 @@ export interface SettingsState {
   minimizeToTray: boolean;
   autostartEnabled: boolean;
   allowLocalShellTool: boolean;
+  officeDocumentToolsEnabled?: boolean;
   showGitignoredFiles?: boolean;
   watchPostToChat?: boolean;
   maxAgentSteps: number;

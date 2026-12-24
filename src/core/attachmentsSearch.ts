@@ -1,4 +1,11 @@
 import type { AttachmentItem } from '../types/mwai';
+import {
+  detectOfficeDocumentFormat,
+  extractDocumentContent,
+  getOfficeMimeType,
+  isRichOfficeDocumentPath,
+  MAX_OFFICE_DOCUMENT_BYTES,
+} from './officeDocuments';
 
 export interface WebSearchHit {
   title: string;
@@ -89,6 +96,8 @@ export function inferFallbackMimeType(kind: AttachmentItem['kind'], name = ''): 
     if (/\.mkv$/i.test(name)) return 'video/x-matroska';
     return 'video/mp4';
   }
+  const officeFmt = detectOfficeDocumentFormat(name);
+  if (officeFmt) return getOfficeMimeType(officeFmt);
   if (kind === 'code') return 'text/plain';
   return 'application/octet-stream';
 }
@@ -241,7 +250,62 @@ export async function readBrowserFileAsAttachment(
     };
   }
 
-  // Unknown document: sniff first bytes so binary files (.zip, .docx, .exe) are never decoded as broken text
+  // Office documents (.docx, .xlsx, .pptx, .odt, .ods, .odp, .rtf, .epub):
+  // extract clean Markdown/tables for ANY model while preserving original binary for download/cache.
+  if (isRichOfficeDocumentPath(file.name, resolvedMime)) {
+    if (file.size > MAX_OFFICE_DOCUMENT_BYTES) {
+      const limitMb = Math.round(MAX_OFFICE_DOCUMENT_BYTES / (1024 * 1024));
+      return {
+        id,
+        name: file.name,
+        sizeBytes: file.size,
+        kind,
+        mimeType: resolvedMime,
+        previewText: `Документ превышает лимит ${limitMb} МБ (${formatAttachmentSize(file.size)})`,
+      };
+    }
+    const [buf, dataUrl] = await Promise.all([
+      file.arrayBuffer().catch(() => null),
+      readFileAsDataUrl(file),
+    ]);
+    if (buf) {
+      try {
+        const extracted = await extractDocumentContent(
+          new Uint8Array(buf),
+          file.name,
+          { maxChars: MAX_TEXT_ATTACHMENT_CHARS },
+          resolvedMime,
+        );
+        return {
+          id,
+          name: file.name,
+          sizeBytes: file.size,
+          kind,
+          mimeType: resolvedMime,
+          dataUrl: dataUrl || undefined,
+          dataBase64: dataUrl ? extractBase64FromDataUrl(dataUrl) : undefined,
+          textContent: extracted.text || undefined,
+          skipBinaryForLlm: true,
+          previewText: `${extracted.summary} · ${formatAttachmentSize(file.size)}`,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'не удалось разобрать файл';
+        return {
+          id,
+          name: file.name,
+          sizeBytes: file.size,
+          kind,
+          mimeType: resolvedMime,
+          dataUrl: dataUrl || undefined,
+          dataBase64: dataUrl ? extractBase64FromDataUrl(dataUrl) : undefined,
+          skipBinaryForLlm: true,
+          previewText: `Документ (${msg}) · ${formatAttachmentSize(file.size)}`,
+        };
+      }
+    }
+  }
+
+  // Unknown document: sniff first bytes so binary files (.zip, .exe) are never decoded as broken text
   if (file.size <= 512 * 1024) {
     const buf = await file.arrayBuffer().catch(() => null);
     if (buf && !isLikelyBinaryBytes(new Uint8Array(buf))) {

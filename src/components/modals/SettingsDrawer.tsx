@@ -380,6 +380,7 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   unlimitedAgentSteps: 'Лимит шагов агента',
   maxAgentSteps: 'Лимит шагов агента',
   allowLocalShellTool: 'Локальная команда агента',
+  officeDocumentToolsEnabled: 'Инструменты PDF и офисных документов',
   showGitignoredFiles: 'Файлы .gitignore в дереве',
   watchPostToChat: 'Уведомления Watch в чат',
   generationParams: 'Параметры генерации LLM',
@@ -4040,6 +4041,28 @@ export function SettingsDrawer({
                     <div className="mt-0.5 text-slate-500 dark:text-slate-400">
                       По умолчанию выключено в пользу GitHub Actions CI. Встроенный PTY-терминал
                       всегда доступен пользователю вручную.
+                    </div>
+                  </div>
+                </label>
+
+                <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
+                  <input
+                    type="checkbox"
+                    data-testid="office-document-tools-toggle"
+                    checked={settings.officeDocumentToolsEnabled !== false}
+                    onChange={(e) =>
+                      onUpdateSettings({ officeDocumentToolsEnabled: e.target.checked })
+                    }
+                    className="mt-0.5 h-4 w-4 accent-sky-600"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Инструменты PDF и офисных документов (DOCX, XLSX, PPTX, PDF, ODT/ODS/ODP, RTF, EPUB)
+                    </div>
+                    <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                      Позволяет агенту и чату читать и генерировать офисные файлы даже на текстовых
+                      локальных моделях. Парсеры PDF подгружаются лениво только при обращении и не
+                      нагружают старт программы; выключение полностью убирает эти инструменты из промпта.
                     </div>
                   </div>
                 </label>

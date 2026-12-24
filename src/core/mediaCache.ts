@@ -60,6 +60,15 @@ export function inferMediaFileExtension(
     'video/webm': 'webm',
     'video/quicktime': 'mov',
     'application/pdf': 'pdf',
+    'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+    'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+    'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+    'application/vnd.oasis.opendocument.text': 'odt',
+    'application/vnd.oasis.opendocument.spreadsheet': 'ods',
+    'application/vnd.oasis.opendocument.presentation': 'odp',
+    'application/rtf': 'rtf',
+    'application/epub+zip': 'epub',
+    'text/csv': 'csv',
   };
   if (cleanMime && mimeMap[cleanMime]) {
     return mimeMap[cleanMime];
@@ -91,7 +100,13 @@ export function inferMediaFileExtension(
 export function isBinaryCacheableAttachment(
   att: Pick<AttachmentItem, 'kind' | 'dataUrl' | 'dataBase64' | 'mediaCacheKey'>,
 ): boolean {
-  if (att.kind === 'image' || att.kind === 'audio' || att.kind === 'video' || att.kind === 'pdf') {
+  if (
+    att.kind === 'image' ||
+    att.kind === 'audio' ||
+    att.kind === 'video' ||
+    att.kind === 'pdf' ||
+    att.kind === 'document'
+  ) {
     return Boolean(att.dataBase64 || att.dataUrl || att.mediaCacheKey);
   }
   return false;

@@ -23,6 +23,7 @@ import {
   formatRecordingDuration,
   readBrowserFileAsAttachment,
 } from '../../core/attachmentsSearch';
+import { base64ToBytes, extractDocumentContent } from '../../core/officeDocuments';
 import {
   attachmentKindToModality,
   MODEL_MODALITY_LABELS,
@@ -259,6 +260,13 @@ export function Composer({
     [attachments, isOcrFallbackActive],
   );
 
+  const hasPdfAttachmentForTextExtract = useMemo(
+    () =>
+      !activeModalities.pdf &&
+      attachments.some((a) => a.kind === 'pdf' && Boolean(a.dataBase64) && !a.textContent),
+    [attachments, activeModalities.pdf],
+  );
+
   const unsupportedAttachmentModalities = useMemo(() => {
     const missing = new Set<ModelModality>();
     for (const att of attachments) {
@@ -267,6 +275,10 @@ export function Composer({
         continue;
       }
       if (mod === 'vision' && isOcrFallbackActive) {
+        continue;
+      }
+      if (mod === 'pdf') {
+        // Built-in PDF text extractor handles PDF attachments for models without native PDF support.
         continue;
       }
       if (mod && !activeModalities[mod]) {
@@ -414,8 +426,36 @@ export function Composer({
             skipBinaryForLlm: true,
             previewText: extracted ? 'Текст извлечён (OCR)' : 'OCR: текст не найден',
           });
+        } else if (
+          att.kind === 'pdf' &&
+          att.dataBase64 &&
+          !activeModalities.pdf &&
+          !att.textContent
+        ) {
+          try {
+            const extracted = await extractDocumentContent(
+              base64ToBytes(att.dataBase64),
+              att.name,
+              { maxChars: 48_000 },
+              att.mimeType,
+            );
+            prepared.push({
+              ...att,
+              textContent: extracted.text,
+              skipBinaryForLlm: true,
+              previewText: `${extracted.summary} · текст извлечён`,
+            });
+          } catch (pdfErr) {
+            const errMsg = pdfErr instanceof Error ? pdfErr.message : 'ошибка разбора PDF';
+            prepared.push({
+              ...att,
+              textContent: `[PDF «${att.name}»: не удалось извлечь текст (${errMsg})]`,
+              skipBinaryForLlm: true,
+              previewText: `PDF (${errMsg})`,
+            });
+          }
         } else {
-          // Preserve all other files (video, PDF, code, documents, native media) for the main model
+          // Preserve all other files (video, native PDF, code, documents, native media) for the main model
           prepared.push(att);
         }
       }
@@ -478,7 +518,11 @@ export function Composer({
       isOcrFallbackActive &&
       attachments.some((a) => a.kind === 'image' && Boolean(a.dataBase64));
 
-    if (!needsAudioStt && !needsImageOcr && !hasPendingBgVoice) {
+    const needsPdfExtract =
+      !activeModalities.pdf &&
+      attachments.some((a) => a.kind === 'pdf' && Boolean(a.dataBase64) && !a.textContent);
+
+    if (!needsAudioStt && !needsImageOcr && !needsPdfExtract && !hasPendingBgVoice) {
       onSend({
         text: trimmed,
         noContext,
@@ -1087,6 +1131,11 @@ export function Composer({
                     <FileText className="h-3.5 w-3.5" />
                   </span>
                 )}
+                {att.kind === 'document' && (
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded bg-sky-500/15 text-sky-700 dark:text-sky-300">
+                    <FileText className="h-3.5 w-3.5" />
+                  </span>
+                )}
                 <div className="min-w-0">
                   <div className="max-w-[160px] truncate font-mono text-[0.6875rem] font-medium">
                     {att.name}
@@ -1127,6 +1176,18 @@ export function Composer({
             <span>
               Модель без нативного аудио — файл будет расшифрован перед отправкой (
               {audioStrategy.label}).
+            </span>
+          </div>
+        )}
+
+        {hasPdfAttachmentForTextExtract && (
+          <div
+            data-testid="composer-pdf-extract-hint"
+            className="mb-2 flex items-center gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[0.6875rem] text-sky-900 dark:border-sky-400/35 dark:bg-sky-950/35 dark:text-sky-200"
+          >
+            <FileText className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+            <span>
+              Модель без нативного PDF — текст из документа будет автоматически извлечён перед отправкой.
             </span>
           </div>
         )}
