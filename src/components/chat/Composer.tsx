@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  AudioLines,
   Brain,
   FileText,
   Film,
   FolderGit2,
   Globe,
+  Loader2,
   Mic,
   Paperclip,
   Send,
@@ -27,6 +29,12 @@ import {
   resolveModelCapability,
   resolveModelModalities,
 } from '../../core/modelCapabilities';
+import {
+  DEFAULT_LOCAL_WHISPER_CONFIG,
+  resolveAudioInputStrategy,
+  type DefaultSttModelRef,
+  type LocalWhisperConfig,
+} from '../../core/stt';
 import { getComposerPlaceholder } from '../../core/platformCopy';
 import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect';
 import { ModelProviderPicker } from './ModelProviderPicker';
@@ -66,6 +74,9 @@ interface ComposerProps {
   slashCommands: SlashCommandConfig[];
   capabilityCache?: Record<string, ModelCapabilityRecord>;
   modelModalityOverrides?: Record<string, ModelModalityOverrides>;
+  defaultSttModel?: DefaultSttModelRef | null;
+  localWhisperConfig?: LocalWhisperConfig;
+  onTranscribeAudio?: (att: AttachmentItem) => Promise<string>;
   favoriteModelKeys?: string[];
   recentModels?: RecentModelEntry[];
   onSelectProviderModel: (providerId: string, model: string) => void;
@@ -109,6 +120,9 @@ export function Composer({
   slashCommands,
   capabilityCache = {},
   modelModalityOverrides,
+  defaultSttModel = null,
+  localWhisperConfig = DEFAULT_LOCAL_WHISPER_CONFIG,
+  onTranscribeAudio,
   favoriteModelKeys = [],
   recentModels = [],
   onSelectProviderModel,
@@ -125,6 +139,7 @@ export function Composer({
   const [noContext, setNoContext] = useState(false);
   const [tempContext, setTempContext] = useState(false);
   const [attachments, setAttachments] = useState<AttachmentItem[]>([]);
+  const [isTranscribing, setIsTranscribing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [textareaWidthPx, setTextareaWidthPx] = useState<number>(640);
@@ -181,16 +196,37 @@ export function Composer({
     return resolveModelModalities(activeCapability, modelModalityOverrides?.[key]);
   }, [activeCapability, activeProvider, selectedModel, modelModalityOverrides]);
 
+  const audioStrategy = useMemo(
+    () =>
+      resolveAudioInputStrategy({
+        activeModelSupportsAudio: activeModalities.audio,
+        defaultSttModel,
+        localWhisperConfig,
+        providers,
+      }),
+    [activeModalities.audio, defaultSttModel, localWhisperConfig, providers],
+  );
+
+  const hasAudioAttachmentForStt = useMemo(
+    () =>
+      (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local') &&
+      attachments.some((a) => a.kind === 'audio'),
+    [attachments, audioStrategy.mode],
+  );
+
   const unsupportedAttachmentModalities = useMemo(() => {
     const missing = new Set<ModelModality>();
     for (const att of attachments) {
       const mod = attachmentKindToModality(att.kind);
+      if (mod === 'audio' && (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local')) {
+        continue;
+      }
       if (mod && !activeModalities[mod]) {
         missing.add(mod);
       }
     }
     return Array.from(missing);
-  }, [attachments, activeModalities]);
+  }, [attachments, activeModalities, audioStrategy.mode]);
 
   const effortOptions: AnimatedSelectOption<ReasoningEffort>[] = useMemo(() => {
     const levels = activeCapability?.supportedLevels?.length
@@ -259,16 +295,68 @@ export function Composer({
   const handleSubmit = (interrupt = false) => {
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
+    if (isTranscribing) return;
     if (!concurrencyCheck.allowed && !isCurrentScopeStreaming) return;
-    onSend({
-      text: trimmed,
-      noContext,
-      tempContext,
-      attachments,
-      interrupt,
-    });
-    setText('');
-    setAttachments([]);
+
+    const needsAudioStt =
+      Boolean(onTranscribeAudio) &&
+      (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local') &&
+      attachments.some((a) => a.kind === 'audio' && Boolean(a.dataBase64));
+
+    if (!needsAudioStt) {
+      onSend({
+        text: trimmed,
+        noContext,
+        tempContext,
+        attachments,
+        interrupt,
+      });
+      setText('');
+      setAttachments([]);
+      return;
+    }
+
+    setVoiceError(null);
+    setIsTranscribing(true);
+    const snapshotText = trimmed;
+    const snapshotAttachments = [...attachments];
+    void (async () => {
+      try {
+        const transcripts: string[] = [];
+        const prepared: AttachmentItem[] = [];
+        for (const att of snapshotAttachments) {
+          if (att.kind === 'audio' && att.dataBase64 && onTranscribeAudio) {
+            const recognized = (await onTranscribeAudio(att)).trim();
+            if (recognized) {
+              transcripts.push(`[Расшифровка аудио «${att.name}»]:\n${recognized}`);
+            }
+            // Strip raw base64 so text-only models receive the transcript instead of unsupported input_audio
+            prepared.push({
+              ...att,
+              dataBase64: undefined,
+              previewText: recognized ? 'Расшифровано (STT)' : att.previewText,
+            });
+          } else {
+            prepared.push(att);
+          }
+        }
+        const combinedText = [snapshotText, ...transcripts].filter(Boolean).join('\n\n');
+        onSend({
+          text: combinedText,
+          noContext,
+          tempContext,
+          attachments: prepared,
+          interrupt,
+        });
+        setText('');
+        setAttachments([]);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Ошибка транскрибации аудио.';
+        setVoiceError(`STT (${audioStrategy.label}): ${msg}`);
+      } finally {
+        setIsTranscribing(false);
+      }
+    })();
   };
 
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -399,6 +487,30 @@ export function Composer({
           const att = await readBrowserFileAsAttachment(audioFile, Date.now() % 1000);
           att.durationSec = durationSec;
           att.previewText = `${formatRecordingDuration(durationSec)} · ${formatAttachmentSize(att.sizeBytes)}`;
+          if (
+            onTranscribeAudio &&
+            (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local')
+          ) {
+            setIsTranscribing(true);
+            setVoiceError(null);
+            try {
+              const recognized = (await onTranscribeAudio(att)).trim();
+              if (recognized) {
+                setText((prev) => {
+                  const sep = prev.length > 0 && !/\s$/.test(prev) ? ' ' : '';
+                  return `${prev}${sep}${recognized}`;
+                });
+                textareaRef.current?.focus();
+                return;
+              }
+              setVoiceError(`STT (${audioStrategy.label}): речь не распознана.`);
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : 'Ошибка транскрибации.';
+              setVoiceError(`STT (${audioStrategy.label}): ${msg}`);
+            } finally {
+              setIsTranscribing(false);
+            }
+          }
           setAttachments((prev) => [...prev, att]);
         })();
       };
@@ -713,6 +825,30 @@ export function Composer({
           </div>
         )}
 
+        {/* Non-blocking hint when audio will be auto-transcribed via device-local STT */}
+        {hasAudioAttachmentForStt && (
+          <div
+            data-testid="composer-stt-hint"
+            className="mb-2 flex items-center gap-2 rounded-lg border border-teal-500/35 bg-teal-500/10 px-2.5 py-1 text-[0.6875rem] text-teal-900 dark:border-teal-400/35 dark:bg-teal-950/35 dark:text-teal-200"
+          >
+            <AudioLines className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+            <span>
+              Модель без нативного аудио — файл будет расшифрован перед отправкой (
+              {audioStrategy.label}).
+            </span>
+          </div>
+        )}
+
+        {isTranscribing && (
+          <div
+            data-testid="composer-stt-progress"
+            className="mb-2 flex items-center gap-2 rounded-lg border border-teal-500/35 bg-teal-500/10 px-2.5 py-1 text-[0.6875rem] text-teal-800 dark:text-teal-200"
+          >
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+            <span>Распознавание речи ({audioStrategy.label})…</span>
+          </div>
+        )}
+
         {/* Non-blocking modality hint when attached file isn't enabled for current model */}
         {unsupportedAttachmentModalities.length > 0 && (
           <div
@@ -782,25 +918,32 @@ export function Composer({
           >
             <Paperclip className="h-4 w-4" />
           </button>
-          {activeModalities.audio && (
+          {audioStrategy.mode !== 'none' && (
             <button
               type="button"
               data-testid="composer-voice-input-btn"
+              disabled={isTranscribing}
               onClick={() => void handleToggleVoiceRecording()}
               aria-pressed={isRecording}
               aria-label={isRecording ? 'Остановить запись голоса' : 'Записать голосовое сообщение'}
               title={
                 isRecording
                   ? `Остановить запись (${formatRecordingDuration(recordingSec)})`
-                  : 'Голосовой ввод (запись WAV 16 кГц для аудио-модели)'
+                  : audioStrategy.mode === 'native'
+                    ? 'Голосовой ввод (запись WAV 16 кГц для аудио-модели)'
+                    : `Голосовой ввод через ${audioStrategy.label}`
               }
-              className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs transition-colors ${
+              className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs transition-colors disabled:opacity-50 ${
                 isRecording
                   ? 'bg-rose-600 text-white hover:bg-rose-500 animate-pulse'
-                  : 'w-8 px-0 text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
+                  : audioStrategy.mode !== 'native'
+                    ? 'w-8 px-0 text-teal-600 hover:bg-teal-500/15 hover:text-teal-700 dark:text-teal-400 dark:hover:text-teal-300'
+                    : 'w-8 px-0 text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
               }`}
             >
-              {isRecording ? (
+              {isTranscribing ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : isRecording ? (
                 <>
                   <Square className="h-3 w-3 fill-current" />
                   <span className="font-mono text-[0.6875rem] tabular-nums">

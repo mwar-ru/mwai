@@ -142,15 +142,30 @@ export function parseReasoningEffortArg(raw: string): ReasoningEffort | null {
 
 export function parseMcpAgentToolName(
   toolName: string,
+  knownServerIds?: readonly string[],
 ): { serverId: string; mcpToolName: string } | null {
-  if (!toolName.startsWith('mcp::')) return null;
-  const rest = toolName.slice('mcp::'.length);
-  const idx = rest.indexOf('::');
-  if (idx <= 0 || idx === rest.length - 2) return null;
-  return {
-    serverId: rest.slice(0, idx),
-    mcpToolName: rest.slice(idx + 2),
-  };
+  const clean = toolName.trim();
+  if (clean.startsWith('mcp::')) {
+    const rest = clean.slice('mcp::'.length);
+    const idx = rest.indexOf('::');
+    if (idx <= 0 || idx === rest.length - 2) return null;
+    return {
+      serverId: rest.slice(0, idx),
+      mcpToolName: rest.slice(idx + 2),
+    };
+  }
+  const sep = clean.indexOf('::');
+  if (sep > 0 && sep < clean.length - 2) {
+    const serverId = clean.slice(0, sep);
+    const mcpToolName = clean.slice(sep + 2);
+    if (!mcpToolName.includes('::')) {
+      const isKnown = knownServerIds?.includes(serverId) ?? false;
+      if (isKnown || /^mcp-/i.test(serverId)) {
+        return { serverId, mcpToolName };
+      }
+    }
+  }
+  return null;
 }
 
 export interface McpExampleInfo {

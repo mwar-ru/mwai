@@ -70,6 +70,15 @@ test('parseMcpAgentToolName and buildMcpPromptSection wire MCP tools for agent',
     serverId: 'mcp-1',
     mcpToolName: 'search_docs',
   });
+  assert.deepEqual(parseMcpAgentToolName('mcp-1797852356664::list_tasks'), {
+    serverId: 'mcp-1797852356664',
+    mcpToolName: 'list_tasks',
+  });
+  assert.deepEqual(parseMcpAgentToolName('tasky::list_tasks', ['tasky']), {
+    serverId: 'tasky',
+    mcpToolName: 'list_tasks',
+  });
+  assert.equal(parseMcpAgentToolName('unknown::list_tasks', ['tasky']), null);
   assert.equal(parseMcpAgentToolName('project_read_file'), null);
 
   const servers: McpServerConfig[] = [

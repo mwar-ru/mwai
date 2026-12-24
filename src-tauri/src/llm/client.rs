@@ -1242,6 +1242,105 @@ impl LlmHttpClient {
         })
     }
 
+    pub async fn transcribe_audio(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        file_name: &str,
+        mime_type: Option<&str>,
+        audio_bytes: &[u8],
+        language: Option<&str>,
+    ) -> Result<String, String> {
+        let normalized = normalize_base_url(base_url);
+        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+            return Err("Некорректный Base URL STT-провайдера".to_string());
+        }
+        let lower = normalized.to_ascii_lowercase();
+        let endpoint = if lower.ends_with("/audio/transcriptions") {
+            normalized.clone()
+        } else if lower.ends_with("/v1")
+            || lower.ends_with("/v2")
+            || lower.ends_with("/v4")
+            || lower.ends_with("/openai")
+        {
+            format!("{normalized}/audio/transcriptions")
+        } else {
+            format!("{normalized}/v1/audio/transcriptions")
+        };
+
+        let boundary = format!("----mwai-stt-{}", uuid::Uuid::new_v4().simple());
+        let mut body: Vec<u8> = Vec::with_capacity(audio_bytes.len() + 1024);
+
+        let safe_name = file_name.replace('"', "").replace('\r', "").replace('\n', "");
+        let file_label = if safe_name.trim().is_empty() {
+            "voice.wav"
+        } else {
+            safe_name.trim()
+        };
+        let mime = mime_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("audio/wav");
+
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
+                model.trim()
+            )
+            .as_bytes(),
+        );
+        if let Some(lang) = language
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        {
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_label}\"\r\nContent-Type: {mime}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(audio_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut req = self
+            .http
+            .post(&endpoint)
+            .header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .timeout(Duration::from_secs(180))
+            .body(body);
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка подключения к STT {endpoint}: {e}"))?;
+        let status = resp.status();
+        let text_body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let snippet: String = text_body.chars().take(240).collect();
+            return Err(format!("HTTP {status} от STT {endpoint}: {snippet}"));
+        }
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text_body) {
+            if let Some(t) = json.get("text").and_then(|v| v.as_str()) {
+                return Ok(t.trim().to_string());
+            }
+        }
+        Ok(text_body.trim().to_string())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat_completion<F>(
         &self,

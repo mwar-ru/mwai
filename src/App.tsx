@@ -306,6 +306,17 @@ import {
   type DefaultModelRef,
 } from './core/modelCapabilities';
 import {
+  loadDefaultSttModel,
+  loadLocalWhisperConfig,
+  resolveAudioInputStrategy,
+  saveDefaultSttModel,
+  saveLocalWhisperConfig,
+  toggleDefaultSttModel,
+  transcribeAudioWeb,
+  type DefaultSttModelRef,
+  type LocalWhisperConfig,
+} from './core/stt';
+import {
   buildProjectFileTree,
   mapRustChatToUi,
   mapRustMessagesToUi,
@@ -1255,6 +1266,16 @@ export default function App() {
   );
   const defaultModelRef = useRef<DefaultModelRef | null>(defaultModel);
   defaultModelRef.current = defaultModel;
+  const [defaultSttModel, setDefaultSttModel] = useState<DefaultSttModelRef | null>(() =>
+    loadDefaultSttModel(),
+  );
+  const defaultSttModelRef = useRef<DefaultSttModelRef | null>(defaultSttModel);
+  defaultSttModelRef.current = defaultSttModel;
+  const [localWhisperConfig, setLocalWhisperConfig] = useState<LocalWhisperConfig>(() =>
+    loadLocalWhisperConfig(),
+  );
+  const localWhisperConfigRef = useRef<LocalWhisperConfig>(localWhisperConfig);
+  localWhisperConfigRef.current = localWhisperConfig;
   const [recentModels, setRecentModels] = useState<RecentModelEntry[]>(() => loadRecentModels());
   const [telegramHookLogs, setTelegramHookLogs] = useState<TelegramHookLogEntry[]>(() =>
     loadTelegramHookLogs(),
@@ -5096,6 +5117,89 @@ export default function App() {
     handleSetDefaultModel(next);
   };
 
+  const handleSetDefaultSttModel = (ref: DefaultSttModelRef | null) => {
+    const clean =
+      ref && ref.providerId.trim() && ref.modelId.trim()
+        ? { providerId: ref.providerId.trim(), modelId: ref.modelId.trim() }
+        : null;
+    defaultSttModelRef.current = clean;
+    setDefaultSttModel(clean);
+    saveDefaultSttModel(clean);
+    if (clean) {
+      const prov = providersRef.current.find((p) => p.id === clean.providerId);
+      showToast(`STT по умолчанию: ${clean.modelId}${prov ? ` (${prov.name})` : ''}`);
+    } else {
+      showToast('STT-модель по умолчанию сброшена');
+    }
+  };
+
+  const handleToggleDefaultSttModel = (providerId: string, modelId: string) => {
+    const next = toggleDefaultSttModel(defaultSttModelRef.current, providerId, modelId);
+    handleSetDefaultSttModel(next);
+  };
+
+  const handleUpdateLocalWhisperConfig = (patch: Partial<LocalWhisperConfig>) => {
+    setLocalWhisperConfig((prev) => {
+      const next: LocalWhisperConfig = { ...prev, ...patch };
+      localWhisperConfigRef.current = next;
+      saveLocalWhisperConfig(next);
+      return next;
+    });
+  };
+
+  const handleTranscribeAudio = async (att: AttachmentItem): Promise<string> => {
+    if (!att.dataBase64) {
+      throw new Error('Отсутствуют аудиоданные для расшифровки.');
+    }
+    const strategy = resolveAudioInputStrategy({
+      activeModelSupportsAudio: false,
+      defaultSttModel: defaultSttModelRef.current,
+      localWhisperConfig: localWhisperConfigRef.current,
+      providers: providersRef.current,
+    });
+    if (strategy.mode === 'stt_api' && strategy.provider && strategy.modelId) {
+      const lang = localWhisperConfigRef.current.language || 'auto';
+      if (isTauriRuntime()) {
+        const res = await invokeBackend<string>('transcribe_audio_api', {
+          providerId: strategy.provider.id,
+          model: strategy.modelId,
+          fileName: att.name,
+          mimeType: att.mimeType ?? null,
+          audioBase64: att.dataBase64,
+          language: lang,
+        });
+        return (res ?? '').trim();
+      }
+      const sessionKey = previewKeysRef.current.get(strategy.provider.id);
+      return await transcribeAudioWeb({
+        baseUrl: strategy.provider.baseUrl,
+        apiKey: sessionKey,
+        model: strategy.modelId,
+        fileName: att.name,
+        mimeType: att.mimeType,
+        base64: att.dataBase64,
+        language: lang,
+      });
+    }
+    if (strategy.mode === 'stt_local') {
+      if (!isTauriRuntime()) {
+        throw new Error(
+          'Локальный запуск бинарника Whisper доступен в десктопном приложении — выберите HTTP STT-модель.',
+        );
+      }
+      const cfg = localWhisperConfigRef.current;
+      const res = await invokeBackend<string>('transcribe_audio_local_whisper', {
+        enginePath: cfg.enginePath,
+        modelPath: cfg.modelPath,
+        fileName: att.name,
+        audioBase64: att.dataBase64,
+        language: cfg.language || 'auto',
+      });
+      return (res ?? '').trim();
+    }
+    throw new Error('Не настроена STT-модель или локальный движок Whisper.');
+  };
+
   const handleDeleteProvider = (providerId: string) => {
     if (providers.length <= 1) return;
     setProviders((prev) => {
@@ -8845,7 +8949,10 @@ export default function App() {
         }
         // 4. MCP & Native Rust Project/Git/Remote-Repo tools
         else {
-          const mcpParsed = parseMcpAgentToolName(tc.name);
+          const mcpParsed = parseMcpAgentToolName(
+            tc.name,
+            mcpServersRef.current.filter((s) => s.enabled).map((s) => s.id),
+          );
           if (mcpParsed) {
             try {
               const mcpRes = await invokeBackend<McpCallResult>('call_mcp_tool', {
@@ -13017,7 +13124,10 @@ export default function App() {
               );
 
               let execResult: AgentToolExecutionResult;
-              const mcpParsed = parseMcpAgentToolName(tc.name);
+              const mcpParsed = parseMcpAgentToolName(
+                tc.name,
+                mcpServersRef.current.filter((s) => s.enabled).map((s) => s.id),
+              );
               if (mcpParsed) {
                 try {
                   const mcpRes = await invokeBackend<McpCallResult>('call_mcp_tool', {
@@ -14949,6 +15059,9 @@ export default function App() {
                           slashCommands={slashCommands}
                           capabilityCache={capabilityCache}
                           modelModalityOverrides={settings.modelModalityOverrides}
+                          defaultSttModel={defaultSttModel}
+                          localWhisperConfig={localWhisperConfig}
+                          onTranscribeAudio={handleTranscribeAudio}
                           favoriteModelKeys={favoriteModelKeys}
                           recentModels={recentModels}
                           onSelectProviderModel={handleSelectProviderModel}
@@ -15192,6 +15305,9 @@ export default function App() {
                     slashCommands={slashCommands}
                     capabilityCache={capabilityCache}
                     modelModalityOverrides={settings.modelModalityOverrides}
+                    defaultSttModel={defaultSttModel}
+                    localWhisperConfig={localWhisperConfig}
+                    onTranscribeAudio={handleTranscribeAudio}
                     favoriteModelKeys={favoriteModelKeys}
                     recentModels={recentModels}
                     onSelectProviderModel={handleSelectProviderModel}
@@ -15616,6 +15732,8 @@ export default function App() {
         capabilityCache={capabilityCache}
         favoriteModelKeys={favoriteModelKeys}
         defaultModel={defaultModel}
+        defaultSttModel={defaultSttModel}
+        localWhisperConfig={localWhisperConfig}
         syncBackups={syncBackups}
         detectedDeviceLabel={getClientDeviceLabel()}
         onUpdateModelContextOverride={handleUpdateModelContextOverride}
@@ -15624,6 +15742,9 @@ export default function App() {
         onToggleFavoriteModel={handleToggleFavoriteModel}
         onSetDefaultModel={handleSetDefaultModel}
         onToggleDefaultModel={handleToggleDefaultModel}
+        onSetDefaultSttModel={handleSetDefaultSttModel}
+        onToggleDefaultSttModel={handleToggleDefaultSttModel}
+        onUpdateLocalWhisperConfig={handleUpdateLocalWhisperConfig}
         onRefreshSyncBackups={handleRefreshSyncBackups}
         onRestoreSyncBackup={handleRestoreSyncBackup}
         missingPathAliasCount={(() => {

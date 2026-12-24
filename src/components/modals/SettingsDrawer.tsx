@@ -2,9 +2,11 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  AudioLines,
   Bell,
   BookOpen,
   CheckCircle2,
+  Code2,
   Copy,
   Cpu,
   Database,
@@ -62,7 +64,7 @@ import {
   normalizeKeepAwakeMode,
 } from '../../core/concurrency';
 import { formatError } from '../../api/transport';
-import { pickSystemSaveFile, type SyncBackupMeta } from '../../api/dialogs';
+import { pickSystemFile, pickSystemSaveFile, type SyncBackupMeta } from '../../api/dialogs';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import {
   getPlatformDisplayLabel,
@@ -92,6 +94,15 @@ import {
   resolveModelModalities,
   type DefaultModelRef,
 } from '../../core/modelCapabilities';
+import {
+  DEFAULT_LOCAL_WHISPER_CONFIG,
+  isDefaultSttModel,
+  isLocalWhisperConfigured,
+  LLAMA_SWAP_CONFIG_EXAMPLE_YAML,
+  resolveDefaultSttModel,
+  type DefaultSttModelRef,
+  type LocalWhisperConfig,
+} from '../../core/stt';
 import {
   detectClientDeviceLabel,
   formatRemoteSyncSummary,
@@ -226,6 +237,8 @@ interface SettingsDrawerProps {
   capabilityCache?: Record<string, ModelCapabilityRecord>;
   favoriteModelKeys?: string[];
   defaultModel?: DefaultModelRef | null;
+  defaultSttModel?: DefaultSttModelRef | null;
+  localWhisperConfig?: LocalWhisperConfig;
   syncBackups?: SyncBackupMeta[];
   detectedDeviceLabel?: string;
   systemLogFocusSeq?: number;
@@ -235,6 +248,9 @@ interface SettingsDrawerProps {
   onToggleFavoriteModel?: (providerId: string, modelId: string) => void;
   onSetDefaultModel?: (ref: DefaultModelRef | null) => void;
   onToggleDefaultModel?: (providerId: string, modelId: string) => void;
+  onSetDefaultSttModel?: (ref: DefaultSttModelRef | null) => void;
+  onToggleDefaultSttModel?: (providerId: string, modelId: string) => void;
+  onUpdateLocalWhisperConfig?: (patch: Partial<LocalWhisperConfig>) => void;
   onUpdateModelContextOverride?: (
     providerId: string,
     modelId: string,
@@ -430,6 +446,8 @@ export function SettingsDrawer({
   capabilityCache = {},
   favoriteModelKeys = [],
   defaultModel = null,
+  defaultSttModel = null,
+  localWhisperConfig = DEFAULT_LOCAL_WHISPER_CONFIG,
   syncBackups = [],
   detectedDeviceLabel,
   systemLogFocusSeq = 0,
@@ -439,6 +457,9 @@ export function SettingsDrawer({
   onToggleFavoriteModel: onToggleFavoriteModelProp,
   onSetDefaultModel,
   onToggleDefaultModel,
+  onSetDefaultSttModel,
+  onToggleDefaultSttModel,
+  onUpdateLocalWhisperConfig,
   onUpdateModelContextOverride: onUpdateModelContextOverrideProp,
   onUpdateModelReasoningOverride: onUpdateModelReasoningOverrideProp,
   onUpdateModelModalityOverride,
@@ -509,6 +530,11 @@ export function SettingsDrawer({
   const chatsFolderDebounceRef = useRef<number | null>(null);
   const [chatsFolderNotice, setChatsFolderNotice] = useState<{ ok: boolean; text: string } | null>(
     null,
+  );
+  const [showLlamaSwapExampleModal, setShowLlamaSwapExampleModal] = useState(false);
+  const [llamaSwapYamlCopied, setLlamaSwapYamlCopied] = useState(false);
+  const [showLocalWhisperFields, setShowLocalWhisperFields] = useState(() =>
+    Boolean(localWhisperConfig.enabled || localWhisperConfig.enginePath || localWhisperConfig.modelPath),
   );
 
   const pushSaveFeedback = (
@@ -1260,6 +1286,243 @@ export function SettingsDrawer({
                   );
                 })()}
 
+                {(onSetDefaultSttModel || onUpdateLocalWhisperConfig) &&
+                  (() => {
+                    const resolvedStt = resolveDefaultSttModel(defaultSttModel, providers);
+                    const sttSelectValue = resolvedStt
+                      ? `${resolvedStt.provider.id}::${resolvedStt.modelId}`
+                      : '';
+                    const localReady = isLocalWhisperConfigured(localWhisperConfig);
+                    return (
+                      <div
+                        data-testid="default-stt-card"
+                        className="rounded-xl border border-teal-500/25 bg-teal-500/[0.04] p-3.5 dark:border-teal-400/20 dark:bg-teal-500/[0.06] space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <AudioLines className="h-4 w-4 text-teal-600 dark:text-teal-400 shrink-0" />
+                            <div>
+                              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                Распознавание речи (STT / Whisper) на этом устройстве
+                              </div>
+                              <div className="text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                                Автоматически подключается для моделей без встроенной поддержки аудио
+                                (голос и аудиофайлы). Хранится локально.
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            {resolvedStt ? (
+                              <span
+                                data-testid="default-stt-badge"
+                                className="inline-flex items-center gap-1 rounded-full border border-teal-500/40 bg-teal-500/15 px-2.5 py-0.5 font-mono text-[0.6875rem] font-medium text-teal-800 dark:text-teal-200"
+                              >
+                                <AudioLines className="h-3 w-3" />
+                                {resolvedStt.modelId} · {resolvedStt.provider.name}
+                              </span>
+                            ) : localReady ? (
+                              <span
+                                data-testid="default-stt-badge"
+                                className="inline-flex items-center gap-1 rounded-full border border-teal-500/40 bg-teal-500/15 px-2.5 py-0.5 text-[0.6875rem] font-medium text-teal-800 dark:text-teal-200"
+                              >
+                                Локальный Whisper
+                              </span>
+                            ) : null}
+                            <button
+                              type="button"
+                              data-testid="open-llama-swap-example-btn"
+                              onClick={() => setShowLlamaSwapExampleModal(true)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+                              title="Открыть рабочий пример конфига llama-swap с группой persistent whisper"
+                            >
+                              <Code2 className="h-3.5 w-3.5" />
+                              Пример llama-swap
+                            </button>
+                          </div>
+                        </div>
+
+                        {onSetDefaultSttModel && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <AnimatedSelect
+                              ariaLabel="Модель распознавания речи по умолчанию на этом устройстве"
+                              testId="default-stt-model-select"
+                              value={sttSelectValue}
+                              mono
+                              placeholder="— Не выбрана (только нативное аудио) —"
+                              searchPlaceholder="Поиск STT-модели (например whisper)…"
+                              className="min-w-[220px] flex-1"
+                              options={[
+                                {
+                                  value: '',
+                                  label: '— Не выбрана —',
+                                  hint: 'Использовать только локальный бинарник Whisper или нативное аудио',
+                                },
+                                ...providers.flatMap((p) =>
+                                  p.models.map((m) => ({
+                                    value: `${p.id}::${m}`,
+                                    label: m,
+                                    hint: `${p.name} (/v1/audio/transcriptions)`,
+                                    group: `${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`,
+                                  })),
+                                ),
+                              ]}
+                              onChange={(val) => {
+                                if (!val) {
+                                  onSetDefaultSttModel(null);
+                                  return;
+                                }
+                                const sepIdx = val.indexOf('::');
+                                if (sepIdx !== -1) {
+                                  onSetDefaultSttModel({
+                                    providerId: val.slice(0, sepIdx),
+                                    modelId: val.slice(sepIdx + 2),
+                                  });
+                                }
+                              }}
+                            />
+                            {resolvedStt && (
+                              <button
+                                type="button"
+                                data-testid="default-stt-model-clear"
+                                onClick={() => onSetDefaultSttModel(null)}
+                                className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                              >
+                                Сбросить
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {onUpdateLocalWhisperConfig && (
+                          <div className="pt-1 border-t border-slate-200/70 dark:border-slate-800/80 space-y-2">
+                            <button
+                              type="button"
+                              data-testid="toggle-local-whisper-section"
+                              onClick={() => setShowLocalWhisperFields((prev) => !prev)}
+                              className="flex items-center gap-1.5 text-[0.6875rem] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                            >
+                              <span>
+                                {showLocalWhisperFields ? '▾' : '▸'} Прямой запуск локального движка
+                                Whisper (без сервера)
+                              </span>
+                            </button>
+
+                            {showLocalWhisperFields && (
+                              <div className="space-y-2 rounded-lg border border-slate-200/80 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-900/60">
+                                <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={localWhisperConfig.enabled}
+                                    data-testid="local-whisper-enabled"
+                                    onChange={(e) =>
+                                      onUpdateLocalWhisperConfig({ enabled: e.target.checked })
+                                    }
+                                    className="rounded border-slate-300 dark:border-slate-700"
+                                  />
+                                  <span>
+                                    Включить резервный запуск whisper-cli по пути (если HTTP
+                                    STT-модель не задана)
+                                  </span>
+                                </label>
+
+                                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                                  <div className="space-y-1">
+                                    <label className="block text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                                      Путь к движку (whisper-cli / whisper.exe)
+                                    </label>
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="text"
+                                        data-testid="local-whisper-engine-path"
+                                        value={localWhisperConfig.enginePath}
+                                        onChange={(e) =>
+                                          onUpdateLocalWhisperConfig({ enginePath: e.target.value })
+                                        }
+                                        placeholder="C:\\Other\\AI\\Engines\\whisper\\whisper-cli.exe"
+                                        className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-950"
+                                      />
+                                      <button
+                                        type="button"
+                                        title="Выбрать исполняемый файл"
+                                        onClick={async () => {
+                                          const p = await pickSystemFile({
+                                            title: 'Выберите исполняемый файл Whisper',
+                                          }).catch(() => null);
+                                          if (p) {
+                                            onUpdateLocalWhisperConfig({
+                                              enginePath: p,
+                                              enabled: true,
+                                            });
+                                          }
+                                        }}
+                                        className="shrink-0 rounded-lg border border-slate-300 p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                      >
+                                        <FolderOpen className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+
+                                  <div className="space-y-1">
+                                    <label className="block text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                                      Путь к файлу модели (.bin)
+                                    </label>
+                                    <div className="flex items-center gap-1">
+                                      <input
+                                        type="text"
+                                        data-testid="local-whisper-model-path"
+                                        value={localWhisperConfig.modelPath}
+                                        onChange={(e) =>
+                                          onUpdateLocalWhisperConfig({ modelPath: e.target.value })
+                                        }
+                                        placeholder="C:\\Other\\AI\\Models\\whisper\\ggml-large-v3-turbo-q5_0.bin"
+                                        className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-950"
+                                      />
+                                      <button
+                                        type="button"
+                                        title="Выбрать файл модели Whisper"
+                                        onClick={async () => {
+                                          const p = await pickSystemFile({
+                                            title: 'Выберите модель Whisper (.bin)',
+                                            extensions: ['bin', 'ggml', 'gguf'],
+                                          }).catch(() => null);
+                                          if (p) {
+                                            onUpdateLocalWhisperConfig({
+                                              modelPath: p,
+                                              enabled: true,
+                                            });
+                                          }
+                                        }}
+                                        className="shrink-0 rounded-lg border border-slate-300 p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                      >
+                                        <FolderOpen className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-2">
+                                  <label className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                                    Язык (auto / ru / en):
+                                  </label>
+                                  <input
+                                    type="text"
+                                    data-testid="local-whisper-language"
+                                    value={localWhisperConfig.language}
+                                    onChange={(e) =>
+                                      onUpdateLocalWhisperConfig({ language: e.target.value })
+                                    }
+                                    placeholder="auto"
+                                    className="w-24 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-950"
+                                  />
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
                 <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
                   По умолчанию локальным провайдерам разрешены параллельные запросы между чатами и
                   проектами. Если снять опцию параллельности (1 слот), на время ответа блокируются
@@ -1289,6 +1552,18 @@ export function SettingsDrawer({
                           </div>
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
+                          {/llama-?swap/i.test(`${prov.id} ${prov.name}`) && (
+                            <button
+                              type="button"
+                              data-testid={`llama-swap-example-${prov.id}`}
+                              onClick={() => setShowLlamaSwapExampleModal(true)}
+                              title="Показать рабочий пример конфига llama-swap (qwen4, glimmer, persistent whisper)"
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap"
+                            >
+                              <Code2 className="h-3 w-3" />
+                              YAML
+                            </button>
+                          )}
                           <button
                             type="button"
                             disabled={isRefreshing}
@@ -1747,6 +2022,34 @@ export function SettingsDrawer({
                                           }`}
                                         />
                                       </button>
+                                      {onToggleDefaultSttModel && (() => {
+                                        const isStt = isDefaultSttModel(defaultSttModel, prov.id, modelId);
+                                        return (
+                                          <button
+                                            type="button"
+                                            onClick={() => onToggleDefaultSttModel(prov.id, modelId)}
+                                            data-testid={`provider-model-stt-${prov.id}-${modelId}`}
+                                            aria-pressed={isStt}
+                                            aria-label={
+                                              isStt
+                                                ? `Снять ${modelId} как модель распознавания речи (STT)`
+                                                : `Сделать ${modelId} моделью распознавания речи (STT) по умолчанию`
+                                            }
+                                            title={
+                                              isStt
+                                                ? 'Модель распознавания речи (STT) по умолчанию на этом устройстве (нажмите чтобы сбросить)'
+                                                : 'Сделать моделью распознавания речи (STT / Whisper) по умолчанию на этом устройстве'
+                                            }
+                                            className={`shrink-0 rounded p-0.5 transition-colors ${
+                                              isStt
+                                                ? 'bg-teal-500/15 text-teal-600 dark:text-teal-400'
+                                                : 'text-slate-400 hover:text-teal-500'
+                                            }`}
+                                          >
+                                            <AudioLines className="h-3.5 w-3.5" />
+                                          </button>
+                                        );
+                                      })()}
                                       <button
                                         type="button"
                                         onClick={() =>
@@ -1763,6 +2066,11 @@ export function SettingsDrawer({
                                       {isDef && (
                                         <span className="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-sky-700 dark:text-sky-300">
                                           По умолч.
+                                        </span>
+                                      )}
+                                      {isDefaultSttModel(defaultSttModel, prov.id, modelId) && (
+                                        <span className="shrink-0 rounded bg-teal-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-teal-700 dark:text-teal-300">
+                                          STT
                                         </span>
                                       )}
                                       {typeof ctxOvr === 'number' && (
@@ -5579,6 +5887,74 @@ export function SettingsDrawer({
           </div>
         </div>
       </div>
+
+      {showLlamaSwapExampleModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Пример конфигурации llama-swap"
+          data-testid="llama-swap-example-modal"
+          className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-sm"
+          onClick={() => setShowLlamaSwapExampleModal(false)}
+        >
+          <div
+            className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-2xl dark:border-slate-800 dark:bg-slate-950"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  Пример конфигурации llama-swap (LLM + persistent Whisper)
+                </h3>
+                <p className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                  Группа <span className="font-mono">audio</span> с{' '}
+                  <span className="font-mono">persistent: true</span> и{' '}
+                  <span className="font-mono">exclusive: false</span> не выгружает LLM при
+                  транскрибации. Замените пути на свои.
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  data-testid="copy-llama-swap-example-btn"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(LLAMA_SWAP_CONFIG_EXAMPLE_YAML).then(() => {
+                      setLlamaSwapYamlCopied(true);
+                      window.setTimeout(() => setLlamaSwapYamlCopied(false), 2000);
+                    });
+                  }}
+                  className="inline-flex items-center gap-1 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1.5 text-xs font-medium text-sky-700 hover:bg-sky-500/20 dark:text-sky-300"
+                >
+                  {llamaSwapYamlCopied ? (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Скопировано
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" />
+                      Скопировать
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label="Закрыть пример конфига"
+                  onClick={() => setShowLlamaSwapExampleModal(false)}
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-900 dark:hover:text-slate-200"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 overflow-auto p-4">
+              <pre className="rounded-xl border border-slate-200 bg-slate-50 p-3 font-mono text-[0.6875rem] leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-200">
+                <code>{LLAMA_SWAP_CONFIG_EXAMPLE_YAML}</code>
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

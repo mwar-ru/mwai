@@ -387,6 +387,161 @@ async fn discover_provider_details(
 }
 
 #[tauri::command]
+async fn transcribe_audio_api(
+    state: State<'_, SharedState>,
+    provider_id: String,
+    model: String,
+    file_name: String,
+    mime_type: Option<String>,
+    audio_base64: String,
+    language: Option<String>,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    let (base_url, api_key) = {
+        let guard = state.read().await;
+        let prov = guard
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
+        let key = guard.get_provider_api_key(&provider_id);
+        (prov.base_url.clone(), key)
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(audio_base64.trim())
+        .map_err(|e| format!("Некорректные base64 аудиоданные: {e}"))?;
+    let client = LlmHttpClient::new(180).map_err(|e| e.to_string())?;
+    client
+        .transcribe_audio(
+            &base_url,
+            api_key.as_deref(),
+            &model,
+            &file_name,
+            mime_type.as_deref(),
+            &bytes,
+            language.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn transcribe_audio_local_whisper(
+    engine_path: String,
+    model_path: String,
+    file_name: String,
+    audio_base64: String,
+    language: Option<String>,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (engine_path, model_path, file_name, audio_base64, language);
+        return Err("Локальный запуск бинарника whisper недоступен на Android — выберите HTTP STT-модель.".to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use base64::Engine as _;
+        let engine = engine_path.trim();
+        let model = model_path.trim();
+        if engine.is_empty() || model.is_empty() {
+            return Err("Не указаны пути к движку whisper и файлу модели.".to_string());
+        }
+        if !std::path::Path::new(engine).exists() {
+            return Err(format!("Движок whisper не найден: {engine}"));
+        }
+        if !std::path::Path::new(model).exists() {
+            return Err(format!("Файл модели whisper не найден: {model}"));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(audio_base64.trim())
+            .map_err(|e| format!("Некорректные base64 аудиоданные: {e}"))?;
+
+        let ext = std::path::Path::new(&file_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| s.len() <= 8 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("wav");
+        let temp_path =
+            std::env::temp_dir().join(format!("mwai-stt-{}.{}", Uuid::new_v4().simple(), ext));
+        tokio::fs::write(&temp_path, &bytes)
+            .await
+            .map_err(|e| format!("Не удалось записать временный аудиофайл: {e}"))?;
+
+        let lang = language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("auto");
+
+        let mut cmd = tokio::process::Command::new(engine);
+        cmd.arg("-m")
+            .arg(model)
+            .arg("-f")
+            .arg(&temp_path)
+            .arg("-l")
+            .arg(lang)
+            .arg("-nt")
+            .arg("--no-prints");
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        let output_res = cmd.output().await;
+        let output = match output_res {
+            Ok(out) if out.status.success() => out,
+            _ => {
+                // Retry without --no-prints for older whisper builds
+                let mut fallback = tokio::process::Command::new(engine);
+                fallback
+                    .arg("-m")
+                    .arg(model)
+                    .arg("-f")
+                    .arg(&temp_path)
+                    .arg("-l")
+                    .arg(lang)
+                    .arg("-nt");
+                #[cfg(target_os = "windows")]
+                {
+                    fallback.creation_flags(0x0800_0000);
+                }
+                fallback
+                    .output()
+                    .await
+                    .map_err(|e| format!("Не удалось запустить whisper ({engine}): {e}"))?
+            }
+        };
+
+        let _ = tokio::fs::remove_file(&temp_path).await;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let snippet: String = stderr.trim().chars().take(240).collect();
+            return Err(format!("whisper завершился с ошибкой: {snippet}"));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let ts_re = regex::Regex::new(
+            r"^\s*\[\d{2}:\d{2}:\d{2}[.,]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[.,]\d{3}\]\s*",
+        )
+        .ok();
+        let cleaned = stdout
+            .lines()
+            .map(|line| {
+                let l = line.trim();
+                if let Some(re) = ts_re.as_ref() {
+                    re.replace(l, "").trim().to_string()
+                } else {
+                    l.to_string()
+                }
+            })
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(cleaned.trim().to_string())
+    }
+}
+
+#[tauri::command]
 async fn start_llm_stream(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -3224,6 +3379,8 @@ pub fn run() {
             delete_provider,
             refresh_provider_models,
             discover_provider_details,
+            transcribe_audio_api,
+            transcribe_audio_local_whisper,
             start_llm_stream,
             poll_llm_stream,
             stop_llm_request,

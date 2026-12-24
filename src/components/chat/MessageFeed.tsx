@@ -1267,7 +1267,9 @@ export function MessageFeed({
                                       {tc.status === 'ok'
                                         ? 'Выполнено'
                                         : tc.status === 'blocked'
-                                          ? 'Заблокировано (Plan)'
+                                          ? /plan|watch/i.test(tc.summary || '')
+                                            ? 'Заблокировано (Plan)'
+                                            : 'Заблокировано'
                                           : tc.status === 'error'
                                             ? 'Ошибка'
                                             : 'Выполняется…'}
