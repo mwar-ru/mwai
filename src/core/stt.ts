@@ -39,63 +39,67 @@ logToStdout: "proxy,upstream"
 store:
   path: C:\\Other\\AI\\System\\metrics.db
   persistCaptures: true
-captureBuffer: 20
+captureBuffer: 50
 models:
-  "qwen4":
-    aliases: ["qwen4-35b", "coding"]
-    metadata:
-      context_length: 524288
-      max_output_tokens: 32768
-      reasoning_mode: "always"
-      reasoning_effort: "high"
-      architecture:
-        input_modalities: ["text", "image", "video"]
-        output_modalities: ["text"]
-    proxy: "http://127.0.0.1:\${PORT}"
-    cmd: >
-      C:\\Other\\AI\\Engines\\basalt\\bin\\basalt.exe serve
-      C:\\Other\\AI\\Models\\qwen4-basalt\\Qwen4-35B-A3B-NVFP4.basalt
-      --gpu 0 --host 127.0.0.1 --port \${PORT}
-      --max-context 524288 --kv int8 --ple-io ram --vision dynamic --vram-reserve-mib 400
-      --temperature 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
-    ttl: 600
-
   "qwen4-fast":
     aliases: ["qwen4-chat", "fast"]
     metadata:
-      context_length: 524288
+      context_length: 65536
       max_output_tokens: 16384
       reasoning_mode: "none"
       reasoning_effort: "none"
       architecture:
-        input_modalities: ["text", "image", "video"]
+        input_modalities: ["text"]
         output_modalities: ["text"]
     proxy: "http://127.0.0.1:\${PORT}"
     cmd: >
-      C:\\Other\\AI\\Engines\\basalt\\bin\\basalt.exe serve
-      C:\\Other\\AI\\Models\\qwen4-basalt\\Qwen4-35B-A3B-NVFP4.basalt
-      --gpu 0 --host 127.0.0.1 --port \${PORT}
-      --max-context 524288 --kv int8 --ple-io ram --vision dynamic --vram-reserve-mib 400
-      --reasoning-effort none --temperature 0.7 --top-p 0.8 --top-k 20 --min-p 0.0 --presence-penalty 1.5
-    ttl: 600
+      C:\\Other\\AI\\Engines\\llama-cpp\\llama-server.exe
+      -m C:\\Other\\AI\\Models\\qwen4\\UD-IQ3_XXS\\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+      --host 127.0.0.1 --port \${PORT}
+      --jinja -np 1 -c 65536 -b 1024 -ub 256 -fa auto -ctk q8_0 -ctv q8_0
+      --load-mode mmap --lazy-mode on --fit on --fit-target 8192
+      --reasoning off --temp 0.7 --top-p 0.8 --top-k 20 --min-p 0.0 --presence-penalty 1.5
+    ttl: 300
 
-  "glimmer15-basalt":
-    aliases: ["muse", "glimmer", "vision"]
+  "qwen4":
+    aliases: ["qwen4-35b", "coding"]
     metadata:
-      context_length: 98304
+      context_length: 65536
       max_output_tokens: 16384
-      reasoning_mode: "hybrid"
+      reasoning_mode: "always"
       reasoning_effort: "high"
       architecture:
-        input_modalities: ["text", "image", "video"]
+        input_modalities: ["text"]
         output_modalities: ["text"]
     proxy: "http://127.0.0.1:\${PORT}"
     cmd: >
-      C:\\Other\\AI\\Engines\\basalt\\bin\\basalt.exe serve
-      C:\\Other\\AI\\Models\\glimmer15-basalt\\Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt
-      --gpu 0 --host 127.0.0.1 --port \${PORT}
-      --max-context 98304 --kv int8 --spec 16 --vision dynamic --vram-reserve-mib 300
-    ttl: 600
+      C:\\Other\\AI\\Engines\\llama-cpp\\llama-server.exe
+      -m C:\\Other\\AI\\Models\\qwen4\\UD-IQ3_XXS\\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+      --host 127.0.0.1 --port \${PORT}
+      --jinja -np 1 -c 65536 -b 1024 -ub 256 -fa auto -ctk q8_0 -ctv q8_0
+      --load-mode mmap --lazy-mode on --fit on --fit-target 8192
+      --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0
+    ttl: 300
+
+  "gemma4-e4b":
+    aliases: ["gemma4-fast", "battery", "vision"]
+    metadata:
+      context_length: 32768
+      max_output_tokens: 8192
+      reasoning_mode: "none"
+      reasoning_effort: "none"
+      architecture:
+        input_modalities: ["text", "image", "audio"]
+        output_modalities: ["text"]
+    proxy: "http://127.0.0.1:\${PORT}"
+    cmd: >
+      C:\\Other\\AI\\Engines\\llama-cpp\\llama-server.exe
+      -m C:\\Other\\AI\\Models\\gemma4-e4b\\gemma-4-E4B-it-Q4_K_M.gguf
+      --mmproj C:\\Other\\AI\\Models\\gemma4-e4b\\mmproj-F16.gguf
+      --host 127.0.0.1 --port \${PORT}
+      --jinja -np 1 -c 32768 -b 1024 -ub 256 -fa auto --fit on --fit-target 1024
+      --temp 1.0 --top-p 0.95 --top-k 64
+    ttl: 300
 
   "whisper":
     aliases: ["stt", "whisper-large-v3-turbo"]
@@ -113,14 +117,31 @@ models:
       --convert -l auto -t 4
     ttl: 300
 
+  "glm-ocr":
+    aliases: ["glm-ocr"]
+    metadata:
+      context_length: 8192
+      max_output_tokens: 4096
+      architecture:
+        input_modalities: ["text", "image"]
+        output_modalities: ["text"]
+    proxy: "http://127.0.0.1:\${PORT}"
+    cmd: >
+      C:\\Other\\AI\\Engines\\llama-cpp\\llama-server.exe
+      -m C:\\Other\\AI\\Models\\glm-ocr\\GLM-OCR-Q8_0.gguf
+      --mmproj C:\\Other\\AI\\Models\\glm-ocr\\mmproj-GLM-OCR-Q8_0.gguf
+      --host 127.0.0.1 --port \${PORT}
+      --jinja -ngl 0 -t 4 -np 1 -c 8192
+    ttl: 180
+
 groups:
   "llm":
     swap: true
     exclusive: true
     members:
-      - "qwen4"
       - "qwen4-fast"
-      - "glimmer15-basalt"
+      - "qwen4"
+      - "gemma4-e4b"
 
   "audio":
     swap: false
@@ -128,6 +149,13 @@ groups:
     persistent: true
     members:
       - "whisper"
+
+  "ocr":
+    swap: false
+    exclusive: false
+    persistent: true
+    members:
+      - "glm-ocr"
 `;
 
 export function isDefaultSttModel(

@@ -317,6 +317,18 @@ import {
   type LocalWhisperConfig,
 } from './core/stt';
 import {
+  extractTextViaBrowserTesseract,
+  extractTextViaOcrApiWeb,
+  loadDefaultOcrModel,
+  loadLocalOcrConfig,
+  resolveImageInputStrategy,
+  saveDefaultOcrModel,
+  saveLocalOcrConfig,
+  toggleDefaultOcrModel,
+  type DefaultOcrModelRef,
+  type LocalOcrConfig,
+} from './core/ocr';
+import {
   buildProjectFileTree,
   mapRustChatToUi,
   mapRustMessagesToUi,
@@ -1276,6 +1288,14 @@ export default function App() {
   );
   const localWhisperConfigRef = useRef<LocalWhisperConfig>(localWhisperConfig);
   localWhisperConfigRef.current = localWhisperConfig;
+  const [defaultOcrModel, setDefaultOcrModel] = useState<DefaultOcrModelRef | null>(() =>
+    loadDefaultOcrModel(),
+  );
+  const defaultOcrModelRef = useRef<DefaultOcrModelRef | null>(defaultOcrModel);
+  defaultOcrModelRef.current = defaultOcrModel;
+  const [localOcrConfig, setLocalOcrConfig] = useState<LocalOcrConfig>(() => loadLocalOcrConfig());
+  const localOcrConfigRef = useRef<LocalOcrConfig>(localOcrConfig);
+  localOcrConfigRef.current = localOcrConfig;
   const [recentModels, setRecentModels] = useState<RecentModelEntry[]>(() => loadRecentModels());
   const [telegramHookLogs, setTelegramHookLogs] = useState<TelegramHookLogEntry[]>(() =>
     loadTelegramHookLogs(),
@@ -5199,6 +5219,92 @@ export default function App() {
       return (res ?? '').trim();
     }
     throw new Error('Не настроена STT-модель или локальный движок Whisper.');
+  };
+
+  const handleSetDefaultOcrModel = (ref: DefaultOcrModelRef | null) => {
+    const clean =
+      ref && ref.providerId.trim() && ref.modelId.trim()
+        ? { providerId: ref.providerId.trim(), modelId: ref.modelId.trim() }
+        : null;
+    defaultOcrModelRef.current = clean;
+    setDefaultOcrModel(clean);
+    saveDefaultOcrModel(clean);
+    if (clean) {
+      const prov = providersRef.current.find((p) => p.id === clean.providerId);
+      showToast(`OCR по умолчанию: ${clean.modelId}${prov ? ` (${prov.name})` : ''}`);
+    } else {
+      showToast('OCR-модель по умолчанию сброшена');
+    }
+  };
+
+  const handleToggleDefaultOcrModel = (providerId: string, modelId: string) => {
+    const next = toggleDefaultOcrModel(defaultOcrModelRef.current, providerId, modelId);
+    handleSetDefaultOcrModel(next);
+  };
+
+  const handleUpdateLocalOcrConfig = (patch: Partial<LocalOcrConfig>) => {
+    setLocalOcrConfig((prev) => {
+      const next: LocalOcrConfig = { ...prev, ...patch };
+      localOcrConfigRef.current = next;
+      saveLocalOcrConfig(next);
+      return next;
+    });
+  };
+
+  const handleOcrImage = async (att: AttachmentItem): Promise<string> => {
+    if (!att.dataBase64) {
+      throw new Error('Отсутствуют данные изображения для OCR.');
+    }
+    const cfg = localOcrConfigRef.current;
+    const strategy = resolveImageInputStrategy({
+      activeModelSupportsVision: false,
+      defaultOcrModel: defaultOcrModelRef.current,
+      localOcrConfig: cfg,
+      providers: providersRef.current,
+    });
+    if (strategy.mode === 'ocr_api' && strategy.provider && strategy.modelId) {
+      if (isTauriRuntime()) {
+        const res = await invokeBackend<string>('ocr_image_api', {
+          providerId: strategy.provider.id,
+          model: strategy.modelId,
+          mimeType: att.mimeType ?? null,
+          imageBase64: att.dataBase64,
+          prompt: cfg.prompt || null,
+        });
+        return (res ?? '').trim();
+      }
+      const sessionKey = previewKeysRef.current.get(strategy.provider.id);
+      return await extractTextViaOcrApiWeb({
+        baseUrl: strategy.provider.baseUrl,
+        apiKey: sessionKey,
+        model: strategy.modelId,
+        mimeType: att.mimeType,
+        base64: att.dataBase64,
+        prompt: cfg.prompt,
+      });
+    }
+    if (strategy.mode === 'ocr_local_cli') {
+      if (!isTauriRuntime()) {
+        throw new Error(
+          'Локальный запуск Tesseract CLI доступен в десктопном приложении — установите встроенный OCR (Tesseract.js) или выберите HTTP OCR-модель.',
+        );
+      }
+      const res = await invokeBackend<string>('ocr_image_local_tesseract', {
+        enginePath: cfg.enginePath,
+        fileName: att.name,
+        imageBase64: att.dataBase64,
+        language: cfg.language || 'rus+eng',
+      });
+      return (res ?? '').trim();
+    }
+    if (strategy.mode === 'ocr_browser') {
+      return await extractTextViaBrowserTesseract({
+        base64: att.dataBase64,
+        mimeType: att.mimeType,
+        language: cfg.language || 'rus+eng',
+      });
+    }
+    throw new Error('Не настроена OCR-модель или встроенный пакет Tesseract.');
   };
 
   const handleDeleteProvider = (providerId: string) => {
@@ -15063,6 +15169,9 @@ export default function App() {
                           defaultSttModel={defaultSttModel}
                           localWhisperConfig={localWhisperConfig}
                           onTranscribeAudio={handleTranscribeAudio}
+                          defaultOcrModel={defaultOcrModel}
+                          localOcrConfig={localOcrConfig}
+                          onOcrImage={handleOcrImage}
                           favoriteModelKeys={favoriteModelKeys}
                           recentModels={recentModels}
                           onSelectProviderModel={handleSelectProviderModel}
@@ -15309,6 +15418,9 @@ export default function App() {
                     defaultSttModel={defaultSttModel}
                     localWhisperConfig={localWhisperConfig}
                     onTranscribeAudio={handleTranscribeAudio}
+                    defaultOcrModel={defaultOcrModel}
+                    localOcrConfig={localOcrConfig}
+                    onOcrImage={handleOcrImage}
                     favoriteModelKeys={favoriteModelKeys}
                     recentModels={recentModels}
                     onSelectProviderModel={handleSelectProviderModel}
@@ -15735,6 +15847,8 @@ export default function App() {
         defaultModel={defaultModel}
         defaultSttModel={defaultSttModel}
         localWhisperConfig={localWhisperConfig}
+        defaultOcrModel={defaultOcrModel}
+        localOcrConfig={localOcrConfig}
         syncBackups={syncBackups}
         detectedDeviceLabel={getClientDeviceLabel()}
         onUpdateModelContextOverride={handleUpdateModelContextOverride}
@@ -15746,6 +15860,9 @@ export default function App() {
         onSetDefaultSttModel={handleSetDefaultSttModel}
         onToggleDefaultSttModel={handleToggleDefaultSttModel}
         onUpdateLocalWhisperConfig={handleUpdateLocalWhisperConfig}
+        onSetDefaultOcrModel={handleSetDefaultOcrModel}
+        onToggleDefaultOcrModel={handleToggleDefaultOcrModel}
+        onUpdateLocalOcrConfig={handleUpdateLocalOcrConfig}
         onRefreshSyncBackups={handleRefreshSyncBackups}
         onRestoreSyncBackup={handleRestoreSyncBackup}
         missingPathAliasCount={(() => {

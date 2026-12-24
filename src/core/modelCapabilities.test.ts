@@ -6,6 +6,8 @@ import {
   inferModelCapabilityHeuristic,
   inferModelModalitiesHeuristic,
   isDefaultModel,
+  isOcrCapableModel,
+  isOcrOnlyModel,
   isSttCapableModel,
   isSttOnlyModel,
   learnCapabilityFromResponse,
@@ -496,6 +498,72 @@ test('isSttOnlyModel and isSttCapableModel filter chat vs STT pickers cleanly', 
   const chatModels = buildSearchableModelList([prov], cache, [], [], '', 'all').map((e) => e.modelId);
   assert.deepEqual(chatModels, ['gemma4-e4b', 'qwen4-fast']);
 });
+
+test('isOcrOnlyModel and isOcrCapableModel filter chat vs OCR pickers cleanly', () => {
+  const payload = {
+    data: [
+      {
+        id: 'glm-ocr',
+        metadata: {
+          context_length: 8192,
+          architecture: { input_modalities: ['text', 'image'], output_modalities: ['text'] },
+        },
+      },
+      {
+        id: 'gemma4-e4b',
+        metadata: {
+          context_length: 32768,
+          architecture: { input_modalities: ['text', 'image', 'audio'], output_modalities: ['text'] },
+        },
+      },
+      {
+        id: 'qwen4-fast',
+        metadata: {
+          context_length: 65536,
+          architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+        },
+      },
+      {
+        id: 'whisper',
+        metadata: {
+          architecture: { input_modalities: ['audio'], output_modalities: ['text'] },
+        },
+      },
+    ],
+  };
+  const parsed = parseModelsPayloadDetailed(payload);
+  const cache = mergeDiscoveredCapabilities({}, 'llama-swap', parsed.modelDetails);
+  const prov = {
+    id: 'llama-swap',
+    name: 'llama-swap',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    isOnline: false,
+    models: ['glm-ocr', 'gemma4-e4b', 'qwen4-fast', 'whisper'],
+    contextLength: 65536,
+    reasoningEfforts: ['none', 'low', 'medium', 'high'] as Array<'none' | 'low' | 'medium' | 'high'>,
+    status: 'ok' as const,
+    allowParallel: false,
+    maxConcurrent: 1,
+    favoriteModels: [] as string[],
+    timeoutSec: 120,
+  };
+
+  assert.equal(isOcrOnlyModel('glm-ocr', cache['llama-swap::glm-ocr']), true);
+  assert.equal(isOcrOnlyModel('deepseek-ocr-v2', null), true);
+  assert.equal(isOcrOnlyModel('gemma4-e4b', cache['llama-swap::gemma4-e4b']), false);
+  assert.equal(isOcrOnlyModel('qwen4-fast', cache['llama-swap::qwen4-fast']), false);
+
+  assert.equal(isOcrCapableModel('glm-ocr', cache['llama-swap::glm-ocr']), true);
+  assert.equal(isOcrCapableModel('gemma4-e4b', cache['llama-swap::gemma4-e4b']), true);
+  assert.equal(isOcrCapableModel('qwen4-fast', cache['llama-swap::qwen4-fast']), false);
+  assert.equal(isOcrCapableModel('whisper', cache['llama-swap::whisper']), false);
+  assert.equal(isOcrCapableModel('qwen4-fast', cache['llama-swap::qwen4-fast'], { vision: true }), true);
+
+  // Chat picker excludes both STT-only and OCR-only models by default
+  const chatModels = buildSearchableModelList([prov], cache, [], [], '', 'all').map((e) => e.modelId);
+  assert.deepEqual(chatModels, ['gemma4-e4b', 'qwen4-fast']);
+});
+
 
 
 

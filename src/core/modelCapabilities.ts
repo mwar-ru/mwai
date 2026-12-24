@@ -652,6 +652,34 @@ export function isSttCapableModel(
   return resolveModelModalities(cap, overrides).audio;
 }
 
+const OCR_ONLY_MODEL_RE =
+  /(^|[\/\-_])(glm[-_]?ocr|deepseek[-_]?ocr|got[-_]?ocr|paddleocr|olmocr|dots\.?ocr|chandra[-_]?ocr|nanonets[-_]?ocr|qwen[\w.\-]*ocr|mineru|surya|trocr|ocr)([\/\-_:]|$)/i;
+
+/**
+ * Identifies dedicated OCR / document-extraction models (e.g. glm-ocr, deepseek-ocr, got-ocr).
+ * These models are specialized for text/table/formula extraction from images rather than general chat,
+ * so they are hidden from normal chat/default-model pickers and reasoning controls.
+ */
+export function isOcrOnlyModel(
+  modelId: string,
+  _cap?: Partial<ModelCapabilityRecord> | null,
+): boolean {
+  return OCR_ONLY_MODEL_RE.test(modelId.toLowerCase());
+}
+
+/**
+ * Returns true if a model is eligible for selection as the device-local OCR model:
+ * either it is a dedicated OCR-only model, or it supports vision input (auto or manual override).
+ */
+export function isOcrCapableModel(
+  modelId: string,
+  cap?: Partial<ModelCapabilityRecord> | null,
+  overrides?: ModelModalityOverrides | null,
+): boolean {
+  if (isOcrOnlyModel(modelId, cap)) return true;
+  return resolveModelModalities(cap, overrides).vision;
+}
+
 /**
  * Picks the middle thinking level from a supported levels list.
  * Prefers non-'none' levels when available:
@@ -804,7 +832,7 @@ export function buildSearchableModelList(
   recents: RecentModelEntry[],
   query: string,
   filterTab: PickerFilterTab = 'all',
-  options?: { includeSttOnly?: boolean },
+  options?: { includeSttOnly?: boolean; includeOcrOnly?: boolean },
 ): SearchableModelEntry[] {
   const favSet = new Set(favoriteKeys);
   const recentIndexMap = new Map<string, number>();
@@ -828,6 +856,7 @@ export function buildSearchableModelList(
       const capability = resolveModelCapability(capabilityCache, provider, modelId);
 
       if (!options?.includeSttOnly && isSttOnlyModel(modelId, capability)) continue;
+      if (!options?.includeOcrOnly && isOcrOnlyModel(modelId, capability)) continue;
       if (filterTab === 'favorites' && !isFavorite) continue;
       if (filterTab === 'recent' && recentIndex === -1) continue;
       if (filterTab === 'thinking' && capability.supportsThinking !== true) continue;

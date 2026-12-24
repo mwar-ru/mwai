@@ -1350,6 +1350,108 @@ impl LlmHttpClient {
         Ok(text_body.trim().to_string())
     }
 
+    pub async fn ocr_image_api(
+        &self,
+        base_url: &str,
+        api_key: Option<&str>,
+        model: &str,
+        mime_type: Option<&str>,
+        image_base64: &str,
+        prompt: &str,
+    ) -> Result<String, String> {
+        let normalized = normalize_base_url(base_url);
+        if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
+            return Err("Некорректный Base URL OCR-провайдера".to_string());
+        }
+        let lower = normalized.to_ascii_lowercase();
+        let endpoint = if lower.ends_with("/chat/completions") {
+            normalized.clone()
+        } else if lower.ends_with("/v1")
+            || lower.ends_with("/v2")
+            || lower.ends_with("/v4")
+            || lower.ends_with("/openai")
+        {
+            format!("{normalized}/chat/completions")
+        } else {
+            format!("{normalized}/v1/chat/completions")
+        };
+
+        let mime = mime_type
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image/png");
+        let data_url = format!("data:{mime};base64,{}", image_base64.trim());
+        let prompt_text = if prompt.trim().is_empty() {
+            "Text Recognition: Extract all visible text from this image accurately, preserving layout, tables (Markdown), and formulas (LaTeX). Output only the extracted content."
+        } else {
+            prompt.trim()
+        };
+
+        let payload = serde_json::json!({
+            "model": model.trim(),
+            "temperature": 0,
+            "max_tokens": 4096,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": prompt_text },
+                        { "type": "image_url", "image_url": { "url": data_url } }
+                    ]
+                }
+            ]
+        });
+
+        let mut req = self
+            .http
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(180))
+            .json(&payload);
+        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Ошибка подключения к OCR {endpoint}: {e}"))?;
+        let status = resp.status();
+        let text_body = resp.text().await.unwrap_or_default();
+        if !status.is_success() {
+            let snippet: String = text_body.chars().take(240).collect();
+            return Err(format!("HTTP {status} от OCR {endpoint}: {snippet}"));
+        }
+        let json: serde_json::Value = serde_json::from_str(&text_body)
+            .map_err(|e| format!("Некорректный JSON-ответ от OCR {endpoint}: {e}"))?;
+        let raw_content = json
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c0| c0.get("message"))
+            .and_then(|m| m.get("content"))
+            .map(|val| {
+                if let Some(s) = val.as_str() {
+                    s.to_string()
+                } else if let Some(arr) = val.as_array() {
+                    arr.iter()
+                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("")
+                } else {
+                    String::new()
+                }
+            })
+            .unwrap_or_default();
+
+        let think_re = regex::Regex::new(r"(?is)<think>.*?</think>").ok();
+        let cleaned = if let Some(re) = think_re.as_ref() {
+            re.replace_all(&raw_content, "").to_string()
+        } else {
+            raw_content
+        };
+        Ok(cleaned.trim().to_string())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn stream_chat_completion<F>(
         &self,

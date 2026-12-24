@@ -10,6 +10,7 @@ import {
   Loader2,
   Mic,
   Paperclip,
+  ScanText,
   Send,
   Square,
   X,
@@ -35,6 +36,12 @@ import {
   type DefaultSttModelRef,
   type LocalWhisperConfig,
 } from '../../core/stt';
+import {
+  DEFAULT_LOCAL_OCR_CONFIG,
+  resolveImageInputStrategy,
+  type DefaultOcrModelRef,
+  type LocalOcrConfig,
+} from '../../core/ocr';
 import { getComposerPlaceholder } from '../../core/platformCopy';
 import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect';
 import { ModelProviderPicker } from './ModelProviderPicker';
@@ -77,6 +84,9 @@ interface ComposerProps {
   defaultSttModel?: DefaultSttModelRef | null;
   localWhisperConfig?: LocalWhisperConfig;
   onTranscribeAudio?: (att: AttachmentItem) => Promise<string>;
+  defaultOcrModel?: DefaultOcrModelRef | null;
+  localOcrConfig?: LocalOcrConfig;
+  onOcrImage?: (att: AttachmentItem) => Promise<string>;
   favoriteModelKeys?: string[];
   recentModels?: RecentModelEntry[];
   onSelectProviderModel: (providerId: string, model: string) => void;
@@ -123,6 +133,9 @@ export function Composer({
   defaultSttModel = null,
   localWhisperConfig = DEFAULT_LOCAL_WHISPER_CONFIG,
   onTranscribeAudio,
+  defaultOcrModel = null,
+  localOcrConfig = DEFAULT_LOCAL_OCR_CONFIG,
+  onOcrImage,
   favoriteModelKeys = [],
   recentModels = [],
   onSelectProviderModel,
@@ -222,6 +235,29 @@ export function Composer({
     [attachments, audioStrategy.mode],
   );
 
+  const imageStrategy = useMemo(
+    () =>
+      resolveImageInputStrategy({
+        activeModelSupportsVision: activeModalities.vision,
+        defaultOcrModel,
+        localOcrConfig,
+        providers,
+      }),
+    [activeModalities.vision, defaultOcrModel, localOcrConfig, providers],
+  );
+
+  const isOcrFallbackActive =
+    imageStrategy.mode === 'ocr_api' ||
+    imageStrategy.mode === 'ocr_local_cli' ||
+    imageStrategy.mode === 'ocr_browser';
+
+  const hasImageAttachmentForOcr = useMemo(
+    () =>
+      isOcrFallbackActive &&
+      attachments.some((a) => a.kind === 'image' && Boolean(a.dataBase64)),
+    [attachments, isOcrFallbackActive],
+  );
+
   const unsupportedAttachmentModalities = useMemo(() => {
     const missing = new Set<ModelModality>();
     for (const att of attachments) {
@@ -229,12 +265,15 @@ export function Composer({
       if (mod === 'audio' && (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local')) {
         continue;
       }
+      if (mod === 'vision' && isOcrFallbackActive) {
+        continue;
+      }
       if (mod && !activeModalities[mod]) {
         missing.add(mod);
       }
     }
     return Array.from(missing);
-  }, [attachments, activeModalities, audioStrategy.mode]);
+  }, [attachments, activeModalities, audioStrategy.mode, isOcrFallbackActive]);
 
   const effortOptions: AnimatedSelectOption<ReasoningEffort>[] = useMemo(() => {
     const levels = activeCapability?.supportedLevels?.length
@@ -313,7 +352,12 @@ export function Composer({
       let requiredItemHadText = !opts.requireTranscriptForItemId;
 
       for (const att of items) {
-        if (att.kind === 'audio' && att.dataBase64 && onTranscribeAudio) {
+        if (
+          att.kind === 'audio' &&
+          att.dataBase64 &&
+          onTranscribeAudio &&
+          (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local')
+        ) {
           const recognized = (await onTranscribeAudio(att)).trim();
           if (att.id === opts.requireTranscriptForItemId && recognized) {
             requiredItemHadText = true;
@@ -325,14 +369,32 @@ export function Composer({
                 : `[Расшифровка аудио «${att.name}»]:\n${recognized}`,
             );
           }
-          // For auto-sent voice recording, drop duplicate recording card only if there was no text? No — keep player with dataBase64 stripped!
           prepared.push({
             ...att,
             dataBase64: undefined,
             previewText: recognized ? 'Расшифровано (STT)' : att.previewText,
           });
+        } else if (
+          att.kind === 'image' &&
+          att.dataBase64 &&
+          onOcrImage &&
+          isOcrFallbackActive
+        ) {
+          const extracted = (await onOcrImage(att)).trim();
+          if (extracted) {
+            transcripts.push(`[Текст с изображения «${att.name}» (OCR)]:\n${extracted}`);
+          } else {
+            transcripts.push(
+              `[Изображение «${att.name}»: OCR не обнаружил читаемого текста]`,
+            );
+          }
+          prepared.push({
+            ...att,
+            dataBase64: undefined,
+            previewText: extracted ? 'Текст извлечён (OCR)' : 'OCR: текст не найден',
+          });
         } else {
-          // Preserve all non-audio files (images, video, PDF, code, documents) for the main model
+          // Preserve all other files (video, PDF, code, documents, native media) for the main model
           prepared.push(att);
         }
       }
@@ -363,8 +425,8 @@ export function Composer({
       setAttachments([]);
       return true;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Ошибка транскрибации аудио.';
-      setVoiceError(`STT (${audioStrategy.label}): ${msg}`);
+      const msg = err instanceof Error ? err.message : 'Ошибка обработки вложения (STT/OCR).';
+      setVoiceError(`STT/OCR: ${msg}`);
       if (opts.fallbackAttachOnError) {
         setAttachments((prev) =>
           prev.some((a) => a.id === opts.fallbackAttachOnError!.id)
@@ -389,7 +451,12 @@ export function Composer({
       (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local') &&
       attachments.some((a) => a.kind === 'audio' && Boolean(a.dataBase64));
 
-    if (!needsAudioStt) {
+    const needsImageOcr =
+      Boolean(onOcrImage) &&
+      isOcrFallbackActive &&
+      attachments.some((a) => a.kind === 'image' && Boolean(a.dataBase64));
+
+    if (!needsAudioStt && !needsImageOcr) {
       onSend({
         text: trimmed,
         noContext,
@@ -873,13 +940,32 @@ export function Composer({
           </div>
         )}
 
+        {hasImageAttachmentForOcr && (
+          <div
+            data-testid="composer-ocr-hint"
+            className="mb-2 flex items-center gap-2 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-1 text-[0.6875rem] text-violet-900 dark:border-violet-400/35 dark:bg-violet-950/35 dark:text-violet-200"
+          >
+            <ScanText className="h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
+            <span>
+              Модель без нативного зрения — текст с изображений будет извлечён перед отправкой (
+              {imageStrategy.label}).
+            </span>
+          </div>
+        )}
+
         {isTranscribing && (
           <div
             data-testid="composer-stt-progress"
             className="mb-2 flex items-center gap-2 rounded-lg border border-teal-500/35 bg-teal-500/10 px-2.5 py-1 text-[0.6875rem] text-teal-800 dark:text-teal-200"
           >
             <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-            <span>Распознавание речи ({audioStrategy.label})…</span>
+            <span>
+              {hasImageAttachmentForOcr && hasAudioAttachmentForStt
+                ? `Обработка вложений (${audioStrategy.label} · ${imageStrategy.label})…`
+                : hasImageAttachmentForOcr
+                  ? `Распознавание текста с изображений (${imageStrategy.label})…`
+                  : `Распознавание речи (${audioStrategy.label})…`}
+            </span>
           </div>
         )}
 

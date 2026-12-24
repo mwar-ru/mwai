@@ -542,6 +542,145 @@ async fn transcribe_audio_local_whisper(
 }
 
 #[tauri::command]
+async fn ocr_image_api(
+    state: State<'_, SharedState>,
+    provider_id: String,
+    model: String,
+    mime_type: Option<String>,
+    image_base64: String,
+    prompt: Option<String>,
+) -> Result<String, String> {
+    let (base_url, api_key) = {
+        let guard = state.read().await;
+        let prov = guard
+            .providers
+            .iter()
+            .find(|p| p.id == provider_id)
+            .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
+        let key = guard.get_provider_api_key(&provider_id);
+        (prov.base_url.clone(), key)
+    };
+    let client = LlmHttpClient::new(180).map_err(|e| e.to_string())?;
+    client
+        .ocr_image_api(
+            &base_url,
+            api_key.as_deref(),
+            &model,
+            mime_type.as_deref(),
+            &image_base64,
+            prompt.as_deref().unwrap_or(""),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn ocr_image_local_tesseract(
+    engine_path: String,
+    file_name: String,
+    image_base64: String,
+    language: Option<String>,
+) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (engine_path, file_name, image_base64, language);
+        return Err("Локальный бинарник Tesseract недоступен на Android — используйте встроенный OCR (Tesseract.js) или HTTP OCR-модель.".to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use base64::Engine as _;
+        let engine = engine_path.trim();
+        let bin = if engine.is_empty() { "tesseract" } else { engine };
+        if engine.contains(std::path::MAIN_SEPARATOR)
+            || engine.contains('/')
+            || engine.contains('\\')
+        {
+            if !std::path::Path::new(engine).exists() {
+                return Err(format!("Tesseract не найден: {engine}"));
+            }
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(image_base64.trim())
+            .map_err(|e| format!("Некорректные base64 данные изображения: {e}"))?;
+
+        let ext = std::path::Path::new(&file_name)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| s.len() <= 8 && s.chars().all(|c| c.is_ascii_alphanumeric()))
+            .unwrap_or("png");
+        let temp_path =
+            std::env::temp_dir().join(format!("mwai-ocr-{}.{}", Uuid::new_v4().simple(), ext));
+        tokio::fs::write(&temp_path, &bytes)
+            .await
+            .map_err(|e| format!("Не удалось записать временное изображение: {e}"))?;
+
+        let lang = language
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("rus+eng");
+
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.arg(&temp_path)
+            .arg("stdout")
+            .arg("-l")
+            .arg(lang)
+            .arg("--oem")
+            .arg("1");
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+
+        let output_res = cmd.output().await;
+        let _ = tokio::fs::remove_file(&temp_path).await;
+
+        let output =
+            output_res.map_err(|e| format!("Не удалось запустить Tesseract ({bin}): {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let snippet: String = stderr.trim().chars().take(240).collect();
+            return Err(format!("Tesseract завершился с ошибкой: {snippet}"));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(stdout.trim().to_string())
+    }
+}
+
+#[tauri::command]
+async fn check_tesseract_available(engine_path: Option<String>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = engine_path;
+        return Ok(None);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let bin = engine_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("tesseract");
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.arg("--version");
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(0x0800_0000);
+        }
+        match cmd.output().await {
+            Ok(out) if out.status.success() => {
+                let first_line = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .next()
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| "tesseract".to_string());
+                Ok(Some(first_line))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
+#[tauri::command]
 async fn start_llm_stream(
     app: AppHandle,
     state: State<'_, SharedState>,
@@ -3381,6 +3520,9 @@ pub fn run() {
             discover_provider_details,
             transcribe_audio_api,
             transcribe_audio_local_whisper,
+            ocr_image_api,
+            ocr_image_local_tesseract,
+            check_tesseract_available,
             start_llm_stream,
             poll_llm_stream,
             stop_llm_request,

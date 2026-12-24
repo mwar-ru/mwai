@@ -36,6 +36,7 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
+  ScanText,
   Search,
   ShieldCheck,
   Shuffle,
@@ -63,7 +64,7 @@ import {
   getActiveWatchProjectIds,
   normalizeKeepAwakeMode,
 } from '../../core/concurrency';
-import { formatError } from '../../api/transport';
+import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
 import { pickSystemFile, pickSystemSaveFile, type SyncBackupMeta } from '../../api/dialogs';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
 import {
@@ -88,6 +89,8 @@ import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
 import { DEFAULT_WATCH_KNOWLEDGE_FOLDER } from '../../core/watchKnowledge';
 import {
   isDefaultModel,
+  isOcrCapableModel,
+  isOcrOnlyModel,
   isSttCapableModel,
   isSttOnlyModel,
   MODEL_MODALITY_LABELS,
@@ -105,6 +108,18 @@ import {
   type DefaultSttModelRef,
   type LocalWhisperConfig,
 } from '../../core/stt';
+import {
+  DEFAULT_LOCAL_OCR_CONFIG,
+  DEFAULT_OCR_PROMPT,
+  installRecommendedBrowserOcr,
+  isBrowserTesseractReady,
+  isDefaultOcrModel,
+  isLocalTesseractCliConfigured,
+  RECOMMENDED_TESSERACT_INSTALL_COMMANDS,
+  resolveDefaultOcrModel,
+  type DefaultOcrModelRef,
+  type LocalOcrConfig,
+} from '../../core/ocr';
 import {
   detectClientDeviceLabel,
   formatRemoteSyncSummary,
@@ -241,6 +256,8 @@ interface SettingsDrawerProps {
   defaultModel?: DefaultModelRef | null;
   defaultSttModel?: DefaultSttModelRef | null;
   localWhisperConfig?: LocalWhisperConfig;
+  defaultOcrModel?: DefaultOcrModelRef | null;
+  localOcrConfig?: LocalOcrConfig;
   syncBackups?: SyncBackupMeta[];
   detectedDeviceLabel?: string;
   systemLogFocusSeq?: number;
@@ -253,6 +270,9 @@ interface SettingsDrawerProps {
   onSetDefaultSttModel?: (ref: DefaultSttModelRef | null) => void;
   onToggleDefaultSttModel?: (providerId: string, modelId: string) => void;
   onUpdateLocalWhisperConfig?: (patch: Partial<LocalWhisperConfig>) => void;
+  onSetDefaultOcrModel?: (ref: DefaultOcrModelRef | null) => void;
+  onToggleDefaultOcrModel?: (providerId: string, modelId: string) => void;
+  onUpdateLocalOcrConfig?: (patch: Partial<LocalOcrConfig>) => void;
   onUpdateModelContextOverride?: (
     providerId: string,
     modelId: string,
@@ -450,6 +470,8 @@ export function SettingsDrawer({
   defaultModel = null,
   defaultSttModel = null,
   localWhisperConfig = DEFAULT_LOCAL_WHISPER_CONFIG,
+  defaultOcrModel = null,
+  localOcrConfig = DEFAULT_LOCAL_OCR_CONFIG,
   syncBackups = [],
   detectedDeviceLabel,
   systemLogFocusSeq = 0,
@@ -462,6 +484,9 @@ export function SettingsDrawer({
   onSetDefaultSttModel,
   onToggleDefaultSttModel,
   onUpdateLocalWhisperConfig,
+  onSetDefaultOcrModel,
+  onToggleDefaultOcrModel,
+  onUpdateLocalOcrConfig,
   onUpdateModelContextOverride: onUpdateModelContextOverrideProp,
   onUpdateModelReasoningOverride: onUpdateModelReasoningOverrideProp,
   onUpdateModelModalityOverride,
@@ -538,6 +563,14 @@ export function SettingsDrawer({
   const [showLocalWhisperFields, setShowLocalWhisperFields] = useState(() =>
     Boolean(localWhisperConfig.enabled || localWhisperConfig.enginePath || localWhisperConfig.modelPath),
   );
+  const [showLocalOcrFields, setShowLocalOcrFields] = useState(() =>
+    Boolean(localOcrConfig.engine === 'tesseract_cli' && localOcrConfig.enginePath),
+  );
+  const [ocrInstallBusy, setOcrInstallBusy] = useState(false);
+  const [ocrInstallProgress, setOcrInstallProgress] = useState<{ status: string; pct: number } | null>(null);
+  const [ocrInstallError, setOcrInstallError] = useState<string | null>(null);
+  const [ocrCliCheckNote, setOcrCliCheckNote] = useState<string | null>(null);
+  const [copiedOcrCmdOs, setCopiedOcrCmdOs] = useState<string | null>(null);
 
   const pushSaveFeedback = (
     status: SaveFeedbackState['status'],
@@ -1255,7 +1288,7 @@ export function SettingsDrawer({
                               p.models
                                 .filter((m) => {
                                   const cap = resolveModelCapability(capabilityCache, p, m);
-                                  return !isSttOnlyModel(m, cap);
+                                  return !isSttOnlyModel(m, cap) && !isOcrOnlyModel(m, cap);
                                 })
                                 .map((m) => ({
                                   value: `${p.id}::${m}`,
@@ -1541,6 +1574,418 @@ export function SettingsDrawer({
                                 </div>
                               </div>
                             )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                {(onSetDefaultOcrModel || onUpdateLocalOcrConfig) &&
+                  (() => {
+                    const resolvedOcr = resolveDefaultOcrModel(defaultOcrModel, providers);
+                    const ocrSelectValue = resolvedOcr
+                      ? `${resolvedOcr.provider.id}::${resolvedOcr.modelId}`
+                      : '';
+                    const cliReady = isLocalTesseractCliConfigured(localOcrConfig);
+                    const browserReady = isBrowserTesseractReady(localOcrConfig);
+                    return (
+                      <div
+                        data-testid="default-ocr-card"
+                        className="rounded-xl border border-violet-500/25 bg-violet-500/[0.04] p-3.5 dark:border-violet-400/20 dark:bg-violet-500/[0.06] space-y-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            <ScanText className="h-4 w-4 text-violet-600 dark:text-violet-400 shrink-0" />
+                            <div>
+                              <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                Распознавание текста с картинок (OCR) на этом устройстве
+                              </div>
+                              <div className="text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                                Автоматически извлекает текст со скриншотов и фото для текстовых
+                                моделей. Можно подключить свою OCR/Vision-модель (например{' '}
+                                <span className="font-mono">glm-ocr</span>) или доустановить
+                                встроенный лёгкий OCR (работает в том числе на Android).
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {resolvedOcr ? (
+                              <span
+                                data-testid="default-ocr-badge"
+                                className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/15 px-2.5 py-0.5 font-mono text-[0.6875rem] font-medium text-violet-800 dark:text-violet-200"
+                              >
+                                <ScanText className="h-3 w-3" />
+                                {resolvedOcr.modelId} · {resolvedOcr.provider.name}
+                              </span>
+                            ) : cliReady ? (
+                              <span
+                                data-testid="default-ocr-badge"
+                                className="inline-flex items-center gap-1 rounded-full border border-violet-500/40 bg-violet-500/15 px-2.5 py-0.5 text-[0.6875rem] font-medium text-violet-800 dark:text-violet-200"
+                              >
+                                Локальный Tesseract
+                              </span>
+                            ) : browserReady ? (
+                              <span
+                                data-testid="default-ocr-badge"
+                                className="inline-flex items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-0.5 text-[0.6875rem] font-medium text-emerald-800 dark:text-emerald-200"
+                              >
+                                <CheckCircle2 className="h-3 w-3" />
+                                Встроенный OCR ({localOcrConfig.language || 'rus+eng'})
+                              </span>
+                            ) : null}
+                          </div>
+                        </div>
+
+                        {onSetDefaultOcrModel && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <AnimatedSelect
+                              ariaLabel="OCR-модель по умолчанию на этом устройстве"
+                              testId="default-ocr-model-select"
+                              value={ocrSelectValue}
+                              mono
+                              placeholder="— Не выбрана (встроенный OCR / нативное зрение) —"
+                              searchPlaceholder="Поиск OCR / Vision-модели (например glm-ocr)…"
+                              className="min-w-[220px] flex-1"
+                              options={(() => {
+                                const ocrItems = providers.flatMap((p) =>
+                                  p.models
+                                    .filter((m) => {
+                                      const cap = resolveModelCapability(capabilityCache, p, m);
+                                      const modOvr = modelModalityOverrides?.[`${p.id}::${m}`];
+                                      return isOcrCapableModel(m, cap, modOvr);
+                                    })
+                                    .map((m) => ({
+                                      value: `${p.id}::${m}`,
+                                      label: m,
+                                      hint: isOcrOnlyModel(
+                                        m,
+                                        resolveModelCapability(capabilityCache, p, m),
+                                      )
+                                        ? `${p.name} · специализированный OCR`
+                                        : `${p.name} · зрение + чат`,
+                                      group: `${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`,
+                                    })),
+                                );
+                                return [
+                                  {
+                                    value: '',
+                                    label: '— Не выбрана —',
+                                    hint:
+                                      ocrItems.length === 0
+                                        ? 'Нет Vision/OCR-моделей — доустановите встроенный OCR ниже или обновите список'
+                                        : 'Использовать встроенный OCR (Tesseract) или нативное зрение модели',
+                                  },
+                                  ...ocrItems,
+                                ];
+                              })()}
+                              onChange={(val) => {
+                                if (!val) {
+                                  onSetDefaultOcrModel(null);
+                                  return;
+                                }
+                                const sepIdx = val.indexOf('::');
+                                if (sepIdx !== -1) {
+                                  onSetDefaultOcrModel({
+                                    providerId: val.slice(0, sepIdx),
+                                    modelId: val.slice(sepIdx + 2),
+                                  });
+                                }
+                              }}
+                            />
+                            {resolvedOcr && (
+                              <button
+                                type="button"
+                                data-testid="default-ocr-model-clear"
+                                onClick={() => onSetDefaultOcrModel(null)}
+                                className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                              >
+                                Сбросить
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {onUpdateLocalOcrConfig && (
+                          <div className="space-y-2 rounded-lg border border-slate-200/80 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-900/60">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-[0.71875rem] font-medium text-slate-800 dark:text-slate-200">
+                                  Рекомендуемый лёгкий OCR (Tesseract.js · ~15 МБ по запросу)
+                                </div>
+                                <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                                  Не раздувает установщик (~10 МБ): языковой пакет скачивается один
+                                  раз в кэш устройства и работает без локальных LLM, включая Android.
+                                </div>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <select
+                                  aria-label="Языки OCR"
+                                  data-testid="local-ocr-language-select"
+                                  value={localOcrConfig.language}
+                                  onChange={(e) =>
+                                    onUpdateLocalOcrConfig({
+                                      language: e.target.value,
+                                      browserPackInstalled:
+                                        e.target.value === localOcrConfig.language
+                                          ? localOcrConfig.browserPackInstalled
+                                          : false,
+                                    })
+                                  }
+                                  className="rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                                >
+                                  <option value="rus+eng">rus+eng</option>
+                                  <option value="rus">rus</option>
+                                  <option value="eng">eng</option>
+                                </select>
+                                <button
+                                  type="button"
+                                  data-testid="install-recommended-ocr-btn"
+                                  disabled={ocrInstallBusy}
+                                  onClick={async () => {
+                                    setOcrInstallError(null);
+                                    setOcrInstallBusy(true);
+                                    setOcrInstallProgress({ status: 'Подготовка…', pct: 5 });
+                                    try {
+                                      await installRecommendedBrowserOcr({
+                                        language: localOcrConfig.language || 'rus+eng',
+                                        onProgress: (p) => {
+                                          setOcrInstallProgress({
+                                            status:
+                                              p.status === 'ready'
+                                                ? 'Готово'
+                                                : p.status.includes('language')
+                                                  ? 'Загрузка словаря'
+                                                  : p.status.includes('core')
+                                                    ? 'Загрузка WASM-ядра'
+                                                    : p.status,
+                                            pct: Math.round((p.progress || 0) * 100),
+                                          });
+                                        },
+                                      });
+                                      onUpdateLocalOcrConfig({
+                                        enabled: true,
+                                        engine: 'browser_tesseract',
+                                        browserPackInstalled: true,
+                                      });
+                                    } catch (err) {
+                                      setOcrInstallError(
+                                        formatError(err, 'Ошибка загрузки пакета Tesseract.js'),
+                                      );
+                                    } finally {
+                                      setOcrInstallBusy(false);
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-violet-500/45 bg-violet-500/15 px-2.5 py-1 text-[0.6875rem] font-semibold text-violet-800 hover:bg-violet-500/25 disabled:opacity-60 dark:border-violet-400/40 dark:text-violet-200"
+                                >
+                                  {ocrInstallBusy ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : localOcrConfig.browserPackInstalled ? (
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                                  ) : (
+                                    <Download className="h-3.5 w-3.5" />
+                                  )}
+                                  {ocrInstallBusy
+                                    ? `${ocrInstallProgress?.pct ?? 0}%`
+                                    : localOcrConfig.browserPackInstalled
+                                      ? 'Переустановить OCR'
+                                      : 'Установить OCR'}
+                                </button>
+                                {localOcrConfig.browserPackInstalled && (
+                                  <button
+                                    type="button"
+                                    data-testid="toggle-browser-ocr-enabled"
+                                    onClick={() =>
+                                      onUpdateLocalOcrConfig({
+                                        enabled: !(
+                                          localOcrConfig.enabled &&
+                                          localOcrConfig.engine === 'browser_tesseract'
+                                        ),
+                                        engine: 'browser_tesseract',
+                                      })
+                                    }
+                                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                                  >
+                                    {localOcrConfig.enabled &&
+                                    localOcrConfig.engine === 'browser_tesseract'
+                                      ? 'Отключить'
+                                      : 'Включить'}
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {ocrInstallBusy && ocrInstallProgress && (
+                              <div className="space-y-1">
+                                <div className="flex justify-between text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                                  <span>{ocrInstallProgress.status}</span>
+                                  <span>{ocrInstallProgress.pct}%</span>
+                                </div>
+                                <div className="h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                                  <div
+                                    className="h-full bg-violet-500 transition-all duration-200"
+                                    style={{ width: `${Math.max(4, ocrInstallProgress.pct)}%` }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+
+                            {ocrInstallError && (
+                              <div className="rounded-md border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[0.65625rem] text-rose-700 dark:text-rose-300">
+                                Не удалось скачать пакет OCR: {ocrInstallError}
+                              </div>
+                            )}
+
+                            <div className="border-t border-slate-200/70 pt-1.5 dark:border-slate-800/80">
+                              <button
+                                type="button"
+                                data-testid="toggle-local-ocr-section"
+                                onClick={() => setShowLocalOcrFields((prev) => !prev)}
+                                className="flex items-center gap-1.5 text-[0.6875rem] font-medium text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200"
+                              >
+                                <span>
+                                  {showLocalOcrFields ? '▾' : '▸'} Дополнительно: локальный
+                                  бинарник Tesseract (ПК) и промпт для VLM-OCR
+                                </span>
+                              </button>
+
+                              {showLocalOcrFields && (
+                                <div className="mt-2 space-y-2.5">
+                                  <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={
+                                        localOcrConfig.enabled &&
+                                        localOcrConfig.engine === 'tesseract_cli'
+                                      }
+                                      data-testid="local-ocr-cli-enabled"
+                                      onChange={(e) =>
+                                        onUpdateLocalOcrConfig({
+                                          enabled: e.target.checked,
+                                          engine: e.target.checked
+                                            ? 'tesseract_cli'
+                                            : localOcrConfig.browserPackInstalled
+                                              ? 'browser_tesseract'
+                                              : 'off',
+                                        })
+                                      }
+                                      className="rounded border-slate-300 dark:border-slate-700"
+                                    />
+                                    <span>
+                                      Использовать системный Tesseract CLI (если не выбрана
+                                      HTTP OCR-модель)
+                                    </span>
+                                  </label>
+
+                                  <div className="flex items-center gap-1.5">
+                                    <input
+                                      type="text"
+                                      data-testid="local-ocr-engine-path"
+                                      value={localOcrConfig.enginePath}
+                                      onChange={(e) =>
+                                        onUpdateLocalOcrConfig({ enginePath: e.target.value })
+                                      }
+                                      placeholder="tesseract (или C:\\Program Files\\Tesseract-OCR\\tesseract.exe)"
+                                      className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-950"
+                                    />
+                                    <button
+                                      type="button"
+                                      title="Выбрать бинарник Tesseract"
+                                      onClick={async () => {
+                                        const p = await pickSystemFile({
+                                          title: 'Выберите исполняемый файл Tesseract',
+                                        }).catch(() => null);
+                                        if (p) {
+                                          onUpdateLocalOcrConfig({
+                                            enginePath: p,
+                                            engine: 'tesseract_cli',
+                                            enabled: true,
+                                          });
+                                        }
+                                      }}
+                                      className="shrink-0 rounded-lg border border-slate-300 p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                                    >
+                                      <FolderOpen className="h-3.5 w-3.5" />
+                                    </button>
+                                    {isTauriRuntime() && (
+                                      <button
+                                        type="button"
+                                        onClick={async () => {
+                                          const ver = await invokeBackend<string | null>(
+                                            'check_tesseract_available',
+                                            {
+                                              enginePath: localOcrConfig.enginePath.trim() || null,
+                                            },
+                                          ).catch(() => null);
+                                          setOcrCliCheckNote(
+                                            ver ? `Найден: ${ver}` : 'Не найден в системе',
+                                          );
+                                        }}
+                                        className="shrink-0 rounded-lg border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                                      >
+                                        Проверить
+                                      </button>
+                                    )}
+                                  </div>
+                                  {ocrCliCheckNote && (
+                                    <div className="text-[0.65625rem] text-slate-600 dark:text-slate-400">
+                                      {ocrCliCheckNote}
+                                    </div>
+                                  )}
+
+                                  <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
+                                    {RECOMMENDED_TESSERACT_INSTALL_COMMANDS.map((item) => (
+                                      <div
+                                        key={item.os}
+                                        className="flex flex-col justify-between gap-1 rounded-lg border border-slate-200/80 bg-slate-50/80 p-2 dark:border-slate-800 dark:bg-slate-950/60"
+                                      >
+                                        <div className="flex items-center justify-between gap-1">
+                                          <span className="text-[0.65625rem] font-semibold text-slate-700 dark:text-slate-300">
+                                            {item.os}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              void navigator.clipboard
+                                                ?.writeText(item.command)
+                                                .then(() => {
+                                                  setCopiedOcrCmdOs(item.os);
+                                                  window.setTimeout(
+                                                    () => setCopiedOcrCmdOs(null),
+                                                    1800,
+                                                  );
+                                                });
+                                            }}
+                                            className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[0.625rem] text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                          >
+                                            <Copy className="h-3 w-3" />
+                                            {copiedOcrCmdOs === item.os ? 'OK' : 'Копировать'}
+                                          </button>
+                                        </div>
+                                        <code className="truncate font-mono text-[0.625rem] text-slate-600 dark:text-slate-400" title={item.command}>
+                                          {item.command}
+                                        </code>
+                                      </div>
+                                    ))}
+                                  </div>
+
+                                  <div className="space-y-1">
+                                    <label className="block text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                                      Промпт для VLM OCR-моделей (например <span className="font-mono">glm-ocr</span>):
+                                    </label>
+                                    <input
+                                      type="text"
+                                      data-testid="local-ocr-prompt-input"
+                                      value={localOcrConfig.prompt}
+                                      onChange={(e) =>
+                                        onUpdateLocalOcrConfig({ prompt: e.target.value })
+                                      }
+                                      placeholder={DEFAULT_OCR_PROMPT}
+                                      className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[0.65625rem] dark:border-slate-700 dark:bg-slate-950"
+                                    />
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           </div>
                         )}
                       </div>
@@ -1993,6 +2438,8 @@ export function SettingsDrawer({
                                   const capRec = resolveModelCapability(capabilityCache, prov, modelId);
                                   const resolvedMod = resolveModelModalities(capRec, modOvr);
                                   const sttOnly = isSttOnlyModel(modelId, capRec);
+                                  const ocrOnly = isOcrOnlyModel(modelId, capRec);
+                                  const specializedOnly = sttOnly || ocrOnly;
                                   return (
                                     <div
                                       key={modelId}
@@ -2021,7 +2468,7 @@ export function SettingsDrawer({
                                           }`}
                                         />
                                       </button>
-                                      {!sttOnly && (
+                                      {!specializedOnly && (
                                         <button
                                           type="button"
                                           onClick={() => onToggleDefaultModel?.(prov.id, modelId)}
@@ -2077,6 +2524,34 @@ export function SettingsDrawer({
                                           </button>
                                         );
                                       })()}
+                                      {onToggleDefaultOcrModel && (() => {
+                                        const isOcr = isDefaultOcrModel(defaultOcrModel, prov.id, modelId);
+                                        return (
+                                          <button
+                                            type="button"
+                                            onClick={() => onToggleDefaultOcrModel(prov.id, modelId)}
+                                            data-testid={`provider-model-ocr-${prov.id}-${modelId}`}
+                                            aria-pressed={isOcr}
+                                            aria-label={
+                                              isOcr
+                                                ? `Снять ${modelId} как OCR-модель`
+                                                : `Сделать ${modelId} OCR-моделью по умолчанию`
+                                            }
+                                            title={
+                                              isOcr
+                                                ? 'OCR-модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
+                                                : 'Сделать OCR-моделью по умолчанию на этом устройстве'
+                                            }
+                                            className={`shrink-0 rounded p-0.5 transition-colors ${
+                                              isOcr
+                                                ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
+                                                : 'text-slate-400 hover:text-violet-500'
+                                            }`}
+                                          >
+                                            <ScanText className="h-3.5 w-3.5" />
+                                          </button>
+                                        );
+                                      })()}
                                       <button
                                         type="button"
                                         onClick={() =>
@@ -2098,6 +2573,11 @@ export function SettingsDrawer({
                                       {isDefaultSttModel(defaultSttModel, prov.id, modelId) && (
                                         <span className="shrink-0 rounded bg-teal-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-teal-700 dark:text-teal-300">
                                           STT
+                                        </span>
+                                      )}
+                                      {isDefaultOcrModel(defaultOcrModel, prov.id, modelId) && (
+                                        <span className="shrink-0 rounded bg-violet-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-violet-700 dark:text-violet-300">
+                                          OCR
                                         </span>
                                       )}
                                       {typeof ctxOvr === 'number' && (
@@ -2170,7 +2650,7 @@ export function SettingsDrawer({
                                           })}
                                         </div>
                                       )}
-                                      {onUpdateModelReasoningOverride && !sttOnly && (
+                                      {onUpdateModelReasoningOverride && !specializedOnly && (
                                         <AnimatedSelect
                                           size="xs"
                                           align="right"
@@ -5931,13 +6411,14 @@ export function SettingsDrawer({
             <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-4 py-3 dark:border-slate-800">
               <div className="min-w-0">
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  Пример конфигурации llama-swap (LLM + persistent Whisper)
+                  Пример конфигурации llama-swap (LLM + persistent Whisper + GLM-OCR)
                 </h3>
                 <p className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                  Группа <span className="font-mono">audio</span> с{' '}
+                  Группы <span className="font-mono">audio</span> и{' '}
+                  <span className="font-mono">ocr</span> с{' '}
                   <span className="font-mono">persistent: true</span> и{' '}
-                  <span className="font-mono">exclusive: false</span> не выгружает LLM при
-                  транскрибации. Замените пути на свои.
+                  <span className="font-mono">exclusive: false</span> не выгружают LLM при
+                  транскрибации и распознавании текста с картинок. Замените пути на свои.
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
