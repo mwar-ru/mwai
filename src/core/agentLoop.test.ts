@@ -147,4 +147,64 @@ test('formatCanonicalAssistantToolTurn preserves XML turns verbatim and canonica
   );
 });
 
+test('buildAgentSystemPrompt and isReadOnlyAgentTool include cross-project and token-backed remote repo tools', async () => {
+  const { buildAgentToolsSpec, isReadOnlyAgentTool } = await import('./agentLoop');
+  for (const name of [
+    'workspace_list_projects',
+    'remote_repo_list_user_repos',
+    'remote_repo_list_files',
+    'remote_repo_read_file',
+    'remote_repo_search_code',
+  ]) {
+    assert.equal(isReadOnlyAgentTool(name), true);
+  }
 
+  const toolsSpec = buildAgentToolsSpec({ policy: 'auto', allowLocalShellTool: false });
+  assert.match(toolsSpec, /workspace_list_projects/);
+  assert.match(toolsSpec, /remote_repo_read_file/);
+  assert.match(toolsSpec, /"project"/);
+
+  const prompt = buildAgentSystemPrompt({
+    projectName: 'active-app',
+    rootPath: 'C:\\Dev\\active-app',
+    policy: 'auto',
+    filesSummary: ['src/main.ts'],
+    gitTokenConfigured: true,
+    allProjects: [
+      {
+        id: 'p1',
+        name: 'active-app',
+        rootPath: 'C:\\Dev\\active-app',
+        gitBranch: 'main',
+        policy: 'auto',
+        hasAgentsMd: false,
+        agentsFilesCount: 0,
+        previewRunning: false,
+        previewHtml: '',
+        files: [],
+        approvals: [],
+        ptyLines: [],
+        messages: [],
+      },
+      {
+        id: 'p2',
+        name: 'legacy-tool',
+        rootPath: 'C:\\Dev\\legacy-tool',
+        remoteRepo: 'mwar-ru/legacy-tool',
+        gitBranch: 'main',
+        policy: 'auto',
+        hasAgentsMd: false,
+        agentsFilesCount: 0,
+        previewRunning: false,
+        previewHtml: '',
+        files: [],
+        approvals: [],
+        ptyLines: [],
+        messages: [],
+      },
+    ],
+  });
+  assert.match(prompt, /legacy-tool/);
+  assert.match(prompt, /ТОЛЬКО ЧТЕНИЕ/);
+  assert.match(prompt, /remote_repo_list_user_repos/);
+});

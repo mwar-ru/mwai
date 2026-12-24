@@ -61,6 +61,7 @@ export interface RustProjectEntry {
   policy: AgentPolicy;
   has_agents_md: boolean;
   preview_running: boolean;
+  cross_access?: import('../types/mwai').CrossProjectAccessConfig | null;
   messages?: RustChatMessage[];
 }
 
@@ -237,6 +238,7 @@ export function mapRustProjectToUi(rust: RustProjectEntry): ProjectSession {
     gitBranch: 'main',
     gitDirOverride: rust.git_dir_override ?? undefined,
     policy: rust.policy || (hasRoot ? 'auto' : 'watch'),
+    crossAccess: rust.cross_access ?? undefined,
     hasAgentsMd: Boolean(rust.has_agents_md),
     agentsFilesCount: rust.has_agents_md ? 1 : 0,
     previewRunning: Boolean(rust.preview_running),
@@ -279,6 +281,8 @@ export function mergeProjectsOnHydration(
       ptyLines: localMatch.ptyLines.length > 2 ? localMatch.ptyLines : remote.ptyLines,
       plan: remote.plan ?? localMatch.plan ?? null,
       trustedAutoRelease: remote.trustedAutoRelease ?? localMatch.trustedAutoRelease ?? false,
+      permissions: remote.permissions ?? localMatch.permissions,
+      crossAccess: remote.crossAccess ?? localMatch.crossAccess,
       agentsMdContent: remote.agentsMdContent ?? localMatch.agentsMdContent,
       previewUrl: remote.previewUrl ?? localMatch.previewUrl ?? null,
       gitBranch:

@@ -121,6 +121,8 @@ pub struct ProjectEntry {
     pub has_agents_md: bool,
     pub preview_running: bool,
     #[serde(default)]
+    pub cross_access: Option<serde_json::Value>,
+    #[serde(default)]
     pub messages: Vec<ChatMessage>,
 }
 
@@ -463,13 +465,19 @@ impl AppState {
         git_dir_override: Option<String>,
         remote_repo: Option<String>,
         initial_policy: Option<AgentPolicy>,
+        cross_access: Option<serde_json::Value>,
     ) -> Result<ProjectEntry, String> {
         let trimmed_root = root_path.trim().to_string();
         let trimmed_remote = remote_repo
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let is_manager = cross_access
+            .as_ref()
+            .and_then(|v| v.get("isManagerMode"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
-        if trimmed_root.is_empty() && trimmed_remote.is_none() {
+        if trimmed_root.is_empty() && trimmed_remote.is_none() && !is_manager {
             return Err("Укажите папку проекта или удалённый репозиторий (для режима Watch).".to_string());
         }
         if !trimmed_root.is_empty() {
@@ -506,7 +514,7 @@ impl AppState {
             name.trim().to_string()
         };
         let policy = initial_policy.unwrap_or_else(|| {
-            if trimmed_root.is_empty() {
+            if trimmed_root.is_empty() && !is_manager {
                 AgentPolicy::Watch
             } else {
                 AgentPolicy::Auto
@@ -522,6 +530,7 @@ impl AppState {
             policy,
             has_agents_md,
             preview_running: false,
+            cross_access,
             messages: Vec::new(),
         };
         self.projects.insert(0, entry.clone());
@@ -539,6 +548,7 @@ impl AppState {
         remote_repo: Option<String>,
         description: Option<String>,
         policy: Option<AgentPolicy>,
+        cross_access: Option<serde_json::Value>,
     ) -> Result<ProjectEntry, String> {
         let existing_idx = self.projects.iter().position(|p| p.id == project_id);
         let idx = match existing_idx {
@@ -579,6 +589,7 @@ impl AppState {
                     policy: policy.unwrap_or(AgentPolicy::Auto),
                     has_agents_md: has_agents,
                     preview_running: false,
+                    cross_access: cross_access.clone(),
                     messages: Vec::new(),
                 };
                 self.projects.insert(0, entry);
@@ -626,6 +637,9 @@ impl AppState {
         }
         if let Some(pol) = policy {
             proj.policy = pol;
+        }
+        if let Some(ca) = cross_access {
+            proj.cross_access = Some(ca);
         }
         let cloned = proj.clone();
         self.save_projects()?;

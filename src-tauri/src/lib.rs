@@ -578,6 +578,7 @@ async fn save_chat_session(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn add_project(
     state: State<'_, SharedState>,
     name: String,
@@ -585,9 +586,17 @@ async fn add_project(
     git_dir_override: Option<String>,
     remote_repo: Option<String>,
     initial_policy: Option<AgentPolicy>,
+    cross_access: Option<serde_json::Value>,
 ) -> Result<ProjectEntry, String> {
     let mut guard = state.write().await;
-    guard.add_project(name, root_path, git_dir_override, remote_repo, initial_policy)
+    guard.add_project(
+        name,
+        root_path,
+        git_dir_override,
+        remote_repo,
+        initial_policy,
+        cross_access,
+    )
 }
 
 #[tauri::command]
@@ -601,6 +610,7 @@ async fn update_project(
     remote_repo: Option<String>,
     description: Option<String>,
     policy: Option<AgentPolicy>,
+    cross_access: Option<serde_json::Value>,
 ) -> Result<ProjectEntry, String> {
     let mut guard = state.write().await;
     guard.update_project(
@@ -611,6 +621,7 @@ async fn update_project(
         remote_repo,
         description,
         policy,
+        cross_access,
     )
 }
 
@@ -874,6 +885,7 @@ async fn search_project_text(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn execute_agent_tool(
     state: State<'_, SharedState>,
     project_id: String,
@@ -883,6 +895,7 @@ async fn execute_agent_tool(
     allow_local_shell: Option<bool>,
     shell_approved: Option<bool>,
     trusted_auto_release: Option<bool>,
+    cross_project_read_only: Option<bool>,
     git_service: Option<String>,
     git_service_url: Option<String>,
     git_service_token: Option<String>,
@@ -896,7 +909,7 @@ async fn execute_agent_tool(
             .map(|p| (p.root_path.clone(), p.git_dir_override.clone()))
             .ok_or_else(|| format!("Project not found: {project_id}"))?
     };
-    Ok(agent::execute_project_tool_async(
+    Ok(agent::execute_project_tool_async_guarded(
         &root_path,
         git_dir_override.as_deref(),
         policy,
@@ -905,6 +918,7 @@ async fn execute_agent_tool(
         allow_local_shell.unwrap_or(false),
         shell_approved.unwrap_or(false),
         trusted_auto_release.unwrap_or(false),
+        cross_project_read_only.unwrap_or(false),
         git_service.as_deref(),
         git_service_url.as_deref(),
         git_service_token.as_deref(),
@@ -2683,6 +2697,24 @@ async fn apply_git_identity(
 }
 
 #[tauri::command]
+async fn list_user_git_repos(
+    git_service: Option<String>,
+    git_service_url: Option<String>,
+    git_service_token: Option<String>,
+    query: Option<String>,
+    limit: Option<u64>,
+) -> Result<Vec<agent::RemoteGitRepoSummary>, String> {
+    agent::list_user_git_repos_api(
+        git_service.as_deref(),
+        git_service_url.as_deref(),
+        git_service_token.as_deref(),
+        query.as_deref(),
+        limit,
+    )
+    .await
+}
+
+#[tauri::command]
 async fn github_find_repo_for_project(
     repo_name: String,
     owner: Option<String>,
@@ -3172,6 +3204,7 @@ pub fn run() {
             list_sync_settings_backups,
             restore_sync_settings_backup,
             apply_git_identity,
+            list_user_git_repos,
             github_find_repo_for_project,
             github_create_repo_for_project,
             save_project_knowledge_doc,

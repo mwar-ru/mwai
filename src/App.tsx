@@ -98,6 +98,7 @@ import type {
   AppMode,
   AttachmentItem,
   ChatSession,
+  CrossProjectAccessConfig,
   GodotImportReport,
   McpServerConfig,
   MessageItem,
@@ -109,6 +110,7 @@ import type {
   ProviderConfig,
   ReasoningEffort,
   RecentModelEntry,
+  RemoteGitRepoSummary,
   SelfLearningCategory,
   SelfLearningRule,
   TriggerEventKind,
@@ -339,6 +341,19 @@ import {
   evaluateAgentToolPermission,
   normalizeProjectPermissions,
 } from './core/projectPermissions';
+import {
+  evaluateCrossProjectToolAccess,
+  evaluateRemoteRepoAccess,
+  isCrossProjectManagerMode,
+  normalizeCrossAccessConfig,
+  resolveTargetProjectFromArgs,
+} from './core/crossAccess';
+import {
+  executePreviewCrossProjectTool,
+  executeRemoteRepoToolWeb,
+  executeWorkspaceListProjectsTool,
+  fetchUserRemoteReposApi,
+} from './core/crossAccessRuntime';
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
 import { SyncConflictModal } from './components/modals/SyncConflictModal';
 import { WatchDigestModal } from './components/modals/WatchDigestModal';
@@ -6989,6 +7004,9 @@ export default function App() {
       projectId: proj.id,
       trustedAutoRelease: Boolean(proj.trustedAutoRelease),
       permissions: effectivePerms,
+      crossAccess: proj.crossAccess,
+      allProjects: projectsRef.current,
+      gitTokenConfigured: Boolean(curSettings.gitServiceToken?.trim()),
       autoSelfLearn: curSettings.autoSelfLearn ?? true,
       currentDate: runtimeCtx.currentDate,
       currentDateTime: runtimeCtx.currentDateTime,
@@ -7772,9 +7790,31 @@ export default function App() {
 
       // Parallel prefetch for multiple read-only native tool calls in the same step
       const prefetchedReadOnly = new Map<number, AgentToolExecutionResult>();
+      const REMOTE_ONLY_TOOL_NAMES = new Set([
+        'remote_repo_list_user_repos',
+        'remote_repo_list_files',
+        'remote_repo_read_file',
+        'remote_repo_search_code',
+      ]);
+      const REMOTE_OR_GITHUB_TOOL_NAMES = new Set([
+        'remote_repo_list_user_repos',
+        'remote_repo_list_files',
+        'remote_repo_read_file',
+        'remote_repo_search_code',
+        'github_repo_find',
+        'github_repo_create',
+        'github_repo_manage',
+        'git_ci_status',
+        'git_ci_wait',
+        'git_push',
+      ]);
       if (isTauriRuntime()) {
         const readOnlyIndexes: number[] = [];
         const prefetchProj = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
+        const prefetchPerms = normalizeProjectPermissions(
+          prefetchProj.permissions,
+          prefetchProj.trustedAutoRelease,
+        );
         for (let i = 0; i < parsed.toolCalls.length; i++) {
           const tcItem = parsed.toolCalls[i];
           if (isReadOnlyAgentTool(tcItem.name) && tcItem.name !== 'web_search') {
@@ -7785,7 +7825,91 @@ export default function App() {
           await Promise.all(
             readOnlyIndexes.map(async (idx) => {
               const tcItem = parsed.toolCalls[idx];
-              const cacheKey = buildToolCallSignature(tcItem.name, tcItem.args);
+              if (tcItem.name === 'workspace_list_projects') {
+                prefetchedReadOnly.set(
+                  idx,
+                  executeWorkspaceListProjectsTool({
+                    currentProject: prefetchProj,
+                    allProjects: projectsRef.current,
+                  }),
+                );
+                return;
+              }
+              const isRemoteTool = REMOTE_OR_GITHUB_TOOL_NAMES.has(tcItem.name);
+              const isRemoteOnlyTool = REMOTE_ONLY_TOOL_NAMES.has(tcItem.name);
+              let execTargetProj = prefetchProj;
+              let crossReadOnlyEnforced = false;
+
+              if (!isRemoteOnlyTool) {
+                const resolvedProj = resolveTargetProjectFromArgs({
+                  args: tcItem.args,
+                  currentProject: prefetchProj,
+                  allProjects: projectsRef.current,
+                });
+                if (!resolvedProj.targetProject) {
+                  prefetchedReadOnly.set(idx, {
+                    status: 'error',
+                    tool_name: tcItem.name,
+                    summary: `Проект не найден`,
+                    output: resolvedProj.error ?? 'Целевой проект не найден.',
+                  });
+                  return;
+                }
+                const crossEval = evaluateCrossProjectToolAccess({
+                  currentProject: prefetchProj,
+                  targetProject: resolvedProj.targetProject,
+                  toolName: tcItem.name,
+                  args: tcItem.args,
+                });
+                if (!crossEval.allowed) {
+                  prefetchedReadOnly.set(idx, {
+                    status: 'blocked',
+                    tool_name: tcItem.name,
+                    summary: 'Заблокировано настройками межпроектного доступа',
+                    output: crossEval.reason ?? 'Доступ запрещён.',
+                  });
+                  return;
+                }
+                execTargetProj = resolvedProj.targetProject;
+                crossReadOnlyEnforced = crossEval.readOnlyEnforced;
+              }
+
+              if (isRemoteTool) {
+                const explicitRepo =
+                  typeof tcItem.args?.repo === 'string' && tcItem.args.repo.trim()
+                    ? tcItem.args.repo
+                    : undefined;
+                const remoteEval = evaluateRemoteRepoAccess({
+                  currentProject: prefetchProj,
+                  requestedRepo: explicitRepo,
+                  toolName: tcItem.name,
+                  args: tcItem.args,
+                });
+                if (!remoteEval.allowed) {
+                  prefetchedReadOnly.set(idx, {
+                    status: 'blocked',
+                    tool_name: tcItem.name,
+                    summary: 'Заблокировано настройками доступа к репозиториям',
+                    output: remoteEval.reason ?? 'Доступ к репозиторию запрещён.',
+                  });
+                  return;
+                }
+                crossReadOnlyEnforced = crossReadOnlyEnforced || remoteEval.readOnlyEnforced;
+              }
+
+              const permEval = evaluateAgentToolPermission({
+                toolName: tcItem.name,
+                args: tcItem.args,
+                permissions: prefetchPerms,
+                trustedAutoRelease: prefetchProj.trustedAutoRelease,
+                policy: prefetchProj.policy,
+              });
+              if (permEval.decision !== 'allow') {
+                // Skip prefetch so main loop handles deny/ask cleanly
+                return;
+              }
+
+              const cacheKey = `${execTargetProj.id}::${buildToolCallSignature(tcItem.name, tcItem.args)}`;
               if (tcItem.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
                 const cached = readOnlyCache.get(cacheKey)!;
                 prefetchedReadOnly.set(idx, {
@@ -7798,19 +7922,20 @@ export default function App() {
                 const rawPrefetchRepo =
                   typeof tcItem.args?.repo === 'string' && tcItem.args.repo.trim()
                     ? tcItem.args.repo
-                    : prefetchProj.remoteRepo;
+                    : execTargetProj.remoteRepo;
                 const effectiveArgs =
                   tcItem.name === 'git_ci_status' && rawPrefetchRepo
                     ? { ...tcItem.args, repo: normalizeRemoteRepoInput(rawPrefetchRepo) }
                     : tcItem.args;
                 const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                  projectId: prefetchProj.id,
+                  projectId: execTargetProj.id,
                   policy: prefetchProj.policy,
                   toolName: tcItem.name,
                   args: effectiveArgs,
                   allowLocalShell: settingsRef.current.allowLocalShellTool,
                   shellApproved: false,
-                  trustedAutoRelease: Boolean(prefetchProj.trustedAutoRelease),
+                  trustedAutoRelease: Boolean(execTargetProj.trustedAutoRelease),
+                  crossProjectReadOnly: crossReadOnlyEnforced,
                   gitService: settingsRef.current.gitService || 'github',
                   gitServiceUrl: settingsRef.current.gitServiceUrl || null,
                   gitServiceToken: settingsRef.current.gitServiceToken || null,
@@ -7931,98 +8056,145 @@ export default function App() {
             }
           }
         }
-        // 3. Shell tool guarded by ShellGuard & per-project permissions
-        else if (tc.name === 'project_run_command') {
-          const rawCmd = String(tc.args.command ?? tc.args.cmd ?? tc.args.script ?? '');
-          const projectPerms = normalizeProjectPermissions(
-            curProj.permissions,
-            curProj.trustedAutoRelease,
-          );
-          const assessment = assessShellCommand(rawCmd, {
-            policy: curProj.policy,
-            allowLocalShellTool: settingsRef.current.allowLocalShellTool,
-            source: 'agent',
-            permissions: projectPerms,
+        // 2.5 Cross-project workspace listing
+        else if (tc.name === 'workspace_list_projects') {
+          execResult = executeWorkspaceListProjectsTool({
+            currentProject: curProj,
+            allProjects: projectsRef.current,
           });
-          if (assessment.decision === 'block') {
+        }
+        // 3. Shell tool guarded by ShellGuard, cross-access & per-project permissions
+        else if (tc.name === 'project_run_command') {
+          const resolvedShellProj = resolveTargetProjectFromArgs({
+            args: tc.args,
+            currentProject: curProj,
+            allProjects: projectsRef.current,
+          });
+          if (!resolvedShellProj.targetProject) {
             execResult = {
-              status: 'blocked',
+              status: 'error',
               tool_name: tc.name,
-              summary: assessment.title,
-              output: assessment.workaroundHint
-                ? `${assessment.reason}\n${assessment.workaroundHint}`
-                : assessment.reason,
+              summary: 'Целевой проект не найден',
+              output: resolvedShellProj.error ?? 'Проект не найден.',
             };
-          } else if (assessment.decision === 'approval') {
-            const apprId = `appr-${Date.now()}-${tIdx}`;
-            setProjects((prev) =>
-              prev.map((p) =>
-                p.id === curProj.id
-                  ? {
-                      ...p,
-                      approvals: [
-                        ...p.approvals,
-                        {
-                          id: apprId,
-                          title: assessment.title,
-                          command: assessment.normalizedCommand,
-                          reason: assessment.reason,
-                          severity: assessment.severity,
-                          status: 'pending',
-                        },
-                      ],
-                    }
-                  : p,
-              ),
-            );
-            execResult = {
-              status: 'blocked',
-              tool_name: tc.name,
-              summary: `Ожидается подтверждение пользователя (${assessment.title})`,
-              output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения. Дождитесь одобрения пользователя или предложите ручной скрипт.`,
-            };
-            playUiSound('approval_needed', settingsRef.current.soundsEnabled);
-            dispatchDesktopNotification(
-              `mwai · Требуется подтверждение`,
-              assessment.normalizedCommand,
-              settingsRef.current.notificationsEnabled,
-            );
-            void dispatchTriggerEvent({
-              kind: 'agent_approval_needed',
-              projectId: curProj.id,
-              projectName: curProj.name,
-              title: assessment.title,
-              summary: `Команда ожидает подтверждения: ${assessment.normalizedCommand}\n${assessment.reason}`,
-            });
           } else {
-            try {
-              const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                projectId: curProj.id,
-                policy: curProj.policy,
-                toolName: tc.name,
-                args: tc.args,
-                allowLocalShell: true,
-                shellApproved: true,
-                trustedAutoRelease:
-                  Boolean(curProj.trustedAutoRelease) ||
-                  projectPerms.githubWrite === 'allow',
-                gitService: settingsRef.current.gitService || 'github',
-                gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                gitServiceToken: settingsRef.current.gitServiceToken || null,
-              });
-              execResult = res || {
-                status: 'error',
-                tool_name: tc.name,
-                summary: 'Пустой ответ от диспетчера инструментов',
-                output: '',
-              };
-            } catch (err) {
+            const shellTargetProj = resolvedShellProj.targetProject;
+            const crossShellEval = evaluateCrossProjectToolAccess({
+              currentProject: curProj,
+              targetProject: shellTargetProj,
+              toolName: tc.name,
+              args: tc.args,
+            });
+            if (!crossShellEval.allowed) {
               execResult = {
-                status: 'error',
+                status: 'blocked',
                 tool_name: tc.name,
-                summary: `Ошибка выполнения ${tc.name}`,
-                output: formatError(err, 'unknown error'),
+                summary: 'Команда в другом проекте заблокирована',
+                output: crossShellEval.reason ?? 'Доступ к выполнению команд в другом проекте запрещён.',
               };
+            } else {
+              const rawCmd = String(tc.args.command ?? tc.args.cmd ?? tc.args.script ?? '');
+              const targetPerms = normalizeProjectPermissions(
+                shellTargetProj.permissions,
+                shellTargetProj.trustedAutoRelease,
+              );
+              const assessment = assessShellCommand(rawCmd, {
+                policy: curProj.policy,
+                allowLocalShellTool: settingsRef.current.allowLocalShellTool,
+                source: 'agent',
+                permissions: targetPerms,
+              });
+              if (assessment.decision === 'block') {
+                execResult = {
+                  status: 'blocked',
+                  tool_name: tc.name,
+                  summary: assessment.title,
+                  output: assessment.workaroundHint
+                    ? `${assessment.reason}\n${assessment.workaroundHint}`
+                    : assessment.reason,
+                };
+              } else if (assessment.decision === 'approval') {
+                const apprId = `appr-${Date.now()}-${tIdx}`;
+                const targetSuffix = resolvedShellProj.isCrossProject
+                  ? ` [${shellTargetProj.name}]`
+                  : '';
+                setProjects((prev) =>
+                  prev.map((p) =>
+                    p.id === curProj.id
+                      ? {
+                          ...p,
+                          approvals: [
+                            ...p.approvals,
+                            {
+                              id: apprId,
+                              title: `${assessment.title}${targetSuffix}`,
+                              command: assessment.normalizedCommand,
+                              reason: assessment.reason,
+                              severity: assessment.severity,
+                              status: 'pending',
+                              toolCall: resolvedShellProj.isCrossProject
+                                ? {
+                                    name: tc.name,
+                                    args: { ...tc.args, project_id: shellTargetProj.id },
+                                  }
+                                : undefined,
+                            },
+                          ],
+                        }
+                      : p,
+                  ),
+                );
+                execResult = {
+                  status: 'blocked',
+                  tool_name: tc.name,
+                  summary: `Ожидается подтверждение пользователя (${assessment.title}${targetSuffix})`,
+                  output: `Команда \`${assessment.normalizedCommand}\` отправлена в баннер подтверждения. Дождитесь одобрения пользователя или предложите ручной скрипт.`,
+                };
+                playUiSound('approval_needed', settingsRef.current.soundsEnabled);
+                dispatchDesktopNotification(
+                  `mwai · Требуется подтверждение`,
+                  assessment.normalizedCommand,
+                  settingsRef.current.notificationsEnabled,
+                );
+                void dispatchTriggerEvent({
+                  kind: 'agent_approval_needed',
+                  projectId: curProj.id,
+                  projectName: curProj.name,
+                  title: assessment.title,
+                  summary: `Команда ожидает подтверждения: ${assessment.normalizedCommand}\n${assessment.reason}`,
+                });
+              } else {
+                try {
+                  const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                    projectId: shellTargetProj.id,
+                    policy: curProj.policy,
+                    toolName: tc.name,
+                    args: tc.args,
+                    allowLocalShell: true,
+                    shellApproved: true,
+                    trustedAutoRelease:
+                      Boolean(shellTargetProj.trustedAutoRelease) ||
+                      targetPerms.githubWrite === 'allow',
+                    crossProjectReadOnly: crossShellEval.readOnlyEnforced,
+                    gitService: settingsRef.current.gitService || 'github',
+                    gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                    gitServiceToken: settingsRef.current.gitServiceToken || null,
+                  });
+                  execResult = res || {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: 'Пустой ответ от диспетчера инструментов',
+                    output: '',
+                  };
+                } catch (err) {
+                  execResult = {
+                    status: 'error',
+                    tool_name: tc.name,
+                    summary: `Ошибка выполнения ${tc.name}`,
+                    output: formatError(err, 'unknown error'),
+                  };
+                }
+              }
             }
           }
         }
@@ -8115,7 +8287,7 @@ export default function App() {
             output: summary,
           };
         }
-        // 4. MCP & Native Rust Project/Git tools
+        // 4. MCP & Native Rust Project/Git/Remote-Repo tools
         else {
           const mcpParsed = parseMcpAgentToolName(tc.name);
           if (mcpParsed) {
@@ -8149,163 +8321,263 @@ export default function App() {
               };
             }
           } else {
-            const projectPerms = normalizeProjectPermissions(
-              curProj.permissions,
-              curProj.trustedAutoRelease,
-            );
-            const rawExecRepo =
-              typeof tc.args?.repo === 'string' && tc.args.repo.trim()
-                ? tc.args.repo
-                : curProj.remoteRepo;
-            const defaultSepGitBase = settingsRef.current.defaultSeparateGitDir?.trim();
-            const shouldUseDefaultSeparateGit =
-              tc.name === 'git_init' &&
-              settingsRef.current.defaultGitStorageMode === 'separate_dir' &&
-              Boolean(defaultSepGitBase) &&
-              !String(tc.args?.separate_git_dir ?? tc.args?.separateGitDir ?? '').trim();
-            const autoSepGitDir = shouldUseDefaultSeparateGit && defaultSepGitBase
-              ? joinProjectPath(
-                  defaultSepGitBase,
-                  `${curProj.name.trim().replace(/[^a-zA-Z0-9._-]+/g, '-') || curProj.id}.git`,
-                )
-              : null;
-            const effectiveArgs =
-              (tc.name === 'git_ci_status' ||
-                tc.name === 'git_ci_wait' ||
-                tc.name === 'github_repo_manage') &&
-              rawExecRepo
-                ? { ...tc.args, repo: normalizeRemoteRepoInput(rawExecRepo) }
-                : tc.name === 'github_repo_find' &&
-                    !tc.args?.name &&
-                    !tc.args?.repo &&
-                    !tc.args?.project_name
-                  ? { ...tc.args, name: curProj.remoteRepo || curProj.name }
-                  : autoSepGitDir
-                    ? { ...tc.args, separate_git_dir: autoSepGitDir }
-                    : tc.args;
+            const isRemoteOnlyTool = REMOTE_ONLY_TOOL_NAMES.has(tc.name);
+            const isRemoteOrGithubTool = REMOTE_OR_GITHUB_TOOL_NAMES.has(tc.name);
+            let execTargetProj = curProj;
+            let resolvedIsCrossProject = false;
+            let crossReadOnlyEnforced =
+              curProj.policy === 'plan' || curProj.policy === 'watch';
 
-            const permEval = evaluateAgentToolPermission({
-              toolName: tc.name,
-              args: effectiveArgs,
-              permissions: projectPerms,
-              trustedAutoRelease: curProj.trustedAutoRelease,
-              policy: curProj.policy,
-            });
-            if (permEval.decision === 'deny') {
-              execResult = {
-                status: 'blocked',
-                tool_name: tc.name,
-                summary: permEval.title,
-                output: permEval.workaroundHint
-                  ? `${permEval.reason}\n${permEval.workaroundHint}`
-                  : permEval.reason,
-              };
-            } else if (permEval.decision === 'ask') {
-              const apprId = `appr-tool-${Date.now()}-${tIdx}`;
-              const displayCmd = `${tc.name} ${JSON.stringify(effectiveArgs).slice(0, 140)}`;
-              setProjects((prev) =>
-                prev.map((p) =>
-                  p.id === curProj.id
-                    ? {
-                        ...p,
-                        approvals: [
-                          ...p.approvals,
-                          {
-                            id: apprId,
-                            title: permEval.title,
-                            command: displayCmd,
-                            reason: permEval.reason,
-                            severity: permEval.severity,
-                            status: 'pending',
-                            toolCall: {
-                              name: tc.name,
-                              args: effectiveArgs,
-                            },
-                          },
-                        ],
-                      }
-                    : p,
-                ),
-              );
-              execResult = {
-                status: 'blocked',
-                tool_name: tc.name,
-                summary: `Ожидается подтверждение пользователя (${permEval.title})`,
-                output: `Инструмент \`${tc.name}\` отправлен в баннер подтверждения. Дождитесь одобрения пользователя.`,
-              };
-              playUiSound('approval_needed', settingsRef.current.soundsEnabled);
-              dispatchDesktopNotification(
-                `mwai · Требуется подтверждение`,
-                `${permEval.title}: ${tc.name}`,
-                settingsRef.current.notificationsEnabled,
-              );
-              void dispatchTriggerEvent({
-                kind: 'agent_approval_needed',
-                projectId: curProj.id,
-                projectName: curProj.name,
-                title: permEval.title,
-                summary: `Инструмент ${tc.name} ожидает подтверждения.\n${permEval.reason}`,
+            let earlyBlockedResult: AgentToolExecutionResult | null = null;
+            if (!isRemoteOnlyTool) {
+              const resolvedProj = resolveTargetProjectFromArgs({
+                args: tc.args,
+                currentProject: curProj,
+                allProjects: projectsRef.current,
               });
-            } else {
-              const cacheKey = buildToolCallSignature(tc.name, effectiveArgs);
-              const prefetched = prefetchedReadOnly.get(tIdx);
-              if (prefetched) {
-                execResult = prefetched;
-              } else if (tc.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
-                const cached = readOnlyCache.get(cacheKey)!;
-                execResult = {
-                  ...cached,
-                  summary: `${cached.summary} (кэш текущего прогона)`,
+              if (!resolvedProj.targetProject) {
+                earlyBlockedResult = {
+                  status: 'error',
+                  tool_name: tc.name,
+                  summary: 'Целевой проект не найден',
+                  output: resolvedProj.error ?? 'Указанный проект не найден.',
                 };
               } else {
-                try {
-                  const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                    projectId: curProj.id,
-                    policy: curProj.policy,
-                    toolName: tc.name,
-                    args: effectiveArgs,
-                    allowLocalShell: settingsRef.current.allowLocalShellTool,
-                    shellApproved: true,
-                    trustedAutoRelease:
-                      Boolean(curProj.trustedAutoRelease) ||
-                      projectPerms.githubWrite === 'allow' ||
-                      projectPerms.gitLocalWrite === 'allow',
-                    gitService: settingsRef.current.gitService || 'github',
-                    gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                    gitServiceToken: settingsRef.current.gitServiceToken || null,
-                  });
-                  execResult = res || {
-                    status: 'error',
+                const crossEval = evaluateCrossProjectToolAccess({
+                  currentProject: curProj,
+                  targetProject: resolvedProj.targetProject,
+                  toolName: tc.name,
+                  args: tc.args,
+                });
+                if (!crossEval.allowed) {
+                  earlyBlockedResult = {
+                    status: 'blocked',
                     tool_name: tc.name,
-                    summary: 'Пустой ответ от диспетчера инструментов',
-                    output: '',
+                    summary: 'Заблокировано настройками межпроектного доступа',
+                    output: crossEval.reason ?? 'Доступ к другому проекту запрещён.',
                   };
-                  if (tc.name === 'project_read_file' && execResult.status === 'ok') {
-                    readOnlyCache.set(cacheKey, execResult);
-                  }
-                  // Auto-link project.remoteRepo when github_repo_create or github_repo_find(link_remote) succeeds
-                  if (
-                    execResult.status === 'ok' &&
-                    (tc.name === 'github_repo_create' ||
-                      (tc.name === 'github_repo_find' && Boolean(effectiveArgs?.link_remote)))
-                  ) {
-                    const match = execResult.output.match(/REPO_FULL_NAME:\s*([^\s\r\n]+)/i);
-                    const linkedSlug = match?.[1]?.trim();
-                    if (linkedSlug) {
-                      setProjects((prev) =>
-                        prev.map((p) =>
-                          p.id === curProj.id ? { ...p, remoteRepo: linkedSlug } : p,
-                        ),
-                      );
+                } else {
+                  execTargetProj = resolvedProj.targetProject;
+                  resolvedIsCrossProject = resolvedProj.isCrossProject;
+                  crossReadOnlyEnforced = crossEval.readOnlyEnforced;
+                }
+              }
+            }
+
+            if (!earlyBlockedResult && isRemoteOrGithubTool) {
+              const explicitRepo =
+                typeof tc.args?.repo === 'string' && tc.args.repo.trim()
+                  ? tc.args.repo
+                  : tc.name === 'github_repo_create' && typeof tc.args?.name === 'string' && tc.args.name.includes('/')
+                    ? tc.args.name
+                    : undefined;
+              const remoteEval = evaluateRemoteRepoAccess({
+                currentProject: curProj,
+                requestedRepo: explicitRepo,
+                toolName: tc.name,
+                args: tc.args,
+              });
+              if (!remoteEval.allowed) {
+                earlyBlockedResult = {
+                  status: 'blocked',
+                  tool_name: tc.name,
+                  summary: 'Заблокировано настройками доступа к репозиториям',
+                  output: remoteEval.reason ?? 'Доступ к стороннему репозиторию запрещён.',
+                };
+              } else {
+                crossReadOnlyEnforced = crossReadOnlyEnforced || remoteEval.readOnlyEnforced;
+              }
+            }
+
+            if (earlyBlockedResult) {
+              execResult = earlyBlockedResult;
+            } else {
+              const projectPerms = normalizeProjectPermissions(
+                resolvedIsCrossProject ? execTargetProj.permissions : curProj.permissions,
+                resolvedIsCrossProject ? execTargetProj.trustedAutoRelease : curProj.trustedAutoRelease,
+              );
+              const rawExecRepo =
+                typeof tc.args?.repo === 'string' && tc.args.repo.trim()
+                  ? tc.args.repo
+                  : execTargetProj.remoteRepo;
+              const defaultSepGitBase = settingsRef.current.defaultSeparateGitDir?.trim();
+              const shouldUseDefaultSeparateGit =
+                tc.name === 'git_init' &&
+                settingsRef.current.defaultGitStorageMode === 'separate_dir' &&
+                Boolean(defaultSepGitBase) &&
+                !String(tc.args?.separate_git_dir ?? tc.args?.separateGitDir ?? '').trim();
+              const autoSepGitDir = shouldUseDefaultSeparateGit && defaultSepGitBase
+                ? joinProjectPath(
+                    defaultSepGitBase,
+                    `${execTargetProj.name.trim().replace(/[^a-zA-Z0-9._-]+/g, '-') || execTargetProj.id}.git`,
+                  )
+                : null;
+              const effectiveArgs =
+                (tc.name === 'git_ci_status' ||
+                  tc.name === 'git_ci_wait' ||
+                  tc.name === 'github_repo_manage') &&
+                rawExecRepo
+                  ? { ...tc.args, repo: normalizeRemoteRepoInput(rawExecRepo) }
+                  : tc.name === 'github_repo_find' &&
+                      !tc.args?.name &&
+                      !tc.args?.repo &&
+                      !tc.args?.project_name
+                    ? { ...tc.args, name: execTargetProj.remoteRepo || execTargetProj.name }
+                    : autoSepGitDir
+                      ? { ...tc.args, separate_git_dir: autoSepGitDir }
+                      : tc.args;
+
+              const permEval = evaluateAgentToolPermission({
+                toolName: tc.name,
+                args: effectiveArgs,
+                permissions: projectPerms,
+                trustedAutoRelease: execTargetProj.trustedAutoRelease,
+                policy: curProj.policy,
+              });
+              if (permEval.decision === 'deny') {
+                execResult = {
+                  status: 'blocked',
+                  tool_name: tc.name,
+                  summary: permEval.title,
+                  output: permEval.workaroundHint
+                    ? `${permEval.reason}\n${permEval.workaroundHint}`
+                    : permEval.reason,
+                };
+              } else if (permEval.decision === 'ask') {
+                const apprId = `appr-tool-${Date.now()}-${tIdx}`;
+                const displayCmd = `${tc.name} ${JSON.stringify(effectiveArgs).slice(0, 140)}`;
+                const storedArgs =
+                  resolvedIsCrossProject && !effectiveArgs?.project_id
+                    ? { ...effectiveArgs, project_id: execTargetProj.id }
+                    : effectiveArgs;
+                setProjects((prev) =>
+                  prev.map((p) =>
+                    p.id === curProj.id
+                      ? {
+                          ...p,
+                          approvals: [
+                            ...p.approvals,
+                            {
+                              id: apprId,
+                              title: resolvedIsCrossProject
+                                ? `${permEval.title} [${execTargetProj.name}]`
+                                : permEval.title,
+                              command: displayCmd,
+                              reason: permEval.reason,
+                              severity: permEval.severity,
+                              status: 'pending',
+                              toolCall: {
+                                name: tc.name,
+                                args: storedArgs,
+                              },
+                            },
+                          ],
+                        }
+                      : p,
+                  ),
+                );
+                execResult = {
+                  status: 'blocked',
+                  tool_name: tc.name,
+                  summary: `Ожидается подтверждение пользователя (${permEval.title})`,
+                  output: `Инструмент \`${tc.name}\` отправлен в баннер подтверждения. Дождитесь одобрения пользователя.`,
+                };
+                playUiSound('approval_needed', settingsRef.current.soundsEnabled);
+                dispatchDesktopNotification(
+                  `mwai · Требуется подтверждение`,
+                  `${permEval.title}: ${tc.name}`,
+                  settingsRef.current.notificationsEnabled,
+                );
+                void dispatchTriggerEvent({
+                  kind: 'agent_approval_needed',
+                  projectId: curProj.id,
+                  projectName: curProj.name,
+                  title: permEval.title,
+                  summary: `Инструмент ${tc.name} ожидает подтверждения.\n${permEval.reason}`,
+                });
+              } else {
+                const cacheKey = `${execTargetProj.id}::${buildToolCallSignature(tc.name, effectiveArgs)}`;
+                const prefetched = prefetchedReadOnly.get(tIdx);
+                if (prefetched) {
+                  execResult = prefetched;
+                } else if (tc.name === 'project_read_file' && readOnlyCache.has(cacheKey)) {
+                  const cached = readOnlyCache.get(cacheKey)!;
+                  execResult = {
+                    ...cached,
+                    summary: `${cached.summary} (кэш текущего прогона)`,
+                  };
+                } else if (!isTauriRuntime()) {
+                  if (isRemoteOnlyTool) {
+                    execResult = await executeRemoteRepoToolWeb({
+                      toolName: tc.name,
+                      args: effectiveArgs,
+                      currentProject: curProj,
+                      gitService: settingsRef.current.gitService || 'github',
+                      gitServiceUrl: settingsRef.current.gitServiceUrl || undefined,
+                      gitServiceToken: settingsRef.current.gitServiceToken || undefined,
+                    });
+                  } else {
+                    execResult = executePreviewCrossProjectTool({
+                      targetProject: execTargetProj,
+                      toolName: tc.name,
+                      args: effectiveArgs,
+                    });
+                    if (tc.name === 'project_read_file' && execResult.status === 'ok') {
+                      readOnlyCache.set(cacheKey, execResult);
                     }
                   }
-                } catch (err) {
-                  execResult = {
-                    status: 'error',
-                    tool_name: tc.name,
-                    summary: `Ошибка выполнения ${tc.name}`,
-                    output: formatError(err, 'unknown error'),
-                  };
+                } else {
+                  try {
+                    const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                      projectId: execTargetProj.id,
+                      policy: curProj.policy,
+                      toolName: tc.name,
+                      args: effectiveArgs,
+                      allowLocalShell: settingsRef.current.allowLocalShellTool,
+                      shellApproved: true,
+                      trustedAutoRelease:
+                        Boolean(execTargetProj.trustedAutoRelease) ||
+                        projectPerms.githubWrite === 'allow' ||
+                        projectPerms.gitLocalWrite === 'allow',
+                      crossProjectReadOnly: crossReadOnlyEnforced,
+                      gitService: settingsRef.current.gitService || 'github',
+                      gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                      gitServiceToken: settingsRef.current.gitServiceToken || null,
+                    });
+                    execResult = res || {
+                      status: 'error',
+                      tool_name: tc.name,
+                      summary: 'Пустой ответ от диспетчера инструментов',
+                      output: '',
+                    };
+                    if (tc.name === 'project_read_file' && execResult.status === 'ok') {
+                      readOnlyCache.set(cacheKey, execResult);
+                    }
+                    // Auto-link project.remoteRepo when github_repo_create or github_repo_find(link_remote) succeeds
+                    if (
+                      execResult.status === 'ok' &&
+                      !resolvedIsCrossProject &&
+                      (tc.name === 'github_repo_create' ||
+                        (tc.name === 'github_repo_find' && Boolean(effectiveArgs?.link_remote)))
+                    ) {
+                      const match = execResult.output.match(/REPO_FULL_NAME:\s*([^\s\r\n]+)/i);
+                      const linkedSlug = match?.[1]?.trim();
+                      if (linkedSlug) {
+                        setProjects((prev) =>
+                          prev.map((p) =>
+                            p.id === curProj.id ? { ...p, remoteRepo: linkedSlug } : p,
+                          ),
+                        );
+                      }
+                    }
+                  } catch (err) {
+                    execResult = {
+                      status: 'error',
+                      tool_name: tc.name,
+                      summary: `Ошибка выполнения ${tc.name}`,
+                      output: formatError(err, 'unknown error'),
+                    };
+                  }
                 }
               }
             }
@@ -12816,17 +13088,47 @@ export default function App() {
     if (decision === 'approved' && target?.toolCall) {
       const approvedTool = target.toolCall;
       const curProj = projectsRef.current.find((p) => p.id === projId);
+      const resolvedTarget = curProj
+        ? resolveTargetProjectFromArgs({
+            args: approvedTool.args,
+            currentProject: curProj,
+            allProjects: projectsRef.current,
+          }).targetProject ?? curProj
+        : null;
+      const crossEval =
+        curProj && resolvedTarget
+          ? evaluateCrossProjectToolAccess({
+              currentProject: curProj,
+              targetProject: resolvedTarget,
+              toolName: approvedTool.name,
+              args: approvedTool.args,
+            })
+          : null;
+      const remoteEval = curProj
+        ? evaluateRemoteRepoAccess({
+            currentProject: curProj,
+            requestedRepo:
+              typeof approvedTool.args?.repo === 'string' && approvedTool.args.repo.trim()
+                ? approvedTool.args.repo
+                : undefined,
+            toolName: approvedTool.name,
+            args: approvedTool.args,
+          })
+        : null;
+      const targetId = resolvedTarget?.id ?? projId;
+      const crossReadOnly = Boolean(crossEval?.readOnlyEnforced || remoteEval?.readOnlyEnforced);
       showToast(`Одобрено и запущено: ${approvedTool.name}`);
       void (async () => {
         try {
           const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-            projectId: projId,
+            projectId: targetId,
             policy: curProj?.policy ?? 'auto',
             toolName: approvedTool.name,
             args: approvedTool.args,
             allowLocalShell: true,
             shellApproved: true,
             trustedAutoRelease: true,
+            crossProjectReadOnly: crossReadOnly,
             gitService: settingsRef.current.gitService || 'github',
             gitServiceUrl: settingsRef.current.gitServiceUrl || null,
             gitServiceToken: settingsRef.current.gitServiceToken || null,
@@ -13220,15 +13522,46 @@ export default function App() {
     }
   };
 
+  const handleListRemoteUserRepos = async (opts?: {
+    query?: string;
+    limit?: number;
+  }): Promise<RemoteGitRepoSummary[]> => {
+    const svc = settingsRef.current.gitService || 'github';
+    const svcUrl = settingsRef.current.gitServiceUrl || undefined;
+    const tok = settingsRef.current.gitServiceToken || undefined;
+    if (isTauriRuntime()) {
+      const res = await invokeBackend<RemoteGitRepoSummary[]>('list_user_git_repos', {
+        gitService: svc,
+        gitServiceUrl: svcUrl ?? null,
+        gitServiceToken: tok ?? null,
+        query: opts?.query ?? null,
+        limit: opts?.limit ?? 60,
+      });
+      if (res) return res;
+    }
+    return fetchUserRemoteReposApi({
+      gitService: svc,
+      gitServiceUrl: svcUrl,
+      gitServiceToken: tok,
+      query: opts?.query,
+      limit: opts?.limit ?? 60,
+    });
+  };
+
   const handleCreateProject = (data: {
     name: string;
     rootPath: string;
     gitDirOverride?: string;
     remoteRepo?: string;
     initialPolicy?: AgentPolicy;
+    crossAccess?: CrossProjectAccessConfig;
   }) => {
+    const normCross = data.crossAccess
+      ? normalizeCrossAccessConfig(data.crossAccess)
+      : undefined;
+    const isManager = isCrossProjectManagerMode(normCross);
     const resolvedPolicy: AgentPolicy =
-      data.initialPolicy || (data.rootPath.trim() ? 'auto' : 'watch');
+      data.initialPolicy || (data.rootPath.trim() || isManager ? 'auto' : 'watch');
     if (isTauriRuntime()) {
       void (async () => {
         try {
@@ -13238,12 +13571,14 @@ export default function App() {
             gitDirOverride: data.gitDirOverride || null,
             remoteRepo: data.remoteRepo || null,
             initialPolicy: resolvedPolicy,
+            crossAccess: normCross ?? null,
           });
           if (!created) throw new Error('Backend не вернул проект');
           const nextProj: ProjectSession = {
             ...mapRustProjectToUi(created),
             remoteRepo: data.remoteRepo || created.remote_repo || undefined,
             policy: resolvedPolicy,
+            crossAccess: normCross ?? created.cross_access ?? undefined,
             watchConfig: createDefaultWatchConfig(),
             watchState: createDefaultWatchState(),
           };
@@ -13251,9 +13586,11 @@ export default function App() {
           setActiveProjectId(nextProj.id);
           setMode('agent');
           showToast(
-            resolvedPolicy === 'watch'
-              ? `Watch-проект «${nextProj.name}» добавлен`
-              : `Проект «${nextProj.name}» сохранён`,
+            isManager
+              ? `Менеджер проектов «${nextProj.name}» добавлен`
+              : resolvedPolicy === 'watch'
+                ? `Watch-проект «${nextProj.name}» добавлен`
+                : `Проект «${nextProj.name}» сохранён`,
           );
           if (nextProj.rootPath.trim()) {
             void hydrateProjectDetails(nextProj.id);
@@ -13276,6 +13613,7 @@ export default function App() {
       gitBranch: 'main',
       gitDirOverride: data.gitDirOverride,
       policy: resolvedPolicy,
+      crossAccess: normCross,
       hasAgentsMd: false,
       agentsFilesCount: 0,
       previewRunning: false,
@@ -13296,10 +13634,15 @@ export default function App() {
       approvals: [],
       ptyLines: hasRoot
         ? [`$ cd "${data.rootPath}"`, 'Готово к работе в режиме Агент']
-        : [
-            `Watch-проект без локальной папки${data.remoteRepo ? ` (${data.remoteRepo})` : ''}`,
-            'Режим «Только чтение»: локальные правки и shell отключены.',
-          ],
+        : isManager
+          ? [
+              `Менеджер проектов «${data.name}» (доступ: проекты=${normCross?.projectsScope}, репо=${normCross?.remoteReposEnabled ? normCross.remoteReposScope : 'откл.'})`,
+              'Используйте workspace_list_projects и remote_repo_* / project_* с параметром "project".',
+            ]
+          : [
+              `Watch-проект без локальной папки${data.remoteRepo ? ` (${data.remoteRepo})` : ''}`,
+              'Режим «Только чтение»: локальные правки и shell отключены.',
+            ],
       watchConfig: createDefaultWatchConfig(),
       watchState: createDefaultWatchState(),
     };
@@ -13307,9 +13650,11 @@ export default function App() {
     setActiveProjectId(nextProj.id);
     setMode('agent');
     showToast(
-      resolvedPolicy === 'watch'
-        ? `Watch-проект «${data.name}» добавлен`
-        : `Проект «${data.name}» добавлен`,
+      isManager
+        ? `Менеджер проектов «${data.name}» добавлен`
+        : resolvedPolicy === 'watch'
+          ? `Watch-проект «${data.name}» добавлен`
+          : `Проект «${data.name}» добавлен`,
     );
   };
 
@@ -14097,11 +14442,15 @@ export default function App() {
       <ProjectPickerModal
         open={projectPickerOpen}
         onClose={() => setProjectPickerOpen(false)}
+        allProjects={projects}
+        onListRemoteUserRepos={handleListRemoteUserRepos}
         onCreateProject={handleCreateProject}
       />
 
       <ProjectSettingsModal
         project={editingProject}
+        allProjects={projects}
+        onListRemoteUserRepos={handleListRemoteUserRepos}
         onClose={() => setEditingProject(null)}
         onOpenFolderInExplorer={(proj) => handleOpenPathInSystem(proj.rootPath)}
         onOpenExternalUrl={(url) => {
@@ -14270,6 +14619,7 @@ export default function App() {
                 policy: patch.policy,
                 trustedAutoRelease: patch.trustedAutoRelease,
                 permissions: patch.permissions,
+                crossAccess: patch.crossAccess,
                 watchConfig: nextWatchConfig,
                 watchState: nextWatchState,
                 platformPaths: nextPlatformPaths,
@@ -14287,6 +14637,7 @@ export default function App() {
                 gitDirOverride: patch.gitDirOverride ?? null,
                 remoteRepo: patch.remoteRepo ?? null,
                 policy: patch.policy,
+                crossAccess: patch.crossAccess ?? null,
               });
             } catch (err) {
               appendLog(
@@ -14686,7 +15037,7 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-5 left-1/2 z-[80] -translate-x-1/2 max-w-[calc(100vw-2rem)] break-words rounded-lg border border-slate-700 bg-slate-900/95 backdrop-blur-md px-4 py-2 text-center text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800/95 mwai-anim-pop-up-in"
+          className="pointer-events-none fixed bottom-5 left-1/2 z-[80] -translate-x-1/2 max-w-[calc(100vw-2rem)] break-words rounded-lg border border-slate-700 bg-slate-900/95 backdrop-blur-md px-4 py-2 text-center text-xs font-medium text-slate-100 shadow-lg dark:border-slate-700 dark:bg-slate-800/95 mwai-anim-pop-up-in"
         >
           {toast}
         </div>

@@ -148,6 +148,10 @@ const GITHUB_MANAGE_READ_ACTIONS = new Set([
   'get_pull',
   'list_workflows',
   'list_runs',
+  'list_user_repos',
+  'list_files',
+  'read_file',
+  'search_code',
 ]);
 
 const GITHUB_MANAGE_WRITE_ACTIONS = new Set([
@@ -209,8 +213,27 @@ export function evaluateAgentToolPermission(params: {
     };
   }
 
-  // GitHub read tools
-  if (tool === 'github_repo_find' || tool === 'git_ci_status' || tool === 'git_ci_wait') {
+  // Cross-project workspace listing is always read-only
+  if (tool === 'workspace_list_projects') {
+    return {
+      decision: 'allow',
+      capability: 'readonly',
+      severity: 'amber',
+      title: 'Список проектов рабочей области',
+      reason: 'Чтение списка проектов mwai разрешено в режиме только чтения.',
+    };
+  }
+
+  // GitHub / token-backed remote repo read tools
+  if (
+    tool === 'github_repo_find' ||
+    tool === 'git_ci_status' ||
+    tool === 'git_ci_wait' ||
+    tool === 'remote_repo_list_user_repos' ||
+    tool === 'remote_repo_list_files' ||
+    tool === 'remote_repo_read_file' ||
+    tool === 'remote_repo_search_code'
+  ) {
     const level = perms.githubRead;
     if (level === 'deny') {
       return {

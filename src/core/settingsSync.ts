@@ -266,6 +266,7 @@ export function buildPortableProjectsList(
       policy: proj.policy,
       trustedAutoRelease: proj.trustedAutoRelease,
       permissions: proj.permissions ? { ...proj.permissions } : undefined,
+      crossAccess: proj.crossAccess ? { ...proj.crossAccess } : undefined,
       watchConfig: proj.watchConfig ? { ...proj.watchConfig } : undefined,
       platformPaths: Object.keys(platformPaths).length > 0 ? platformPaths : undefined,
     };
@@ -353,6 +354,7 @@ export function mergePortableProjects(
       policy: entry.policy ?? existing?.policy ?? 'auto',
       trustedAutoRelease: entry.trustedAutoRelease ?? existing?.trustedAutoRelease,
       permissions: entry.permissions ?? existing?.permissions,
+      crossAccess: entry.crossAccess ?? existing?.crossAccess,
       hasAgentsMd: existing?.hasAgentsMd ?? false,
       agentsFilesCount: existing?.agentsFilesCount ?? 0,
       agentsMdContent: existing?.agentsMdContent,
@@ -2163,7 +2165,7 @@ export function buildConflictSectionDiffs(input: {
           });
         } else if (lp && ip && stableJson(normProj(lp)) !== stableJson(normProj(ip))) {
           const describeProj = (p: PortableProjectSyncEntry) =>
-            `политика: ${p.policy}${p.trustedAutoRelease ? ', авто-релиз' : ''}${p.remoteRepo ? `, ${p.remoteRepo}` : ''}${p.description ? `, ${p.description}` : ''}`;
+            `политика: ${p.policy}${p.trustedAutoRelease ? ', авто-релиз' : ''}${p.crossAccess?.isManagerMode ? ', менеджер проектов' : ''}${p.remoteRepo ? `, ${p.remoteRepo}` : ''}${p.description ? `, ${p.description}` : ''}`;
           diffs.push({
             key: k,
             label: `Проект «${ip.name || lp.name}»`,

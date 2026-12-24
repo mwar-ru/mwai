@@ -1504,3 +1504,74 @@ test('real sync conflicts populate concrete per-field and per-item diffs for UI 
   const rulesItem = mergeRes.analysis.items.find((i) => i.id === 'rules');
   assert.ok(rulesItem?.diffs?.some((d) => d.localValue.includes('Local manual rule text') && d.incomingValue.includes('Incoming manual rule text')));
 });
+
+test('portable project sync preserves crossAccess settings and surfaces project diffs cleanly', () => {
+  const mkProj = (projectsMode: 'read' | 'read_write', allowedRemoteRepos: string[]) => ({
+    id: 'proj-mgr',
+    name: 'Manager',
+    rootPath: '',
+    gitBranch: 'main',
+    policy: 'auto' as const,
+    hasAgentsMd: false,
+    agentsFilesCount: 0,
+    previewRunning: false,
+    previewHtml: '',
+    files: [],
+    approvals: [],
+    ptyLines: [],
+    messages: [],
+    crossAccess: {
+      isManagerMode: true,
+      projectsScope: 'selected' as const,
+      allowedProjectIds: ['proj-a'],
+      projectsMode,
+      remoteReposEnabled: true,
+      remoteReposScope: 'selected' as const,
+      allowedRemoteRepos,
+      remoteReposMode: 'read' as const,
+    },
+  });
+
+  const makeSnap = (
+    projectsMode: 'read' | 'read_write',
+    allowedRemoteRepos: string[],
+    exportedAt: string,
+  ) => {
+    const p = JSON.parse(
+      buildPortableSettingsJson({
+        appVersion: '0.6.2',
+        deviceName: 'PC',
+        settings: { ...SEED_SETTINGS, platform: 'windows' },
+        providers: [],
+        mcpServers: [],
+        slashCommands: [],
+        selfLearningRules: [],
+        projects: [mkProj(projectsMode, allowedRemoteRepos)],
+      }),
+    );
+    p.exportedAt = exportedAt;
+    return p;
+  };
+
+  const base = makeSnap('read', ['mwar-ru/one'], '2026-12-24T02:00:00.000Z');
+  const incoming = makeSnap('read_write', ['mwar-ru/one', 'mwar-ru/two'], '2026-12-24T02:10:00.000Z');
+
+  // Fast-forward cleanly preserves incoming crossAccess
+  const pullRes = threeWayMergePortablePayloads({
+    basePayload: base,
+    localPayload: base,
+    incomingPayload: incoming,
+    localUpdatedAt: '2026-12-24T02:00:00.000Z',
+    targetPlatform: 'windows',
+  });
+  assert.equal(pullRes.status, 'pull_incoming');
+  const mergedProj = pullRes.mergedPayload.projects?.[0];
+  assert.ok(mergedProj);
+  assert.equal(mergedProj.crossAccess?.isManagerMode, true);
+  assert.equal(mergedProj.crossAccess?.projectsMode, 'read_write');
+  assert.deepEqual(mergedProj.crossAccess?.allowedRemoteRepos, [
+    'mwar-ru/one',
+    'mwar-ru/two',
+  ]);
+});
+

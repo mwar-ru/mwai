@@ -298,6 +298,40 @@ export interface ProjectPlatformPathsConfig {
   gitDirOverride?: string;
 }
 
+export type CrossProjectScope = 'none' | 'selected' | 'all';
+export type CrossAccessMode = 'read' | 'read_write';
+
+export interface CrossProjectAccessConfig {
+  /** Dedicated Project Manager workspace flag (can manage selected/all projects & repos). */
+  isManagerMode?: boolean;
+  /** Which other local mwai projects are visible: all (default read), selected, or none. */
+  projectsScope: CrossProjectScope;
+  /** Specific mwai project IDs allowed when projectsScope === 'selected'. */
+  allowedProjectIds?: string[];
+  /** Access level for other local mwai projects: strictly 'read' by default. */
+  projectsMode: CrossAccessMode;
+  /** Token-backed access to user's remote repositories (even if not added as mwai projects). */
+  remoteReposEnabled: boolean;
+  /** Which remote repositories are accessible via Git token: all account repos or selected list. */
+  remoteReposScope: Exclude<CrossProjectScope, 'none'>;
+  /** Normalized `owner/repo` list allowed when remoteReposScope === 'selected'. */
+  allowedRemoteRepos?: string[];
+  /** Access level for other remote repositories: strictly 'read' by default. */
+  remoteReposMode: CrossAccessMode;
+}
+
+export interface RemoteGitRepoSummary {
+  fullName: string;
+  name: string;
+  owner: string;
+  htmlUrl: string;
+  description?: string;
+  isPrivate: boolean;
+  defaultBranch: string;
+  updatedAt?: string;
+  language?: string;
+}
+
 export interface PortableProjectSyncEntry {
   id: string;
   name: string;
@@ -306,6 +340,7 @@ export interface PortableProjectSyncEntry {
   policy: AgentPolicy;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
+  crossAccess?: CrossProjectAccessConfig;
   watchConfig?: ProjectWatchConfig;
   platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
 }
@@ -322,6 +357,7 @@ export interface ProjectSession {
   policy: AgentPolicy;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
+  crossAccess?: CrossProjectAccessConfig;
   hasAgentsMd: boolean;
   agentsFilesCount: number;
   agentsMdContent?: string;

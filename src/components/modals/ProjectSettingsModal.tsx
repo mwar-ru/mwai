@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   Copy,
@@ -8,6 +8,7 @@ import {
   FolderOpen,
   GitBranch,
   Globe,
+  Layers,
   Lock,
   PlusCircle,
   RefreshCw,
@@ -17,6 +18,12 @@ import {
   Unlock,
   X,
 } from 'lucide-react';
+import {
+  createDefaultCrossAccessConfig,
+  normalizeCrossAccessConfig,
+  normalizeRemoteRepoKey,
+  normalizeRemoteRepoSlug,
+} from '../../core/crossAccess';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type { RustGitSyncStatus } from '../../core/persistence';
 import {
@@ -30,11 +37,15 @@ import {
 import { normalizeRemoteRepoInput } from '../../core/watchKnowledge';
 import type {
   AgentPolicy,
+  CrossAccessMode,
+  CrossProjectAccessConfig,
+  CrossProjectScope,
   PermissionDecisionLevel,
   ProjectAccessPermissions,
   ProjectPermissionPreset,
   ProjectSession,
   ProjectWatchConfig,
+  RemoteGitRepoSummary,
 } from '../../types/mwai';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { PathPickerInput } from '../ui/PathPickerInput';
@@ -56,6 +67,7 @@ export interface GitHubRepoSummaryResult {
 
 interface ProjectSettingsModalProps {
   project: ProjectSession | null;
+  allProjects?: ProjectSession[];
   onClose: () => void;
   onSave: (
     projectId: string,
@@ -68,9 +80,14 @@ interface ProjectSettingsModalProps {
       policy: AgentPolicy;
       trustedAutoRelease: boolean;
       permissions: ProjectAccessPermissions;
+      crossAccess: CrossProjectAccessConfig;
       watchConfig: ProjectWatchConfig;
     },
   ) => Promise<void> | void;
+  onListRemoteUserRepos?: (opts?: {
+    query?: string;
+    limit?: number;
+  }) => Promise<RemoteGitRepoSummary[]>;
   onOpenFolderInExplorer?: (project: ProjectSession) => void;
   onOpenExternalUrl?: (url: string) => void;
   onInspectGitSync?: (params: {
@@ -166,8 +183,10 @@ function buildRemoteRepoUrl(raw?: string): string | null {
 
 export function ProjectSettingsModal({
   project,
+  allProjects = [],
   onClose,
   onSave,
+  onListRemoteUserRepos,
   onOpenFolderInExplorer,
   onOpenExternalUrl,
   onInspectGitSync,
@@ -185,6 +204,14 @@ export function ProjectSettingsModal({
   const [permissions, setPermissions] = useState<ProjectAccessPermissions>(() =>
     normalizeProjectPermissions(undefined, false),
   );
+  const [crossAccess, setCrossAccess] = useState<CrossProjectAccessConfig>(() =>
+    createDefaultCrossAccessConfig(),
+  );
+  const [availableRemoteRepos, setAvailableRemoteRepos] = useState<RemoteGitRepoSummary[]>([]);
+  const [remoteReposBusy, setRemoteReposBusy] = useState(false);
+  const [remoteReposError, setRemoteReposError] = useState<string | null>(null);
+  const [remoteRepoFilter, setRemoteRepoFilter] = useState('');
+  const [manualRemoteRepoInput, setManualRemoteRepoInput] = useState('');
   const [watchIntervalSec, setWatchIntervalSec] = useState(60);
   const [watchCi, setWatchCi] = useState(true);
   const [watchGit, setWatchGit] = useState(true);
@@ -203,6 +230,8 @@ export function ProjectSettingsModal({
     text: string;
   } | null>(null);
   const backdropClose = useSafeBackdropClose(onClose);
+  const inspectGitSyncRef = useRef(onInspectGitSync);
+  inspectGitSyncRef.current = onInspectGitSync;
 
   useEffect(() => {
     if (!project) return;
@@ -221,6 +250,10 @@ export function ProjectSettingsModal({
       Boolean(project.trustedAutoRelease) ||
         (normalizedPerms.githubWrite === 'allow' && normalizedPerms.gitLocalWrite === 'allow'),
     );
+    setCrossAccess(normalizeCrossAccessConfig(project.crossAccess));
+    setRemoteReposError(null);
+    setRemoteRepoFilter('');
+    setManualRemoteRepoInput('');
     setWatchIntervalSec(project.watchConfig?.intervalSec ?? 60);
     setWatchCi(project.watchConfig?.watchCi ?? true);
     setWatchGit(project.watchConfig?.watchGit ?? true);
@@ -232,9 +265,10 @@ export function ProjectSettingsModal({
     setGitSyncError(null);
     setGithubFeedback(null);
 
-    if (onInspectGitSync && project.rootPath.trim()) {
+    const inspectFn = inspectGitSyncRef.current;
+    if (inspectFn && project.rootPath.trim()) {
       let cancelled = false;
-      void onInspectGitSync({
+      void inspectFn({
         projectId: project.id,
         rootPath: project.rootPath.trim(),
         gitDirOverride: project.gitDirOverride?.trim() || undefined,
@@ -249,9 +283,92 @@ export function ProjectSettingsModal({
       };
     }
     return undefined;
-  }, [project, onInspectGitSync]);
+  }, [project?.id]);
 
   if (!project) return null;
+
+  const otherProjects = allProjects.filter((p) => p.id !== project.id);
+  const selectedProjectIds = new Set(crossAccess.allowedProjectIds ?? []);
+  const selectedRemoteRepoKeys = new Set(
+    (crossAccess.allowedRemoteRepos ?? []).map((r) => normalizeRemoteRepoKey(r)).filter(Boolean),
+  );
+  const filteredAvailableRepos = availableRemoteRepos.filter((r) => {
+    const q = remoteRepoFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      r.fullName.toLowerCase().includes(q) ||
+      (r.description ?? '').toLowerCase().includes(q)
+    );
+  });
+
+  const handleToggleAllowedProject = (targetId: string) => {
+    setCrossAccess((prev) => {
+      const current = new Set(prev.allowedProjectIds ?? []);
+      if (current.has(targetId)) current.delete(targetId);
+      else current.add(targetId);
+      return {
+        ...prev,
+        projectsScope: 'selected',
+        allowedProjectIds: Array.from(current),
+      };
+    });
+  };
+
+  const handleToggleAllowedRemoteRepo = (slugRaw: string) => {
+    const slug = normalizeRemoteRepoSlug(slugRaw);
+    const key = normalizeRemoteRepoKey(slug);
+    if (!slug || !key) return;
+    setCrossAccess((prev) => {
+      const list = prev.allowedRemoteRepos ?? [];
+      const exists = list.some((item) => normalizeRemoteRepoKey(item) === key);
+      return {
+        ...prev,
+        remoteReposEnabled: true,
+        remoteReposScope: 'selected',
+        allowedRemoteRepos: exists
+          ? list.filter((item) => normalizeRemoteRepoKey(item) !== key)
+          : [...list, slug],
+      };
+    });
+  };
+
+  const handleAddManualRemoteRepo = () => {
+    const slug = normalizeRemoteRepoSlug(manualRemoteRepoInput);
+    if (!slug || !slug.includes('/')) {
+      setRemoteReposError('Укажите репозиторий в формате owner/repo или URL.');
+      return;
+    }
+    setRemoteReposError(null);
+    const key = normalizeRemoteRepoKey(slug);
+    setCrossAccess((prev) => {
+      const list = prev.allowedRemoteRepos ?? [];
+      if (list.some((item) => normalizeRemoteRepoKey(item) === key)) return prev;
+      return {
+        ...prev,
+        remoteReposEnabled: true,
+        remoteReposScope: 'selected',
+        allowedRemoteRepos: [...list, slug],
+      };
+    });
+    setManualRemoteRepoInput('');
+  };
+
+  const handleLoadUserRemoteRepos = async () => {
+    if (!onListRemoteUserRepos) return;
+    setRemoteReposBusy(true);
+    setRemoteReposError(null);
+    try {
+      const list = await onListRemoteUserRepos({ limit: 80 });
+      setAvailableRemoteRepos(list);
+      if (list.length === 0) {
+        setRemoteReposError('Репозитории по токену не найдены или список пуст.');
+      }
+    } catch (err) {
+      setRemoteReposError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRemoteReposBusy(false);
+    }
+  };
 
   const remoteUrl = buildRemoteRepoUrl(remoteRepo);
   const activePreset = detectProjectPermissionPreset(permissions);
@@ -430,6 +547,7 @@ export function ProjectSettingsModal({
         policy,
         trustedAutoRelease,
         permissions: { ...permissions },
+        crossAccess: normalizeCrossAccessConfig(crossAccess),
         watchConfig: {
           enabled: watchEnabled,
           intervalSec: Math.max(15, Math.min(3600, Number(watchIntervalSec) || 60)),
@@ -467,6 +585,7 @@ export function ProjectSettingsModal({
                 Настройки проекта «{project.name}»
               </h3>
               <p className="truncate font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                {crossAccess.isManagerMode ? 'Менеджер проектов · ' : ''}
                 {gitSyncStatus?.has_git ? gitSyncStatus.branch : project.gitBranch} ·{' '}
                 {project.hasAgentsMd ? 'AGENTS.md найден' : 'без AGENTS.md'}
               </p>
@@ -904,6 +1023,385 @@ export function ProjectSettingsModal({
                 </span>
               </span>
             </label>
+          </div>
+
+          {/* Cross-project & token-backed remote repo access */}
+          <div
+            data-testid="project-cross-access-section"
+            className="space-y-3 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                <Layers className="h-3.5 w-3.5 mwai-accent-text" />
+                Межпроектный доступ и репозитории по токену
+              </div>
+              <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                По умолчанию другие проекты и репо — только чтение
+              </span>
+            </div>
+
+            <label className="flex items-start gap-2 rounded-lg border border-slate-200 bg-white/85 px-2.5 py-2 text-slate-700 dark:border-slate-800 dark:bg-slate-950/60 dark:text-slate-200">
+              <input
+                type="checkbox"
+                data-testid="project-cross-manager-toggle"
+                checked={Boolean(crossAccess.isManagerMode)}
+                onChange={(e) =>
+                  setCrossAccess((prev) => ({
+                    ...prev,
+                    isManagerMode: e.target.checked,
+                  }))
+                }
+                className="mt-0.5 h-4 w-4 shrink-0 mwai-accent-checkbox"
+              />
+              <span>
+                <span className="font-semibold">Режим «Менеджер проектов»</span>
+                <span className="block text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                  Позволяет этому проекту координировать несколько проектов и репозиториев (даже без собственной локальной папки).
+                </span>
+              </span>
+            </label>
+
+            {/* Local mwai projects access */}
+            <div className="space-y-2 rounded-lg border border-slate-200 bg-white/85 p-2.5 dark:border-slate-800 dark:bg-slate-950/50">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-slate-800 dark:text-slate-200">
+                  Другие локальные проекты mwai
+                </span>
+                <div className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-800 dark:bg-slate-900">
+                  {(
+                    [
+                      { value: 'all', label: 'Все' },
+                      { value: 'selected', label: 'Выбранные' },
+                      { value: 'none', label: 'Только этот' },
+                    ] as Array<{ value: CrossProjectScope; label: string }>
+                  ).map((opt) => {
+                    const active = crossAccess.projectsScope === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        data-testid={`project-cross-projects-scope-${opt.value}`}
+                        aria-pressed={active}
+                        onClick={() =>
+                          setCrossAccess((prev) => ({ ...prev, projectsScope: opt.value }))
+                        }
+                        className={`rounded px-2 py-0.5 text-[0.65625rem] font-medium border transition-colors ${
+                          active
+                            ? 'mwai-accent-soft'
+                            : 'border-transparent text-slate-600 hover:bg-white/70 dark:text-slate-400 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {crossAccess.projectsScope !== 'none' && (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      Права для других проектов (не зависят от Auto/Build):
+                    </span>
+                    <div className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-800 dark:bg-slate-900">
+                      {(
+                        [
+                          { value: 'read', label: 'Только чтение' },
+                          { value: 'read_write', label: 'Чтение и редактирование' },
+                        ] as Array<{ value: CrossAccessMode; label: string }>
+                      ).map((opt) => {
+                        const active = crossAccess.projectsMode === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            data-testid={`project-cross-projects-mode-${opt.value}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              setCrossAccess((prev) => ({ ...prev, projectsMode: opt.value }))
+                            }
+                            className={`rounded px-2 py-0.5 text-[0.65625rem] font-medium border transition-colors ${
+                              active
+                                ? opt.value === 'read_write'
+                                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                                  : 'mwai-accent-soft'
+                                : 'border-transparent text-slate-600 hover:bg-white/70 dark:text-slate-400 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {(policy === 'plan' || policy === 'watch') &&
+                    crossAccess.projectsMode === 'read_write' && (
+                      <div className="rounded-md border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-[0.65625rem] text-amber-800 dark:text-amber-200">
+                        Пока активен режим {policy}, редактирование всё равно заблокировано (разблокируется в Auto/Build).
+                      </div>
+                    )}
+
+                  {crossAccess.projectsScope === 'selected' && (
+                    <div
+                      data-testid="project-cross-selected-projects-list"
+                      className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-slate-200 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-900/60"
+                    >
+                      {otherProjects.length === 0 ? (
+                        <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                          Других проектов в списке mwai пока нет.
+                        </div>
+                      ) : (
+                        otherProjects.map((other) => {
+                          const checked = selectedProjectIds.has(other.id);
+                          return (
+                            <label
+                              key={other.id}
+                              className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-white/80 dark:hover:bg-slate-800/70"
+                            >
+                              <span className="flex min-w-0 items-center gap-2">
+                                <input
+                                  type="checkbox"
+                                  data-testid={`project-cross-project-pick-${other.id}`}
+                                  checked={checked}
+                                  onChange={() => handleToggleAllowedProject(other.id)}
+                                  className="h-3.5 w-3.5 shrink-0 mwai-accent-checkbox"
+                                />
+                                <span className="truncate font-medium text-slate-800 dark:text-slate-200">
+                                  {other.name}
+                                </span>
+                              </span>
+                              <span className="truncate font-mono text-[0.625rem] text-slate-400">
+                                {other.remoteRepo || other.rootPath || other.policy}
+                              </span>
+                            </label>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+
+            {/* Remote repositories via Git token */}
+            <div className="space-y-2 rounded-lg border border-slate-200 bg-white/85 p-2.5 dark:border-slate-800 dark:bg-slate-950/50">
+              <label className="flex items-start gap-2 text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  data-testid="project-cross-remote-enabled"
+                  checked={crossAccess.remoteReposEnabled}
+                  onChange={(e) =>
+                    setCrossAccess((prev) => ({
+                      ...prev,
+                      remoteReposEnabled: e.target.checked,
+                    }))
+                  }
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 mwai-accent-checkbox"
+                />
+                <span>
+                  <span className="font-medium">
+                    Доступ к репозиториям аккаунта через Git-токен
+                  </span>
+                  <span className="block text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    Агент может читать код и файлы любых или выбранных репозиториев аккаунта (даже если их нет в списке проектов mwai).
+                  </span>
+                </span>
+              </label>
+
+              {crossAccess.remoteReposEnabled && (
+                <div className="space-y-2 border-t border-slate-200/80 pt-2 dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      Охват репозиториев по токену:
+                    </span>
+                    <div className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-800 dark:bg-slate-900">
+                      {(
+                        [
+                          { value: 'all', label: 'Все доступные' },
+                          { value: 'selected', label: 'Выбранные' },
+                        ] as Array<{ value: 'all' | 'selected'; label: string }>
+                      ).map((opt) => {
+                        const active = crossAccess.remoteReposScope === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            data-testid={`project-cross-remote-scope-${opt.value}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              setCrossAccess((prev) => ({
+                                ...prev,
+                                remoteReposScope: opt.value,
+                              }))
+                            }
+                            className={`rounded px-2 py-0.5 text-[0.65625rem] font-medium border transition-colors ${
+                              active
+                                ? 'mwai-accent-soft'
+                                : 'border-transparent text-slate-600 hover:bg-white/70 dark:text-slate-400 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      Права для сторонних репозиториев:
+                    </span>
+                    <div className="inline-flex items-center gap-0.5 rounded-md border border-slate-200 bg-slate-100/80 p-0.5 dark:border-slate-800 dark:bg-slate-900">
+                      {(
+                        [
+                          { value: 'read', label: 'Только чтение' },
+                          { value: 'read_write', label: 'Чтение и управление' },
+                        ] as Array<{ value: CrossAccessMode; label: string }>
+                      ).map((opt) => {
+                        const active = crossAccess.remoteReposMode === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            data-testid={`project-cross-remote-mode-${opt.value}`}
+                            aria-pressed={active}
+                            onClick={() =>
+                              setCrossAccess((prev) => ({
+                                ...prev,
+                                remoteReposMode: opt.value,
+                              }))
+                            }
+                            className={`rounded px-2 py-0.5 text-[0.65625rem] font-medium border transition-colors ${
+                              active
+                                ? opt.value === 'read_write'
+                                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-200'
+                                  : 'mwai-accent-soft'
+                                : 'border-transparent text-slate-600 hover:bg-white/70 dark:text-slate-400 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {crossAccess.remoteReposScope === 'selected' && (
+                    <div className="space-y-2 rounded-md border border-slate-200 bg-slate-50/70 p-2 dark:border-slate-800 dark:bg-slate-900/60">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          type="text"
+                          data-testid="project-cross-remote-add-input"
+                          value={manualRemoteRepoInput}
+                          onChange={(e) => setManualRemoteRepoInput(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleAddManualRemoteRepo();
+                            }
+                          }}
+                          placeholder="owner/repo или URL"
+                          className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          data-testid="project-cross-remote-add-btn"
+                          onClick={handleAddManualRemoteRepo}
+                          className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          Добавить
+                        </button>
+                        {onListRemoteUserRepos && (
+                          <button
+                            type="button"
+                            data-testid="project-cross-remote-load-btn"
+                            disabled={remoteReposBusy}
+                            onClick={() => void handleLoadUserRemoteRepos()}
+                            className="inline-flex items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-[0.6875rem] font-medium text-sky-700 hover:bg-sky-500/20 disabled:opacity-50 dark:border-sky-400/40 dark:bg-sky-500/15 dark:text-sky-200"
+                          >
+                            <RefreshCw
+                              className={`h-3 w-3 ${remoteReposBusy ? 'animate-spin' : ''}`}
+                            />
+                            {remoteReposBusy ? 'Загрузка…' : 'Загрузить репозитории'}
+                          </button>
+                        )}
+                      </div>
+
+                      {remoteReposError && (
+                        <div className="rounded border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[0.65625rem] text-rose-700 dark:text-rose-200">
+                          {remoteReposError}
+                        </div>
+                      )}
+
+                      {(crossAccess.allowedRemoteRepos ?? []).length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {(crossAccess.allowedRemoteRepos ?? []).map((slug) => (
+                            <span
+                              key={slug}
+                              className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-mono text-[0.65625rem] text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                            >
+                              {slug}
+                              <button
+                                type="button"
+                                aria-label={`Удалить ${slug}`}
+                                onClick={() => handleToggleAllowedRemoteRepo(slug)}
+                                className="text-slate-400 hover:text-rose-500"
+                              >
+                                <X className="h-3 w-3" />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
+                      {availableRemoteRepos.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          <input
+                            type="text"
+                            value={remoteRepoFilter}
+                            onChange={(e) => setRemoteRepoFilter(e.target.value)}
+                            placeholder="Фильтр загруженных репозиториев…"
+                            className="w-full rounded border border-slate-300 bg-white px-2 py-1 text-[0.65625rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                          <div className="max-h-36 space-y-1 overflow-y-auto rounded border border-slate-200 bg-white/80 p-1.5 dark:border-slate-800 dark:bg-slate-950/60">
+                            {filteredAvailableRepos.map((repo) => {
+                              const checked = selectedRemoteRepoKeys.has(
+                                normalizeRemoteRepoKey(repo.fullName),
+                              );
+                              return (
+                                <label
+                                  key={repo.fullName}
+                                  className="flex items-center justify-between gap-2 rounded px-1.5 py-1 hover:bg-slate-100/80 dark:hover:bg-slate-800/70"
+                                >
+                                  <span className="flex min-w-0 items-center gap-2">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={() =>
+                                        handleToggleAllowedRemoteRepo(repo.fullName)
+                                      }
+                                      className="h-3.5 w-3.5 shrink-0 mwai-accent-checkbox"
+                                    />
+                                    <span className="truncate font-mono text-[0.6875rem] text-slate-800 dark:text-slate-200">
+                                      {repo.fullName}
+                                    </span>
+                                  </span>
+                                  <span className="shrink-0 text-[0.625rem] text-slate-400">
+                                    {repo.isPrivate ? 'private' : 'public'} · {repo.defaultBranch}
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
 
           {/* Watch configuration */}

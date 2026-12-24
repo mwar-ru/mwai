@@ -204,6 +204,7 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                 policy: AgentPolicy::Auto,
                 has_agents_md: std::path::Path::new(path_str).join("AGENTS.md").is_file(),
                 preview_running: false,
+                cross_access: None,
                 messages: Vec::new(),
             });
             report.projects_imported += 1;

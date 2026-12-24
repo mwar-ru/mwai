@@ -27,6 +27,7 @@ import type {
   ProjectSession,
 } from '../types/mwai';
 import { filterChatsByQuery, filterProjectsByQuery } from '../core/contextualSearch';
+import { isCrossProjectManagerMode } from '../core/crossAccess';
 import {
   formatLastReplyDateTime,
   makeScopeActivityKey,
@@ -612,6 +613,14 @@ export function Sidebar({
                     <span className="font-mono">{proj.gitBranch}</span>
                     <span aria-hidden="true">·</span>
                     <span className="capitalize">{proj.policy}</span>
+                    {isCrossProjectManagerMode(proj.crossAccess) && (
+                      <>
+                        <span aria-hidden="true">·</span>
+                        <span className="font-medium text-sky-700 dark:text-sky-400">
+                          Менеджер
+                        </span>
+                      </>
+                    )}
                     {proj.hasAgentsMd && (
                       <>
                         <span aria-hidden="true">·</span>

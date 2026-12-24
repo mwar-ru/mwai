@@ -102,3 +102,48 @@ test('formatProjectPermissionsForPrompt guides agent on missing remote repo and 
   assert.match(prompt, /ПОЛНОМ ЗАПРЕТЕ/);
   assert.match(prompt, /скрипт/);
 });
+
+test('evaluateAgentToolPermission allows workspace_list_projects and honors githubRead for remote_repo_* tools', () => {
+  const perms = createDefaultProjectPermissions(false);
+
+  const listProjects = evaluateAgentToolPermission({
+    toolName: 'workspace_list_projects',
+    args: {},
+    permissions: applyProjectPermissionPreset('restricted'),
+    policy: 'watch',
+  });
+  assert.equal(listProjects.decision, 'allow');
+
+  for (const toolName of [
+    'remote_repo_list_user_repos',
+    'remote_repo_list_files',
+    'remote_repo_read_file',
+    'remote_repo_search_code',
+  ]) {
+    const allowed = evaluateAgentToolPermission({
+      toolName,
+      args: { repo: 'mwar-ru/other-repo' },
+      permissions: perms,
+      policy: 'plan',
+    });
+    assert.equal(allowed.decision, 'allow');
+    assert.equal(allowed.capability, 'githubRead');
+
+    const denied = evaluateAgentToolPermission({
+      toolName,
+      args: { repo: 'mwar-ru/other-repo' },
+      permissions: { ...perms, githubRead: 'deny' },
+      policy: 'auto',
+    });
+    assert.equal(denied.decision, 'deny');
+  }
+
+  const manageRead = evaluateAgentToolPermission({
+    toolName: 'github_repo_manage',
+    args: { action: 'read_file', repo: 'mwar-ru/other-repo', path: 'README.md' },
+    permissions: perms,
+    policy: 'plan',
+  });
+  assert.equal(manageRead.decision, 'allow');
+});
+

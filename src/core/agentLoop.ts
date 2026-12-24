@@ -1,10 +1,13 @@
 import type {
   AgentPolicy,
+  CrossProjectAccessConfig,
   ProjectAccessPermissions,
+  ProjectSession,
   ProjectTaskPlan,
   SelfLearningRule,
 } from '../types/mwai';
 import { formatPlanForPrompt } from './agentPlan';
+import { formatCrossAccessForPrompt, normalizeCrossAccessConfig } from './crossAccess';
 import { formatProjectPermissionsForPrompt } from './projectPermissions';
 import {
   DEFAULT_AGENT_BASE_TEMPLATE,
@@ -75,6 +78,7 @@ const MUTATING_FILE_TOOLS = new Set([
 ]);
 
 const READ_ONLY_AGENT_TOOLS = new Set([
+  'workspace_list_projects',
   'project_list_files',
   'project_glob',
   'project_read_file',
@@ -86,6 +90,10 @@ const READ_ONLY_AGENT_TOOLS = new Set([
   'git_repo_stats',
   'git_ci_status',
   'github_repo_find',
+  'remote_repo_list_user_repos',
+  'remote_repo_list_files',
+  'remote_repo_read_file',
+  'remote_repo_search_code',
   'web_search',
 ]);
 
@@ -107,6 +115,7 @@ export function buildAgentToolsSpec(params: {
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
+  crossAccess?: CrossProjectAccessConfig;
   autoSelfLearn?: boolean;
   mcpPromptSection?: string;
   customCommandsPromptSection?: string;
@@ -118,11 +127,13 @@ export function buildAgentToolsSpec(params: {
     webSearchEnabled,
     trustedAutoRelease,
     permissions,
+    crossAccess,
     autoSelfLearn = true,
     mcpPromptSection,
     customCommandsPromptSection,
     toolFormatHeader,
   } = params;
+  const normalizedCross = normalizeCrossAccessConfig(crossAccess);
 
   const isReadOnly = policy === 'plan' || policy === 'watch';
   const shellCanBeUsed =
@@ -179,31 +190,32 @@ export function buildAgentToolsSpec(params: {
     `- plan_add_comment: {"step_id": "step-1", "text": "заметка или вопрос"} — оставить комментарий ИИ в панели «План»`,
     ...watchToolsBlock,
     ``,
-    `Файлы и поиск кода:`,
-    `- project_list_files: {} — получить список файлов и папок проекта`,
-    `- project_glob: {"pattern": "**/*.ts", "max_results": 100} — найти файлы по glob-маске`,
-    `- project_read_file: {"path": "относительный/путь", "offset": 1, "limit": 200} — прочитать файл (или диапазон строк с нумерацией)`,
-    `- project_grep: {"pattern": "regex", "glob": "*.rs", "context_lines": 2, "max_results": 50} — regex-поиск по коду с контекстом`,
-    `- project_search_text: {"query": "текст", "max_results": 40} — быстрый текстовый поиск`,
+    `Файлы и поиск кода (опционально можно указать "project": "имя_или_id" для чтения другого проекта mwai):`,
+    `- workspace_list_projects: {} — список проектов mwai, их веток, привязанных репо и доступного уровня (read / read_write)`,
+    `- project_list_files: {"project": "опц."} — получить список файлов и папок проекта`,
+    `- project_glob: {"pattern": "**/*.ts", "max_results": 100, "project": "опц."} — найти файлы по glob-маске`,
+    `- project_read_file: {"path": "относительный/путь", "offset": 1, "limit": 200, "project": "опц."} — прочитать файл (или диапазон строк с нумерацией)`,
+    `- project_grep: {"pattern": "regex", "glob": "*.rs", "context_lines": 2, "max_results": 50, "project": "опц."} — regex-поиск по коду с контекстом`,
+    `- project_search_text: {"query": "текст", "max_results": 40, "project": "опц."} — быстрый текстовый поиск`,
     ...(isReadOnly
       ? []
       : [
-          `- project_write_file: {"path": "относительный/путь", "content": "полный текст"} — создать или перезаписать файл`,
-          `- project_edit_file: {"path": "относительный/путь", "old_text": "точный фрагмент", "new_text": "новый фрагмент"} — точечная замена (1 совпадение)`,
-          `- project_multi_edit: {"path": "относительный/путь", "edits": [{"old_text": "...", "new_text": "..."}]} — атомарная серия замен в файле`,
-          `- project_delete_file: {"path": "относительный/путь"} — удалить файл`,
+          `- project_write_file: {"path": "относительный/путь", "content": "полный текст"${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — создать или перезаписать файл`,
+          `- project_edit_file: {"path": "относительный/путь", "old_text": "точный фрагмент", "new_text": "новый фрагмент"${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — точечная замена (1 совпадение)`,
+          `- project_multi_edit: {"path": "относительный/путь", "edits": [{"old_text": "...", "new_text": "..."}]${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — атомарная серия замен в файле`,
+          `- project_delete_file: {"path": "относительный/путь"${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — удалить файл`,
           `- project_generate_svg: {"path": "assets/logo.svg", "svg": "<svg ...>...</svg>"} — создать векторный SVG-ассет`,
           `- project_generate_icon / project_generate_image: {"path": "assets/icon.png | icon.ico", "width": 256, "shape": "squircle|circle|rect|diamond|ring", "background": "#0ea5e9", "gradient_to": "#2563eb", "foreground": "#ffffff", "symbol": "MW", "shapes": [...]} — сгенерировать PNG или мульти-размерный ICO (также принимает base64)`,
           `- project_generate_audio: {"path": "assets/notify.wav", "preset": "chime|success|error|click|notification|levelup|beep", "notes": [{"freq": 523.25, "duration_ms": 140, "wave": "sine|triangle|square|sawtooth", "gain": 0.45}]} — сгенерировать WAV-звук`,
         ]),
     ``,
-    `Git (полные данные репозитория, ветки и релизы):`,
-    `- git_repo_stats: {} — ПОЛНАЯ статистика репозитория: точное число коммитов в HEAD и --all, первый/последний коммит, ветки, теги, авторы, remotes`,
-    `- git_status: {} — текущая ветка и изменённые файлы`,
-    `- git_diff: {"staged": false, "path": "опционально"} — просмотреть diff`,
-    `- git_log: {"limit": 50, "all": false, "branch": "опц.", "author": "опц.", "since": "опц.", "grep": "опц.", "path": "опц.", "count_only": false} — история до 500 коммитов + всегда точное общее число коммитов`,
-    `- git_branch: {"action": "list|create|checkout|delete|rename", "name": "..."} — просмотр и управление ветками`,
-    `- git_remote: {"action": "list|add|set_url|remove", "name": "origin", "url": "..."} — просмотр и настройка remotes`,
+    `Git (полные данные репозитория, ветки и релизы; для чтения другого проекта передавай "project"):`,
+    `- git_repo_stats: {"project": "опц."} — ПОЛНАЯ статистика репозитория: точное число коммитов в HEAD и --all, первый/последний коммит, ветки, теги, авторы, remotes`,
+    `- git_status: {"project": "опц."} — текущая ветка и изменённые файлы`,
+    `- git_diff: {"staged": false, "path": "опционально", "project": "опц."} — просмотреть diff`,
+    `- git_log: {"limit": 50, "all": false, "branch": "опц.", "author": "опц.", "since": "опц.", "grep": "опц.", "path": "опц.", "count_only": false, "project": "опц."} — история до 500 коммитов + всегда точное общее число коммитов`,
+    `- git_branch: {"action": "list|create|checkout|delete|rename", "name": "...", "project": "опц."} — просмотр и управление ветками`,
+    `- git_remote: {"action": "list|add|set_url|remove", "name": "origin", "url": "...", "project": "опц."} — просмотр и настройка remotes`,
     ...(isReadOnly
       ? []
       : [
@@ -216,6 +228,18 @@ export function buildAgentToolsSpec(params: {
           `- git_repair_state: {"action": "abort_merge|abort_rebase|status"} — безопасно починить состояние git`,
         ]),
     ``,
+    `Изучение других репозиториев пользователя по Git-токену (ТОЛЬКО ЧТЕНИЕ, даже если их нет в списке проектов mwai):`,
+    ...(normalizedCross.remoteReposEnabled
+      ? [
+          `- remote_repo_list_user_repos: {"query": "опц.", "limit": 50} — список доступных по токену репозиториев пользователя`,
+          `- remote_repo_list_files: {"repo": "owner/repo", "path": "", "branch": "опц.", "recursive": false} — список файлов/директорий в удалённом репозитории`,
+          `- remote_repo_read_file: {"repo": "owner/repo", "path": "src/file.ts", "branch": "опц.", "offset": 1, "limit": 250} — прочитать файл удалённого репозитория с нумерацией строк`,
+          `- remote_repo_search_code: {"query": "строка", "repo": "owner/repo (опц.)"} — поиск по коду в удалённых репозиториях через токен`,
+        ]
+      : [
+          `- remote_repo_*: отключены в настройках межпроектного доступа этого проекта`,
+        ]),
+    ``,
     `GitHub и CI (удаление репозиториев СТРОГО ЗАПРЕЩЕНО):`,
     `- github_repo_find: {"name": "имя_проекта_или_owner/repo", "owner": "опц.", "link_remote": false} — проверить по точному совпадению, существует ли репозиторий на GitHub (всегда вызывай перед созданием!)`,
     ...(isReadOnly
@@ -223,7 +247,7 @@ export function buildAgentToolsSpec(params: {
       : [
           `- github_repo_create: {"name": "имя_репозитория", "owner": "опц.", "description": "...", "private": true, "auto_init": false, "init_local_git": true, "link_origin": true} — создать репозиторий на GitHub (только если пользователь явно инициировал работу на GitHub или попросил создать репозиторий; не создавай раньше времени!)`,
         ]),
-    `- github_repo_manage: {"action": "repo_info|list_commits|list_branches|list_tags|list_releases|list_issues|get_issue|list_pulls|get_pull|list_workflows|list_runs|create_issue|update_issue|comment_issue|create_pull|comment_pull|create_release|update_repo", "repo": "owner/repo (опц.)", ...} — полноценная работа с данными и объектами GitHub-репозитория (кроме удаления репозитория)`,
+    `- github_repo_manage: {"action": "repo_info|list_commits|list_branches|list_tags|list_releases|list_issues|get_issue|list_pulls|get_pull|list_workflows|list_runs|create_issue|update_issue|comment_issue|create_pull|comment_pull|create_release|update_repo", "repo": "owner/repo (опц.)", ...} — полноценная работа с данными и объектами GitHub-репозитория (кроме удаления репозитория; чужие репо без права записи — только чтение)`,
     `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5, "run_id": 0, "branch": "main"} — проверить текущий статус CI (GitHub / GitLab / Gitea / Bitbucket)`,
     `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — фоновая задача ожидания CI (ставит задачу на паузу, освобождает слот и продолжает сразу после завершения CI)`,
     ``,
@@ -259,6 +283,9 @@ export function buildAgentSystemPrompt(params: {
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
+  crossAccess?: CrossProjectAccessConfig;
+  allProjects?: ProjectSession[];
+  gitTokenConfigured?: boolean;
   autoSelfLearn?: boolean;
   agentsMdContent?: string;
   plan?: ProjectTaskPlan | null;
@@ -283,6 +310,9 @@ export function buildAgentSystemPrompt(params: {
     webSearchEnabled,
     trustedAutoRelease,
     permissions,
+    crossAccess,
+    allProjects = [],
+    gitTokenConfigured,
     autoSelfLearn = true,
     agentsMdContent,
     plan,
@@ -308,6 +338,7 @@ export function buildAgentSystemPrompt(params: {
     webSearchEnabled,
     trustedAutoRelease,
     permissions,
+    crossAccess,
     autoSelfLearn,
     mcpPromptSection,
     customCommandsPromptSection,
@@ -316,6 +347,23 @@ export function buildAgentSystemPrompt(params: {
 
   const template = baseTemplate?.trim() || DEFAULT_AGENT_BASE_TEMPLATE;
   const fallbackDate = currentDate ?? new Date().toISOString().slice(0, 10);
+  const currentProjectRef: ProjectSession = allProjects.find((p) => p.id === projectId) ?? {
+    id: projectId ?? 'active-project',
+    name: projectName,
+    rootPath,
+    remoteRepo,
+    gitBranch: 'main',
+    policy,
+    crossAccess,
+    hasAgentsMd: false,
+    agentsFilesCount: 0,
+    previewRunning: false,
+    previewHtml: '',
+    files: [],
+    messages: [],
+    approvals: [],
+    ptyLines: [],
+  };
   const policyText = [
     formatPolicyRulesForPrompt(policy, trustedAutoRelease),
     permissions
@@ -324,8 +372,14 @@ export function buildAgentSystemPrompt(params: {
           remoteRepo,
           permissions,
           trustedAutoRelease,
+          githubTokenConfigured: gitTokenConfigured,
         })
       : '',
+    formatCrossAccessForPrompt({
+      currentProject: currentProjectRef,
+      allProjects,
+      gitTokenConfigured,
+    }),
   ]
     .filter(Boolean)
     .join('\n\n');

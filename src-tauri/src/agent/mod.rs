@@ -62,6 +62,37 @@ pub fn is_tool_allowed(policy: AgentPolicy, tool_name: &str) -> bool {
     )
 }
 
+pub fn is_tool_mutating_for_cross_guard(tool_name: &str, args: &Value) -> bool {
+    let tool = tool_name.trim();
+    if !is_tool_allowed(AgentPolicy::Plan, tool) {
+        return true;
+    }
+    if tool == "git_branch" || tool == "git_remote" {
+        let action = arg_str(args, &["action"])
+            .unwrap_or("list")
+            .trim()
+            .to_ascii_lowercase();
+        return action != "list";
+    }
+    if tool == "github_repo_manage" {
+        let action = arg_str(args, &["action"])
+            .unwrap_or("repo_info")
+            .trim()
+            .to_ascii_lowercase();
+        return matches!(
+            action.as_str(),
+            "create_issue"
+                | "update_issue"
+                | "comment_issue"
+                | "create_pull"
+                | "comment_pull"
+                | "create_release"
+                | "update_repo"
+        );
+    }
+    false
+}
+
 fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = args.get(*key).and_then(|v| v.as_str()) {
@@ -1541,7 +1572,47 @@ pub async fn execute_project_tool_async(
     git_service_url: Option<&str>,
     git_service_token: Option<&str>,
 ) -> AgentToolExecutionResult {
+    execute_project_tool_async_guarded(
+        root_path,
+        git_dir_override,
+        policy,
+        tool_name,
+        args,
+        allow_local_shell,
+        shell_approved,
+        trusted_auto_release,
+        false,
+        git_service,
+        git_service_url,
+        git_service_token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_project_tool_async_guarded(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    policy: AgentPolicy,
+    tool_name: &str,
+    args: &Value,
+    allow_local_shell: bool,
+    shell_approved: bool,
+    trusted_auto_release: bool,
+    cross_project_read_only: bool,
+    git_service: Option<&str>,
+    git_service_url: Option<&str>,
+    git_service_token: Option<&str>,
+) -> AgentToolExecutionResult {
     let normalized = tool_name.trim();
+    if cross_project_read_only && is_tool_mutating_for_cross_guard(normalized, args) {
+        return AgentToolExecutionResult {
+            status: "blocked".to_string(),
+            tool_name: normalized.to_string(),
+            summary: format!("Заблокировано межпроектным режимом «Только чтение»: {normalized}"),
+            output: "Доступ к другим проектам и сторонним репозиториям по умолчанию ограничен только чтением (вне зависимости от Auto/Build). Изменить право можно в Настройках проекта → Межпроектный доступ.".to_string(),
+        };
+    }
     if normalized == "web_search" {
         let Some(query) = arg_str(args, &["query", "q", "text"]) else {
             return AgentToolExecutionResult {
@@ -2430,6 +2501,22 @@ pub async fn execute_project_tool_async(
             }
         }
     }
+    if normalized == "remote_repo_list_user_repos"
+        || normalized == "remote_repo_list_files"
+        || normalized == "remote_repo_read_file"
+        || normalized == "remote_repo_search_code"
+    {
+        return execute_remote_repo_read_tool(
+            root_path,
+            git_dir_override,
+            normalized,
+            args,
+            git_service,
+            git_service_url,
+            git_service_token,
+        )
+        .await;
+    }
     if normalized == "github_repo_find"
         || normalized == "github_repo_create"
         || normalized == "github_repo_manage"
@@ -2441,6 +2528,7 @@ pub async fn execute_project_tool_async(
             normalized,
             args,
             trusted_auto_release || shell_approved,
+            git_service,
             git_service_url,
             git_service_token,
         )
@@ -2560,6 +2648,817 @@ pub fn is_forbidden_repo_delete_shell_command(command: &str) -> bool {
         return true;
     }
     false
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteGitRepoSummary {
+    pub full_name: String,
+    pub name: String,
+    pub owner: String,
+    pub html_url: String,
+    pub description: Option<String>,
+    pub is_private: bool,
+    pub default_branch: String,
+    pub updated_at: Option<String>,
+    pub language: Option<String>,
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        let ch = *byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '~') {
+            out.push(ch);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn resolve_git_api_endpoint(
+    git_service: Option<&str>,
+    git_service_url: Option<&str>,
+) -> (&'static str, String) {
+    let svc_lower = git_service.map(str::trim).unwrap_or("").to_ascii_lowercase();
+    let raw_url = git_service_url
+        .map(str::trim)
+        .unwrap_or("")
+        .trim_end_matches('/');
+    let combined = format!("{svc_lower} {}", raw_url.to_ascii_lowercase());
+
+    if combined.contains("gitlab") {
+        let base = if raw_url.is_empty() || raw_url.eq_ignore_ascii_case("https://gitlab.com") {
+            "https://gitlab.com/api/v4".to_string()
+        } else if raw_url.ends_with("/api/v4") {
+            raw_url.to_string()
+        } else {
+            format!("{raw_url}/api/v4")
+        };
+        return ("gitlab", base);
+    }
+
+    if svc_lower == "gitea"
+        || combined.contains("gitea")
+        || combined.contains("forgejo")
+        || combined.contains("codeberg.org")
+    {
+        let base = if raw_url.is_empty() {
+            "https://codeberg.org/api/v1".to_string()
+        } else if raw_url.ends_with("/api/v1") {
+            raw_url.to_string()
+        } else {
+            format!("{raw_url}/api/v1")
+        };
+        return ("gitea", base);
+    }
+
+    ("github", resolve_github_api_base(git_service_url))
+}
+
+pub async fn list_user_git_repos_api(
+    git_service: Option<&str>,
+    git_service_url: Option<&str>,
+    git_service_token: Option<&str>,
+    query: Option<&str>,
+    limit: Option<u64>,
+) -> Result<Vec<RemoteGitRepoSummary>, String> {
+    let token = resolve_github_token(git_service_token).ok_or_else(|| {
+        "Токен Git-сервиса не задан. Укажите токен в Настройках → Git-хостинг.".to_string()
+    })?;
+    let (service, api_base) = resolve_git_api_endpoint(git_service, git_service_url);
+    let client = build_github_client()?;
+    let eff_limit = limit.unwrap_or(60).clamp(1, 100);
+    let q_trim = query.map(str::trim).unwrap_or("").to_ascii_lowercase();
+
+    let url = match service {
+        "gitlab" => {
+            if q_trim.is_empty() {
+                format!("{api_base}/projects?membership=true&simple=false&order_by=last_activity_at&sort=desc&per_page={eff_limit}")
+            } else {
+                format!(
+                    "{api_base}/projects?membership=true&simple=false&order_by=last_activity_at&sort=desc&per_page={eff_limit}&search={}",
+                    percent_encode_component(&q_trim)
+                )
+            }
+        }
+        "gitea" => format!("{api_base}/user/repos?limit={eff_limit}"),
+        _ => format!(
+            "{api_base}/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page={eff_limit}"
+        ),
+    };
+
+    let mut req = client.get(&url);
+    req = match service {
+        "gitlab" => req
+            .header("Accept", "application/json")
+            .header("PRIVATE-TOKEN", token.as_str()),
+        "gitea" => req
+            .header("Accept", "application/json")
+            .header("Authorization", format!("token {token}")),
+        _ => req
+            .header("Accept", "application/vnd.github+json")
+            .bearer_auth(token.as_str()),
+    };
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Сетевая ошибка при получении репозиториев ({service}): {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!(
+            "Git API ({service}) вернул HTTP {code}: {}",
+            truncate_output(body, 300)
+        ));
+    }
+
+    let items: Vec<Value> = resp
+        .json()
+        .await
+        .map_err(|e| format!("Ошибка разбора списка репозиториев ({service}): {e}"))?;
+
+    let mut repos: Vec<RemoteGitRepoSummary> = items
+        .into_iter()
+        .map(|v| {
+            if service == "gitlab" {
+                let full_name = v
+                    .get("path_with_namespace")
+                    .or_else(|| v.get("name"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let name = v
+                    .get("path")
+                    .or_else(|| v.get("name"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or(&full_name)
+                    .to_string();
+                let owner = v
+                    .get("namespace")
+                    .and_then(|n| n.get("full_path"))
+                    .and_then(|x| x.as_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| full_name.split('/').next().unwrap_or("").to_string());
+                let vis = v
+                    .get("visibility")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("private");
+                RemoteGitRepoSummary {
+                    full_name,
+                    name,
+                    owner,
+                    html_url: v
+                        .get("web_url")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    description: v
+                        .get("description")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string),
+                    is_private: vis != "public",
+                    default_branch: v
+                        .get("default_branch")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("main")
+                        .to_string(),
+                    updated_at: v
+                        .get("last_activity_at")
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string),
+                    language: None,
+                }
+            } else {
+                let owner = v
+                    .get("owner")
+                    .and_then(|o| o.get("login").or_else(|| o.get("username")))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let name = v
+                    .get("name")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let full_name = v
+                    .get("full_name")
+                    .and_then(|x| x.as_str())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| {
+                        if !owner.is_empty() && !name.is_empty() {
+                            format!("{owner}/{name}")
+                        } else {
+                            name.clone()
+                        }
+                    });
+                RemoteGitRepoSummary {
+                    full_name,
+                    name,
+                    owner,
+                    html_url: v
+                        .get("html_url")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    description: v
+                        .get("description")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string),
+                    is_private: v.get("private").and_then(|x| x.as_bool()).unwrap_or(false),
+                    default_branch: v
+                        .get("default_branch")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("main")
+                        .to_string(),
+                    updated_at: v
+                        .get("updated_at")
+                        .or_else(|| v.get("pushed_at"))
+                        .and_then(|x| x.as_str())
+                        .map(ToString::to_string),
+                    language: v
+                        .get("language")
+                        .and_then(|x| x.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToString::to_string),
+                }
+            }
+        })
+        .collect();
+
+    if !q_trim.is_empty() {
+        repos.retain(|r| {
+            r.full_name.to_ascii_lowercase().contains(&q_trim)
+                || r.description
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .contains(&q_trim)
+        });
+    }
+    repos.truncate(eff_limit as usize);
+    Ok(repos)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_remote_repo_read_tool(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    tool_name: &str,
+    args: &Value,
+    git_service: Option<&str>,
+    git_service_url: Option<&str>,
+    git_service_token: Option<&str>,
+) -> AgentToolExecutionResult {
+    let (service, api_base) = resolve_git_api_endpoint(git_service, git_service_url);
+    let token = resolve_github_token(git_service_token);
+
+    if tool_name == "remote_repo_list_user_repos" {
+        let query = arg_str(args, &["query", "q"]);
+        let limit = args.get("limit").and_then(|v| v.as_u64());
+        return match list_user_git_repos_api(
+            git_service,
+            git_service_url,
+            git_service_token,
+            query,
+            limit,
+        )
+        .await
+        {
+            Ok(repos) => {
+                let body = if repos.is_empty() {
+                    "Репозиториев не найдено.".to_string()
+                } else {
+                    repos
+                        .iter()
+                        .map(|r| {
+                            format!(
+                                "- {} ({}, ветка: {}){}{}",
+                                r.full_name,
+                                if r.is_private { "private" } else { "public" },
+                                r.default_branch,
+                                r.language
+                                    .as_deref()
+                                    .map(|l| format!(" · {l}"))
+                                    .unwrap_or_default(),
+                                r.description
+                                    .as_deref()
+                                    .map(|d| format!(" — {}", truncate_output(d.to_string(), 100)))
+                                    .unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Найдено репозиториев пользователя: {}", repos.len()),
+                    output: truncate_output(body, 9000),
+                }
+            }
+            Err(err) => AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: "Не удалось получить список репозиториев".to_string(),
+                output: err,
+            },
+        };
+    }
+
+    let client = match build_github_client() {
+        Ok(c) => c,
+        Err(err) => {
+            return AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: "Ошибка HTTP-клиента".to_string(),
+                output: err,
+            };
+        }
+    };
+
+    let apply_auth = |mut rb: reqwest::RequestBuilder, accept: &str| -> reqwest::RequestBuilder {
+        rb = rb.header("Accept", accept);
+        if let Some(ref tok) = token {
+            rb = match service {
+                "gitlab" => rb.header("PRIVATE-TOKEN", tok.as_str()),
+                "gitea" => rb.header("Authorization", format!("token {tok}")),
+                _ => rb.bearer_auth(tok.as_str()),
+            };
+        }
+        rb
+    };
+
+    if tool_name == "remote_repo_search_code" {
+        let Some(query) = arg_str(args, &["query", "q"]).map(str::trim).filter(|s| !s.is_empty()) else {
+            return AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: "Не указан параметр query".to_string(),
+                output: "Ожидается {\"query\": \"текст\", \"repo\": \"owner/repo (опц.)\"}".to_string(),
+            };
+        };
+        let repo_slug = arg_str(args, &["repo"]).and_then(extract_github_slug_from_remote);
+        if service == "gitlab" {
+            let Some(ref slug) = repo_slug else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Для поиска в GitLab укажите repo (group/project)".to_string(),
+                    output: "Передайте {\"query\": \"...\", \"repo\": \"group/project\"}.".to_string(),
+                };
+            };
+            let url = format!(
+                "{api_base}/projects/{}/search?scope=blobs&search={}",
+                percent_encode_component(slug),
+                percent_encode_component(query)
+            );
+            return match apply_auth(client.get(&url), "application/json").send().await {
+                Ok(r) if r.status().is_success() => {
+                    let rows: Vec<Value> = r.json().await.unwrap_or_default();
+                    let body = if rows.is_empty() {
+                        format!("Совпадений по «{query}» в {slug} не найдено.")
+                    } else {
+                        rows.iter()
+                            .take(25)
+                            .map(|it| {
+                                let p = it.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                                let ln = it.get("startline").and_then(|x| x.as_u64()).unwrap_or(1);
+                                let data = it.get("data").and_then(|x| x.as_str()).unwrap_or("").trim();
+                                format!("- {slug}:{p}:{ln} → {}", truncate_output(data.to_string(), 160))
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    };
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: format!("Поиск кода GitLab: найдено {}", rows.len()),
+                        output: truncate_output(body, 9000),
+                    }
+                }
+                Ok(r) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Ошибка поиска GitLab HTTP {}", r.status()),
+                    output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                },
+                Err(e) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Сетевая ошибка поиска кода".to_string(),
+                    output: e.to_string(),
+                },
+            };
+        }
+
+        let q_expr = if let Some(ref slug) = repo_slug {
+            format!("{query} repo:{slug}")
+        } else {
+            query.to_string()
+        };
+        let url = format!(
+            "{api_base}/search/code?q={}&per_page=25",
+            percent_encode_component(&q_expr)
+        );
+        return match apply_auth(client.get(&url), "application/vnd.github.text-match+json")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let data: Value = r.json().await.unwrap_or_default();
+                let total = data.get("total_count").and_then(|x| x.as_u64()).unwrap_or(0);
+                let items = data
+                    .get("items")
+                    .and_then(|x| x.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let body = if items.is_empty() {
+                    format!("Совпадений по «{query}» не найдено.")
+                } else {
+                    items
+                        .iter()
+                        .map(|it| {
+                            let rname = it
+                                .get("repository")
+                                .and_then(|r| r.get("full_name"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or_else(|| repo_slug.as_deref().unwrap_or(""));
+                            let p = it.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                            format!("- {rname}: {p}")
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                };
+                AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("Поиск кода ({}): {} (всего {total})", service, items.len()),
+                    output: truncate_output(body, 9000),
+                }
+            }
+            Ok(r) => AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: format!("Ошибка поиска кода HTTP {}", r.status()),
+                output: truncate_output(r.text().await.unwrap_or_default(), 600),
+            },
+            Err(e) => AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: "Сетевая ошибка поиска кода".to_string(),
+                output: e.to_string(),
+            },
+        };
+    }
+
+    let remote_origin = if !root_path.trim().is_empty() {
+        project::run_git_args(root_path, git_dir_override, &["remote", "get-url", "origin"])
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let Some(slug) = arg_str(args, &["repo"])
+        .and_then(extract_github_slug_from_remote)
+        .or_else(|| extract_github_slug_from_remote(&remote_origin))
+    else {
+        return AgentToolExecutionResult {
+            status: "error".to_string(),
+            tool_name: tool_name.to_string(),
+            summary: "Не указан репозиторий (owner/repo)".to_string(),
+            output: "Передайте {\"repo\": \"owner/repo\", ...}.".to_string(),
+        };
+    };
+
+    if tool_name == "remote_repo_list_files" {
+        let path = arg_str(args, &["path", "dir"])
+            .unwrap_or("")
+            .trim()
+            .trim_matches('/');
+        let branch = arg_str(args, &["branch", "ref"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let recursive = args
+            .get("recursive")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        if service == "gitlab" {
+            let mut url = format!(
+                "{api_base}/projects/{}/repository/tree?per_page=100",
+                percent_encode_component(&slug)
+            );
+            if !path.is_empty() {
+                url.push_str(&format!("&path={}", percent_encode_component(path)));
+            }
+            if let Some(b) = branch {
+                url.push_str(&format!("&ref={}", percent_encode_component(b)));
+            }
+            if recursive {
+                url.push_str("&recursive=true");
+            }
+            return match apply_auth(client.get(&url), "application/json").send().await {
+                Ok(r) if r.status().is_success() => {
+                    let rows: Vec<Value> = r.json().await.unwrap_or_default();
+                    let body = rows
+                        .iter()
+                        .take(220)
+                        .map(|e| {
+                            let kind = e.get("type").and_then(|x| x.as_str()).unwrap_or("blob");
+                            let p = e.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                            format!("{} {p}", if kind == "tree" { "[dir]" } else { "[file]" })
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: format!("{slug}: записей {}", rows.len()),
+                        output: truncate_output(body, 9000),
+                    }
+                }
+                Ok(r) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("GitLab tree HTTP {}", r.status()),
+                    output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                },
+                Err(e) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Сетевая ошибка list_files".to_string(),
+                    output: e.to_string(),
+                },
+            };
+        }
+
+        if recursive && service == "github" {
+            let ref_name = if let Some(b) = branch {
+                b.to_string()
+            } else {
+                let info_url = format!("{api_base}/repos/{slug}");
+                match apply_auth(client.get(&info_url), "application/vnd.github+json")
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        let v: Value = r.json().await.unwrap_or_default();
+                        v.get("default_branch")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("main")
+                            .to_string()
+                    }
+                    _ => "main".to_string(),
+                }
+            };
+            let url = format!(
+                "{api_base}/repos/{slug}/git/trees/{}?recursive=1",
+                percent_encode_component(&ref_name)
+            );
+            return match apply_auth(client.get(&url), "application/vnd.github+json")
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    let v: Value = r.json().await.unwrap_or_default();
+                    let tree = v
+                        .get("tree")
+                        .and_then(|x| x.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let filtered: Vec<String> = tree
+                        .iter()
+                        .filter_map(|e| {
+                            let p = e.get("path").and_then(|x| x.as_str())?;
+                            if !path.is_empty() && !p.starts_with(path) {
+                                return None;
+                            }
+                            let t = e.get("type").and_then(|x| x.as_str()).unwrap_or("blob");
+                            Some(format!("{} {p}", if t == "tree" { "[dir]" } else { "[file]" }))
+                        })
+                        .collect();
+                    let count = filtered.len();
+                    let body = filtered.into_iter().take(250).collect::<Vec<_>>().join("\n");
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: format!("{slug} ({ref_name}): записей {count}"),
+                        output: truncate_output(body, 9000),
+                    }
+                }
+                Ok(r) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("GitHub tree HTTP {}", r.status()),
+                    output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                },
+                Err(e) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: "Сетевая ошибка list_files".to_string(),
+                    output: e.to_string(),
+                },
+            };
+        }
+
+        let encoded_path = path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(percent_encode_component)
+            .collect::<Vec<_>>()
+            .join("/");
+        let mut url = if encoded_path.is_empty() {
+            format!("{api_base}/repos/{slug}/contents")
+        } else {
+            format!("{api_base}/repos/{slug}/contents/{encoded_path}")
+        };
+        if let Some(b) = branch {
+            url.push_str(&format!("?ref={}", percent_encode_component(b)));
+        }
+        return match apply_auth(client.get(&url), "application/vnd.github+json")
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => {
+                let v: Value = r.json().await.unwrap_or_default();
+                let items = if let Some(arr) = v.as_array() {
+                    arr.clone()
+                } else {
+                    vec![v]
+                };
+                let body = items
+                    .iter()
+                    .take(220)
+                    .map(|it| {
+                        let t = it.get("type").and_then(|x| x.as_str()).unwrap_or("file");
+                        let p = it.get("path").and_then(|x| x.as_str()).unwrap_or("");
+                        let sz = it.get("size").and_then(|x| x.as_u64());
+                        if t != "dir" {
+                            if let Some(s) = sz {
+                                return format!("[file] {p} ({s} B)");
+                            }
+                        }
+                        format!("{} {p}", if t == "dir" { "[dir]" } else { "[file]" })
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!("{slug}/{}: записей {}", if path.is_empty() { "." } else { path }, items.len()),
+                    output: truncate_output(body, 9000),
+                }
+            }
+            Ok(r) => AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: format!("HTTP {} при чтении {slug}/{path}", r.status()),
+                output: truncate_output(r.text().await.unwrap_or_default(), 600),
+            },
+            Err(e) => AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: "Сетевая ошибка list_files".to_string(),
+                output: e.to_string(),
+            },
+        };
+    }
+
+    if tool_name == "remote_repo_read_file" {
+        let Some(path) = arg_str(args, &["path", "file", "relative_path"])
+            .map(|s| s.trim().trim_start_matches('/'))
+            .filter(|s| !s.is_empty())
+        else {
+            return AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: "Не указан параметр path".to_string(),
+                output: "Ожидается {\"repo\": \"owner/repo\", \"path\": \"src/main.ts\"}".to_string(),
+            };
+        };
+        let branch = arg_str(args, &["branch", "ref"])
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let offset = args
+            .get("offset")
+            .or_else(|| args.get("start_line"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1) as usize;
+        let limit = args
+            .get("limit")
+            .or_else(|| args.get("line_count"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(250)
+            .clamp(1, 800) as usize;
+
+        let raw_text_res: Result<String, String> = if service == "gitlab" {
+            let ref_param = branch.unwrap_or("HEAD");
+            let url = format!(
+                "{api_base}/projects/{}/repository/files/{}/raw?ref={}",
+                percent_encode_component(&slug),
+                percent_encode_component(path),
+                percent_encode_component(ref_param)
+            );
+            match apply_auth(client.get(&url), "text/plain").send().await {
+                Ok(r) if r.status().is_success() => r.text().await.map_err(|e| e.to_string()),
+                Ok(r) => Err(format!(
+                    "HTTP {}: {}",
+                    r.status(),
+                    truncate_output(r.text().await.unwrap_or_default(), 400)
+                )),
+                Err(e) => Err(e.to_string()),
+            }
+        } else {
+            let encoded_path = path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(percent_encode_component)
+                .collect::<Vec<_>>()
+                .join("/");
+            let mut url = format!("{api_base}/repos/{slug}/contents/{encoded_path}");
+            if let Some(b) = branch {
+                url.push_str(&format!("?ref={}", percent_encode_component(b)));
+            }
+            match apply_auth(client.get(&url), "application/vnd.github+json")
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    let v: Value = r.json().await.unwrap_or_default();
+                    let enc = v.get("encoding").and_then(|x| x.as_str()).unwrap_or("");
+                    if let Some(b64) = v.get("content").and_then(|x| x.as_str()).filter(|_| enc == "base64") {
+                        use base64::Engine as _;
+                        let cleaned: String = b64.chars().filter(|c| !c.is_whitespace()).collect();
+                        base64::engine::general_purpose::STANDARD
+                            .decode(&cleaned)
+                            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                            .map_err(|e| format!("Ошибка декодирования base64: {e}"))
+                    } else if let Some(dl) = v.get("download_url").and_then(|x| x.as_str()) {
+                        match client.get(dl).send().await {
+                            Ok(dr) if dr.status().is_success() => {
+                                dr.text().await.map_err(|e| e.to_string())
+                            }
+                            Ok(dr) => Err(format!("download_url HTTP {}", dr.status())),
+                            Err(e) => Err(e.to_string()),
+                        }
+                    } else {
+                        Err("API не вернул содержимое файла (возможно, это директория).".to_string())
+                    }
+                }
+                Ok(r) => Err(format!(
+                    "HTTP {}: {}",
+                    r.status(),
+                    truncate_output(r.text().await.unwrap_or_default(), 400)
+                )),
+                Err(e) => Err(e.to_string()),
+            }
+        };
+
+        return match raw_text_res {
+            Ok(content) => {
+                let lines: Vec<&str> = content.lines().collect();
+                let total = lines.len();
+                let start_idx = offset.saturating_sub(1).min(total);
+                let end_idx = (start_idx + limit).min(total);
+                let numbered = lines[start_idx..end_idx]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| format!("{}: {}", start_idx + i + 1, l))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: tool_name.to_string(),
+                    summary: format!(
+                        "Прочитан {slug}:{path} (строки {}–{} из {total})",
+                        if total == 0 { 0 } else { start_idx + 1 },
+                        end_idx
+                    ),
+                    output: truncate_output(numbered, 12000),
+                }
+            }
+            Err(err) => AgentToolExecutionResult {
+                status: "error".to_string(),
+                tool_name: tool_name.to_string(),
+                summary: format!("Ошибка чтения {slug}:{path}"),
+                output: err,
+            },
+        };
+    }
+
+    AgentToolExecutionResult {
+        status: "error".to_string(),
+        tool_name: tool_name.to_string(),
+        summary: format!("Неизвестный инструмент: {tool_name}"),
+        output: "Используйте remote_repo_list_user_repos, remote_repo_list_files, remote_repo_read_file или remote_repo_search_code.".to_string(),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2917,6 +3816,7 @@ async fn execute_github_repo_tool(
     tool_name: &str,
     args: &Value,
     write_approved: bool,
+    git_service: Option<&str>,
     git_service_url: Option<&str>,
     git_service_token: Option<&str>,
 ) -> AgentToolExecutionResult {
@@ -3940,11 +4840,59 @@ async fn execute_github_repo_tool(
                         },
                     }
                 }
+                "list_user_repos" => {
+                    execute_remote_repo_read_tool(
+                        root_path,
+                        git_dir_override,
+                        "remote_repo_list_user_repos",
+                        args,
+                        git_service,
+                        git_service_url,
+                        git_service_token,
+                    )
+                    .await
+                }
+                "list_files" => {
+                    execute_remote_repo_read_tool(
+                        root_path,
+                        git_dir_override,
+                        "remote_repo_list_files",
+                        args,
+                        git_service,
+                        git_service_url,
+                        git_service_token,
+                    )
+                    .await
+                }
+                "read_file" => {
+                    execute_remote_repo_read_tool(
+                        root_path,
+                        git_dir_override,
+                        "remote_repo_read_file",
+                        args,
+                        git_service,
+                        git_service_url,
+                        git_service_token,
+                    )
+                    .await
+                }
+                "search_code" => {
+                    execute_remote_repo_read_tool(
+                        root_path,
+                        git_dir_override,
+                        "remote_repo_search_code",
+                        args,
+                        git_service,
+                        git_service_url,
+                        git_service_token,
+                    )
+                    .await
+                }
                 other => AgentToolExecutionResult {
                     status: "error".to_string(),
                     tool_name: tool_name.to_string(),
                     summary: format!("Неизвестное действие github_repo_manage: {other}"),
-                    output: "Допустимые действия: repo_info, list_commits, list_branches, list_tags, list_releases, list_issues, get_issue, list_pulls, get_pull, list_workflows, list_runs, create_issue, update_issue, comment_issue, create_pull, comment_pull, create_release, update_repo (удаление репозиториев запрещено).".to_string(),
+                    output: "Допустимые действия: repo_info, list_commits, list_branches, list_tags, list_releases, list_issues, get_issue, list_pulls, get_pull, list_workflows, list_runs, list_user_repos, list_files, read_file, search_code, create_issue, update_issue, comment_issue, create_pull, comment_pull, create_release, update_repo (удаление репозиториев запрещено).".to_string(),
                 },
             }
         }
