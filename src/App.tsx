@@ -7597,10 +7597,15 @@ export default function App() {
     options?: {
       waitForBusySlot?: boolean;
       busyWaitTimeoutMs?: number;
+      maxTokens?: number;
       onWaitingForSlot?: (providerName: string) => void;
+      onFailureReason?: (reason: string) => void;
     },
   ): Promise<string | null> => {
-    if (!isTauriRuntime()) return null;
+    if (!isTauriRuntime()) {
+      options?.onFailureReason?.('доступно только в настольном/мобильном приложении');
+      return null;
+    }
     const allProviders = providersRef.current;
     const resolvedDef =
       !providerOverride && !modelOverride
@@ -7616,7 +7621,10 @@ export default function App() {
       resolvedDef?.modelId ||
       selectedModelRef.current ||
       provider?.models?.[0];
-    if (!provider || !model) return null;
+    if (!provider || !model) {
+      options?.onFailureReason?.('не выбран провайдер или модель');
+      return null;
+    }
 
     const waitForBusySlot = Boolean(options?.waitForBusySlot);
     const busyWaitTimeoutMs = Math.max(
@@ -7633,6 +7641,7 @@ export default function App() {
 
     if (!checkCurrentSlotAvailable()) {
       if (!waitForBusySlot) {
+        options?.onFailureReason?.(`провайдер «${provider.name}» занят`);
         return null;
       }
       notifiedWaiting = true;
@@ -7643,12 +7652,14 @@ export default function App() {
         pollIntervalMs: 500,
       });
       if (!waitRes.acquired) {
+        options?.onFailureReason?.(`провайдер «${provider.name}» не освободился за время ожидания`);
         return null;
       }
     }
 
     const cap = resolveModelCapability(capabilityCacheRef.current, provider, model);
     let effort: ReasoningEffort = clampReasoningEffortForModel('none', cap);
+    const maxTokens = Math.max(256, Math.min(8192, options?.maxTokens ?? 2048));
 
     let effortAttempts = 0;
     while (effortAttempts < 2) {
@@ -7658,10 +7669,13 @@ export default function App() {
           model,
           messages: [{ role: 'user', content: prompt }],
           reasoningEffort: effort,
-          generationParams: { temperature: 0.2, max_tokens: 2048 },
+          generationParams: { temperature: 0.2, max_tokens: maxTokens },
           scopeId: `bg-helper-${Date.now()}`,
         });
-        if (!started?.request_id) return null;
+        if (!started?.request_id) {
+          options?.onFailureReason?.('бэкенд не вернул request_id стрима');
+          return null;
+        }
         const deadline = Date.now() + timeoutMs;
         let retryWithAdaptedEffort = false;
         while (Date.now() < deadline) {
@@ -7669,11 +7683,21 @@ export default function App() {
           const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
             requestId: started.request_id,
           }).catch(() => null);
-          if (!snap) return null;
+          if (!snap) {
+            options?.onFailureReason?.('потеряна связь со стримом ответа');
+            return null;
+          }
           if (snap.status === 'done') {
             recordLocalTextModelActivity(provider, model);
             const text = snap.content.trim();
-            return text || null;
+            if (text) return text;
+            const hasThinkingOnly = Boolean(snap.reasoning && snap.reasoning.trim());
+            options?.onFailureReason?.(
+              hasThinkingOnly
+                ? `модель израсходовала лимит (${maxTokens} токенов) на размышления и вернула пустой текст`
+                : 'модель вернула пустой ответ',
+            );
+            return null;
           }
           if (snap.status === 'error') {
             if (effortAttempts === 0 && snap.error) {
@@ -7684,9 +7708,11 @@ export default function App() {
                 break;
               }
             }
+            options?.onFailureReason?.(snap.error || 'ошибка генерации у провайдера');
             return null;
           }
           if (snap.status === 'stopped') {
+            options?.onFailureReason?.('запрос был остановлен');
             return null;
           }
         }
@@ -7696,6 +7722,7 @@ export default function App() {
         }
         if (Date.now() >= deadline) {
           void invokeBackend('stop_llm_request', { requestId: started.request_id }).catch(() => {});
+          options?.onFailureReason?.(`таймаут ответа модели (${Math.round(timeoutMs / 1000)} с)`);
           return null;
         }
         return null;
@@ -7717,6 +7744,7 @@ export default function App() {
             continue;
           }
         }
+        options?.onFailureReason?.(errMsg || 'сбой запуска запроса к провайдеру');
         return null;
       }
     }
@@ -7830,6 +7858,7 @@ export default function App() {
     webUrl?: string | null;
     onDeferredScheduled?: (providerName: string) => void;
     onDeferredResult?: (result: WatchAiReportResult) => void;
+    onFailureReason?: (reason: string) => void;
   }): Promise<WatchAiReportResult | null> => {
     const cfg = normalizeWatchAiAnalysisConfig(settingsRef.current.watchAiAnalysis);
     if (!shouldRunWatchAiAnalysis(cfg, params.eventKind)) return null;
@@ -7849,6 +7878,7 @@ export default function App() {
         'watch::ai',
         `ИИ-разбор [${params.eventKind}] для «${params.projectName}» пропущен: ${target.reason}`,
       );
+      params.onFailureReason?.(target.reason);
       return null;
     }
 
@@ -7861,11 +7891,13 @@ export default function App() {
     const slotCheck = canAcquireProviderSlot(target.provider, activeSlotsRef.current);
 
     if (!slotCheck.allowed && busyPolicy === 'skip') {
+      const skipReason = `провайдер «${target.provider.name}» занят (настройка Watch: не ждать)`;
       appendLog(
         'info',
         'watch::ai',
-        `ИИ-разбор [${params.eventKind}] для «${params.projectName}» пропущен: провайдер «${target.provider.name}» занят (настройка Watch: не ждать).`,
+        `ИИ-разбор [${params.eventKind}] для «${params.projectName}» пропущен: ${skipReason}.`,
       );
+      params.onFailureReason?.(skipReason);
       return null;
     }
 
@@ -7946,14 +7978,26 @@ export default function App() {
         );
       }
 
+      const configuredTimeoutMs =
+        typeof effectiveTarget.provider.timeoutSec === 'number' &&
+        Number.isFinite(effectiveTarget.provider.timeoutSec) &&
+        effectiveTarget.provider.timeoutSec > 0
+          ? effectiveTarget.provider.timeoutSec * 1000
+          : 0;
+      const watchTimeoutMs = isLocalProviderConfig(effectiveTarget.provider)
+        ? Math.min(Math.max(configuredTimeoutMs || 240_000, 180_000), 300_000)
+        : Math.min(Math.max(configuredTimeoutMs || 120_000, 90_000), 180_000);
+
+      let failureReason = '';
       const aiText = await runQuickLlmTextCompletion(
         prompt,
         effectiveTarget.provider,
         effectiveTarget.model,
-        60000,
+        watchTimeoutMs,
         {
           waitForBusySlot: waitForSlot,
           busyWaitTimeoutMs: Math.max(1000, waitDeadline - Date.now()),
+          maxTokens: 4096,
           onWaitingForSlot: (provName) => {
             appendLog(
               'info',
@@ -7961,17 +8005,22 @@ export default function App() {
               `Провайдер «${provName}» занят — Watch ждёт завершения текущего запроса (до ${busyWaitTimeoutSec} с) для ИИ-разбора [${params.eventKind}] проекта «${params.projectName}»…`,
             );
           },
+          onFailureReason: (reason) => {
+            failureReason = reason;
+          },
         },
       );
 
       if (!aiText) {
+        const reasonSuffix = failureReason ? ` (${failureReason})` : '';
         appendLog(
           'warn',
           'watch::ai',
           waitForSlot
-            ? `Не удалось дождаться или получить отложенный ИИ-разбор [${params.eventKind}] от ${effectiveTarget.label}.`
-            : `Не удалось получить ИИ-разбор [${params.eventKind}] от ${effectiveTarget.label} — использую обычную техническую выжимку.`,
+            ? `Не удалось дождаться или получить отложенный ИИ-разбор [${params.eventKind}] от ${effectiveTarget.label}${reasonSuffix}.`
+            : `Не удалось получить ИИ-разбор [${params.eventKind}] от ${effectiveTarget.label}${reasonSuffix} — использую обычную техническую выжимку.`,
         );
+        params.onFailureReason?.(failureReason || `нет ответа от ${effectiveTarget.label}`);
         return null;
       }
 
@@ -11318,6 +11367,7 @@ export default function App() {
           };
 
           let deferredFailProvider: string | null = null;
+          let failAiReason: string | null = null;
           const aiFailReport = await runWatchAiAnalysisForEvent({
             project: proj,
             projectName: proj.name,
@@ -11328,6 +11378,9 @@ export default function App() {
             branch: proj.gitBranch,
             runId: ciRunId,
             webUrl: ciAlertUrl,
+            onFailureReason: (reason) => {
+              failAiReason = reason;
+            },
             onDeferredScheduled: (provName) => {
               deferredFailProvider = provName;
             },
@@ -11381,7 +11434,9 @@ export default function App() {
               ? `\n\n---\n**Первичный ИИ-разбор** (\`${aiFailReport.modelLabel}\`):\n\n${aiFailReport.chatSummary}\n\n_Отчёты .md сохранены: ИИ \`${aiFailReport.savedPath}\`${aiFailReport.rawMarkdown ? ` · сырой \`${aiFailReport.rawSavedPath}\`` : ''}_`
               : deferredFailProvider
                 ? `\n\n_⏳ Провайдер «${deferredFailProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса._`
-                : '';
+                : failAiReason
+                  ? `\n\n_⚠️ Первичный ИИ-разбор не выполнен: ${failAiReason}._`
+                  : '';
             updateMessagesForScope('agent', proj.id, (prev) => [
               ...prev,
               {
@@ -11412,7 +11467,9 @@ export default function App() {
               ? `${ciSummary}\n\nИИ-разбор (${aiFailReport.modelLabel}):\n${aiFailReport.chatSummary.slice(0, 650)}`
               : deferredFailProvider
                 ? `${ciSummary}\n\n⏳ Провайдер «${deferredFailProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`
-                : ciSummary,
+                : failAiReason
+                  ? `${ciSummary}\n\n⚠️ ИИ-разбор не выполнен: ${failAiReason}.`
+                  : ciSummary,
             actionRequired: 'перешлите готовые вложенные .md-файлы (сырой и ИИ-отчёт) агенту или отправьте команду на исправление.',
             detailsMarkdown: aiFailReport?.reportMarkdown || ciErrorDigestMd || digestMd,
             attachmentFilename: aiFailReport?.filename,

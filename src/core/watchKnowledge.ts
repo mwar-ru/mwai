@@ -456,9 +456,10 @@ function resolveBaseWatchAiTarget(params: {
     };
   }
 
-  // Prefer the device's configured Default Model when Watch has not overridden it manually
+  // Prefer the device's configured Default Model when Watch has not overridden it manually.
+  // Do not hard-skip on stale cached `status === 'unavailable'` (e.g. local llama-swap started after boot).
   const resolvedDefault = resolveDefaultModel(params.defaultModel, providers);
-  if (resolvedDefault && resolvedDefault.provider.status !== 'unavailable') {
+  if (resolvedDefault) {
     return {
       ok: true,
       provider: resolvedDefault.provider,
@@ -485,20 +486,11 @@ function resolveBaseWatchAiTarget(params: {
     };
   }
 
-  const availableLocal = localProvidersWithModels.filter((p) => p.status !== 'unavailable');
-  if (availableLocal.length === 0) {
-    return {
-      ok: false,
-      provider: null,
-      model: null,
-      reason: 'Локальные провайдеры сейчас недоступны.',
-    };
-  }
-
-  const ranked = [...availableLocal].sort((a, b) => {
+  const ranked = [...localProvidersWithModels].sort((a, b) => {
     const score = (p: ProviderConfig) => {
       let s = 0;
-      if (p.status === 'ok') s += 4;
+      if (p.status === 'ok') s += 8;
+      else if (p.status !== 'unavailable') s += 4;
       if (params.selectedProviderId && p.id === params.selectedProviderId) s += 2;
       return s;
     };

@@ -514,3 +514,43 @@ test('Watch AI smartly reuses recently active local text model on same provider 
   }
 });
 
+test('resolveWatchAiTarget does not hard-skip configured defaultModel or local provider on stale unavailable status', () => {
+  const def = createDefaultWatchAiAnalysisConfig();
+  const staleLlamaSwap: ProviderConfig = {
+    id: 'llama-swap',
+    name: 'llama-swap (Local)',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    isOnline: false,
+    allowParallel: true,
+    maxConcurrent: 2,
+    models: ['glimmer15-basalt'],
+    favoriteModels: [],
+    contextLength: 65536,
+    reasoningEfforts: ['none', 'low', 'medium', 'high'],
+    status: 'unavailable',
+    timeoutSec: 300,
+  };
+
+  const withDefault = resolveWatchAiTarget({
+    config: def,
+    providers: [staleLlamaSwap],
+    defaultModel: { providerId: 'llama-swap', modelId: 'glimmer15-basalt' },
+  });
+  assert.equal(withDefault.ok, true);
+  if (withDefault.ok) {
+    assert.equal(withDefault.source, 'device_default');
+    assert.equal(withDefault.model, 'glimmer15-basalt');
+  }
+
+  const autoFallback = resolveWatchAiTarget({
+    config: def,
+    providers: [staleLlamaSwap],
+  });
+  assert.equal(autoFallback.ok, true);
+  if (autoFallback.ok) {
+    assert.equal(autoFallback.source, 'auto_local');
+    assert.equal(autoFallback.model, 'glimmer15-basalt');
+  }
+});
+
+

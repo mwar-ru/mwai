@@ -17,6 +17,7 @@
     "@tailwindcss/vite": "^4.3.3",
     "@types/pdfmake": "^0.3.6",
     "@vitejs/plugin-react": "^6.1.1",
+    "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
     "pdfjs-dist": "^6.5.438",
     "pdfmake": "^0.3.16",

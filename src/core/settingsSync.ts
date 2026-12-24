@@ -16,6 +16,7 @@ import type {
   SlashCommandConfig,
 } from '../types/mwai';
 import { compareSemver } from './updater';
+import { normalizeWatchAiAnalysisConfig } from './watchKnowledge';
 
 export const POLLINATIONS_PROVIDER_ID = 'pollinations';
 export const POLLINATIONS_DEFAULT_MODEL = 'openai-fast';
@@ -849,7 +850,7 @@ export function computePortableSettingsDiff(
   }
   if (
     ps.allowLocalShellTool !== ns.allowLocalShellTool ||
-    ps.officeDocumentToolsEnabled !== ns.officeDocumentToolsEnabled ||
+    (ps.officeDocumentToolsEnabled !== false) !== (ns.officeDocumentToolsEnabled !== false) ||
     ps.maxAgentSteps !== ns.maxAgentSteps ||
     ps.unlimitedAgentSteps !== ns.unlimitedAgentSteps ||
     ps.autoSelfLearn !== ns.autoSelfLearn ||
@@ -858,7 +859,10 @@ export function computePortableSettingsDiff(
   ) {
     changes.push('Параметры агента');
   }
-  if (stableJson(ps.watchAiAnalysis) !== stableJson(ns.watchAiAnalysis)) {
+  if (
+    stableJson(normalizeWatchAiAnalysisConfig(ps.watchAiAnalysis)) !==
+    stableJson(normalizeWatchAiAnalysisConfig(ns.watchAiAnalysis))
+  ) {
     changes.push('ИИ-анализ событий Watch');
   }
   if (stableJson(ps.promptTemplates) !== stableJson(ns.promptTemplates)) {
@@ -2057,7 +2061,7 @@ function extractSectionValue(
         maxAgentSteps: s.maxAgentSteps,
         unlimitedAgentSteps: s.unlimitedAgentSteps,
         allowLocalShellTool: s.allowLocalShellTool,
-        officeDocumentToolsEnabled: s.officeDocumentToolsEnabled,
+        officeDocumentToolsEnabled: s.officeDocumentToolsEnabled !== false,
         autoSelfLearn: s.autoSelfLearn,
         autoCompactThresholdPct: s.autoCompactThresholdPct,
         generationParams: s.generationParams,
@@ -2066,7 +2070,7 @@ function extractSectionValue(
         saveChatMediaToHistoryFolder: s.saveChatMediaToHistoryFolder,
         saveProjectMediaToHistoryFolder: s.saveProjectMediaToHistoryFolder,
         watchDigestTemplate: s.watchDigestTemplate,
-        watchAiAnalysis: s.watchAiAnalysis,
+        watchAiAnalysis: normalizeWatchAiAnalysisConfig(s.watchAiAnalysis),
       };
     case 'git':
       return {
@@ -2319,17 +2323,93 @@ export function buildConflictSectionDiffs(input: {
         ['maxAgentSteps', 'Макс. шагов агента'],
         ['unlimitedAgentSteps', 'Без лимита шагов'],
         ['allowLocalShellTool', 'Локальный shell'],
-        ['officeDocumentToolsEnabled', 'Инструменты PDF/Office'],
         ['autoSelfLearn', 'Авто-самообучение'],
         ['autoCompactThresholdPct', 'Порог сжатия (%)'],
         ['webSearchEnabled', 'Веб-поиск'],
         ['syncPlansToKnowledgeFolder', 'Синк планов в Знания'],
         ['saveChatMediaToHistoryFolder', 'Кэш медиа в папку чатов'],
         ['saveProjectMediaToHistoryFolder', 'Кэш медиа в папку проектов'],
-        ['watchAiAnalysis', 'ИИ-анализ Watch'],
         ['generationParams', 'Параметры генерации'],
       ];
       for (const [f, label] of fields) pushFieldDiff(String(f), label, ls[f], is[f]);
+      pushFieldDiff(
+        'officeDocumentToolsEnabled',
+        'Инструменты PDF/Office',
+        ls.officeDocumentToolsEnabled !== false,
+        is.officeDocumentToolsEnabled !== false,
+      );
+
+      // Human-readable per-field diff for normalized Watch AI analysis config
+      const lw = normalizeWatchAiAnalysisConfig(ls.watchAiAnalysis);
+      const iw = normalizeWatchAiAnalysisConfig(is.watchAiAnalysis);
+      pushFieldDiff('watchAiAnalysis.enabled', 'ИИ-анализ Watch: включён', lw.enabled, iw.enabled);
+      pushFieldDiff(
+        'watchAiAnalysis.modelMode',
+        'ИИ-анализ Watch: режим модели',
+        lw.modelMode === 'manual' ? 'Вручную' : 'По умолчанию (локальная)',
+        iw.modelMode === 'manual' ? 'Вручную' : 'По умолчанию (локальная)',
+      );
+      if ((lw.providerId ?? '') !== (iw.providerId ?? '') || (lw.model ?? '') !== (iw.model ?? '')) {
+        const fmtModel = (pId?: string, mId?: string) =>
+          [mId, pId].filter(Boolean).join(' · ') || 'по умолчанию устройства';
+        pushFieldDiff(
+          'watchAiAnalysis.model',
+          'ИИ-анализ Watch: модель',
+          fmtModel(lw.providerId, lw.model),
+          fmtModel(iw.providerId, iw.model),
+        );
+      }
+      pushFieldDiff(
+        'watchAiAnalysis.reuseRecentLocalModel',
+        'ИИ-анализ Watch: не выгружать недавнюю локальную модель',
+        lw.reuseRecentLocalModel !== false,
+        iw.reuseRecentLocalModel !== false,
+      );
+      pushFieldDiff(
+        'watchAiAnalysis.recentLocalModelWindowSec',
+        'ИИ-анализ Watch: окно локальной модели (с)',
+        lw.recentLocalModelWindowSec,
+        iw.recentLocalModelWindowSec,
+      );
+      pushFieldDiff(
+        'watchAiAnalysis.onProviderBusy',
+        'ИИ-анализ Watch: если провайдер занят',
+        lw.onProviderBusy === 'skip' ? 'Пропустить' : 'Дождаться слота',
+        iw.onProviderBusy === 'skip' ? 'Пропустить' : 'Дождаться слота',
+      );
+      pushFieldDiff(
+        'watchAiAnalysis.busyWaitTimeoutSec',
+        'ИИ-анализ Watch: ожидание слота (с)',
+        lw.busyWaitTimeoutSec,
+        iw.busyWaitTimeoutSec,
+      );
+      const eventLabels: Array<[keyof typeof lw.events, string]> = [
+        ['ci_failed', 'Падение CI'],
+        ['ci_passed', 'Успех CI'],
+        ['agent_error', 'Ошибка агента'],
+        ['agent_finished', 'Завершение агента'],
+        ['agent_approval_needed', 'Запрос подтверждения'],
+        ['watch_alert', 'Событие Watch'],
+      ];
+      for (const [evKey, evLabel] of eventLabels) {
+        pushFieldDiff(
+          `watchAiAnalysis.events.${evKey}`,
+          `ИИ-анализ Watch: ${evLabel}`,
+          Boolean(lw.events[evKey]),
+          Boolean(iw.events[evKey]),
+        );
+      }
+      if ((lw.customInstructions ?? '').trim() !== (iw.customInstructions ?? '').trim()) {
+        const ex = formatStringDiffExcerpts(lw.customInstructions, iw.customInstructions);
+        diffs.push({
+          key: 'watchAiAnalysis.customInstructions',
+          label: 'ИИ-анализ Watch: доп. инструкции',
+          kind: 'changed',
+          localValue: ex.localValue,
+          incomingValue: ex.incomingValue,
+        });
+      }
+
       if ((ls.watchDigestTemplate ?? '') !== (is.watchDigestTemplate ?? '')) {
         const ex = formatStringDiffExcerpts(ls.watchDigestTemplate, is.watchDigestTemplate);
         diffs.push({

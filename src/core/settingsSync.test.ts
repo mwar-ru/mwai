@@ -6,6 +6,7 @@ import {
   analyzeSyncConflict,
   analyzeSyncWriteGuard,
   buildActiveSyncConfigMeta,
+  buildConflictSectionDiffs,
   buildPortableSettingsJson,
   computePortableSettingsDiff,
   ensurePollinationsProvider,
@@ -2114,3 +2115,100 @@ test('remote Watch device turns stale/offline after missed checks (1m -> ~3.5m, 
     assert.equal(hbGuard.isPureWatchPresenceUpdate, true);
   }
 });
+
+test('watchAiAnalysis and officeDocumentToolsEnabled normalize defaults in sync and show readable per-field diffs', () => {
+  const legacyWatchAi = {
+    enabled: true,
+    events: {
+      ci_failed: true,
+      agent_error: true,
+      ci_passed: false,
+      watch_alert: false,
+      agent_finished: true,
+      agent_approval_needed: false,
+    },
+    modelMode: 'auto_local' as const,
+    providerId: '',
+    model: '',
+    customInstructions: '',
+    onProviderBusy: 'wait' as const,
+    busyWaitTimeoutSec: 180,
+  };
+  const modernWatchAi = {
+    ...legacyWatchAi,
+    reuseRecentLocalModel: true,
+    recentLocalModelWindowSec: 300,
+  };
+
+  const legacyPayload = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.7.2',
+      deviceName: 'PC-Old (Windows)',
+      settings: {
+        ...SEED_SETTINGS,
+        officeDocumentToolsEnabled: undefined,
+        watchAiAnalysis: legacyWatchAi,
+      },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+      projects: [],
+    }),
+  );
+  const modernPayload = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.7.5',
+      deviceName: 'PC-New (Windows)',
+      settings: {
+        ...SEED_SETTINGS,
+        officeDocumentToolsEnabled: true,
+        watchAiAnalysis: modernWatchAi,
+      },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+      projects: [],
+    }),
+  );
+
+  // Equivalent defaults across versions must produce ZERO false-positive diffs
+  assert.equal(haveSamePortableContent(legacyPayload, modernPayload), true);
+  const emptyDiffs = buildConflictSectionDiffs({
+    id: 'agent',
+    localPayload: legacyPayload,
+    incomingPayload: modernPayload,
+  });
+  assert.equal(emptyDiffs.length, 0);
+
+  // Actual Watch AI change produces a readable per-field diff, never a truncated JSON blob
+  const modifiedPayload = JSON.parse(
+    buildPortableSettingsJson({
+      appVersion: '0.7.5',
+      deviceName: 'PC-New (Windows)',
+      settings: {
+        ...SEED_SETTINGS,
+        watchAiAnalysis: {
+          ...modernWatchAi,
+          recentLocalModelWindowSec: 600,
+          events: { ...modernWatchAi.events, ci_passed: true },
+        },
+      },
+      providers: [],
+      mcpServers: [],
+      slashCommands: [],
+      selfLearningRules: [],
+      projects: [],
+    }),
+  );
+  const realDiffs = buildConflictSectionDiffs({
+    id: 'agent',
+    localPayload: modernPayload,
+    incomingPayload: modifiedPayload,
+  });
+  assert.equal(realDiffs.length, 2);
+  assert.ok(realDiffs.some((d) => d.key === 'watchAiAnalysis.recentLocalModelWindowSec' && d.localValue === '300' && d.incomingValue === '600'));
+  assert.ok(realDiffs.some((d) => d.key === 'watchAiAnalysis.events.ci_passed' && d.label.includes('Успех CI')));
+});
+
