@@ -4,6 +4,7 @@ import {
   Copy,
   ExternalLink,
   Eye,
+  FileText,
   FolderGit2,
   FolderOpen,
   GitBranch,
@@ -92,6 +93,7 @@ interface ProjectSettingsModalProps {
   }) => Promise<RemoteGitRepoSummary[]>;
   onOpenFolderInExplorer?: (project: ProjectSession) => void;
   onOpenExternalUrl?: (url: string) => void;
+  onOpenWatchDigest?: (project: ProjectSession) => void;
   onInspectGitSync?: (params: {
     projectId: string;
     rootPath: string;
@@ -192,6 +194,7 @@ export function ProjectSettingsModal({
   onListRemoteUserRepos,
   onOpenFolderInExplorer,
   onOpenExternalUrl,
+  onOpenWatchDigest,
   onInspectGitSync,
   onSyncGitPull,
   onFindGitHubRepo,
@@ -1577,6 +1580,49 @@ export function ProjectSettingsModal({
               placeholder="Фокус Watch (например: следи за падениями Android-сборки и тегами)"
               className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             />
+
+            <div
+              data-testid="project-settings-watch-status-bar"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-500/25 bg-white/80 px-2.5 py-2 dark:border-teal-500/20 dark:bg-slate-950/60"
+            >
+              <div className="min-w-0 flex-1 text-[0.6875rem] text-slate-700 dark:text-slate-300">
+                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                  <span className="font-semibold text-slate-800 dark:text-slate-100">
+                    Статус на этом устройстве:
+                  </span>
+                  <span>
+                    {project.policy === 'watch'
+                      ? project.watchState?.running
+                        ? 'активен'
+                        : 'на паузе'
+                      : 'выключен'}
+                  </span>
+                  <span className="font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    · проверок: {project.watchState?.checkCount ?? 0}
+                  </span>
+                </div>
+                {project.watchState?.lastSummary ? (
+                  <div className="mt-0.5 truncate text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    {project.watchState.lastSummary}
+                  </div>
+                ) : (
+                  <div className="mt-0.5 text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                    Сводка формируется по данным Watch (локальный кэш и файл сводки .md).
+                  </div>
+                )}
+              </div>
+              {onOpenWatchDigest && (
+                <button
+                  type="button"
+                  data-testid="project-settings-open-watch-digest"
+                  onClick={() => onOpenWatchDigest(project)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-teal-500/45 bg-teal-500/10 px-2.5 py-1.5 text-[0.6875rem] font-semibold text-teal-800 hover:bg-teal-500/20 dark:border-teal-400/40 dark:bg-teal-500/15 dark:text-teal-200 dark:hover:bg-teal-500/25 whitespace-nowrap"
+                >
+                  <FileText className="h-3.5 w-3.5" />
+                  <span>Открыть сводку</span>
+                </button>
+              )}
+            </div>
           </div>
         </div>
 

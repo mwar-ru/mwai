@@ -16194,6 +16194,9 @@ export default function App() {
         onOpenExternalUrl={(url) => {
           void handleOpenExternalUrl(url);
         }}
+        onOpenWatchDigest={(proj) => {
+          void handleOpenWatchDigest(proj);
+        }}
         onInspectGitSync={async ({ projectId, rootPath, gitDirOverride, fetchRemote }) => {
           if (!isTauriRuntime()) {
             const p = projectsRef.current.find((x) => x.id === projectId);

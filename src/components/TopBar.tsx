@@ -4,6 +4,7 @@ import {
   Bot,
   Eye,
   FileJson,
+  FileText,
   FolderOpen,
   GitCommitHorizontal,
   Globe,
@@ -300,6 +301,7 @@ export function TopBar({
     (!showTitleInline ||
       !showPolicyInline ||
       !showPanelsInline ||
+      (watchActive && !showWatchFull && Boolean(agentControls.onOpenWatchDigest)) ||
       (filesActive && !showPinInline) ||
       (!showAnalyticsInline && Boolean(analyticsSlot)));
   const hasDrawerContent =
@@ -1144,14 +1146,20 @@ export function TopBar({
                         )}
                       </>
                     )}
-                    {showWatchFull && agentControls.onOpenWatchDigest && (
+                    {agentControls.onOpenWatchDigest && (
                       <button
                         type="button"
+                        data-testid="topbar-watch-digest-btn"
                         onClick={agentControls.onOpenWatchDigest}
                         title="Открыть сводку Watch"
-                        className="rounded px-1 py-0.5 text-[0.65625rem] font-medium hover:bg-teal-500/20"
+                        aria-label="Открыть сводку Watch"
+                        className={
+                          showWatchFull
+                            ? 'rounded px-1 py-0.5 text-[0.65625rem] font-medium hover:bg-teal-500/20'
+                            : 'rounded p-0.5 hover:bg-teal-500/20'
+                        }
                       >
-                        Сводка
+                        {showWatchFull ? 'Сводка' : <FileText className="h-3 w-3" />}
                       </button>
                     )}
                     {agentControls.onRunWatchCheckNow && (
@@ -1421,6 +1429,36 @@ export function TopBar({
             {mode === 'agent' && agentControls && (
               <>
                 {!showPolicyInline && renderPolicyControl(false)}
+
+                {watchActive && !showWatchFull && agentControls.onOpenWatchDigest && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-400/50 bg-teal-500/10 px-2.5 py-1.5 text-xs text-teal-900 dark:border-teal-500/40 dark:bg-teal-950/45 dark:text-teal-100">
+                    <div className="min-w-0 flex-1 truncate">
+                      <span className="font-semibold">
+                        Watch ({agentControls.project.watchState?.running ? 'активен' : 'пауза'})
+                      </span>
+                      <span className="ml-1.5 font-mono text-[0.6875rem] opacity-80">
+                        проверок: {agentControls.project.watchState?.checkCount ?? 0}
+                      </span>
+                      {agentControls.project.watchState?.lastSummary && (
+                        <span className="ml-1.5 text-[0.6875rem] opacity-80">
+                          · {agentControls.project.watchState.lastSummary}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="topbar-drawer-watch-digest-btn"
+                      onClick={() => {
+                        setDrawerOpenSafe(false);
+                        agentControls.onOpenWatchDigest?.();
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-teal-500/50 bg-white/90 px-2 py-1 text-[0.6875rem] font-semibold text-teal-900 hover:bg-teal-100 dark:border-teal-600/60 dark:bg-slate-900 dark:text-teal-200 dark:hover:bg-teal-950/70"
+                    >
+                      <FileText className="h-3 w-3" />
+                      <span>Сводка Watch</span>
+                    </button>
+                  </div>
+                )}
 
                 {(!showPanelsInline ||
                   Boolean(agentControls.onResetWorkspaceLayout) ||

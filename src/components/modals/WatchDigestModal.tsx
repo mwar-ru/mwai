@@ -38,7 +38,7 @@ export const WatchDigestModal: React.FC<WatchDigestModalProps> = ({
     <div
       {...backdropHandlers}
       data-testid="watch-digest-modal"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] mwai-anim-backdrop-in"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-[2px] mwai-anim-backdrop-in"
     >
       <div
         role="dialog"
