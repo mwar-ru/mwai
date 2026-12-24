@@ -69,8 +69,10 @@ export interface TopBarChatInfo {
 
 interface TopBarProps {
   mode: AppMode;
+  appVersion?: string;
   activeRequestCount: number;
   keepAwakeActive: boolean;
+  keepAwakeTitle?: string;
   remoteConnectedHost: string | null;
   remoteSyncSummary?: string | null;
   remoteSyncing?: boolean;
@@ -96,8 +98,10 @@ const INTERACTIVE_SELECTOR = 'button, a, input, select, textarea, [role="button"
 
 export function TopBar({
   mode,
+  appVersion,
   activeRequestCount,
   keepAwakeActive,
+  keepAwakeTitle,
   remoteConnectedHost,
   remoteSyncSummary,
   remoteSyncing,
@@ -203,6 +207,10 @@ export function TopBar({
 
   // Responsive single-row collapse thresholds — context % ALWAYS stays visible
   const showWordmarkInline = headerWidth >= 430;
+  const showVersionInline =
+    Boolean(appVersion?.trim()) &&
+    showWordmarkInline &&
+    headerWidth >= (mode === 'agent' ? 900 : 640);
   const showTitleInline = headerWidth >= 520;
   const showPolicyInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 820;
   const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
@@ -579,6 +587,7 @@ export function TopBar({
 
   const renderPolicyControl = (compact: boolean) => {
     if (!agentControls) return null;
+    const remoteWatchList = (agentControls.project.remoteWatchDevices ?? []).filter((d) => d.active);
     return (
       <div
         role="group"
@@ -587,13 +596,22 @@ export function TopBar({
           compact ? '' : 'w-full justify-between'
         }`}
       >
-        {(['auto', 'plan', 'build', 'watch'] as AgentPolicy[]).map((pol) => (
+        {(['auto', 'plan', 'build', 'watch'] as AgentPolicy[]).map((pol) => {
+          const hasRemoteWatch = pol === 'watch' && remoteWatchList.length > 0;
+          const watchTitle =
+            pol === 'watch'
+              ? hasRemoteWatch
+                ? `Локальный Watch (уже активен на: ${remoteWatchList.map((d) => d.deviceName).join(', ')})`
+                : 'Локальный режим наблюдения Watch (только для этого устройства)'
+              : undefined;
+          return (
           <button
             key={pol}
             type="button"
             data-testid={`agent-policy-${pol}`}
             onClick={() => agentControls.onChangePolicy(pol)}
             aria-pressed={agentControls.project.policy === pol}
+            title={watchTitle}
             className={`rounded font-medium capitalize transition-colors whitespace-nowrap ${
               compact
                 ? 'px-1.5 py-0.5 text-[0.6875rem]'
@@ -609,8 +627,15 @@ export function TopBar({
             }`}
           >
             {pol === 'watch' ? 'Watch' : pol}
+            {hasRemoteWatch && agentControls.project.policy !== 'watch' && (
+              <span
+                aria-hidden="true"
+                className="ml-1 inline-block h-1.5 w-1.5 rounded-full bg-sky-500 align-middle"
+              />
+            )}
           </button>
-        ))}
+          );
+        })}
       </div>
     );
   };
@@ -806,9 +831,20 @@ export function TopBar({
           </button>
 
           {showWordmarkInline && (
-            <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0">
-              mwai
-            </span>
+            <div className="flex items-baseline gap-1.5 shrink-0">
+              <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap">
+                mwai
+              </span>
+              {showVersionInline && appVersion && (
+                <span
+                  data-testid="topbar-app-version"
+                  title={`Версия приложения mwai v${appVersion}`}
+                  className="font-mono text-[0.65625rem] font-medium text-slate-500/90 dark:text-slate-400/90 whitespace-nowrap select-none"
+                >
+                  v{appVersion}
+                </span>
+              )}
+            </div>
           )}
 
           <nav
@@ -920,9 +956,14 @@ export function TopBar({
                 const ws = agentControls.project.watchState;
                 const running = Boolean(ws?.running);
                 const checks = ws?.checkCount ?? 0;
+                const remoteWatchList = (agentControls.project.remoteWatchDevices ?? []).filter((d) => d.active);
                 const summaryTitle = `Watch (${running ? 'активен' : 'пауза'})${
                   ws?.lastSummary ? ` · ${ws.lastSummary}` : ''
-                } · проверок: ${checks}`;
+                } · проверок: ${checks}${
+                  remoteWatchList.length > 0
+                    ? ` · также на: ${remoteWatchList.map((d) => d.deviceName).join(', ')}`
+                    : ''
+                }`;
                 return (
                   <div
                     data-testid="topbar-watch-inline"
@@ -996,7 +1037,8 @@ export function TopBar({
 
               {keepAwakeActive && (
                 <span
-                  title="Экран ПК удерживается от сна во время активного ответа"
+                  data-testid="topbar-keep-awake-indicator"
+                  title={keepAwakeTitle || 'Экран ПК удерживается от сна'}
                   className="hidden xl:inline-flex items-center gap-1 text-[0.71875rem] font-medium text-amber-600 dark:text-amber-400 whitespace-nowrap"
                 >
                   <Sun className="h-3.5 w-3.5" />
@@ -1101,6 +1143,14 @@ export function TopBar({
             {/* Scope summary line */}
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
               <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                {!showVersionInline && appVersion && (
+                  <span
+                    data-testid="topbar-drawer-version"
+                    className="font-mono text-[0.6875rem] font-medium text-slate-500 dark:text-slate-400"
+                  >
+                    v{appVersion} ·
+                  </span>
+                )}
                 {activeScopeTitle && (
                   <span className="font-semibold text-slate-900 dark:text-slate-100 truncate max-w-[240px]">
                     {activeScopeTitle}

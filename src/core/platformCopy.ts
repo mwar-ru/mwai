@@ -135,9 +135,9 @@ export function getSettingsPowerCopy(
     hubSubtitle: `Пути хранения · ${autostartText} · ${trayText} · хоткеи`,
     autostartTitle: 'Запускать mwai вместе с устройством (при входе в систему)',
     autostartDescription,
-    keepAwakeTitle: 'Не выключать экран и не уводить ПК в сон при работе моделей',
+    keepAwakeTitle: 'Не выключать экран и не уводить ПК в сон',
     keepAwakeDescription:
-      'Работает только на ПК (Windows / Linux / macOS), пока активен хотя бы один запрос в любом чате или проекте.',
+      'Работает только на ПК (Windows / Linux / macOS). Несколько активных источников (параллельные запросы и Watch-проекты) объединяются без конфликтов.',
     quitButtonLabel: 'Закрыть полностью (Ctrl+Q)',
   };
 }

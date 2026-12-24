@@ -534,8 +534,8 @@ export function ProjectSettingsModal({
         policy === 'watch'
           ? switchedToWatch
             ? true
-            : (project.watchConfig?.enabled ?? true)
-          : Boolean(project.watchConfig?.enabled);
+            : Boolean(project.watchConfig?.enabled)
+          : false;
       await onSave(project.id, {
         name: name.trim(),
         description: description.trim() || undefined,
@@ -938,6 +938,38 @@ export function ProjectSettingsModal({
                   {pol === 'watch' ? 'Watch' : pol}
                 </button>
               ))}
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                Режим <strong>Watch</strong> включается локально на каждом устройстве и не запускает
+                автоматическое слежение на остальных синхронизированных ПК или телефонах.
+              </p>
+              {(project.remoteWatchDevices ?? []).some((d) => d.active) && (() => {
+                const remoteActive = (project.remoteWatchDevices ?? []).filter((d) => d.active);
+                return (
+                  <div
+                    data-testid="project-settings-remote-watch-notice"
+                    className="flex items-start gap-2 rounded-lg border border-sky-400/45 bg-sky-50/90 px-2.5 py-2 text-[0.6875rem] text-sky-900 dark:border-sky-500/35 dark:bg-sky-950/35 dark:text-sky-200"
+                  >
+                    <Eye className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                    <div className="min-w-0 leading-relaxed">
+                      Watch уже активен на другом устройстве:{' '}
+                      <strong>
+                        {remoteActive
+                          .map((d) =>
+                            d.deviceName.toLowerCase().includes(d.platform.toLowerCase())
+                              ? d.deviceName
+                              : `${d.deviceName} (${d.platform})`,
+                          )
+                          .join(', ')}
+                      </strong>
+                      . Если не нужны дублирующие проверки и повторные пуши, на этом устройстве Watch
+                      можно не включать.
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* 3 Quick Permission Presets */}
@@ -1407,9 +1439,14 @@ export function ProjectSettingsModal({
           {/* Watch configuration */}
           <div className="space-y-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50">
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
-                <Eye className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
-                Параметры наблюдения (Watch)
+              <div>
+                <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                  <Eye className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />
+                  Параметры наблюдения (Watch)
+                </div>
+                <div className="mt-0.5 text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                  Интервал и фильтры синхронизируются, а само включение Watch остаётся локальным.
+                </div>
               </div>
               <div className="flex items-center gap-1.5">
                 <span className="text-[0.65625rem] text-slate-500">Интервал:</span>

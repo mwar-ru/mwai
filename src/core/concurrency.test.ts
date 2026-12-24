@@ -3,11 +3,15 @@ import assert from 'node:assert/strict';
 import {
   autoGenerateChatTitle,
   canAcquireProviderSlot,
+  describeKeepAwakeState,
+  evaluateKeepAwake,
+  getActiveWatchProjectIds,
   isAgentToolAllowed,
   isProviderLocked,
+  normalizeKeepAwakeMode,
   shouldKeepAwake,
 } from './concurrency';
-import type { ActiveRequestSlot, ProviderConfig } from '../types/mwai';
+import type { ActiveRequestSlot, ProjectSession, ProviderConfig } from '../types/mwai';
 
 const localProvider: ProviderConfig = {
   id: 'llama-swap',
@@ -97,6 +101,121 @@ test('desktop keep-awake engages on desktop when active requests exist and stays
   assert.equal(shouldKeepAwake(true, 'android', active), false);
   assert.equal(shouldKeepAwake(false, 'windows', active), false);
   assert.equal(shouldKeepAwake(true, 'windows', []), false);
+});
+
+test('multi-trigger keep-awake reconciles 4 modes and multiple running Watch projects without conflicts', () => {
+  const reqSlot: ActiveRequestSlot = {
+    requestId: 'r1',
+    providerId: 'llama-swap',
+    model: 'qwen3-coder',
+    scopeType: 'chat',
+    scopeId: 'chat-1',
+    scopeTitle: 'Chat 1',
+    startedAt: Date.now(),
+  };
+
+  assert.equal(normalizeKeepAwakeMode(undefined, true), 'model');
+  assert.equal(normalizeKeepAwakeMode(undefined, false), 'off');
+  assert.equal(normalizeKeepAwakeMode('model_and_watch', false), 'model_and_watch');
+
+  // 'off' stays inactive even with active model requests and multiple Watch projects
+  const offEval = evaluateKeepAwake({
+    mode: 'off',
+    platform: 'windows',
+    activeSlots: [reqSlot],
+    activeWatchProjectIds: ['p1', 'p2'],
+  });
+  assert.equal(offEval.active, false);
+  assert.deepEqual(offEval.activeTriggers, []);
+
+  // 'model' ignores running Watch projects when no model request is active
+  const modelIdleWithWatch = evaluateKeepAwake({
+    mode: 'model',
+    platform: 'windows',
+    activeSlots: [],
+    activeWatchProjectIds: ['p1', 'p2'],
+  });
+  assert.equal(modelIdleWithWatch.active, false);
+
+  // 'model_and_watch' stays active across multiple Watch projects even if one stops or model finishes
+  const twoWatchesAndModel = evaluateKeepAwake({
+    mode: 'model_and_watch',
+    platform: 'linux',
+    activeSlots: [reqSlot],
+    activeWatchProjectIds: ['p1', 'p2', 'p1'],
+  });
+  assert.equal(twoWatchesAndModel.active, true);
+  assert.deepEqual(twoWatchesAndModel.activeWatchProjectIds, ['p1', 'p2']);
+  assert.deepEqual(twoWatchesAndModel.activeTriggers, ['model', 'watch']);
+
+  const modelFinishedOneWatchLeft = evaluateKeepAwake({
+    mode: 'model_and_watch',
+    platform: 'linux',
+    activeSlots: [],
+    activeWatchProjectIds: ['p2'],
+  });
+  assert.equal(modelFinishedOneWatchLeft.active, true);
+  assert.deepEqual(modelFinishedOneWatchLeft.activeTriggers, ['watch']);
+  assert.match(describeKeepAwakeState(modelFinishedOneWatchLeft).statusLabel, /Watch-проекты: 1/);
+
+  const allWatchStopped = evaluateKeepAwake({
+    mode: 'model_and_watch',
+    platform: 'linux',
+    activeSlots: [],
+    activeWatchProjectIds: [],
+  });
+  assert.equal(allWatchStopped.active, false);
+
+  // 'always' stays active with 0 triggers on desktop, never on Android
+  const alwaysDesktop = evaluateKeepAwake({
+    mode: 'always',
+    platform: 'macos',
+    activeSlots: [],
+    activeWatchProjectIds: [],
+  });
+  assert.equal(alwaysDesktop.active, true);
+  assert.deepEqual(alwaysDesktop.activeTriggers, ['always']);
+
+  const alwaysAndroid = evaluateKeepAwake({
+    mode: 'always',
+    platform: 'android',
+    activeSlots: [reqSlot],
+    activeWatchProjectIds: ['p1', 'p2'],
+  });
+  assert.equal(alwaysAndroid.active, false);
+});
+
+test('getActiveWatchProjectIds extracts unique running Watch project IDs only', () => {
+  const mkProj = (id: string, policy: ProjectSession['policy'], running: boolean): ProjectSession => ({
+    id,
+    name: id,
+    rootPath: '',
+    gitBranch: 'main',
+    policy,
+    hasAgentsMd: false,
+    agentsFilesCount: 0,
+    previewRunning: false,
+    previewHtml: '',
+    files: [],
+    messages: [],
+    approvals: [],
+    ptyLines: [],
+    plan: null,
+    watchState: {
+      running,
+      lastCheckAt: undefined,
+      checkCount: 0,
+    },
+  });
+
+  const ids = getActiveWatchProjectIds([
+    mkProj('proj-b', 'watch', true),
+    mkProj('proj-a', 'watch', true),
+    mkProj('proj-paused', 'watch', false),
+    mkProj('proj-auto-stale', 'auto', true),
+    mkProj('proj-b', 'watch', true),
+  ]);
+  assert.deepEqual(ids, ['proj-a', 'proj-b']);
 });
 
 test('autoGenerateChatTitle creates concise clean title', () => {

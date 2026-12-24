@@ -2,8 +2,11 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   autoGenerateChatTitle,
   canAcquireProviderSlot,
+  describeKeepAwakeState,
+  evaluateKeepAwake,
+  getActiveWatchProjectIds,
   isAgentToolAllowed,
-  shouldKeepAwake,
+  normalizeKeepAwakeMode,
 } from './core/concurrency';
 import { resolveBackAction, type BackNavigationSource } from './core/backStack';
 import { getVisualViewportBounds, isSoftKeyboardLikelyOpen } from './core/viewport';
@@ -105,6 +108,7 @@ import type {
   ModelCapabilityRecord,
   NotificationChannelConfig,
   PlanStepStatus,
+  PortableProjectSyncEntry,
   PreviewServerStatus,
   ProjectSession,
   ProviderConfig,
@@ -233,11 +237,13 @@ import {
   analyzeSyncWriteGuard,
   buildPortableSettingsJson,
   ensurePollinationsProvider,
+  extractRemoteActiveWatchDevices,
   findMissingOsPathAliases,
   haveSamePortableContent,
   isPathCompatibleWithPlatform,
   parseAndMergePortableSettings,
   resolveSyncConflictSelections,
+  stripPortableWatchConfig,
   threeWayMergePortablePayloads,
   type MissingOsPathAliasesResult,
   type PortableSettingsPayload,
@@ -383,6 +389,7 @@ import {
 import {
   appendTelegramHookLog,
   buildCiFailureDigestMarkdown,
+  buildTelegramDeviceCard,
   buildTelegramDeviceTag,
   buildTelegramInteractiveMenu,
   buildTelegramManual,
@@ -2299,6 +2306,30 @@ export default function App() {
       watchKnowledgeFolder: (s.watchKnowledgeFolder || '').trim(),
     });
 
+  const syncRemoteWatchDevicesFromPayload = (payloadProjects?: PortableProjectSyncEntry[]) => {
+    if (!Array.isArray(payloadProjects) || payloadProjects.length === 0) return;
+    const ownDevice = getClientDeviceLabel();
+    const byId = new Map(payloadProjects.map((p) => [p.id, p]));
+    let changed = false;
+    const nextProjects = projectsRef.current.map((proj) => {
+      const entry = byId.get(proj.id);
+      if (!entry) return proj;
+      const nextRemote = extractRemoteActiveWatchDevices(entry.watchDevices, ownDevice);
+      if (JSON.stringify(proj.remoteWatchDevices ?? []) === JSON.stringify(nextRemote)) {
+        return proj;
+      }
+      changed = true;
+      return {
+        ...proj,
+        remoteWatchDevices: nextRemote.length > 0 ? nextRemote : undefined,
+      };
+    });
+    if (changed) {
+      projectsRef.current = nextProjects;
+      setProjects(nextProjects);
+    }
+  };
+
   const applyPortablePayload = (
     rawJson: string,
     opts?: { skipPathAliasPrompt?: boolean; markAsBaseSync?: boolean; suppressToast?: boolean },
@@ -2311,6 +2342,7 @@ export default function App() {
       slashCommands: slashCommandsRef.current,
       selfLearningRules: selfLearningRulesRef.current,
       projects: projectsRef.current,
+      deviceName: getClientDeviceLabel(),
     });
     const prevChatsFolder = settingsRef.current.chatsFolder;
     lastSyncPayloadRef.current = merged.rawPayload;
@@ -2449,13 +2481,14 @@ export default function App() {
       });
 
       if (mergeRes.status === 'identical') {
+        syncRemoteWatchDevicesFromPayload(mergeRes.mergedPayload.projects);
         const syncedAt = incomingParsed.exportedAt || new Date().toISOString();
         const nextBase: SyncBaseSnapshot = {
           syncedAt,
           localModifiedAt: syncedAt,
           payload: incomingParsed,
         };
-        lastSyncPayloadRef.current = incomingParsed;
+        lastSyncPayloadRef.current = mergeRes.mergedPayload;
         syncBaseSnapshotRef.current = nextBase;
         hydrationBaselinePayloadRef.current = localPayload;
         hydrationBaselinePathsSigRef.current = getOwnPlatformPathsSig();
@@ -2678,11 +2711,15 @@ export default function App() {
           }
 
           if (guard.action === 'merge_and_write') {
-            applyPortablePayload(guard.mergedJson, {
-              markAsBaseSync: false,
-              skipPathAliasPrompt: true,
-              suppressToast: true,
-            });
+            if (haveSamePortableContent(localPayload, diskPayload)) {
+              syncRemoteWatchDevicesFromPayload(diskPayload.projects);
+            } else {
+              applyPortablePayload(guard.mergedJson, {
+                markAsBaseSync: false,
+                skipPathAliasPrompt: true,
+                suppressToast: true,
+              });
+            }
             previousPayload = diskPayload;
           }
         } catch {
@@ -2973,14 +3010,44 @@ export default function App() {
           gitDirOverride: p.gitDirOverride || '',
           remoteRepo: p.remoteRepo || '',
           description: p.description || '',
-          policy: p.policy,
+          policy: p.policy === 'watch' ? (p.portablePolicy ?? 'auto') : p.policy,
           trustedAutoRelease: Boolean(p.trustedAutoRelease),
-          watchConfig: p.watchConfig,
+          permissions: p.permissions,
+          crossAccess: p.crossAccess,
+          watchConfig: stripPortableWatchConfig(p.watchConfig),
           platformPaths: p.platformPaths,
         })),
       ),
     [projects],
   );
+
+  const watchPresenceSyncSig = useMemo(
+    () =>
+      projects
+        .map((p) => `${p.id}:${p.policy === 'watch' && Boolean(p.watchState?.running) ? '1' : '0'}`)
+        .join('|'),
+    [projects],
+  );
+
+  const prevWatchPresenceSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevWatchPresenceSigRef.current === null) {
+      prevWatchPresenceSigRef.current = watchPresenceSyncSig;
+      return;
+    }
+    if (prevWatchPresenceSigRef.current === watchPresenceSyncSig) return;
+    prevWatchPresenceSigRef.current = watchPresenceSyncSig;
+    if (!isTauriRuntime() || !hydratedFromDiskRef.current) return;
+    if (settingsRef.current.remoteConnectedHost?.trim()) return;
+    if (syncConflictState) return;
+    const syncPath = (settingsRef.current.settingsSyncFilePath ?? '').trim();
+    if (!settingsRef.current.settingsSyncEnabled || !syncPath) return;
+    const timer = window.setTimeout(() => {
+      if (settingsRef.current.remoteConnectedHost?.trim()) return;
+      void handleSyncSettingsWrite(syncPath);
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [watchPresenceSyncSig, syncConflictState]);
 
   const hasUnsyncedPortableChanges = (): boolean => {
     const currentLocal = buildCurrentPortablePayload();
@@ -4002,11 +4069,42 @@ export default function App() {
     settings.platform,
   ]);
 
-  const keepAwakeActive = shouldKeepAwake(
-    settings.keepAwakeDesktop,
-    settings.platform,
-    activeSlots,
+  const activeWatchProjectIds = useMemo(
+    () => getActiveWatchProjectIds(projects),
+    [projects],
   );
+  const keepAwakeMode = normalizeKeepAwakeMode(
+    settings.keepAwakeMode,
+    settings.keepAwakeDesktop,
+  );
+  const keepAwakeEvaluation = useMemo(
+    () =>
+      evaluateKeepAwake({
+        mode: keepAwakeMode,
+        legacyEnabled: settings.keepAwakeDesktop,
+        platform: settings.platform,
+        activeSlots,
+        activeWatchProjectIds,
+      }),
+    [keepAwakeMode, settings.keepAwakeDesktop, settings.platform, activeSlots, activeWatchProjectIds],
+  );
+  const keepAwakeActive = keepAwakeEvaluation.active;
+  const keepAwakeStatusInfo = useMemo(
+    () => describeKeepAwakeState(keepAwakeEvaluation),
+    [keepAwakeEvaluation],
+  );
+  const activeWatchProjectIdsKey = activeWatchProjectIds.join('\u0000');
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !hydratedReady) return;
+    const ids = activeWatchProjectIdsKey ? activeWatchProjectIdsKey.split('\u0000') : [];
+    void invokeBackend('sync_keep_awake_state', {
+      mode: keepAwakeMode,
+      activeWatchProjectIds: ids,
+    }).catch(() => {
+      // Non-fatal on Android or headless builds
+    });
+  }, [keepAwakeMode, activeWatchProjectIdsKey, hydratedReady]);
 
   // Prompt once per project on first open when a project was configured on another OS and has no local path here
   useEffect(() => {
@@ -4671,17 +4769,28 @@ export default function App() {
   };
 
   const handleUpdateSettings = (patch: Partial<SettingsState>): void | Promise<void> => {
-    setSettings((prev) => ({ ...prev, ...patch }));
-    if (isTauriRuntime() && typeof patch.minimizeToTray === 'boolean') {
-      return invokeBackend('set_minimize_to_tray', { enabled: patch.minimizeToTray })
+    const normalizedPatch: Partial<SettingsState> = { ...patch };
+    if (patch.keepAwakeMode !== undefined || typeof patch.keepAwakeDesktop === 'boolean') {
+      const resolvedKeepMode = normalizeKeepAwakeMode(
+        patch.keepAwakeMode,
+        typeof patch.keepAwakeDesktop === 'boolean'
+          ? patch.keepAwakeDesktop
+          : settingsRef.current.keepAwakeDesktop,
+      );
+      normalizedPatch.keepAwakeMode = resolvedKeepMode;
+      normalizedPatch.keepAwakeDesktop = resolvedKeepMode !== 'off';
+    }
+    setSettings((prev) => ({ ...prev, ...normalizedPatch }));
+    if (isTauriRuntime() && typeof normalizedPatch.minimizeToTray === 'boolean') {
+      return invokeBackend('set_minimize_to_tray', { enabled: normalizedPatch.minimizeToTray })
         .then(() => undefined)
         .catch((err) => {
           showToast(`Не удалось сохранить настройку трея: ${formatError(err, 'ошибка записи')}`);
           throw err;
         });
     }
-    if (isTauriRuntime() && typeof patch.autostartEnabled === 'boolean') {
-      const requested = patch.autostartEnabled;
+    if (isTauriRuntime() && typeof normalizedPatch.autostartEnabled === 'boolean') {
+      const requested = normalizedPatch.autostartEnabled;
       return invokeBackend<boolean>('set_autostart_enabled', { enabled: requested })
         .then((applied) => {
           if (typeof applied === 'boolean') {
@@ -4696,8 +4805,11 @@ export default function App() {
           throw err;
         });
     }
-    if (isTauriRuntime() && typeof patch.keepAwakeDesktop === 'boolean') {
-      return invokeBackend('set_keep_awake_enabled', { enabled: patch.keepAwakeDesktop })
+    if (isTauriRuntime() && normalizedPatch.keepAwakeMode !== undefined) {
+      return invokeBackend('sync_keep_awake_state', {
+        mode: normalizedPatch.keepAwakeMode,
+        activeWatchProjectIds: getActiveWatchProjectIds(projectsRef.current),
+      })
         .then(() => undefined)
         .catch(() => {
           // Non-fatal on Android or headless builds
@@ -6462,7 +6574,33 @@ export default function App() {
     if (lower === '/auto' || lower === '/plan' || lower === '/build' || lower === '/watch') {
       const nextPol = lower.slice(1) as AgentPolicy;
       setProjects((prev) =>
-        prev.map((p) => (p.id === activeProject.id ? { ...p, policy: nextPol } : p)),
+        prev.map((p) => {
+          if (p.id !== activeProject.id) return p;
+          const nextPortablePolicy =
+            nextPol === 'watch'
+              ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
+              : nextPol;
+          if (nextPol === 'watch') {
+            return {
+              ...p,
+              policy: nextPol,
+              portablePolicy: nextPortablePolicy,
+              watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
+              watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
+            };
+          }
+          return {
+            ...p,
+            policy: nextPol,
+            portablePolicy: nextPortablePolicy,
+            ...(p.policy === 'watch'
+              ? {
+                  watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
+                  watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
+                }
+              : {}),
+          };
+        }),
       );
       persistProjectPolicyToDisk(activeProject.id, nextPol);
       setMode('agent');
@@ -6558,7 +6696,7 @@ export default function App() {
                   `- \`${c.command}\` — ${c.description}${c.executionMode === 'terminal' ? ' *(PTY)*' : ''}${c.runOnStartup ? ' *(автостарт)*' : ''}`,
               )
               .join('\n')}\n\nГорячие клавиши: \`F11\` — полный экран, \`F12\` — системный журнал, \`Ctrl++ / Ctrl+- / Ctrl+0\` — масштаб интерфейса.`
-          : `### Статус рабочей станции mwai\n\n- **Активных параллельных запросов:** ${activeSlots.length}\n- **Веб-поиск:** ${settings.webSearchEnabled ? 'Включён' : 'Выключен'}\n- **MCP-серверы:** ${mcpServers.filter((m) => m.enabled).length}/${mcpServers.length} активны\n- **Remote Host:** ${remoteHostStatus?.running ? `Активен (:${remoteHostStatus.port})` : 'Остановлен'}\n- **Desktop Keep-Awake:** ${keepAwakeActive ? 'Активен (экран не погаснет)' : settings.keepAwakeDesktop ? 'Ожидание (включится при запросе)' : 'Отключён'}\n- **Платформа:** ${settings.platform}\n- **Папка чатов:** \`${settings.chatsFolder}\``;
+          : `### Статус рабочей станции mwai\n\n- **Активных параллельных запросов:** ${activeSlots.length}\n- **Веб-поиск:** ${settings.webSearchEnabled ? 'Включён' : 'Выключен'}\n- **MCP-серверы:** ${mcpServers.filter((m) => m.enabled).length}/${mcpServers.length} активны\n- **Remote Host:** ${remoteHostStatus?.running ? `Активен (:${remoteHostStatus.port})` : 'Остановлен'}\n- **Desktop Keep-Awake:** ${keepAwakeStatusInfo.statusLabel}\n- **Платформа:** ${settings.platform}\n- **Папка чатов:** \`${settings.chatsFolder}\``;
       postSystemAssistantMessage(helpContent);
       return { handled: true };
     }
@@ -9224,10 +9362,34 @@ export default function App() {
       case 'watch':
       case 'auto':
         if (curProj) {
-          const nextPolicy = reply.action;
-          const nextProjects = projectsRef.current.map((p) =>
-            p.id === curProj.id ? { ...p, policy: nextPolicy as AgentPolicy } : p,
-          );
+          const nextPolicy = reply.action as AgentPolicy;
+          const nextProjects = projectsRef.current.map((p) => {
+            if (p.id !== curProj.id) return p;
+            const nextPortablePolicy =
+              nextPolicy === 'watch'
+                ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
+                : nextPolicy;
+            if (nextPolicy === 'watch') {
+              return {
+                ...p,
+                policy: nextPolicy,
+                portablePolicy: nextPortablePolicy,
+                watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
+                watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
+              };
+            }
+            return {
+              ...p,
+              policy: nextPolicy,
+              portablePolicy: nextPortablePolicy,
+              ...(p.policy === 'watch'
+                ? {
+                    watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
+                    watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
+                  }
+                : {}),
+            };
+          });
           projectsRef.current = nextProjects;
           setProjects(nextProjects);
           persistProjectPolicyToDisk(curProj.id, nextPolicy);
@@ -10681,7 +10843,8 @@ export default function App() {
 
               const routing = evaluateTelegramUpdateTarget({
                 ownDeviceName,
-                callbackData: upd.text || '',
+                callbackData: upd.is_callback ? (upd.text || '') : undefined,
+                messageText: !upd.is_callback ? (upd.text || '') : undefined,
                 isCallback: Boolean(upd.is_callback),
                 replyToText: upd.reply_to_text,
                 callbackMessageText: upd.callback_message_text,
@@ -10711,9 +10874,10 @@ export default function App() {
                 continue;
               }
 
-              const parsed = parseIncomingTelegramReply(upd.text || '');
+              const effectiveIncomingText = routing.effectiveText ?? upd.text ?? '';
+              const parsed = parseIncomingTelegramReply(effectiveIncomingText);
               const hookCategory = classifyTelegramHookCategory({
-                text: upd.text || '',
+                text: effectiveIncomingText,
                 isCallback: Boolean(upd.is_callback),
                 authorized: true,
                 targetedToThisDevice: true,
@@ -10722,7 +10886,7 @@ export default function App() {
                 chatId: upd.chat_id,
                 fromId: upd.from_id,
                 fromName: upd.from_name,
-                action: parsed.type === 'prompt' ? 'message' : (upd.text || parsed.type).slice(0, 64),
+                action: parsed.type === 'prompt' ? 'message' : effectiveIncomingText.slice(0, 64),
                 category: hookCategory,
                 isAuthorized: true,
               });
@@ -10735,15 +10899,15 @@ export default function App() {
                 chatId: upd.chat_id,
                 fromName: upd.from_name,
                 fromId: upd.from_id,
-                action: parsed.type === 'prompt' ? 'message' : (upd.text || parsed.type).slice(0, 64),
+                action: parsed.type === 'prompt' ? 'message' : effectiveIncomingText.slice(0, 64),
                 summary:
                   hookCategory === 'bot_start'
                     ? 'Запуск бота (/start) — открыто меню'
                     : hookCategory === 'button_click'
-                      ? `Нажата кнопка: ${upd.text || parsed.type}`
+                      ? `Нажата кнопка: ${effectiveIncomingText || parsed.type}`
                       : hookCategory === 'command'
-                        ? `Команда: ${(upd.text || '').slice(0, 100)}`
-                        : `Сообщение: ${(upd.text || '').slice(0, 120)}`,
+                        ? `Команда: ${effectiveIncomingText.slice(0, 100)}`
+                        : `Сообщение: ${effectiveIncomingText.slice(0, 120)}`,
                 rawPreview: upd.raw_json || upd.text || undefined,
               });
               if (!token) {
@@ -10762,6 +10926,31 @@ export default function App() {
 
               if (parsed.type === 'menu') {
                 await replyOrEditMenu(upd, parsed.view ?? 'main');
+              } else if (parsed.type === 'list_devices') {
+                if (upd.is_callback && upd.callback_query_id) {
+                  void invokeBackend('telegram_answer_callback_query', {
+                    botToken: token,
+                    callbackQueryId: upd.callback_query_id,
+                    text: ownDeviceName,
+                  }).catch(() => {});
+                }
+                const card = buildTelegramDeviceCard({
+                  deviceName: ownDeviceName,
+                  appMode: modeRef.current,
+                  activeProjectName: curProj?.name,
+                  activePolicy: curProj?.policy,
+                  activeChatTitle: curChat?.title,
+                  watchRunning: Boolean(curProj?.watchState?.running),
+                  activeWatchCount: allProjects.filter((p) => p.policy === 'watch' && p.watchState?.running).length,
+                  activeRequestsCount: activeSlotsRef.current.length,
+                  selectedModel: selectedModelRef.current,
+                });
+                await invokeBackend('telegram_send_message', {
+                  botToken: token,
+                  chatId: upd.chat_id,
+                  text: card.text,
+                  replyMarkup: card.replyMarkup,
+                }).catch(() => {});
               } else if (parsed.type === 'help') {
                 if (upd.is_callback && upd.callback_query_id) {
                   void invokeBackend('telegram_answer_callback_query', {
@@ -10861,9 +11050,33 @@ export default function App() {
               } else if (parsed.type === 'set_policy') {
                 if (curProj) {
                   const nextPolicy = parsed.policy;
-                  const nextProjects = projectsRef.current.map((p) =>
-                    p.id === curProj.id ? { ...p, policy: nextPolicy } : p,
-                  );
+                  const nextProjects = projectsRef.current.map((p) => {
+                    if (p.id !== curProj.id) return p;
+                    const nextPortablePolicy =
+                      nextPolicy === 'watch'
+                        ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
+                        : nextPolicy;
+                    if (nextPolicy === 'watch') {
+                      return {
+                        ...p,
+                        policy: nextPolicy,
+                        portablePolicy: nextPortablePolicy,
+                        watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
+                        watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
+                      };
+                    }
+                    return {
+                      ...p,
+                      policy: nextPolicy,
+                      portablePolicy: nextPortablePolicy,
+                      ...(p.policy === 'watch'
+                        ? {
+                            watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
+                            watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
+                          }
+                        : {}),
+                    };
+                  });
                   projectsRef.current = nextProjects;
                   setProjects(nextProjects);
                   persistProjectPolicyToDisk(curProj.id, nextPolicy);
@@ -10891,7 +11104,13 @@ export default function App() {
                   }
                   if (wantRunning && curProj.policy !== 'watch') {
                     const nextProjects = projectsRef.current.map((p) =>
-                      p.id === curProj.id ? { ...p, policy: 'watch' as AgentPolicy } : p,
+                      p.id === curProj.id
+                        ? {
+                            ...p,
+                            policy: 'watch' as AgentPolicy,
+                            portablePolicy: p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'),
+                          }
+                        : p,
                     );
                     projectsRef.current = nextProjects;
                     setProjects(nextProjects);
@@ -11296,7 +11515,19 @@ export default function App() {
                 let noticeLine = '';
                 if (parsed.switchPolicy && curProj && curProj.policy !== 'plan') {
                   const nextProjects = projectsRef.current.map((p) =>
-                    p.id === curProj.id ? { ...p, policy: 'plan' as AgentPolicy } : p,
+                    p.id === curProj.id
+                      ? {
+                          ...p,
+                          policy: 'plan' as AgentPolicy,
+                          portablePolicy: 'plan' as const,
+                          ...(p.policy === 'watch'
+                            ? {
+                                watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
+                                watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
+                              }
+                            : {}),
+                        }
+                      : p,
                   );
                   projectsRef.current = nextProjects;
                   setProjects(nextProjects);
@@ -11377,6 +11608,7 @@ export default function App() {
     settings.telegramConfig?.updateTransport,
     settings.telegramConfig?.relayUrl,
     settings.telegramConfig?.relayAuthToken,
+    settings.remoteClientDeviceName,
   ]);
 
   // Optional reply-polling loop for webhook channels with webhookReplyPollUrl
@@ -13669,8 +13901,10 @@ export default function App() {
     <div className="mwai-app-shell mwai-wallpaper-host flex mwai-vvh-shell w-full flex-col overflow-hidden text-slate-900 dark:text-slate-100 safe-area-shell">
       <TopBar
         mode={mode}
+        appVersion={currentVersion}
         activeRequestCount={activeSlots.length}
         keepAwakeActive={keepAwakeActive}
+        keepAwakeTitle={keepAwakeStatusInfo.tooltip}
         remoteConnectedHost={settings.remoteConnectedHost}
         remoteSyncSummary={remoteSyncState ? formatRemoteSyncSummary(remoteSyncState) : null}
         remoteSyncing={Boolean(remoteSyncState?.syncing)}
@@ -13701,15 +13935,30 @@ export default function App() {
                   setProjects((prev) =>
                     prev.map((p) => {
                       if (p.id !== activeProject.id) return p;
+                      const nextPortablePolicy =
+                        pol === 'watch'
+                          ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
+                          : pol;
                       if (pol === 'watch') {
                         return {
                           ...p,
                           policy: pol,
+                          portablePolicy: nextPortablePolicy,
                           watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
                           watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
                         };
                       }
-                      return { ...p, policy: pol };
+                      return {
+                        ...p,
+                        policy: pol,
+                        portablePolicy: nextPortablePolicy,
+                        ...(p.policy === 'watch'
+                          ? {
+                              watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
+                              watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
+                            }
+                          : {}),
+                      };
                     }),
                   );
                   persistProjectPolicyToDisk(activeProject.id, pol);
@@ -13900,15 +14149,30 @@ export default function App() {
                 setProjects((prev) =>
                   prev.map((p) => {
                     if (p.id !== activeProject.id) return p;
+                    const nextPortablePolicy =
+                      pol === 'watch'
+                        ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
+                        : pol;
                     if (pol === 'watch') {
                       return {
                         ...p,
                         policy: pol,
+                        portablePolicy: nextPortablePolicy,
                         watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
                         watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
                       };
                     }
-                    return { ...p, policy: pol };
+                    return {
+                      ...p,
+                      policy: pol,
+                      portablePolicy: nextPortablePolicy,
+                      ...(p.policy === 'watch'
+                        ? {
+                            watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
+                            watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
+                          }
+                        : {}),
+                    };
                   }),
                 );
                 persistProjectPolicyToDisk(activeProject.id, pol);
@@ -14601,14 +14865,28 @@ export default function App() {
                   gitDirOverride: patch.gitDirOverride || undefined,
                 },
               };
+              const nextPortablePolicy =
+                patch.policy === 'watch'
+                  ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
+                  : patch.policy;
               const nextWatchConfig =
                 patch.policy === 'watch'
-                  ? { ...(patch.watchConfig ?? p.watchConfig ?? createDefaultWatchConfig()), enabled: true }
-                  : patch.watchConfig;
+                  ? {
+                      ...(patch.watchConfig ?? p.watchConfig ?? createDefaultWatchConfig()),
+                      enabled: switchedToWatch
+                        ? true
+                        : Boolean(patch.watchConfig?.enabled ?? p.watchConfig?.enabled),
+                    }
+                  : { ...(patch.watchConfig ?? p.watchConfig ?? createDefaultWatchConfig()), enabled: false };
               const nextWatchState =
                 patch.policy === 'watch'
-                  ? { ...(p.watchState ?? createDefaultWatchState()), running: true }
-                  : p.watchState;
+                  ? {
+                      ...(p.watchState ?? createDefaultWatchState()),
+                      running: switchedToWatch ? true : Boolean(p.watchState?.running),
+                    }
+                  : p.watchState
+                    ? { ...p.watchState, running: false }
+                    : p.watchState;
               return {
                 ...p,
                 name: patch.name,
@@ -14617,6 +14895,7 @@ export default function App() {
                 gitDirOverride: patch.gitDirOverride,
                 remoteRepo: patch.remoteRepo,
                 policy: patch.policy,
+                portablePolicy: nextPortablePolicy,
                 trustedAutoRelease: patch.trustedAutoRelease,
                 permissions: patch.permissions,
                 crossAccess: patch.crossAccess,
@@ -14697,6 +14976,7 @@ export default function App() {
         onClearTelegramHookLogs={handleClearTelegramHookLogs}
         onSyncTelegramHookLogsNow={() => syncTelegramHookLogsWithSidecar()}
         projects={projects}
+        activeRequestCount={activeSlots.length}
         telegramUsers={telegramUsers}
         onToggleSaveTelegramUser={handleToggleSaveTelegramUser}
         onUpdateTelegramUserAlias={handleUpdateTelegramUserAlias}

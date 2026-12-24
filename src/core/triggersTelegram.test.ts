@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   appendTelegramHookLog,
   buildCiFailureDigestMarkdown,
+  buildTelegramDeviceCard,
   buildTelegramDeviceTag,
   buildTelegramInteractiveMenu,
   buildTelegramManual,
@@ -23,7 +24,9 @@ import {
   generateTelegramRelaySecret,
   isAuthorizedTelegramChat,
   isTriggerEnabled,
+  matchesTelegramDeviceQuery,
   mergeTelegramHookLogs,
+  parseExplicitTelegramDevicePrefix,
   parseIncomingTelegramReply,
   parseRelayPollResponse,
   parseTelegramHookLogsSidecar,
@@ -619,6 +622,63 @@ test('buildTriggerDigestAttachments returns separate raw and AI markdown files w
   assert.equal(one[0].kind, 'digest');
   assert.equal(one[0].filename, 'mwai-ci_failed.md');
 });
+
+test('multi-device Telegram /to, /devices, #tag routing and device cards work without collisions', () => {
+  const pcName = 'MWAR-T1 (Windows)';
+  const pcTag = buildTelegramDeviceTag(pcName);
+  const phoneName = 'Pixel 9 (Android)';
+
+  const prefixQuoted = parseExplicitTelegramDevicePrefix('/to "MWAR-T1 (Windows)" /status');
+  assert.deepEqual(prefixQuoted, {
+    targetQuery: 'MWAR-T1 (Windows)',
+    restText: '/status',
+  });
+
+  const prefixHash = parseExplicitTelegramDevicePrefix(`#${pcTag} перезапусти сборку`);
+  assert.deepEqual(prefixHash, {
+    targetQuery: `#${pcTag}`,
+    restText: 'перезапусти сборку',
+  });
+
+  assert.equal(matchesTelegramDeviceQuery('MWAR-T1', pcName), true);
+  assert.equal(matchesTelegramDeviceQuery(pcTag, pcName), true);
+  assert.equal(matchesTelegramDeviceQuery('Pixel', pcName), false);
+
+  const pcTarget = evaluateTelegramUpdateTarget({
+    ownDeviceName: pcName,
+    isCallback: false,
+    messageText: '/to MWAR-T1 /plan',
+  });
+  assert.equal(pcTarget.targetedToThisDevice, true);
+  assert.equal(pcTarget.reason, 'explicit_target_match');
+  assert.equal(pcTarget.effectiveText, '/plan');
+
+  const phoneTarget = evaluateTelegramUpdateTarget({
+    ownDeviceName: phoneName,
+    isCallback: false,
+    messageText: '/to MWAR-T1 /plan',
+  });
+  assert.equal(phoneTarget.targetedToThisDevice, false);
+  assert.equal(phoneTarget.reason, 'explicit_target_other');
+
+  assert.deepEqual(parseIncomingTelegramReply('/devices'), { type: 'list_devices' });
+  assert.deepEqual(parseIncomingTelegramReply('/устройства'), { type: 'list_devices' });
+
+  const card = buildTelegramDeviceCard({
+    deviceName: pcName,
+    appMode: 'agent',
+    activeProjectName: 'mwai',
+    activePolicy: 'watch',
+    watchRunning: true,
+    activeWatchCount: 1,
+    activeRequestsCount: 0,
+    selectedModel: 'gemini-2.5-pro',
+  });
+  assert.match(card.text, /MWAR-T1 \(Windows\)/);
+  assert.match(card.text, new RegExp(`#${pcTag}`));
+  assert.equal(card.replyMarkup.inline_keyboard[0][0].callback_data, `mw@${pcTag}:menu`);
+});
+
 
 
 

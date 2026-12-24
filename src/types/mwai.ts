@@ -20,6 +20,7 @@ export type WallpaperStyle =
   | 'aurora';
 export type PlatformKind = 'windows' | 'linux' | 'macos' | 'android' | 'web';
 export type BubbleSurfaceMode = 'translucent' | 'blur';
+export type KeepAwakeMode = 'off' | 'model' | 'model_and_watch' | 'always';
 
 export interface ModelCapabilityRecord {
   key: string;
@@ -332,6 +333,13 @@ export interface RemoteGitRepoSummary {
   language?: string;
 }
 
+export interface RemoteWatchDeviceInfo {
+  deviceName: string;
+  platform: PlatformKind;
+  active: boolean;
+  updatedAt: string;
+}
+
 export interface PortableProjectSyncEntry {
   id: string;
   name: string;
@@ -341,8 +349,10 @@ export interface PortableProjectSyncEntry {
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
   crossAccess?: CrossProjectAccessConfig;
-  watchConfig?: ProjectWatchConfig;
+  watchConfig?: Omit<ProjectWatchConfig, 'enabled'> & { enabled?: boolean };
   platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
+  /** Informational presence of which devices currently have Watch active for this project (never forces Watch on other devices). */
+  watchDevices?: RemoteWatchDeviceInfo[];
 }
 
 export interface ProjectSession {
@@ -355,6 +365,8 @@ export interface ProjectSession {
   gitDirOverride?: string;
   platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
   policy: AgentPolicy;
+  /** Last non-watch policy remembered on this device so switching locally to Watch does not overwrite portable policy. */
+  portablePolicy?: Exclude<AgentPolicy, 'watch'>;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
   crossAccess?: CrossProjectAccessConfig;
@@ -372,6 +384,8 @@ export interface ProjectSession {
   ciWatch?: import('../core/ciWatcher').ProjectCiWatch | null;
   watchConfig?: ProjectWatchConfig;
   watchState?: ProjectWatchState;
+  /** Other devices where Watch is currently active for this project (excluding this device). */
+  remoteWatchDevices?: RemoteWatchDeviceInfo[];
   lastReplyAt?: string;
 }
 
@@ -550,6 +564,7 @@ export interface SettingsState {
   telegramHookLogSyncMode?: 'local_only' | 'shared_sidecar';
   telegramHookLogFilePath?: string;
   keepAwakeDesktop: boolean;
+  keepAwakeMode?: KeepAwakeMode;
   minimizeToTray: boolean;
   autostartEnabled: boolean;
   allowLocalShellTool: boolean;

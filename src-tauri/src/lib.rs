@@ -525,6 +525,16 @@ async fn set_keep_awake_enabled(
 }
 
 #[tauri::command]
+async fn sync_keep_awake_state(
+    state: State<'_, SharedState>,
+    mode: system::KeepAwakeMode,
+    active_watch_project_ids: Vec<String>,
+) -> Result<bool, String> {
+    let mut guard = state.write().await;
+    guard.sync_keep_awake_state(mode, active_watch_project_ids)
+}
+
+#[tauri::command]
 async fn set_minimize_to_tray(
     state: State<'_, SharedState>,
     tray_flag: State<'_, SharedMinimizeToTray>,
@@ -3175,6 +3185,7 @@ pub fn run() {
             poll_llm_stream,
             stop_llm_request,
             set_keep_awake_enabled,
+            sync_keep_awake_state,
             set_minimize_to_tray,
             set_desktop_attention_state,
             set_autostart_enabled,

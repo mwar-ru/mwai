@@ -583,7 +583,9 @@ export function AgentWorkspaceBar({
       )}
 
       {/* Watch / Слежение persistent read-only monitoring banner (hidden when already rendered inline in wide TopBar) */}
-      {project.policy === 'watch' && !hideWatchBannerWhenInTopBar && (
+      {project.policy === 'watch' && !hideWatchBannerWhenInTopBar && (() => {
+        const remoteWatchList = (project.remoteWatchDevices ?? []).filter((d) => d.active);
+        return (
         <div
           data-testid="agent-watch-banner"
           className="flex flex-wrap items-center justify-between gap-1.5 border-t border-teal-300/80 bg-teal-50/90 px-2.5 py-1 text-[0.71875rem] text-teal-950 dark:border-teal-500/35 dark:bg-teal-950/35 dark:text-teal-100"
@@ -599,6 +601,9 @@ export function AgentWorkspaceBar({
             <span className="truncate font-semibold">
               Watch ({project.watchState?.running ? 'активен' : 'пауза'})
               {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
+              {remoteWatchList.length > 0
+                ? ` · также на ${remoteWatchList.map((d) => d.deviceName).join(', ')}`
+                : ''}
             </span>
             <span className="hidden md:inline truncate opacity-80">
               {project.watchState?.lastSummary
@@ -675,7 +680,34 @@ export function AgentWorkspaceBar({
             )}
           </div>
         </div>
-      )}
+        );
+      })()}
+
+      {/* Remote-device Watch notice (shown when Watch is already active on another synced device) */}
+      {(project.remoteWatchDevices ?? []).some((d) => d.active) &&
+        (project.policy !== 'watch' || hideWatchBannerWhenInTopBar) && (() => {
+          const remoteWatchList = (project.remoteWatchDevices ?? []).filter((d) => d.active);
+          const localWatchActive = project.policy === 'watch' && Boolean(project.watchState?.running);
+          return (
+            <div
+              data-testid="remote-watch-indicator"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-sky-300/60 bg-sky-50/75 px-3 py-1 text-[0.71875rem] text-sky-900 dark:border-sky-500/25 dark:bg-sky-950/25 dark:text-sky-200"
+            >
+              <div className="flex min-w-0 items-center gap-1.5">
+                <Eye className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
+                <span className="truncate">
+                  Watch уже включён на другом устройстве:{' '}
+                  <strong>{remoteWatchList.map((d) => d.deviceName).join(', ')}</strong>
+                </span>
+              </div>
+              <span className="shrink-0 text-[0.65625rem] opacity-80">
+                {localWatchActive
+                  ? 'На этом устройстве Watch тоже активен'
+                  : 'На этом устройстве настраивается локально'}
+              </span>
+            </div>
+          );
+        })()}
 
       {/* Suspended background CI watcher banner */}
       {project.ciWatch && (

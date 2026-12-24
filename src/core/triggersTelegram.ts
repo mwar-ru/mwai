@@ -119,6 +119,8 @@ export function extractTargetDeviceFromText(text?: string | null): string | null
 export type TelegramRoutingReason =
   | 'callback_tag_match'
   | 'callback_tag_other'
+  | 'explicit_target_match'
+  | 'explicit_target_other'
   | 'reply_match'
   | 'reply_other'
   | 'untargeted';
@@ -128,15 +130,100 @@ export interface TelegramRoutingDecision {
   targetLabel: string | null;
   targetTag: string | null;
   reason: TelegramRoutingReason;
+  effectiveText?: string;
+}
+
+export interface ExplicitTelegramDevicePrefix {
+  targetQuery: string;
+  restText: string;
+}
+
+/**
+ * Parses explicit device addressing prefixes such as:
+ * - `/to MWAR-T1 /status` or `/to "MWAR-T1 (Windows)" проверь логи`
+ * - `/dev laptop /menu` or `/device #k9x2a`
+ * - `#k9x2a /check`
+ */
+export function parseExplicitTelegramDevicePrefix(
+  rawText?: string | null,
+): ExplicitTelegramDevicePrefix | null {
+  const trimmed = (rawText ?? '').trim();
+  if (!trimmed) return null;
+
+  const cmdMatch = /^\/(?:to|dev|device)(?:@[a-z0-9_]+)?(?:\s+|$)([\s\S]*)$/i.exec(trimmed);
+  if (cmdMatch) {
+    const tail = cmdMatch[1].trim();
+    if (!tail) return null;
+    const quoted = /^["«']([^"»']+)["»'](?:\s+([\s\S]*))?$/.exec(tail);
+    if (quoted) {
+      const targetQuery = normalizeTelegramDeviceName(quoted[1]);
+      if (!targetQuery) return null;
+      return {
+        targetQuery,
+        restText: (quoted[2] ?? '').trim() || '/menu',
+      };
+    }
+    const beforeSlash = /^([^\n/]+?)\s+(\/[\s\S]+)$/.exec(tail);
+    if (beforeSlash) {
+      const targetQuery = normalizeTelegramDeviceName(beforeSlash[1]);
+      if (!targetQuery) return null;
+      return {
+        targetQuery,
+        restText: beforeSlash[2].trim(),
+      };
+    }
+    const sp = tail.search(/\s/);
+    if (sp === -1) {
+      const targetQuery = normalizeTelegramDeviceName(tail);
+      return targetQuery ? { targetQuery, restText: '/menu' } : null;
+    }
+    const targetQuery = normalizeTelegramDeviceName(tail.slice(0, sp));
+    return targetQuery
+      ? {
+          targetQuery,
+          restText: tail.slice(sp + 1).trim() || '/menu',
+        }
+      : null;
+  }
+
+  const tagMatch = /^#([a-z0-9]{4,8})(?:\s+([\s\S]*))?$/i.exec(trimmed);
+  if (tagMatch) {
+    return {
+      targetQuery: `#${tagMatch[1].toLowerCase()}`,
+      restText: (tagMatch[2] ?? '').trim() || '/menu',
+    };
+  }
+
+  return null;
+}
+
+export function matchesTelegramDeviceQuery(
+  query: string,
+  ownDeviceName?: string | null,
+): boolean {
+  const ownName = normalizeTelegramDeviceName(ownDeviceName);
+  const ownTag = buildTelegramDeviceTag(ownName);
+  const cleanQuery = normalizeTelegramDeviceName(query).toLowerCase();
+  if (!cleanQuery) return false;
+  if (cleanQuery.startsWith('#')) {
+    const tagQ = cleanQuery.slice(1).trim();
+    return Boolean(ownTag && tagQ.length >= 4 && ownTag === tagQ);
+  }
+  const ownLower = ownName.toLowerCase();
+  if (!ownLower) return false;
+  if (ownLower === cleanQuery) return true;
+  if (ownTag && cleanQuery === ownTag) return true;
+  return cleanQuery.length >= 3 && ownLower.includes(cleanQuery);
 }
 
 /**
  * Determines whether an incoming Telegram update should be handled by this device.
- * Priority: callback device tag -> callback message signature -> replied-to message signature -> untargeted.
+ * Priority: callback device tag -> explicit `/to` or `#tag` prefix -> replied-to / callback message signature -> untargeted.
  */
 export function evaluateTelegramUpdateTarget(input: {
   ownDeviceName?: string | null;
   callbackData?: string | null;
+  messageText?: string | null;
   isCallback?: boolean;
   replyToText?: string | null;
   callbackMessageText?: string | null;
@@ -153,6 +240,27 @@ export function evaluateTelegramUpdateTarget(input: {
         targetLabel: matches ? ownName || `#${decoded.targetDeviceTag}` : `#${decoded.targetDeviceTag}`,
         targetTag: decoded.targetDeviceTag,
         reason: matches ? 'callback_tag_match' : 'callback_tag_other',
+      };
+    }
+  }
+
+  if (!input.isCallback) {
+    const explicit = parseExplicitTelegramDevicePrefix(
+      input.messageText ?? input.callbackData,
+    );
+    if (explicit) {
+      const matches = matchesTelegramDeviceQuery(explicit.targetQuery, ownName);
+      const qLower = explicit.targetQuery.toLowerCase();
+      return {
+        targetedToThisDevice: matches,
+        targetLabel: matches ? ownName || explicit.targetQuery : explicit.targetQuery,
+        targetTag: matches
+          ? ownTag || null
+          : qLower.startsWith('#')
+            ? qLower.slice(1)
+            : buildTelegramDeviceTag(explicit.targetQuery) || null,
+        reason: matches ? 'explicit_target_match' : 'explicit_target_other',
+        effectiveText: explicit.restText,
       };
     }
   }
@@ -202,6 +310,8 @@ export interface TelegramInlineKeyboardMarkup {
 
 export const TELEGRAM_BOT_COMMANDS: TelegramBotCommandSpec[] = [
   { command: 'menu', description: 'Интерактивное меню управления (проекты, модели, режимы)' },
+  { command: 'devices', description: 'Список активных устройств и кнопки управления каждым' },
+  { command: 'to', description: 'Адресная команда/сообщение устройству (/to ПК /status)' },
   { command: 'manual', description: 'Справка и .md-руководство со всеми командами и примерами' },
   { command: 'help', description: 'Краткая справка и .md-список всех команд' },
   { command: 'status', description: 'Статус активного чата/проекта, модели, Watch и CI' },
@@ -309,6 +419,7 @@ export function isAuthorizedTelegramChat(
 
 export type ParsedTelegramReply =
   | { type: 'menu'; view?: 'main' | 'projects' | 'actions' | 'models' | 'providers' | 'chats' }
+  | { type: 'list_devices' }
   | { type: 'help' }
   | { type: 'status' }
   | { type: 'stop' }
@@ -355,6 +466,7 @@ export function parseIncomingTelegramReply(rawText: string): ParsedTelegramReply
 
   // Inline keyboard callback_data
   if (lower === 'mw:menu') return { type: 'menu', view: 'main' };
+  if (lower === 'mw:devices') return { type: 'list_devices' };
   if (lower === 'mw:projects') return { type: 'menu', view: 'projects' };
   if (lower === 'mw:actions') return { type: 'menu', view: 'actions' };
   if (lower === 'mw:models') return { type: 'menu', view: 'models' };
@@ -393,6 +505,7 @@ export function parseIncomingTelegramReply(rawText: string): ParsedTelegramReply
 
   // Shorthand aliases without slash
   if (lower === 'меню' || lower === 'кнопки') return { type: 'menu', view: 'main' };
+  if (lower === 'устройства') return { type: 'list_devices' };
   if (lower === 'статус') return { type: 'status' };
   if (lower === 'стоп') return { type: 'stop' };
   if (lower === 'проверить') return { type: 'watch_check' };
@@ -411,6 +524,7 @@ export function parseIncomingTelegramReply(rawText: string): ParsedTelegramReply
     const baseCmd = rawCmd.split('@')[0];
 
     if (baseCmd === '/menu' || baseCmd === '/start') return { type: 'menu', view: 'main' };
+    if (baseCmd === '/devices' || baseCmd === '/устройства') return { type: 'list_devices' };
     if (baseCmd === '/help' || baseCmd === '/manual' || baseCmd === '/?') return { type: 'help' };
     if (baseCmd === '/status') return { type: 'status' };
     if (baseCmd === '/stop') return { type: 'stop' };
@@ -712,7 +826,7 @@ export function buildTelegramInteractiveMenu(params: {
       ? `Модель: ${params.selectedModel}${params.selectedProviderName ? ` (${params.selectedProviderName})` : ''}`
       : '',
     `Watch: ${params.watchRunning ? 'активен' : 'выкл'} · Активных задач: ${params.activeRequestsCount}`,
-    'Напишите /help или /manual и я пришлю доступные команды с примерами. Обычный текст попадёт в активный чат/проект.',
+    `Команды: /devices · /to ${deviceTag ? `#${deviceTag}` : '<ПК>'} <текст> · /help`,
   ].filter(Boolean);
   if (params.notice) {
     lines.push('', params.notice);
@@ -756,6 +870,54 @@ export function buildTelegramInteractiveMenu(params: {
   };
 }
 
+export function buildTelegramDeviceCard(params: {
+  deviceName: string;
+  appMode: 'chat' | 'agent';
+  activeProjectName?: string;
+  activePolicy?: AgentPolicy;
+  activeChatTitle?: string;
+  watchRunning?: boolean;
+  activeWatchCount?: number;
+  activeRequestsCount: number;
+  selectedModel?: string;
+}): { text: string; replyMarkup: TelegramInlineKeyboardMarkup } {
+  const cleanName = normalizeTelegramDeviceName(params.deviceName) || 'Устройство';
+  const tag = buildTelegramDeviceTag(cleanName);
+  const cb = (data: string) => encodeTelegramCallbackData(data, tag);
+  const focus =
+    params.appMode === 'chat'
+      ? `Чат «${params.activeChatTitle || '—'}»`
+      : `Проект «${params.activeProjectName || '—'}» (${(params.activePolicy || 'auto').toUpperCase()})`;
+  const watchLabel =
+    typeof params.activeWatchCount === 'number' && params.activeWatchCount > 0
+      ? `активен (${params.activeWatchCount} проект.)`
+      : params.watchRunning
+        ? 'активен'
+        : 'выкл';
+  const lines = [
+    `💻 Устройство: ${cleanName}${tag ? ` (#${tag})` : ''}`,
+    `Фокус: ${focus}`,
+    params.selectedModel ? `Модель: ${params.selectedModel}` : '',
+    `Watch: ${watchLabel} · Активных задач: ${params.activeRequestsCount}`,
+    tag
+      ? `Адресный вызов: ответьте на это сообщение или напишите /to #${tag} <сообщение>`
+      : 'Адресный вызов: ответьте (Reply) на это сообщение',
+  ].filter(Boolean);
+
+  return {
+    text: lines.join('\n'),
+    replyMarkup: {
+      inline_keyboard: [
+        [
+          { text: `🎛 Меню`, callback_data: cb('mw:menu') },
+          { text: '📊 Статус', callback_data: cb('mw:status') },
+          { text: '📁 Проекты', callback_data: cb('mw:projects') },
+        ],
+      ],
+    },
+  };
+}
+
 export interface TelegramManualContext {
   deviceName?: string;
   appMode?: 'chat' | 'agent';
@@ -789,6 +951,11 @@ export function buildTelegramManual(ctx: TelegramManualContext = {}): {
     `📖 Команды Telegram для mwai (работают вне контекста чата)`,
     deviceLine,
     `Сейчас: ${scopeLabel} · ${modelLabel}`,
+    '',
+    'Несколько устройств (1 общий бот):',
+    '• /devices — какие устройства онлайн и кнопки меню каждого',
+    '• /to <устройство|#тег> <команда или текст> — обращение к конкретному ПК/телефону',
+    '• Ответ (Reply) на уведомление или кнопка под ним тоже идут только на нужное устройство',
     '',
     'Управление контекстом и проектами:',
     '• /project <номер|имя> — выбрать проект (список: /projects)',
@@ -847,6 +1014,8 @@ export function buildTelegramManual(ctx: TelegramManualContext = {}): {
     '| `/plan [show]` | `/plan show` | Показать текущий план проекта (без смены режима с `show`) |',
     '| `/compact` | `/compact` | Сжать контекст активного чата или проекта |',
     '| `/stop` | `/stop` | Остановить генерацию / агента и Watch |',
+    '| `/devices` | `/devices` | Карточки всех подключённых устройств |',
+    '| `/to <устройство> <текст>` | `/to MainPC /status` | Отправить команду или сообщение конкретному устройству |',
     '| `/status` `/menu` `/manual` | `/manual` | Статус, интерактивные кнопки или эта справка (`/?`, `/help`) |',
     '',
   ];

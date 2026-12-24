@@ -1,4 +1,11 @@
-import type { ActiveRequestSlot, AgentPolicy, PlatformKind, ProviderConfig } from '../types/mwai';
+import type {
+  ActiveRequestSlot,
+  AgentPolicy,
+  KeepAwakeMode,
+  PlatformKind,
+  ProjectSession,
+  ProviderConfig,
+} from '../types/mwai';
 
 export interface ConcurrencyCheckResult {
   allowed: boolean;
@@ -60,19 +67,182 @@ export function isProviderLocked(
   return !canAcquireProviderSlot(provider, activeSlots).allowed;
 }
 
+export const KEEP_AWAKE_MODES: ReadonlyArray<{
+  value: KeepAwakeMode;
+  label: string;
+  hint: string;
+}> = [
+  {
+    value: 'off',
+    label: 'Не запрещать',
+    hint: 'Система управляет выключением экрана и сном ПК как обычно.',
+  },
+  {
+    value: 'model',
+    label: 'При работе модели',
+    hint: 'Экран не гаснет, пока активен хотя бы один запрос к модели в чате или проекте.',
+  },
+  {
+    value: 'model_and_watch',
+    label: 'Модель и Watch',
+    hint: 'Экран не гаснет во время запросов к модели и пока Watch запущен хотя бы в одном проекте.',
+  },
+  {
+    value: 'always',
+    label: 'Всегда',
+    hint: 'Экран не гаснет и ПК не уходит в сон всё время, пока открыто приложение mwai.',
+  },
+];
+
+export type KeepAwakeTrigger = 'model' | 'watch' | 'always';
+
+export interface KeepAwakeEvaluation {
+  active: boolean;
+  mode: KeepAwakeMode;
+  activeRequestCount: number;
+  activeWatchProjectIds: string[];
+  activeTriggers: KeepAwakeTrigger[];
+}
+
+export function normalizeKeepAwakeMode(
+  mode?: KeepAwakeMode | string | null,
+  legacyEnabled?: boolean,
+): KeepAwakeMode {
+  if (
+    mode === 'off' ||
+    mode === 'model' ||
+    mode === 'model_and_watch' ||
+    mode === 'always'
+  ) {
+    return mode;
+  }
+  return legacyEnabled === false ? 'off' : 'model';
+}
+
+export function getActiveWatchProjectIds(projects: readonly ProjectSession[]): string[] {
+  const unique = new Set<string>();
+  for (const project of projects) {
+    if (project.policy === 'watch' && Boolean(project.watchState?.running)) {
+      const trimmed = project.id.trim();
+      if (trimmed) unique.add(trimmed);
+    }
+  }
+  return Array.from(unique).sort();
+}
+
+export function evaluateKeepAwake(input: {
+  mode?: KeepAwakeMode | string | null;
+  legacyEnabled?: boolean;
+  platform: PlatformKind;
+  activeSlots: readonly ActiveRequestSlot[];
+  activeWatchProjectIds?: readonly string[];
+}): KeepAwakeEvaluation {
+  const mode = normalizeKeepAwakeMode(input.mode, input.legacyEnabled);
+  const watchIdsSet = new Set<string>();
+  for (const rawId of input.activeWatchProjectIds ?? []) {
+    const trimmed = typeof rawId === 'string' ? rawId.trim() : '';
+    if (trimmed) watchIdsSet.add(trimmed);
+  }
+  const activeWatchProjectIds = Array.from(watchIdsSet).sort();
+  const activeRequestCount = input.activeSlots.length;
+
+  if (input.platform === 'android' || mode === 'off') {
+    return {
+      active: false,
+      mode,
+      activeRequestCount,
+      activeWatchProjectIds,
+      activeTriggers: [],
+    };
+  }
+
+  const activeTriggers: KeepAwakeTrigger[] = [];
+  if (activeRequestCount > 0) {
+    activeTriggers.push('model');
+  }
+  if ((mode === 'model_and_watch' || mode === 'always') && activeWatchProjectIds.length > 0) {
+    activeTriggers.push('watch');
+  }
+  if (mode === 'always') {
+    activeTriggers.push('always');
+  }
+
+  return {
+    active: activeTriggers.length > 0,
+    mode,
+    activeRequestCount,
+    activeWatchProjectIds,
+    activeTriggers,
+  };
+}
+
+export function describeKeepAwakeState(evaluation: KeepAwakeEvaluation): {
+  statusLabel: string;
+  tooltip: string;
+} {
+  if (evaluation.mode === 'off') {
+    return {
+      statusLabel: 'Отключён',
+      tooltip: 'Удержание экрана отключено (ОС управляет сном как обычно)',
+    };
+  }
+
+  if (evaluation.active) {
+    const parts: string[] = [];
+    if (evaluation.activeTriggers.includes('model')) {
+      parts.push(`запросы к модели: ${evaluation.activeRequestCount}`);
+    }
+    if (evaluation.activeTriggers.includes('watch')) {
+      parts.push(`Watch-проекты: ${evaluation.activeWatchProjectIds.length}`);
+    }
+    if (evaluation.activeTriggers.includes('always') && parts.length === 0) {
+      parts.push('режим «Всегда пока открыто приложение»');
+    } else if (evaluation.activeTriggers.includes('always')) {
+      parts.push('режим «Всегда»');
+    }
+    const details = parts.join(', ');
+    return {
+      statusLabel: `Активен (${details})`,
+      tooltip: `Экран ПК удерживается от сна (${details})`,
+    };
+  }
+
+  if (evaluation.mode === 'model_and_watch') {
+    return {
+      statusLabel: 'Ожидание (модель или Watch)',
+      tooltip: 'Ожидание: экран не погаснет при запуске запроса к модели или режима Watch',
+    };
+  }
+
+  return {
+    statusLabel: 'Ожидание (при работе модели)',
+    tooltip: 'Ожидание: экран не погаснет при запуске запроса к модели',
+  };
+}
+
 /**
  * Desktop Keep-Awake rule: prevents screen off / OS sleep ONLY on desktop platforms
- * while keepAwakeDesktop is enabled and at least one model request is running.
+ * while keep-awake mode allows it and at least one configured trigger is active.
  * Always returns false on Android.
  */
 export function shouldKeepAwake(
-  keepAwakeEnabled: boolean,
+  keepAwakeSetting: boolean | KeepAwakeMode | undefined,
   platform: PlatformKind,
-  activeSlots: ActiveRequestSlot[],
+  activeSlots: readonly ActiveRequestSlot[],
+  activeWatchProjectIds: readonly string[] = [],
 ): boolean {
-  if (!keepAwakeEnabled) return false;
-  if (platform === 'android') return false;
-  return activeSlots.length > 0;
+  const mode =
+    typeof keepAwakeSetting === 'boolean'
+      ? keepAwakeSetting
+        ? 'model'
+        : 'off'
+      : normalizeKeepAwakeMode(keepAwakeSetting, true);
+  return evaluateKeepAwake({
+    mode,
+    platform,
+    activeSlots,
+    activeWatchProjectIds,
+  }).active;
 }
 
 /**

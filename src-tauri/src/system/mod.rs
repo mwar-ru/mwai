@@ -1,17 +1,33 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum KeepAwakeMode {
+    Off,
+    #[default]
+    Model,
+    ModelAndWatch,
+    Always,
+}
+
 /// Desktop-only Keep-Awake coordinator.
-/// Prevents the display from dimming and the computer from sleeping while at least
-/// one LLM request is running. Uses a dedicated worker thread on desktop so OS
-/// thread-local power locks (e.g. Windows SetThreadExecutionState) stay thread-safe
-/// and `KeepAwakeCoordinator` remains `Send + Sync`. No-op on Android.
+/// Prevents the display from dimming and the computer from sleeping according to
+/// `KeepAwakeMode` and independent trigger sources (active LLM requests, running Watch
+/// projects, or always-on mode). Uses a single dedicated worker thread holding at most
+/// one OS wake-lock handle so concurrent triggers never conflict or release prematurely.
+/// No-op on Android.
 pub struct KeepAwakeCoordinator {
-    enabled: bool,
+    mode: KeepAwakeMode,
+    active_requests: usize,
+    active_watch_projects: BTreeSet<String>,
     active: bool,
     #[cfg(not(target_os = "android"))]
     tx: std::sync::Mutex<std::sync::mpsc::Sender<bool>>,
 }
 
 impl KeepAwakeCoordinator {
-    pub fn new(enabled: bool) -> Self {
+    pub fn new(mode: KeepAwakeMode) -> Self {
         #[cfg(not(target_os = "android"))]
         let tx = {
             let (sender, receiver) = std::sync::mpsc::channel::<bool>();
@@ -25,7 +41,7 @@ impl KeepAwakeCoordinator {
                                 .display(true)
                                 .idle(true)
                                 .sleep(true)
-                                .reason("mwai active LLM generation")
+                                .reason("mwai active tasks or watch")
                                 .app_name("mwai")
                                 .create()
                             {
@@ -39,29 +55,74 @@ impl KeepAwakeCoordinator {
             std::sync::Mutex::new(sender)
         };
 
-        Self {
-            enabled,
+        let mut coordinator = Self {
+            mode,
+            active_requests: 0,
+            active_watch_projects: BTreeSet::new(),
             active: false,
             #[cfg(not(target_os = "android"))]
             tx,
-        }
+        };
+        coordinator.reconcile();
+        coordinator
+    }
+
+    pub fn mode(&self) -> KeepAwakeMode {
+        self.mode
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.mode != KeepAwakeMode::Off
     }
 
     pub fn is_active(&self) -> bool {
         self.active
     }
 
+    pub fn should_hold_lock(&self) -> bool {
+        match self.mode {
+            KeepAwakeMode::Off => false,
+            KeepAwakeMode::Model => self.active_requests > 0,
+            KeepAwakeMode::ModelAndWatch => {
+                self.active_requests > 0 || !self.active_watch_projects.is_empty()
+            }
+            KeepAwakeMode::Always => true,
+        }
+    }
+
+    pub fn set_mode(&mut self, mode: KeepAwakeMode) -> bool {
+        self.mode = mode;
+        self.reconcile();
+        self.active
+    }
+
     pub fn set_enabled(&mut self, enabled: bool, active_requests: usize) {
-        self.enabled = enabled;
-        self.sync(active_requests);
+        self.mode = if enabled {
+            KeepAwakeMode::Model
+        } else {
+            KeepAwakeMode::Off
+        };
+        self.active_requests = active_requests;
+        self.reconcile();
+    }
+
+    pub fn set_watch_projects(&mut self, project_ids: Vec<String>) -> bool {
+        self.active_watch_projects = project_ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty())
+            .collect();
+        self.reconcile();
+        self.active
     }
 
     pub fn sync(&mut self, active_requests: usize) {
-        let should_hold = self.enabled && active_requests > 0;
+        self.active_requests = active_requests;
+        self.reconcile();
+    }
+
+    fn reconcile(&mut self) {
+        let should_hold = self.should_hold_lock();
         self.apply_lock(should_hold);
     }
 

@@ -50,6 +50,13 @@ import {
   type McpProbeResult,
 } from '../../core/mcpSlash';
 import { clampAgentMaxSteps } from '../../core/agentLoop';
+import {
+  KEEP_AWAKE_MODES,
+  describeKeepAwakeState,
+  evaluateKeepAwake,
+  getActiveWatchProjectIds,
+  normalizeKeepAwakeMode,
+} from '../../core/concurrency';
 import { formatError } from '../../api/transport';
 import { pickSystemSaveFile, type SyncBackupMeta } from '../../api/dialogs';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
@@ -192,6 +199,7 @@ interface SettingsDrawerProps {
   onClearTelegramHookLogs?: () => void;
   onSyncTelegramHookLogsNow?: () => Promise<void> | void;
   projects?: ProjectSession[];
+  activeRequestCount?: number;
   telegramUsers?: TelegramUserContact[];
   onToggleSaveTelegramUser?: (key: string, alias?: string) => void;
   onUpdateTelegramUserAlias?: (key: string, alias: string) => void;
@@ -336,6 +344,7 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   uiScaleLandscape: 'Масштаб интерфейса (ПК)',
   uiScalePortrait: 'Масштаб интерфейса (моб.)',
   keepAwakeDesktop: 'Блокировка сна ОС',
+  keepAwakeMode: 'Режим блокировки сна экрана',
   soundsEnabled: 'Звуковые сигналы',
   notificationsEnabled: 'Уведомления ОС',
   autostartEnabled: 'Автозапуск при старте ОС',
@@ -386,6 +395,7 @@ export function SettingsDrawer({
   onClearTelegramHookLogs,
   onSyncTelegramHookLogsNow,
   projects = [],
+  activeRequestCount = 0,
   telegramUsers = [],
   onToggleSaveTelegramUser,
   onUpdateTelegramUserAlias,
@@ -3608,11 +3618,12 @@ export function SettingsDrawer({
                 <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-2 text-[0.6875rem] leading-relaxed text-emerald-800 dark:text-emerald-200">
                   <span className="inline-flex items-center gap-1 font-semibold">
                     <ShieldCheck className="h-3.5 w-3.5" />
-                    Без секретов и локальных моделей:
+                    Без секретов и настроек конкретного устройства:
                   </span>{' '}
-                  API-ключи провайдеров, Bearer-токены MCP, Git-токен, а также списки моделей,
-                  окна контекста (<code className="font-mono">n_ctx</code>) и уровни рассуждения
-                  локальных провайдеров <strong>никогда</strong> не перезаписываются между устройствами.
+                  API-ключи провайдеров, токены MCP/Git/Telegram, списки и параметры локальных моделей
+                  (<code className="font-mono">n_ctx</code>), режим запрета сна экрана, трей/автозапуск и
+                  локальное включение <strong>Watch</strong> по проектам <strong>никогда</strong> не
+                  перезаписываются между устройствами.
                 </div>
 
                 <PathPickerInput
@@ -4505,23 +4516,93 @@ export function SettingsDrawer({
                       />
                     </label>
 
-                    <label className="flex items-start gap-2.5 rounded-lg border border-amber-300/70 bg-amber-50/70 p-2.5 dark:border-amber-500/35 dark:bg-amber-950/25">
-                      <input
-                        type="checkbox"
-                        checked={settings.keepAwakeDesktop}
-                        onChange={(e) => onUpdateSettings({ keepAwakeDesktop: e.target.checked })}
-                        className="mt-0.5 h-4 w-4 accent-sky-600 shrink-0"
-                      />
-                      <div>
-                        <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
-                          <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-                          {powerCopy.keepAwakeTitle}
+                    {(() => {
+                      const currentKeepAwakeMode = normalizeKeepAwakeMode(
+                        settings.keepAwakeMode,
+                        settings.keepAwakeDesktop,
+                      );
+                      const activeWatchIds = getActiveWatchProjectIds(projects);
+                      const fakeActiveSlots = Array.from(
+                        { length: Math.max(0, activeRequestCount) },
+                        (_, idx) => ({
+                          requestId: `req-${idx}`,
+                          providerId: '',
+                          model: '',
+                          scopeType: 'chat' as const,
+                          scopeId: '',
+                          scopeTitle: '',
+                          startedAt: 0,
+                        }),
+                      );
+                      const evaluation = evaluateKeepAwake({
+                        mode: currentKeepAwakeMode,
+                        legacyEnabled: settings.keepAwakeDesktop,
+                        platform: settings.platform,
+                        activeSlots: fakeActiveSlots,
+                        activeWatchProjectIds: activeWatchIds,
+                      });
+                      const stateSummary = describeKeepAwakeState(evaluation);
+                      const activeOpt =
+                        KEEP_AWAKE_MODES.find((opt) => opt.value === currentKeepAwakeMode) ??
+                        KEEP_AWAKE_MODES[1];
+                      return (
+                        <div className="rounded-lg border border-amber-300/70 bg-amber-50/70 p-2.5 dark:border-amber-500/35 dark:bg-amber-950/25">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                              <Sun className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                              {powerCopy.keepAwakeTitle}
+                            </div>
+                            <span
+                              data-testid="keep-awake-status-label"
+                              className={`text-[0.6875rem] font-medium ${
+                                evaluation.active
+                                  ? 'text-amber-700 dark:text-amber-300'
+                                  : 'text-slate-500 dark:text-slate-400'
+                              }`}
+                            >
+                              {stateSummary.statusLabel}
+                            </span>
+                          </div>
+                          <div
+                            role="radiogroup"
+                            aria-label="Режим запрета выключения экрана"
+                            className="mt-2 grid grid-cols-2 gap-1.5 sm:grid-cols-4"
+                          >
+                            {KEEP_AWAKE_MODES.map((opt) => {
+                              const selected = currentKeepAwakeMode === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={selected}
+                                  data-testid={`keep-awake-mode-${opt.value}`}
+                                  onClick={() =>
+                                    onUpdateSettings({
+                                      keepAwakeMode: opt.value,
+                                      keepAwakeDesktop: opt.value !== 'off',
+                                    })
+                                  }
+                                  className={`rounded-md border px-2 py-1.5 text-center text-[0.71875rem] transition-colors ${
+                                    selected
+                                      ? 'border-amber-500/75 bg-amber-500/20 font-semibold text-amber-950 shadow-xs dark:border-amber-400/70 dark:bg-amber-400/20 dark:text-amber-100'
+                                      : 'border-slate-300/75 bg-white/75 text-slate-700 hover:bg-white dark:border-slate-700/75 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:bg-slate-900'
+                                  }`}
+                                >
+                                  {opt.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="mt-1.5 text-[0.6875rem] text-slate-700 dark:text-slate-300">
+                            {activeOpt.hint}
+                          </div>
+                          <div className="mt-0.5 text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                            {powerCopy.keepAwakeDescription}
+                          </div>
                         </div>
-                        <div className="mt-0.5 text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                          {powerCopy.keepAwakeDescription}
-                        </div>
-                      </div>
-                    </label>
+                      );
+                    })()}
 
                     <button
                       type="button"

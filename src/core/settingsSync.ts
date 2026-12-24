@@ -6,8 +6,10 @@ import type {
   PortableProjectSyncEntry,
   ProjectPlatformPathsConfig,
   ProjectSession,
+  ProjectWatchConfig,
   ProviderConfig,
   ReasoningEffort,
+  RemoteWatchDeviceInfo,
   SelfLearningRule,
   SettingsState,
   SettingsSyncHistoryEntry,
@@ -245,12 +247,112 @@ function normalizeRepoMatchKey(repo?: string): string {
     .replace(/\/+$/, '');
 }
 
+function normalizeWatchDeviceKey(name?: string | null): string {
+  return (name ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+export function stripPortableWatchConfig(
+  cfg?: (Omit<ProjectWatchConfig, 'enabled'> & { enabled?: boolean }) | null,
+): (Omit<ProjectWatchConfig, 'enabled'> & { enabled?: boolean }) | undefined {
+  if (!cfg) return undefined;
+  return {
+    intervalSec: cfg.intervalSec,
+    watchCi: Boolean(cfg.watchCi),
+    watchGit: Boolean(cfg.watchGit),
+    watchFiles: Boolean(cfg.watchFiles),
+    autoUpdateDigest: Boolean(cfg.autoUpdateDigest),
+    ...(cfg.customFocus?.trim() ? { customFocus: cfg.customFocus.trim() } : {}),
+  };
+}
+
+export function mergeWatchDevicesLists(
+  a?: readonly RemoteWatchDeviceInfo[] | null,
+  b?: readonly RemoteWatchDeviceInfo[] | null,
+): RemoteWatchDeviceInfo[] {
+  const byKey = new Map<string, RemoteWatchDeviceInfo>();
+  for (const item of [...(a ?? []), ...(b ?? [])]) {
+    const cleanName = (item?.deviceName ?? '').replace(/\s+/g, ' ').trim();
+    if (!cleanName) continue;
+    const key = normalizeWatchDeviceKey(cleanName);
+    const prev = byKey.get(key);
+    const itemTs = item.updatedAt || '';
+    if (!prev || itemTs >= (prev.updatedAt || '')) {
+      byKey.set(key, {
+        deviceName: cleanName,
+        platform: item.platform,
+        active: Boolean(item.active),
+        updatedAt: itemTs || new Date().toISOString(),
+      });
+    }
+  }
+  return Array.from(byKey.values()).sort((x, y) =>
+    (y.updatedAt || '').localeCompare(x.updatedAt || ''),
+  );
+}
+
+export function extractRemoteActiveWatchDevices(
+  watchDevices?: readonly RemoteWatchDeviceInfo[] | null,
+  ownDeviceName?: string | null,
+): RemoteWatchDeviceInfo[] {
+  const ownKey = normalizeWatchDeviceKey(ownDeviceName);
+  return mergeWatchDevicesLists(watchDevices)
+    .filter((d) => d.active && (!ownKey || normalizeWatchDeviceKey(d.deviceName) !== ownKey));
+}
+
+function normalizePortableProjectForCompare(p: PortableProjectSyncEntry): Record<string, unknown> {
+  return {
+    ...p,
+    platformPaths: undefined,
+    watchDevices: undefined,
+    watchConfig: p.watchConfig ? stripPortableWatchConfig(p.watchConfig) : undefined,
+  };
+}
+
+function projectWatchDevicesDifferForDevice(
+  a: PortableProjectSyncEntry | undefined,
+  b: PortableProjectSyncEntry | undefined,
+  deviceName?: string | null,
+): boolean {
+  const key = normalizeWatchDeviceKey(deviceName);
+  if (!key) return false;
+  const entryA = (a?.watchDevices ?? []).find((d) => normalizeWatchDeviceKey(d.deviceName) === key);
+  const entryB = (b?.watchDevices ?? []).find((d) => normalizeWatchDeviceKey(d.deviceName) === key);
+  return Boolean(entryA?.active) !== Boolean(entryB?.active);
+}
+
+export function hasWatchPresenceDifference(
+  a: Partial<PortableSettingsPayload> | null | undefined,
+  b: Partial<PortableSettingsPayload> | null | undefined,
+  deviceName?: string | null,
+): boolean {
+  const ap = a?.projects ?? [];
+  const bp = b?.projects ?? [];
+  const bById = new Map(bp.map((p) => [p.id, p]));
+  for (const proj of ap) {
+    const other = bById.get(proj.id);
+    if (deviceName) {
+      if (projectWatchDevicesDifferForDevice(proj, other, deviceName)) return true;
+    } else if (
+      stableJson(mergeWatchDevicesLists(proj.watchDevices)) !==
+      stableJson(mergeWatchDevicesLists(other?.watchDevices))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildPortableProjectsList(
   projects: ProjectSession[],
   currentPlatform: PlatformKind,
   previousProjects?: PortableProjectSyncEntry[],
+  currentDeviceName?: string | null,
 ): PortableProjectSyncEntry[] {
   const prevById = new Map((previousProjects ?? []).map((p) => [p.id, p]));
+  const cleanOwnName = (currentDeviceName ?? '').replace(/\s+/g, ' ').trim();
+  const ownKey = normalizeWatchDeviceKey(cleanOwnName);
+  const nowIso = new Date().toISOString();
+
   return projects.map((proj) => {
     const prev = prevById.get(proj.id);
     const platformPaths = extractProjectPlatformPaths(
@@ -258,17 +360,58 @@ export function buildPortableProjectsList(
       currentPlatform,
       prev?.platformPaths,
     );
+    const exportedPolicy =
+      proj.policy === 'watch'
+        ? proj.portablePolicy
+          ? proj.portablePolicy
+          : prev?.policy && prev.policy !== 'watch'
+            ? prev.policy
+            : 'auto'
+        : proj.policy;
+
+    const mergedDevices = mergeWatchDevicesLists(prev?.watchDevices, proj.remoteWatchDevices);
+    const isOwnWatchActive = proj.policy === 'watch' && Boolean(proj.watchState?.running);
+    if (ownKey) {
+      const existingOwn = mergedDevices.find(
+        (d) => normalizeWatchDeviceKey(d.deviceName) === ownKey,
+      );
+      if (isOwnWatchActive) {
+        const updatedOwn: RemoteWatchDeviceInfo = {
+          deviceName: cleanOwnName,
+          platform: currentPlatform,
+          active: true,
+          updatedAt: existingOwn?.active ? existingOwn.updatedAt : nowIso,
+        };
+        const rest = mergedDevices.filter(
+          (d) => normalizeWatchDeviceKey(d.deviceName) !== ownKey,
+        );
+        mergedDevices.splice(0, mergedDevices.length, ...mergeWatchDevicesLists(rest, [updatedOwn]));
+      } else if (existingOwn?.active) {
+        const updatedOwn: RemoteWatchDeviceInfo = {
+          deviceName: cleanOwnName,
+          platform: currentPlatform,
+          active: false,
+          updatedAt: nowIso,
+        };
+        const rest = mergedDevices.filter(
+          (d) => normalizeWatchDeviceKey(d.deviceName) !== ownKey,
+        );
+        mergedDevices.splice(0, mergedDevices.length, ...mergeWatchDevicesLists(rest, [updatedOwn]));
+      }
+    }
+
     return {
       id: proj.id,
       name: proj.name,
       description: proj.description,
       remoteRepo: proj.remoteRepo,
-      policy: proj.policy,
+      policy: exportedPolicy,
       trustedAutoRelease: proj.trustedAutoRelease,
       permissions: proj.permissions ? { ...proj.permissions } : undefined,
       crossAccess: proj.crossAccess ? { ...proj.crossAccess } : undefined,
-      watchConfig: proj.watchConfig ? { ...proj.watchConfig } : undefined,
+      watchConfig: stripPortableWatchConfig(proj.watchConfig),
       platformPaths: Object.keys(platformPaths).length > 0 ? platformPaths : undefined,
+      ...(mergedDevices.length > 0 ? { watchDevices: mergedDevices } : {}),
     };
   });
 }
@@ -287,6 +430,7 @@ export function mergePortableProjects(
   incomingProjects: PortableProjectSyncEntry[] | undefined,
   currentProjects: ProjectSession[],
   targetPlatform: PlatformKind,
+  currentDeviceName?: string | null,
 ): ProjectSession[] {
   if (!Array.isArray(incomingProjects) || incomingProjects.length === 0) {
     return currentProjects;
@@ -341,6 +485,43 @@ export function mergePortableProjects(
     }
 
     const existingIsSeed = existing ? isUntouchedSeedProject(existing) : false;
+    const incomingNonWatchPolicy =
+      entry.policy && entry.policy !== 'watch' ? entry.policy : undefined;
+    const resolvedPortablePolicy =
+      incomingNonWatchPolicy ?? existing?.portablePolicy ?? (existing?.policy && existing.policy !== 'watch' ? existing.policy : undefined);
+
+    // Watch mode activation & running state are strictly device-local!
+    // Even if a legacy sync file contains policy === 'watch' or watchConfig.enabled === true,
+    // never turn Watch ON automatically on this device.
+    const resolvedPolicy = existing
+      ? existing.policy === 'watch'
+        ? 'watch'
+        : (incomingNonWatchPolicy ?? existing.policy)
+      : entry.policy && entry.policy !== 'watch'
+        ? entry.policy
+        : 'auto';
+
+    const localWatchEnabled = existing ? Boolean(existing.watchConfig?.enabled) : false;
+    const baseWatchCfg = entry.watchConfig ?? existing?.watchConfig;
+    const mergedWatchConfig: ProjectWatchConfig | undefined = baseWatchCfg
+      ? {
+          intervalSec: baseWatchCfg.intervalSec,
+          watchCi: Boolean(baseWatchCfg.watchCi),
+          watchGit: Boolean(baseWatchCfg.watchGit),
+          watchFiles: Boolean(baseWatchCfg.watchFiles),
+          autoUpdateDigest: Boolean(baseWatchCfg.autoUpdateDigest),
+          ...(baseWatchCfg.customFocus?.trim()
+            ? { customFocus: baseWatchCfg.customFocus.trim() }
+            : {}),
+          enabled: localWatchEnabled,
+        }
+      : existing?.watchConfig;
+
+    const remoteWatchDevices = extractRemoteActiveWatchDevices(
+      entry.watchDevices,
+      currentDeviceName,
+    );
+
     return {
       id: existingIsSeed ? entry.id : (existing?.id ?? entry.id),
       name: entry.name || existing?.name || 'project',
@@ -351,7 +532,8 @@ export function mergePortableProjects(
       gitDirOverride: resolvedGitDir,
       platformPaths:
         Object.keys(combinedPlatformPaths).length > 0 ? combinedPlatformPaths : undefined,
-      policy: entry.policy ?? existing?.policy ?? 'auto',
+      policy: resolvedPolicy,
+      ...(resolvedPortablePolicy ? { portablePolicy: resolvedPortablePolicy } : {}),
       trustedAutoRelease: entry.trustedAutoRelease ?? existing?.trustedAutoRelease,
       permissions: entry.permissions ?? existing?.permissions,
       crossAccess: entry.crossAccess ?? existing?.crossAccess,
@@ -367,8 +549,9 @@ export function mergePortableProjects(
       ptyLines: existing?.ptyLines ?? [],
       plan: existing?.plan ?? null,
       ciWatch: existing?.ciWatch ?? null,
-      watchConfig: entry.watchConfig ?? existing?.watchConfig,
-      watchState: existing?.watchState,
+      watchConfig: mergedWatchConfig,
+      watchState: existing?.watchState ?? { running: false, checkCount: 0 },
+      ...(remoteWatchDevices.length > 0 ? { remoteWatchDevices } : {}),
     };
   });
 
@@ -565,7 +748,10 @@ export function computePortableSettingsDiff(
   }
 
   if (next.projects && Array.isArray(prev.projects)) {
-    if (stableJson(prev.projects) !== stableJson(next.projects)) {
+    if (
+      stableJson(prev.projects.map(normalizePortableProjectForCompare)) !==
+      stableJson(next.projects.map(normalizePortableProjectForCompare))
+    ) {
       changes.push(`Проекты и алиасы путей (${next.projects.length})`);
     }
   }
@@ -735,7 +921,7 @@ export function stripSecretsFromSettings(
   delete copy.settingsSyncEnabled;
   delete copy.settingsSyncLastSyncedAt;
   delete copy.settingsSyncHistory;
-  // Remote Host / Remote Client and host OS startup settings are strictly device-local
+  // Remote Host / Remote Client, host OS power/startup, and update check settings are strictly device-local
   delete copy.remoteHostEnabled;
   delete copy.remoteHostAutoStart;
   delete copy.remoteHostPort;
@@ -745,6 +931,9 @@ export function stripSecretsFromSettings(
   delete copy.remoteClientDeviceName;
   delete copy.minimizeToTray;
   delete copy.autostartEnabled;
+  delete copy.keepAwakeMode;
+  delete copy.keepAwakeDesktop;
+  delete copy.autoCheckUpdates;
   if (copy.modelContextOverrides) {
     copy.modelContextOverrides = filterPortableModelOverrides(
       copy.modelContextOverrides,
@@ -927,7 +1116,12 @@ export function buildPortableSettingsJson(input: {
   const clonedCommands = input.slashCommands.map((c) => ({ ...c }));
   const clonedRules = input.selfLearningRules.map((r) => ({ ...r }));
   const portableProjects = input.projects
-    ? buildPortableProjectsList(input.projects, sourcePlatform, input.previousPayload?.projects)
+    ? buildPortableProjectsList(
+        input.projects,
+        sourcePlatform,
+        input.previousPayload?.projects,
+        deviceName,
+      )
     : input.previousPayload?.projects;
 
   // Preserve OS-specific paths for every platform in the shared sync file without overwriting other OSes
@@ -1028,6 +1222,7 @@ export function parseAndMergePortableSettings(
     slashCommands: SlashCommandConfig[];
     selfLearningRules: SelfLearningRule[];
     projects?: ProjectSession[];
+    deviceName?: string;
   },
 ): MergedPortableSettingsResult {
   let parsed: unknown;
@@ -1157,7 +1352,24 @@ export function parseAndMergePortableSettings(
     ? obj.changeHistory.slice(0, MAX_SETTINGS_SYNC_HISTORY)
     : (current.settings.settingsSyncHistory ?? []).slice(0, MAX_SETTINGS_SYNC_HISTORY);
 
-  // Merge settings while strictly preserving device-local tokens, sync config, and OS-safe paths
+  // Keep telegramHookLogFilePath OS-compatible so Windows/Linux/Android paths don't leak across OSes
+  const resolvedTelegramHookLogFilePath = (() => {
+    const rawHookPath = incomingSettings.telegramHookLogFilePath;
+    if (typeof rawHookPath === 'string' && rawHookPath.trim()) {
+      const compatible = isPathCompatibleWithPlatform(rawHookPath, targetPlatform);
+      const sameOsOrPortable =
+        !sourcePlatform ||
+        sourcePlatform === targetPlatform ||
+        isPortablePlaceholderPath(rawHookPath);
+      if (compatible && sameOsOrPortable) {
+        return rawHookPath.trim();
+      }
+      skippedIncompatiblePaths.push(`telegramHookLogFilePath: ${rawHookPath}`);
+    }
+    return current.settings.telegramHookLogFilePath;
+  })();
+
+  // Merge settings while strictly preserving device-local tokens, sync config, power mode, autostart, and OS-safe paths
   const mergedSettings: SettingsState = {
     ...current.settings,
     ...incomingSettings,
@@ -1166,6 +1378,7 @@ export function parseAndMergePortableSettings(
     watchKnowledgeFolder: resolvedWatchKnowledgeFolder,
     defaultProjectsDir: resolvedDefaultProjectsDir,
     defaultSeparateGitDir: resolvedDefaultSeparateGitDir,
+    telegramHookLogFilePath: resolvedTelegramHookLogFilePath,
     platformPaths: mergedPlatformPaths,
     settingsSyncHistory: mergedHistory,
     ...(mergedTelegram ? { telegramConfig: mergedTelegram } : {}),
@@ -1183,6 +1396,9 @@ export function parseAndMergePortableSettings(
     remoteClientDeviceName: current.settings.remoteClientDeviceName,
     minimizeToTray: current.settings.minimizeToTray,
     autostartEnabled: current.settings.autostartEnabled,
+    keepAwakeMode: current.settings.keepAwakeMode,
+    keepAwakeDesktop: current.settings.keepAwakeDesktop,
+    autoCheckUpdates: current.settings.autoCheckUpdates,
     modelContextOverrides: mergePortableModelOverrides(
       current.settings.modelContextOverrides,
       incomingSettings.modelContextOverrides,
@@ -1231,13 +1447,32 @@ export function parseAndMergePortableSettings(
     : current.selfLearningRules;
 
   const mergedProjects = current.projects
-    ? mergePortableProjects(obj.projects, current.projects, targetPlatform)
+    ? mergePortableProjects(obj.projects, current.projects, targetPlatform, current.deviceName)
     : undefined;
 
   const skippedNote =
     skippedIncompatiblePaths.length > 0
       ? ` · пути другой ОС пропущены (${skippedIncompatiblePaths.length})`
       : '';
+
+  const sanitizedIncomingSettings: Partial<SettingsState> = { ...incomingSettings };
+  delete sanitizedIncomingSettings.keepAwakeMode;
+  delete sanitizedIncomingSettings.keepAwakeDesktop;
+  delete sanitizedIncomingSettings.autoCheckUpdates;
+  delete sanitizedIncomingSettings.minimizeToTray;
+  delete sanitizedIncomingSettings.autostartEnabled;
+  delete sanitizedIncomingSettings.gitServiceToken;
+  delete sanitizedIncomingSettings.settingsSyncFilePath;
+  delete sanitizedIncomingSettings.settingsSyncEnabled;
+  delete sanitizedIncomingSettings.settingsSyncLastSyncedAt;
+  delete sanitizedIncomingSettings.settingsSyncHistory;
+  delete sanitizedIncomingSettings.remoteHostEnabled;
+  delete sanitizedIncomingSettings.remoteHostAutoStart;
+  delete sanitizedIncomingSettings.remoteHostPort;
+  delete sanitizedIncomingSettings.remoteHostToken;
+  delete sanitizedIncomingSettings.remoteHostAllowRememberToken;
+  delete sanitizedIncomingSettings.remoteConnectedHost;
+  delete sanitizedIncomingSettings.remoteClientDeviceName;
 
   const normalizedPayload: PortableSettingsPayload = {
     format: 'mwai-settings-v2',
@@ -1248,7 +1483,7 @@ export function parseAndMergePortableSettings(
     platformPaths: mergedPlatformPaths,
     changeHistory: mergedHistory,
     settings: {
-      ...incomingSettings,
+      ...sanitizedIncomingSettings,
       ...(incomingSettings.modelContextOverrides
         ? {
             modelContextOverrides: filterPortableModelOverrides(
@@ -1634,11 +1869,7 @@ function extractSectionValue(
     case 'rules':
       return (payload?.selfLearningRules ?? []).map(normalizeRuleForSyncCompare);
     case 'projects':
-      return (payload?.projects ?? []).map((p) => ({
-        ...p,
-        // Ignore OS-specific paths when checking conflict so different OS aliases don't trigger false conflicts
-        platformPaths: undefined,
-      }));
+      return (payload?.projects ?? []).map(normalizePortableProjectForCompare);
   }
 }
 
@@ -2141,7 +2372,7 @@ export function buildConflictSectionDiffs(input: {
     case 'projects': {
       const keyOf = (p: PortableProjectSyncEntry) =>
         p.id || normalizeRepoMatchKey(p.remoteRepo) || p.name.trim().toLowerCase();
-      const normProj = (p: PortableProjectSyncEntry) => ({ ...p, platformPaths: undefined });
+      const normProj = normalizePortableProjectForCompare;
       const lMap = new Map((input.localPayload?.projects ?? []).map((p) => [keyOf(p), p]));
       const iMap = new Map((input.incomingPayload?.projects ?? []).map((p) => [keyOf(p), p]));
       for (const k of new Set([...lMap.keys(), ...iMap.keys()])) {
@@ -2389,12 +2620,14 @@ export function resolveSyncConflictSelections(input: {
   const mergedProjects = baseProjList?.map((p) => {
     const other = otherById.get(p.id);
     if (!other) return p;
+    const mergedDevices = mergeWatchDevicesLists(other.watchDevices, p.watchDevices);
     return {
       ...p,
       platformPaths: {
         ...(other.platformPaths ?? {}),
         ...(p.platformPaths ?? {}),
       },
+      ...(mergedDevices.length > 0 ? { watchDevices: mergedDevices } : {}),
     };
   });
 
@@ -2724,9 +2957,12 @@ function mergeTwoProjectsPreservingPaths(
     ...(secondary.platformPaths ?? {}),
     ...(preferred.platformPaths ?? {}),
   };
+  const mergedDevices = mergeWatchDevicesLists(secondary.watchDevices, preferred.watchDevices);
   return {
     ...preferred,
+    watchConfig: stripPortableWatchConfig(preferred.watchConfig),
     platformPaths: Object.keys(combinedPaths).length > 0 ? combinedPaths : undefined,
+    ...(mergedDevices.length > 0 ? { watchDevices: mergedDevices } : {}),
   };
 }
 
@@ -2805,6 +3041,15 @@ export function threeWayMergePortablePayloads(input: {
       input.localPayload.changeHistory,
       input.incomingPayload.changeHistory,
     );
+    const localProjById = new Map((input.localPayload.projects ?? []).map((p) => [p.id, p]));
+    const mergedProjectsWatch = input.incomingPayload.projects?.map((incProj) => {
+      const locProj = localProjById.get(incProj.id);
+      if (!locProj) return incProj;
+      const mergedDevices = mergeWatchDevicesLists(incProj.watchDevices, locProj.watchDevices);
+      return mergedDevices.length > 0
+        ? { ...incProj, watchDevices: mergedDevices }
+        : incProj;
+    });
     const unified: PortableSettingsPayload = {
       ...input.incomingPayload,
       platformPaths: mergedPlatformPaths,
@@ -2813,6 +3058,7 @@ export function threeWayMergePortablePayloads(input: {
         ...input.incomingPayload.settings,
         platformPaths: mergedPlatformPaths,
       },
+      ...(mergedProjectsWatch ? { projects: mergedProjectsWatch } : {}),
     };
     return {
       status: 'identical',
@@ -3034,7 +3280,7 @@ export function threeWayMergePortablePayloads(input: {
     localItems: input.localPayload.projects ?? [],
     incomingItems: input.incomingPayload.projects ?? [],
     getKey: getProjKey,
-    normalizeForCompare: (p) => ({ ...p, platformPaths: undefined }),
+    normalizeForCompare: normalizePortableProjectForCompare,
     mergeTwo: mergeTwoProjectsPreservingPaths,
     isIgnoredSeed: (p) =>
       p.id === 'proj-docs-tool' ||
@@ -3171,6 +3417,28 @@ export function analyzeSyncWriteGuard(input: {
   }
 
   if (haveSamePortableContent(input.localPayload, input.diskPayload)) {
+    if (hasWatchPresenceDifference(input.localPayload, input.diskPayload, input.currentDeviceName)) {
+      const diskById = new Map((input.diskPayload.projects ?? []).map((p) => [p.id, p]));
+      const mergedProjects = (input.localPayload.projects ?? []).map((lp) => {
+        const dp = diskById.get(lp.id);
+        if (!dp) return lp;
+        const mergedDevices = mergeWatchDevicesLists(dp.watchDevices, lp.watchDevices);
+        return {
+          ...dp,
+          watchConfig: stripPortableWatchConfig(dp.watchConfig ?? lp.watchConfig),
+          ...(mergedDevices.length > 0 ? { watchDevices: mergedDevices } : {}),
+        };
+      });
+      const updatedPayload: PortableSettingsPayload = {
+        ...input.diskPayload,
+        projects: mergedProjects,
+      };
+      return {
+        action: 'merge_and_write',
+        mergedJson: JSON.stringify(updatedPayload),
+        reason: 'Обновлён статус Watch этого устройства без перезаписи настроек.',
+      };
+    }
     return { action: 'noop', reason: 'Локальные настройки уже совпадают с файлом на диске.' };
   }
 

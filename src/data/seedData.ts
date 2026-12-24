@@ -613,6 +613,7 @@ export const SEED_SETTINGS: SettingsState = {
   telegramHookLogSyncMode: 'local_only',
   telegramHookLogFilePath: '',
   keepAwakeDesktop: true,
+  keepAwakeMode: 'model',
   minimizeToTray: true,
   autostartEnabled: false,
   allowLocalShellTool: false,
@@ -652,7 +653,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.6.2 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.6.3 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

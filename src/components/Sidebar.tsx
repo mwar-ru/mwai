@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   Download,
+  Eye,
   FolderGit2,
   FolderOpen,
   FolderPlus,
@@ -612,7 +613,31 @@ export function Sidebar({
                   >
                     <span className="font-mono">{proj.gitBranch}</span>
                     <span aria-hidden="true">·</span>
-                    <span className="capitalize">{proj.policy}</span>
+                    <span className="capitalize">
+                      {proj.policy === 'watch'
+                        ? proj.watchState?.running
+                          ? 'Watch ●'
+                          : 'Watch ⏸'
+                        : proj.policy}
+                    </span>
+                    {(proj.remoteWatchDevices ?? []).some((d) => d.active) && (() => {
+                      const remoteWatch = (proj.remoteWatchDevices ?? []).filter((d) => d.active);
+                      return (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            data-testid={`sidebar-project-remote-watch-${proj.id}`}
+                            title={`Watch уже включён на: ${remoteWatch.map((d) => d.deviceName).join(', ')} (на этом устройстве настраивается локально)`}
+                            className="inline-flex items-center gap-0.5 font-medium text-sky-700 dark:text-sky-400"
+                          >
+                            <Eye className="h-2.5 w-2.5 shrink-0" />
+                            {remoteWatch.length === 1
+                              ? remoteWatch[0].deviceName
+                              : `Watch: ${remoteWatch.length} устр.`}
+                          </span>
+                        </>
+                      );
+                    })()}
                     {isCrossProjectManagerMode(proj.crossAccess) && (
                       <>
                         <span aria-hidden="true">·</span>

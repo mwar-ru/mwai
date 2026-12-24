@@ -2,7 +2,7 @@ use crate::llm::concurrency::ConcurrencyManager;
 use crate::llm::vendors::{default_providers, mask_api_key};
 use crate::mcp::{default_mcp_servers, McpServerConfig};
 use crate::slash::{builtin_slash_commands, SlashCommandDef};
-use crate::system::KeepAwakeCoordinator;
+use crate::system::{KeepAwakeCoordinator, KeepAwakeMode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -137,6 +137,7 @@ pub struct WorkspaceSnapshot {
     pub slash_commands: Vec<SlashCommandDef>,
     pub active_requests: usize,
     pub keep_awake_enabled: bool,
+    pub keep_awake_mode: KeepAwakeMode,
     pub keep_awake_active: bool,
     pub minimize_to_tray: bool,
     pub autostart_enabled: bool,
@@ -159,6 +160,8 @@ struct PersistedDesktopPrefs {
     autostart_enabled: bool,
     #[serde(default)]
     chats_dir: Option<String>,
+    #[serde(default)]
+    keep_awake_mode: Option<KeepAwakeMode>,
 }
 
 fn resolve_persisted_chats_dir(raw: Option<&str>) -> Option<PathBuf> {
@@ -192,6 +195,7 @@ pub struct AppState {
     secrets: HashMap<String, String>,
     pub concurrency: ConcurrencyManager,
     pub keep_awake: KeepAwakeCoordinator,
+    pub keep_awake_mode: Option<KeepAwakeMode>,
     pub minimize_to_tray: bool,
     pub autostart_enabled: bool,
     pub project_plans: HashMap<String, serde_json::Value>,
@@ -219,6 +223,7 @@ impl AppState {
                 minimize_to_tray: true,
                 autostart_enabled: false,
                 chats_dir: None,
+                keep_awake_mode: None,
             });
 
         let chats_dir = resolve_persisted_chats_dir(prefs.chats_dir.as_deref())
@@ -343,7 +348,8 @@ impl AppState {
             slash_commands,
             secrets,
             concurrency: ConcurrencyManager::new(),
-            keep_awake: KeepAwakeCoordinator::new(true),
+            keep_awake: KeepAwakeCoordinator::new(prefs.keep_awake_mode.unwrap_or_default()),
+            keep_awake_mode: prefs.keep_awake_mode,
             minimize_to_tray: prefs.minimize_to_tray,
             autostart_enabled,
             project_plans,
@@ -740,8 +746,33 @@ impl AppState {
     }
 
     pub fn set_keep_awake_enabled(&mut self, enabled: bool) {
+        let next_mode = if enabled {
+            KeepAwakeMode::Model
+        } else {
+            KeepAwakeMode::Off
+        };
         self.keep_awake
             .set_enabled(enabled, self.concurrency.total_active());
+        if self.keep_awake_mode != Some(next_mode) {
+            self.keep_awake_mode = Some(next_mode);
+            let _ = self.save_desktop_prefs();
+        }
+    }
+
+    pub fn sync_keep_awake_state(
+        &mut self,
+        mode: KeepAwakeMode,
+        active_watch_project_ids: Vec<String>,
+    ) -> Result<bool, String> {
+        self.keep_awake.set_mode(mode);
+        self.keep_awake
+            .set_watch_projects(active_watch_project_ids);
+        self.keep_awake.sync(self.concurrency.total_active());
+        if self.keep_awake_mode != Some(mode) {
+            self.keep_awake_mode = Some(mode);
+            self.save_desktop_prefs()?;
+        }
+        Ok(self.keep_awake.is_active())
     }
 
     pub fn set_minimize_to_tray(&mut self, enabled: bool) -> Result<(), String> {
@@ -761,6 +792,7 @@ impl AppState {
             minimize_to_tray: self.minimize_to_tray,
             autostart_enabled: self.autostart_enabled,
             chats_dir: Some(self.chats_dir.to_string_lossy().into_owned()),
+            keep_awake_mode: self.keep_awake_mode,
         };
         let serialized = serde_json::to_string_pretty(&prefs).map_err(|e| e.to_string())?;
         fs::write(&path, serialized).map_err(|e| e.to_string())
@@ -1056,6 +1088,7 @@ impl AppState {
             slash_commands: self.slash_commands.clone(),
             active_requests: self.concurrency.total_active(),
             keep_awake_enabled: self.keep_awake.is_enabled(),
+            keep_awake_mode: self.keep_awake.mode(),
             keep_awake_active: self.keep_awake.is_active(),
             minimize_to_tray: self.minimize_to_tray,
             autostart_enabled: self.autostart_enabled,

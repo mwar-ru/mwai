@@ -8,7 +8,9 @@ import {
   buildPortableSettingsJson,
   computePortableSettingsDiff,
   ensurePollinationsProvider,
+  extractRemoteActiveWatchDevices,
   findMissingOsPathAliases,
+  hasWatchPresenceDifference,
   haveSamePortableContent,
   parseAndMergePortableSettings,
   resolveSyncConflictSelections,
@@ -1574,4 +1576,203 @@ test('portable project sync preserves crossAccess settings and surfaces project 
     'mwar-ru/two',
   ]);
 });
+
+test('device-local settings (keepAwakeMode, autoCheckUpdates, incompatible hook log path) never overwrite other devices', () => {
+  const pcExportRaw = buildPortableSettingsJson({
+    appVersion: '0.6.3',
+    deviceName: 'MainPC',
+    settings: {
+      ...SEED_SETTINGS,
+      platform: 'windows',
+      theme: 'light',
+      keepAwakeMode: 'always',
+      keepAwakeDesktop: true,
+      autoCheckUpdates: false,
+      minimizeToTray: true,
+      autostartEnabled: true,
+      telegramHookLogFilePath: 'C:\\Users\\user\\OneDrive\\tg-events.json',
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [],
+  });
+  const pcExported = JSON.parse(pcExportRaw);
+  assert.equal(pcExported.settings.keepAwakeMode, undefined);
+  assert.equal(pcExported.settings.keepAwakeDesktop, undefined);
+  assert.equal(pcExported.settings.autoCheckUpdates, undefined);
+  assert.equal(pcExported.settings.minimizeToTray, undefined);
+  assert.equal(pcExported.settings.autostartEnabled, undefined);
+
+  // Even importing a legacy sync file that still includes keepAwakeMode/autoCheckUpdates
+  // must preserve the receiving device's own power/tray/update preferences and reject Windows paths on Android
+  const legacyPayload = JSON.stringify({
+    format: 'mwai-settings-v2',
+    exportedAt: '2026-12-24T03:05:00.000Z',
+    exportedByDevice: 'LegacyPC',
+    sourcePlatform: 'windows',
+    appVersion: '0.6.2',
+    settings: {
+      ...SEED_SETTINGS,
+      platform: 'windows',
+      theme: 'light',
+      keepAwakeDesktop: false,
+      keepAwakeMode: 'off',
+      autoCheckUpdates: false,
+      telegramHookLogFilePath: 'C:\\Users\\user\\OneDrive\\tg-events.json',
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    projects: [],
+  });
+
+  const mergedOnAndroid = parseAndMergePortableSettings(legacyPayload, {
+    settings: {
+      ...SEED_SETTINGS,
+      platform: 'android',
+      keepAwakeMode: 'model_and_watch',
+      keepAwakeDesktop: true,
+      autoCheckUpdates: true,
+      telegramHookLogFilePath: '/storage/emulated/0/mwai/tg.json',
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [],
+    deviceName: 'Pixel 9',
+  });
+  // Shared setting synced, device-local settings preserved, Windows path skipped on Android
+  assert.equal(mergedOnAndroid.settings.theme, 'light');
+  assert.equal(mergedOnAndroid.settings.keepAwakeMode, 'model_and_watch');
+  assert.equal(mergedOnAndroid.settings.keepAwakeDesktop, true);
+  assert.equal(mergedOnAndroid.settings.autoCheckUpdates, true);
+  assert.equal(mergedOnAndroid.settings.telegramHookLogFilePath, '/storage/emulated/0/mwai/tg.json');
+  assert.ok(mergedOnAndroid.skippedIncompatiblePaths.some((p) => p.includes('telegramHookLogFilePath')));
+});
+
+test('per-project Watch activation stays strictly local while sharing non-conflicting remoteWatchDevices presence', () => {
+  const baseProjPc1: ProjectSession = {
+    ...SEED_PROJECTS[0],
+    id: 'proj-app',
+    name: 'App',
+    rootPath: 'C:\\Dev\\App',
+    policy: 'watch',
+    portablePolicy: 'build',
+    watchConfig: {
+      enabled: true,
+      intervalSec: 60,
+      watchCi: true,
+      watchGit: true,
+      watchFiles: false,
+      autoUpdateDigest: true,
+    },
+    watchState: {
+      running: true,
+      checkCount: 5,
+    },
+  };
+
+  // Device 1 (MainPC) has Watch active; export must NEVER export policy='watch' or watchConfig.enabled=true
+  const pc1Json = buildPortableSettingsJson({
+    appVersion: '0.6.3',
+    deviceName: 'MainPC (Windows)',
+    settings: { ...SEED_SETTINGS, platform: 'windows' },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [baseProjPc1],
+  });
+  const pc1Payload = JSON.parse(pc1Json);
+  assert.equal(pc1Payload.projects[0].policy, 'build');
+  assert.equal(pc1Payload.projects[0].watchConfig.enabled, undefined);
+  assert.equal(pc1Payload.projects[0].watchDevices?.length, 1);
+  assert.equal(pc1Payload.projects[0].watchDevices?.[0]?.deviceName, 'MainPC (Windows)');
+  assert.equal(pc1Payload.projects[0].watchDevices?.[0]?.active, true);
+
+  // Device 2 (Laptop) imports MainPC config while keeping Watch OFF locally
+  const laptopProj: ProjectSession = {
+    ...baseProjPc1,
+    policy: 'auto',
+    portablePolicy: 'auto',
+    watchConfig: { ...baseProjPc1.watchConfig!, enabled: false },
+    watchState: { running: false, checkCount: 0 },
+  };
+  const laptopMerged = parseAndMergePortableSettings(pc1Json, {
+    settings: { ...SEED_SETTINGS, platform: 'linux', remoteClientDeviceName: 'Laptop' },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [laptopProj],
+    deviceName: 'Laptop',
+  });
+  const laptopResultProj = laptopMerged.projects![0];
+  assert.equal(laptopResultProj.policy, 'build');
+  assert.equal(laptopResultProj.watchConfig?.enabled, false);
+  assert.equal(laptopResultProj.watchState?.running, false);
+  assert.equal(laptopResultProj.remoteWatchDevices?.length, 1);
+  assert.equal(laptopResultProj.remoteWatchDevices?.[0]?.deviceName, 'MainPC (Windows)');
+
+  // Legacy payload that literally stored policy:'watch' still must NOT auto-enable Watch on Laptop
+  const legacyWatchJson = JSON.stringify({
+    ...pc1Payload,
+    projects: [
+      {
+        ...pc1Payload.projects[0],
+        policy: 'watch',
+        watchConfig: { ...pc1Payload.projects[0].watchConfig, enabled: true },
+      },
+    ],
+  });
+  const fromLegacyNewProj = parseAndMergePortableSettings(legacyWatchJson, {
+    settings: { ...SEED_SETTINGS, platform: 'linux' },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [],
+    deviceName: 'Laptop',
+  });
+  assert.equal(fromLegacyNewProj.projects?.[0]?.policy, 'auto');
+  assert.equal(fromLegacyNewProj.projects?.[0]?.watchConfig?.enabled, false);
+  assert.equal(fromLegacyNewProj.projects?.[0]?.watchState?.running, false);
+
+  // Toggling Watch on MainPC must produce ZERO portable diff and trigger lightweight presence update via analyzeSyncWriteGuard
+  const pc1OffJson = buildPortableSettingsJson({
+    appVersion: '0.6.3',
+    deviceName: 'MainPC (Windows)',
+    settings: { ...SEED_SETTINGS, platform: 'windows' },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [
+      {
+        ...baseProjPc1,
+        policy: 'build',
+        watchConfig: { ...baseProjPc1.watchConfig!, enabled: false },
+        watchState: { running: false, checkCount: 5 },
+      },
+    ],
+    previousPayload: pc1Payload,
+  });
+  const pc1OffPayload = JSON.parse(pc1OffJson);
+  assert.equal(haveSamePortableContent(pc1Payload, pc1OffPayload), true);
+  assert.equal(hasWatchPresenceDifference(pc1OffPayload, pc1Payload, 'MainPC (Windows)'), true);
+  assert.deepEqual(extractRemoteActiveWatchDevices(pc1Payload.projects[0].watchDevices, 'MainPC (Windows)'), []);
+
+  const guard = analyzeSyncWriteGuard({
+    basePayload: pc1Payload,
+    localPayload: pc1OffPayload,
+    diskPayload: pc1Payload,
+    currentDeviceName: 'MainPC (Windows)',
+    targetPlatform: 'windows',
+  });
+  assert.equal(guard.action, 'merge_and_write');
+});
+
 
