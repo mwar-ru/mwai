@@ -88,6 +88,8 @@ import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
 import { DEFAULT_WATCH_KNOWLEDGE_FOLDER } from '../../core/watchKnowledge';
 import {
   isDefaultModel,
+  isSttCapableModel,
+  isSttOnlyModel,
   MODEL_MODALITY_LABELS,
   resolveDefaultModel,
   resolveModelCapability,
@@ -1250,12 +1252,17 @@ export function SettingsDrawer({
                               hint: 'Подставлять первую доступную модель устройства',
                             },
                             ...providers.flatMap((p) =>
-                              p.models.map((m) => ({
-                                value: `${p.id}::${m}`,
-                                label: m,
-                                hint: p.name,
-                                group: `${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`,
-                              })),
+                              p.models
+                                .filter((m) => {
+                                  const cap = resolveModelCapability(capabilityCache, p, m);
+                                  return !isSttOnlyModel(m, cap);
+                                })
+                                .map((m) => ({
+                                  value: `${p.id}::${m}`,
+                                  label: m,
+                                  hint: p.name,
+                                  group: `${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`,
+                                })),
                             ),
                           ]}
                           onChange={(val) => {
@@ -1351,21 +1358,38 @@ export function SettingsDrawer({
                               placeholder="— Не выбрана (только нативное аудио) —"
                               searchPlaceholder="Поиск STT-модели (например whisper)…"
                               className="min-w-[220px] flex-1"
-                              options={[
-                                {
-                                  value: '',
-                                  label: '— Не выбрана —',
-                                  hint: 'Использовать только локальный бинарник Whisper или нативное аудио',
-                                },
-                                ...providers.flatMap((p) =>
-                                  p.models.map((m) => ({
-                                    value: `${p.id}::${m}`,
-                                    label: m,
-                                    hint: `${p.name} (/v1/audio/transcriptions)`,
-                                    group: `${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`,
-                                  })),
-                                ),
-                              ]}
+                              options={(() => {
+                                const sttItems = providers.flatMap((p) =>
+                                  p.models
+                                    .filter((m) => {
+                                      const cap = resolveModelCapability(capabilityCache, p, m);
+                                      const modOvr = modelModalityOverrides?.[`${p.id}::${m}`];
+                                      return isSttCapableModel(m, cap, modOvr);
+                                    })
+                                    .map((m) => ({
+                                      value: `${p.id}::${m}`,
+                                      label: m,
+                                      hint: isSttOnlyModel(
+                                        m,
+                                        resolveModelCapability(capabilityCache, p, m),
+                                      )
+                                        ? `${p.name} · STT (/v1/audio/transcriptions)`
+                                        : `${p.name} · аудио + чат`,
+                                      group: `${p.name} (${p.isOnline ? 'Онлайн' : 'Локальный'})`,
+                                    })),
+                                );
+                                return [
+                                  {
+                                    value: '',
+                                    label: '— Не выбрана —',
+                                    hint:
+                                      sttItems.length === 0
+                                        ? 'Нет моделей с поддержкой аудио — включите микрофон у модели ниже или обновите список'
+                                        : 'Использовать только локальный бинарник Whisper или нативное аудио',
+                                  },
+                                  ...sttItems,
+                                ];
+                              })()}
                               onChange={(val) => {
                                 if (!val) {
                                   onSetDefaultSttModel(null);
@@ -1968,6 +1992,7 @@ export function SettingsDrawer({
                                   const modOvr = modelModalityOverrides?.[key];
                                   const capRec = resolveModelCapability(capabilityCache, prov, modelId);
                                   const resolvedMod = resolveModelModalities(capRec, modOvr);
+                                  const sttOnly = isSttOnlyModel(modelId, capRec);
                                   return (
                                     <div
                                       key={modelId}
@@ -1996,32 +2021,34 @@ export function SettingsDrawer({
                                           }`}
                                         />
                                       </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => onToggleDefaultModel?.(prov.id, modelId)}
-                                        data-testid={`provider-model-default-${prov.id}-${modelId}`}
-                                        aria-label={
-                                          isDef
-                                            ? `Снять ${modelId} с модели по умолчанию`
-                                            : `Сделать ${modelId} моделью по умолчанию`
-                                        }
-                                        title={
-                                          isDef
-                                            ? 'Модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
-                                            : 'Сделать моделью по умолчанию на этом устройстве'
-                                        }
-                                        className={`shrink-0 rounded p-0.5 transition-colors ${
-                                          isDef
-                                            ? 'text-sky-600 dark:text-sky-400'
-                                            : 'text-slate-400 hover:text-sky-500'
-                                        }`}
-                                      >
-                                        <Pin
-                                          className={`h-3.5 w-3.5 ${
-                                            isDef ? 'fill-sky-500/30 text-sky-600 dark:text-sky-400' : ''
+                                      {!sttOnly && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onToggleDefaultModel?.(prov.id, modelId)}
+                                          data-testid={`provider-model-default-${prov.id}-${modelId}`}
+                                          aria-label={
+                                            isDef
+                                              ? `Снять ${modelId} с модели по умолчанию`
+                                              : `Сделать ${modelId} моделью по умолчанию`
+                                          }
+                                          title={
+                                            isDef
+                                              ? 'Модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
+                                              : 'Сделать моделью по умолчанию на этом устройстве'
+                                          }
+                                          className={`shrink-0 rounded p-0.5 transition-colors ${
+                                            isDef
+                                              ? 'text-sky-600 dark:text-sky-400'
+                                              : 'text-slate-400 hover:text-sky-500'
                                           }`}
-                                        />
-                                      </button>
+                                        >
+                                          <Pin
+                                            className={`h-3.5 w-3.5 ${
+                                              isDef ? 'fill-sky-500/30 text-sky-600 dark:text-sky-400' : ''
+                                            }`}
+                                          />
+                                        </button>
+                                      )}
                                       {onToggleDefaultSttModel && (() => {
                                         const isStt = isDefaultSttModel(defaultSttModel, prov.id, modelId);
                                         return (
@@ -2143,7 +2170,7 @@ export function SettingsDrawer({
                                           })}
                                         </div>
                                       )}
-                                      {onUpdateModelReasoningOverride && (
+                                      {onUpdateModelReasoningOverride && !sttOnly && (
                                         <AnimatedSelect
                                           size="xs"
                                           align="right"

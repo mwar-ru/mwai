@@ -26,6 +26,8 @@ pub struct DiscoveredModelMeta {
     pub supports_video: Option<bool>,
     #[serde(default)]
     pub supports_pdf: Option<bool>,
+    #[serde(default)]
+    pub supports_text: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -302,6 +304,7 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
         let mut supports_audio: Option<bool> = None;
         let mut supports_video: Option<bool> = None;
         let mut supports_pdf: Option<bool> = None;
+        let mut supports_text: Option<bool> = None;
 
         let mut collected_modalities: Vec<String> = Vec::new();
         for ptr in [
@@ -349,6 +352,11 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
                 collected_modalities
                     .iter()
                     .any(|m| m == "pdf" || m == "file" || m == "document"),
+            );
+            supports_text = Some(
+                collected_modalities
+                    .iter()
+                    .any(|m| m == "text" || m == "multimodal"),
             );
         }
         if let Some(caps) = item.get("capabilities").and_then(|v| v.as_array()) {
@@ -398,6 +406,7 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
             supports_audio,
             supports_video,
             supports_pdf,
+            supports_text,
         });
     }
     out

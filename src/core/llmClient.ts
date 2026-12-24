@@ -53,6 +53,7 @@ export interface DiscoveredModelMeta {
   supports_audio?: boolean | null;
   supports_video?: boolean | null;
   supports_pdf?: boolean | null;
+  supports_text?: boolean | null;
 }
 
 export interface StartStreamResponse {
@@ -219,6 +220,7 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
   let supportsAudio: boolean | null = null;
   let supportsVideo: boolean | null = null;
   let supportsPdf: boolean | null = null;
+  let supportsText: boolean | null = null;
 
   const asObj = (raw: unknown): Record<string, unknown> | null =>
     raw && typeof raw === 'object' && !Array.isArray(raw)
@@ -263,6 +265,7 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
     supportsAudio = flat.has('audio') || flat.has('speech') || flat.has('sound') || flat.has('voice');
     supportsVideo = flat.has('video') || flat.has('videos');
     supportsPdf = flat.has('pdf') || flat.has('file') || flat.has('document');
+    supportsText = flat.has('text') || flat.has('multimodal');
   }
 
   // Also check explicit capabilities array (e.g. Ollama: ["completion","vision","tools","audio"])
@@ -294,6 +297,7 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
     supports_audio: supportsAudio,
     supports_video: supportsVideo,
     supports_pdf: supportsPdf,
+    supports_text: supportsText,
   };
 }
 

@@ -5027,6 +5027,7 @@ export default function App() {
         supports_audio: m.supports_audio ?? null,
         supports_video: m.supports_video ?? null,
         supports_pdf: m.supports_pdf ?? null,
+        supports_text: m.supports_text ?? null,
       }));
       applyCapabilityRefresh(mapped.models, metaList, mapped);
 

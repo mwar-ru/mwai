@@ -142,6 +142,14 @@ export function Composer({
   const [isTranscribing, setIsTranscribing] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const noContextRef = useRef(noContext);
+  noContextRef.current = noContext;
+  const tempContextRef = useRef(tempContext);
+  tempContextRef.current = tempContext;
   const [textareaWidthPx, setTextareaWidthPx] = useState<number>(640);
 
   useEffect(() => {
@@ -292,6 +300,84 @@ export function Composer({
     };
   }, [matchingSlash.length]);
 
+  const transcribeAndSend = async (
+    baseText: string,
+    items: AttachmentItem[],
+    opts: { interrupt?: boolean; fallbackAttachOnError?: AttachmentItem; requireTranscriptForItemId?: string },
+  ): Promise<boolean> => {
+    setVoiceError(null);
+    setIsTranscribing(true);
+    try {
+      const transcripts: string[] = [];
+      const prepared: AttachmentItem[] = [];
+      let requiredItemHadText = !opts.requireTranscriptForItemId;
+
+      for (const att of items) {
+        if (att.kind === 'audio' && att.dataBase64 && onTranscribeAudio) {
+          const recognized = (await onTranscribeAudio(att)).trim();
+          if (att.id === opts.requireTranscriptForItemId && recognized) {
+            requiredItemHadText = true;
+          }
+          if (recognized) {
+            transcripts.push(
+              att.id === opts.requireTranscriptForItemId
+                ? recognized
+                : `[Расшифровка аудио «${att.name}»]:\n${recognized}`,
+            );
+          }
+          // For auto-sent voice recording, drop duplicate recording card only if there was no text? No — keep player with dataBase64 stripped!
+          prepared.push({
+            ...att,
+            dataBase64: undefined,
+            previewText: recognized ? 'Расшифровано (STT)' : att.previewText,
+          });
+        } else {
+          // Preserve all non-audio files (images, video, PDF, code, documents) for the main model
+          prepared.push(att);
+        }
+      }
+
+      if (!requiredItemHadText) {
+        setVoiceError(`STT (${audioStrategy.label}): речь не распознана.`);
+        if (opts.fallbackAttachOnError) {
+          setAttachments((prev) =>
+            prev.some((a) => a.id === opts.fallbackAttachOnError!.id)
+              ? prev
+              : [...prev, opts.fallbackAttachOnError!],
+          );
+        }
+        return false;
+      }
+
+      const combinedText = [baseText.trim(), ...transcripts].filter(Boolean).join('\n\n');
+      if (!combinedText && prepared.length === 0) return false;
+
+      onSend({
+        text: combinedText,
+        noContext: noContextRef.current,
+        tempContext: tempContextRef.current,
+        attachments: prepared,
+        interrupt: Boolean(opts.interrupt),
+      });
+      setText('');
+      setAttachments([]);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Ошибка транскрибации аудио.';
+      setVoiceError(`STT (${audioStrategy.label}): ${msg}`);
+      if (opts.fallbackAttachOnError) {
+        setAttachments((prev) =>
+          prev.some((a) => a.id === opts.fallbackAttachOnError!.id)
+            ? prev
+            : [...prev, opts.fallbackAttachOnError!],
+        );
+      }
+      return false;
+    } finally {
+      setIsTranscribing(false);
+    }
+  };
+
   const handleSubmit = (interrupt = false) => {
     const trimmed = text.trim();
     if (!trimmed && attachments.length === 0) return;
@@ -316,47 +402,7 @@ export function Composer({
       return;
     }
 
-    setVoiceError(null);
-    setIsTranscribing(true);
-    const snapshotText = trimmed;
-    const snapshotAttachments = [...attachments];
-    void (async () => {
-      try {
-        const transcripts: string[] = [];
-        const prepared: AttachmentItem[] = [];
-        for (const att of snapshotAttachments) {
-          if (att.kind === 'audio' && att.dataBase64 && onTranscribeAudio) {
-            const recognized = (await onTranscribeAudio(att)).trim();
-            if (recognized) {
-              transcripts.push(`[Расшифровка аудио «${att.name}»]:\n${recognized}`);
-            }
-            // Strip raw base64 so text-only models receive the transcript instead of unsupported input_audio
-            prepared.push({
-              ...att,
-              dataBase64: undefined,
-              previewText: recognized ? 'Расшифровано (STT)' : att.previewText,
-            });
-          } else {
-            prepared.push(att);
-          }
-        }
-        const combinedText = [snapshotText, ...transcripts].filter(Boolean).join('\n\n');
-        onSend({
-          text: combinedText,
-          noContext,
-          tempContext,
-          attachments: prepared,
-          interrupt,
-        });
-        setText('');
-        setAttachments([]);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Ошибка транскрибации аудио.';
-        setVoiceError(`STT (${audioStrategy.label}): ${msg}`);
-      } finally {
-        setIsTranscribing(false);
-      }
-    })();
+    void transcribeAndSend(trimmed, [...attachments], { interrupt });
   };
 
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
@@ -491,25 +537,13 @@ export function Composer({
             onTranscribeAudio &&
             (audioStrategy.mode === 'stt_api' || audioStrategy.mode === 'stt_local')
           ) {
-            setIsTranscribing(true);
-            setVoiceError(null);
-            try {
-              const recognized = (await onTranscribeAudio(att)).trim();
-              if (recognized) {
-                setText((prev) => {
-                  const sep = prev.length > 0 && !/\s$/.test(prev) ? ' ' : '';
-                  return `${prev}${sep}${recognized}`;
-                });
-                textareaRef.current?.focus();
-                return;
-              }
-              setVoiceError(`STT (${audioStrategy.label}): речь не распознана.`);
-            } catch (err) {
-              const msg = err instanceof Error ? err.message : 'Ошибка транскрибации.';
-              setVoiceError(`STT (${audioStrategy.label}): ${msg}`);
-            } finally {
-              setIsTranscribing(false);
-            }
+            // Immediately transcribe voice + any pending audio attachments, then auto-send
+            // together with current typed text and all other attached files (images/docs/etc.)
+            await transcribeAndSend(textRef.current, [...attachmentsRef.current, att], {
+              fallbackAttachOnError: att,
+              requireTranscriptForItemId: att.id,
+            });
+            return;
           }
           setAttachments((prev) => [...prev, att]);
         })();
@@ -931,7 +965,7 @@ export function Composer({
                   ? `Остановить запись (${formatRecordingDuration(recordingSec)})`
                   : audioStrategy.mode === 'native'
                     ? 'Голосовой ввод (запись WAV 16 кГц для аудио-модели)'
-                    : `Голосовой ввод через ${audioStrategy.label}`
+                    : `Голосовой ввод через ${audioStrategy.label} (отправится сразу)`
               }
               className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs transition-colors disabled:opacity-50 ${
                 isRecording

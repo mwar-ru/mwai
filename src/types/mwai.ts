@@ -36,6 +36,7 @@ export interface ModelCapabilityRecord {
   supportsAudio?: boolean | null;
   supportsVideo?: boolean | null;
   supportsPdf?: boolean | null;
+  supportsText?: boolean | null;
   source: 'api_metadata' | 'heuristic' | 'observed';
   contextLength?: number;
   updatedAt: string;

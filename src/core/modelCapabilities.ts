@@ -296,7 +296,8 @@ export function mergeDiscoveredCapabilities(
       typeof meta.supports_vision === 'boolean' ||
       typeof meta.supports_audio === 'boolean' ||
       typeof meta.supports_video === 'boolean' ||
-      typeof meta.supports_pdf === 'boolean';
+      typeof meta.supports_pdf === 'boolean' ||
+      typeof meta.supports_text === 'boolean';
 
     const mergeModalities = (base?: ModelCapabilityRecord) => {
       const heuristic = inferModelModalitiesHeuristic(meta.id);
@@ -325,6 +326,12 @@ export function mergeDiscoveredCapabilities(
             : base?.supportsPdf != null
               ? base.supportsPdf
               : heuristic.supportsPdf,
+        supportsText:
+          typeof meta.supports_text === 'boolean'
+            ? meta.supports_text
+            : base?.supportsText != null
+              ? base.supportsText
+              : undefined,
       };
     };
 
@@ -334,7 +341,8 @@ export function mergeDiscoveredCapabilities(
         (typeof meta.supports_vision === 'boolean' && prev.supportsVision !== meta.supports_vision) ||
         (typeof meta.supports_audio === 'boolean' && prev.supportsAudio !== meta.supports_audio) ||
         (typeof meta.supports_video === 'boolean' && prev.supportsVideo !== meta.supports_video) ||
-        (typeof meta.supports_pdf === 'boolean' && prev.supportsPdf !== meta.supports_pdf);
+        (typeof meta.supports_pdf === 'boolean' && prev.supportsPdf !== meta.supports_pdf) ||
+        (typeof meta.supports_text === 'boolean' && prev.supportsText !== meta.supports_text);
       if (needsCtx || needsMod) {
         next[key] = {
           ...prev,
@@ -491,6 +499,7 @@ export function learnCapabilityFromResponse(
         supportsAudio: prev?.supportsAudio,
         supportsVideo: prev?.supportsVideo,
         supportsPdf: prev?.supportsPdf,
+        supportsText: prev?.supportsText,
         updatedAt: now,
       },
     };
@@ -516,6 +525,7 @@ export function learnCapabilityFromResponse(
         supportsAudio: prev?.supportsAudio,
         supportsVideo: prev?.supportsVideo,
         supportsPdf: prev?.supportsPdf,
+        supportsText: prev?.supportsText,
         updatedAt: now,
       },
     };
@@ -599,6 +609,47 @@ export function attachmentKindToModality(kind: string): ModelModality | null {
   if (kind === 'video') return 'video';
   if (kind === 'pdf') return 'pdf';
   return null;
+}
+
+const STT_ONLY_MODEL_RE =
+  /(^|[\/\-_])(whisper|faster[-_]?whisper|distil[-_]?whisper|parakeet|sensevoice|stt|transcrib(e|er|ing)|asr)([\/\-_:]|$)|gpt-4o(-mini)?-transcribe|voxtral.*transcribe/i;
+
+/**
+ * Identifies dedicated speech-to-text / transcription models (e.g. whisper, parakeet,
+ * or any model explicitly reporting input_modalities=["audio"] without "text").
+ * These models should be hidden from normal chat/default-model pickers and reasoning controls.
+ */
+export function isSttOnlyModel(
+  modelId: string,
+  cap?: Partial<ModelCapabilityRecord> | null,
+): boolean {
+  if (STT_ONLY_MODEL_RE.test(modelId.toLowerCase())) {
+    return true;
+  }
+  if (
+    cap &&
+    cap.supportsAudio === true &&
+    cap.supportsText === false &&
+    cap.supportsVision !== true &&
+    cap.supportsVideo !== true &&
+    cap.supportsPdf !== true
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true if a model is eligible for selection as the device-local STT transcription model:
+ * either it is a dedicated STT-only model, or it supports audio input (auto or manual override).
+ */
+export function isSttCapableModel(
+  modelId: string,
+  cap?: Partial<ModelCapabilityRecord> | null,
+  overrides?: ModelModalityOverrides | null,
+): boolean {
+  if (isSttOnlyModel(modelId, cap)) return true;
+  return resolveModelModalities(cap, overrides).audio;
 }
 
 /**
@@ -685,6 +736,7 @@ export function learnSupportedReasoningLevelsFromError(
       supportsAudio: prev?.supportsAudio,
       supportsVideo: prev?.supportsVideo,
       supportsPdf: prev?.supportsPdf,
+      supportsText: prev?.supportsText,
       updatedAt: now,
     },
   };
@@ -752,6 +804,7 @@ export function buildSearchableModelList(
   recents: RecentModelEntry[],
   query: string,
   filterTab: PickerFilterTab = 'all',
+  options?: { includeSttOnly?: boolean },
 ): SearchableModelEntry[] {
   const favSet = new Set(favoriteKeys);
   const recentIndexMap = new Map<string, number>();
@@ -774,6 +827,7 @@ export function buildSearchableModelList(
       const recentIndex = recentIndexMap.has(key) ? recentIndexMap.get(key)! : -1;
       const capability = resolveModelCapability(capabilityCache, provider, modelId);
 
+      if (!options?.includeSttOnly && isSttOnlyModel(modelId, capability)) continue;
       if (filterTab === 'favorites' && !isFavorite) continue;
       if (filterTab === 'recent' && recentIndex === -1) continue;
       if (filterTab === 'thinking' && capability.supportsThinking !== true) continue;

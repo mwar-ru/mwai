@@ -6,6 +6,8 @@ import {
   inferModelCapabilityHeuristic,
   inferModelModalitiesHeuristic,
   isDefaultModel,
+  isSttCapableModel,
+  isSttOnlyModel,
   learnCapabilityFromResponse,
   learnSupportedReasoningLevelsFromError,
   makeModelKey,
@@ -417,6 +419,82 @@ test('soft reload updates API modalities on pre-cached models and reasoning lear
   const afterErrRec = afterErr.nextCache[makeModelKey('llama-swap', 'custom-gemma')];
   assert.equal(afterErrRec.supportsVision, true);
   assert.equal(afterErrRec.supportsAudio, true);
+});
+
+test('isSttOnlyModel and isSttCapableModel filter chat vs STT pickers cleanly', () => {
+  const payload = {
+    data: [
+      {
+        id: 'whisper',
+        meta: {
+          llamaswap: {
+            architecture: { input_modalities: ['audio'], output_modalities: ['text'] },
+          },
+        },
+      },
+      {
+        id: 'my-custom-asr',
+        meta: {
+          llamaswap: {
+            architecture: { input_modalities: ['audio'], output_modalities: ['text'] },
+          },
+        },
+      },
+      {
+        id: 'gemma4-e4b',
+        meta: {
+          llamaswap: {
+            architecture: {
+              input_modalities: ['text', 'image', 'audio'],
+              output_modalities: ['text'],
+            },
+          },
+        },
+      },
+      {
+        id: 'qwen4-fast',
+        meta: {
+          llamaswap: {
+            architecture: { input_modalities: ['text'], output_modalities: ['text'] },
+          },
+        },
+      },
+    ],
+  };
+
+  const parsed = parseModelsPayloadDetailed(payload);
+  const cache = mergeDiscoveredCapabilities({}, 'llama-swap', parsed.modelDetails);
+  const prov = {
+    id: 'llama-swap',
+    name: 'llama-swap',
+    baseUrl: 'http://127.0.0.1:8080/v1',
+    isOnline: false,
+    models: ['whisper', 'my-custom-asr', 'gemma4-e4b', 'qwen4-fast'],
+    contextLength: 65536,
+    reasoningEfforts: ['none', 'low', 'medium', 'high'] as Array<'none' | 'low' | 'medium' | 'high'>,
+    status: 'ok' as const,
+    allowParallel: false,
+    maxConcurrent: 1,
+    favoriteModels: [] as string[],
+    timeoutSec: 120,
+  };
+
+  // STT-only detection (by name and by audio-without-text metadata)
+  assert.equal(isSttOnlyModel('whisper', cache['llama-swap::whisper']), true);
+  assert.equal(isSttOnlyModel('my-custom-asr', cache['llama-swap::my-custom-asr']), true);
+  assert.equal(isSttOnlyModel('gemma4-e4b', cache['llama-swap::gemma4-e4b']), false);
+  assert.equal(isSttOnlyModel('qwen4-fast', cache['llama-swap::qwen4-fast']), false);
+
+  // STT picker eligibility: STT-only + audio-capable multimodal models only
+  assert.equal(isSttCapableModel('whisper', cache['llama-swap::whisper']), true);
+  assert.equal(isSttCapableModel('my-custom-asr', cache['llama-swap::my-custom-asr']), true);
+  assert.equal(isSttCapableModel('gemma4-e4b', cache['llama-swap::gemma4-e4b']), true);
+  assert.equal(isSttCapableModel('qwen4-fast', cache['llama-swap::qwen4-fast']), false);
+  assert.equal(isSttCapableModel('qwen4-fast', cache['llama-swap::qwen4-fast'], { audio: true }), true);
+
+  // Chat picker excludes STT-only models by default
+  const chatModels = buildSearchableModelList([prov], cache, [], [], '', 'all').map((e) => e.modelId);
+  assert.deepEqual(chatModels, ['gemma4-e4b', 'qwen4-fast']);
 });
 
 
