@@ -3342,7 +3342,7 @@ async fn save_media_cache_item(
     save_to_history_folder: bool,
     custom_history_dir: Option<String>,
 ) -> Result<(), String> {
-    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let guard = state.read().await;
     guard.save_media_cache_item(
         &scope_type,
         &scope_id,
@@ -3361,7 +3361,7 @@ async fn load_media_cache_item(
     cache_key: String,
     custom_history_dir: Option<String>,
 ) -> Result<Option<String>, String> {
-    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let guard = state.read().await;
     guard.load_media_cache_item(
         &scope_type,
         &scope_id,
@@ -3378,7 +3378,7 @@ async fn prune_scope_media_cache(
     keep_keys: Vec<String>,
     custom_history_dir: Option<String>,
 ) -> Result<(), String> {
-    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let guard = state.read().await;
     guard.prune_scope_media_cache(
         &scope_type,
         &scope_id,
@@ -3394,7 +3394,7 @@ async fn delete_scope_media_cache(
     scope_id: String,
     custom_history_dir: Option<String>,
 ) -> Result<(), String> {
-    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let guard = state.read().await;
     guard.delete_scope_media_cache(&scope_type, &scope_id, custom_history_dir.as_deref())
 }
 
@@ -3410,7 +3410,7 @@ async fn copy_scope_media_cache(
     from_custom_history_dir: Option<String>,
     to_custom_history_dir: Option<String>,
 ) -> Result<usize, String> {
-    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    let guard = state.read().await;
     guard.copy_scope_media_cache(
         &from_scope_type,
         &from_scope_id,

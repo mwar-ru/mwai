@@ -600,6 +600,7 @@ async fn append_remote_chat_message(
         system_trigger_summary: None,
         source_device,
         tool_calls: None,
+        attachments: None,
     };
     target.messages.push(msg.clone());
     target.updated_at = now;
