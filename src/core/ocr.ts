@@ -374,3 +374,95 @@ export async function extractTextViaBrowserTesseract(input: {
     await worker.terminate().catch(() => {});
   }
 }
+
+/**
+ * Pure state update when uninstalling the built-in browser Tesseract.js pack:
+ * marks `browserPackInstalled: false` and disables OCR if `browser_tesseract`
+ * was the currently active local engine (preserving CLI engine settings if any).
+ */
+export function applyBrowserOcrUninstall(cfg: LocalOcrConfig): LocalOcrConfig {
+  const wasBrowserEngine = cfg.engine === 'browser_tesseract';
+  return {
+    ...cfg,
+    browserPackInstalled: false,
+    enabled: wasBrowserEngine ? false : cfg.enabled,
+  };
+}
+
+/**
+ * Removes cached Tesseract.js `.traineddata` dictionaries and WASM cache entries
+ * from IndexedDB (`keyval-store`, used by `tesseract.js` / `idb-keyval`) and
+ * Cache Storage without touching any other app databases.
+ */
+export async function uninstallRecommendedBrowserOcr(): Promise<{ clearedKeys: number }> {
+  let clearedKeys = 0;
+  if (typeof indexedDB !== 'undefined') {
+    await new Promise<void>((resolve) => {
+      try {
+        const openReq = indexedDB.open('keyval-store');
+        openReq.onerror = () => resolve();
+        openReq.onsuccess = () => {
+          const db = openReq.result;
+          if (!db.objectStoreNames.contains('keyval')) {
+            db.close();
+            resolve();
+            return;
+          }
+          try {
+            const tx = db.transaction('keyval', 'readwrite');
+            const store = tx.objectStore('keyval');
+            const keysReq = store.getAllKeys();
+            keysReq.onsuccess = () => {
+              const keys = Array.isArray(keysReq.result) ? keysReq.result : [];
+              for (const k of keys) {
+                const keyStr = String(k ?? '').toLowerCase();
+                if (
+                  keyStr.includes('traineddata') ||
+                  keyStr.includes('tesseract') ||
+                  /^(rus|eng|osd)(\.|$)/.test(keyStr)
+                ) {
+                  try {
+                    store.delete(k);
+                    clearedKeys += 1;
+                  } catch {
+                    // ignore per-key delete error
+                  }
+                }
+              }
+            };
+            tx.oncomplete = () => {
+              db.close();
+              resolve();
+            };
+            tx.onerror = () => {
+              db.close();
+              resolve();
+            };
+          } catch {
+            db.close();
+            resolve();
+          }
+        };
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  if (typeof caches !== 'undefined' && typeof caches.keys === 'function') {
+    try {
+      const names = await caches.keys();
+      for (const name of names) {
+        if (/tesseract/i.test(name)) {
+          await caches.delete(name);
+          clearedKeys += 1;
+        }
+      }
+    } catch {
+      // ignore Cache API errors
+    }
+  }
+
+  return { clearedKeys };
+}
+

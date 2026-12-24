@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { ProviderConfig } from '../types/mwai';
 import {
   DEFAULT_LOCAL_OCR_CONFIG,
+  applyBrowserOcrUninstall,
   isDefaultOcrModel,
   isLocalTesseractCliConfigured,
   normalizeOcrChatEndpoint,
@@ -134,4 +135,28 @@ test('normalizeOcrChatEndpoint and stripOcrThinkingTags normalize VLM OCR payloa
     stripOcrThinkingTags('<think>reading image...</think>\nПривет, мир!'),
     'Привет, мир!',
   );
+});
+
+test('applyBrowserOcrUninstall disables browser_tesseract and clears browserPackInstalled without breaking CLI', () => {
+  const browserActive = {
+    ...DEFAULT_LOCAL_OCR_CONFIG,
+    enabled: true,
+    engine: 'browser_tesseract' as const,
+    browserPackInstalled: true,
+  };
+  const afterUninstall = applyBrowserOcrUninstall(browserActive);
+  assert.equal(afterUninstall.browserPackInstalled, false);
+  assert.equal(afterUninstall.enabled, false);
+
+  const cliActive = {
+    ...DEFAULT_LOCAL_OCR_CONFIG,
+    enabled: true,
+    engine: 'tesseract_cli' as const,
+    enginePath: 'tesseract',
+    browserPackInstalled: true,
+  };
+  const afterUninstallCli = applyBrowserOcrUninstall(cliActive);
+  assert.equal(afterUninstallCli.browserPackInstalled, false);
+  assert.equal(afterUninstallCli.enabled, true);
+  assert.equal(afterUninstallCli.engine, 'tesseract_cli');
 });

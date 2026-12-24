@@ -109,6 +109,7 @@ import {
   type LocalWhisperConfig,
 } from '../../core/stt';
 import {
+  applyBrowserOcrUninstall,
   DEFAULT_LOCAL_OCR_CONFIG,
   DEFAULT_OCR_PROMPT,
   installRecommendedBrowserOcr,
@@ -117,6 +118,7 @@ import {
   isLocalTesseractCliConfigured,
   RECOMMENDED_TESSERACT_INSTALL_COMMANDS,
   resolveDefaultOcrModel,
+  uninstallRecommendedBrowserOcr,
   type DefaultOcrModelRef,
   type LocalOcrConfig,
 } from '../../core/ocr';
@@ -567,8 +569,10 @@ export function SettingsDrawer({
     Boolean(localOcrConfig.engine === 'tesseract_cli' && localOcrConfig.enginePath),
   );
   const [ocrInstallBusy, setOcrInstallBusy] = useState(false);
+  const [ocrUninstallBusy, setOcrUninstallBusy] = useState(false);
   const [ocrInstallProgress, setOcrInstallProgress] = useState<{ status: string; pct: number } | null>(null);
   const [ocrInstallError, setOcrInstallError] = useState<string | null>(null);
+  const [ocrUninstallNote, setOcrUninstallNote] = useState<string | null>(null);
   const [ocrCliCheckNote, setOcrCliCheckNote] = useState<string | null>(null);
   const [copiedOcrCmdOs, setCopiedOcrCmdOs] = useState<string | null>(null);
 
@@ -1786,6 +1790,7 @@ export function SettingsDrawer({
                                   disabled={ocrInstallBusy}
                                   onClick={async () => {
                                     setOcrInstallError(null);
+                                    setOcrUninstallNote(null);
                                     setOcrInstallBusy(true);
                                     setOcrInstallProgress({ status: 'Подготовка…', pct: 5 });
                                     try {
@@ -1835,34 +1840,73 @@ export function SettingsDrawer({
                                       : 'Установить OCR'}
                                 </button>
                                 {localOcrConfig.browserPackInstalled && (
-                                  <button
-                                    type="button"
-                                    data-testid="toggle-browser-ocr-enabled"
-                                    onClick={() => {
-                                      const currentlyActive = !resolvedOcr && browserReady;
-                                      if (currentlyActive) {
-                                        onUpdateLocalOcrConfig({
-                                          enabled: false,
-                                          engine: 'browser_tesseract',
-                                        });
-                                      } else {
-                                        onSetDefaultOcrModel?.(null);
-                                        onUpdateLocalOcrConfig({
-                                          enabled: true,
-                                          engine: 'browser_tesseract',
-                                        });
-                                      }
-                                    }}
-                                    className={`rounded-lg border px-2 py-1 text-[0.6875rem] font-medium transition-colors ${
-                                      !resolvedOcr && browserReady
-                                        ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-800 hover:bg-emerald-500/25 dark:border-emerald-400/40 dark:text-emerald-200'
-                                        : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200'
-                                    }`}
-                                  >
-                                    {!resolvedOcr && browserReady
-                                      ? 'Активен (отключить)'
-                                      : 'Выбрать Tesseract'}
-                                  </button>
+                                  <>
+                                    <button
+                                      type="button"
+                                      data-testid="toggle-browser-ocr-enabled"
+                                      disabled={ocrInstallBusy || ocrUninstallBusy}
+                                      onClick={() => {
+                                        const currentlyActive = !resolvedOcr && browserReady;
+                                        if (currentlyActive) {
+                                          onUpdateLocalOcrConfig({
+                                            enabled: false,
+                                            engine: 'browser_tesseract',
+                                          });
+                                        } else {
+                                          onSetDefaultOcrModel?.(null);
+                                          onUpdateLocalOcrConfig({
+                                            enabled: true,
+                                            engine: 'browser_tesseract',
+                                          });
+                                        }
+                                      }}
+                                      className={`rounded-lg border px-2 py-1 text-[0.6875rem] font-medium transition-colors disabled:opacity-60 ${
+                                        !resolvedOcr && browserReady
+                                          ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-800 hover:bg-emerald-500/25 dark:border-emerald-400/40 dark:text-emerald-200'
+                                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200'
+                                      }`}
+                                    >
+                                      {!resolvedOcr && browserReady
+                                        ? 'Активен (отключить)'
+                                        : 'Выбрать Tesseract'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      data-testid="uninstall-recommended-ocr-btn"
+                                      disabled={ocrInstallBusy || ocrUninstallBusy}
+                                      title="Удалить загруженный языковой пакет и кэш Tesseract.js с устройства"
+                                      onClick={async () => {
+                                        setOcrInstallError(null);
+                                        setOcrUninstallNote(null);
+                                        setOcrUninstallBusy(true);
+                                        try {
+                                          await uninstallRecommendedBrowserOcr();
+                                          const nextCfg = applyBrowserOcrUninstall(localOcrConfig);
+                                          onUpdateLocalOcrConfig({
+                                            enabled: nextCfg.enabled,
+                                            browserPackInstalled: nextCfg.browserPackInstalled,
+                                          });
+                                          setOcrUninstallNote(
+                                            'Пакет Tesseract.js удалён из кэша устройства.',
+                                          );
+                                        } catch (err) {
+                                          setOcrInstallError(
+                                            formatError(err, 'Не удалось удалить кэш Tesseract.js'),
+                                          );
+                                        } finally {
+                                          setOcrUninstallBusy(false);
+                                        }
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2 py-1 text-[0.6875rem] font-medium text-rose-700 hover:bg-rose-500/20 disabled:opacity-60 dark:border-rose-400/30 dark:text-rose-300"
+                                    >
+                                      {ocrUninstallBusy ? (
+                                        <Loader2 className="h-3 w-3 animate-spin" />
+                                      ) : (
+                                        <Trash2 className="h-3 w-3" />
+                                      )}
+                                      Удалить
+                                    </button>
+                                  </>
                                 )}
                               </div>
                             </div>
@@ -1879,6 +1923,15 @@ export function SettingsDrawer({
                                     style={{ width: `${Math.max(4, ocrInstallProgress.pct)}%` }}
                                   />
                                 </div>
+                              </div>
+                            )}
+
+                            {ocrUninstallNote && (
+                              <div
+                                data-testid="ocr-uninstall-note"
+                                className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-[0.65625rem] text-emerald-700 dark:text-emerald-300"
+                              >
+                                {ocrUninstallNote}
                               </div>
                             )}
 
@@ -5312,6 +5365,60 @@ export function SettingsDrawer({
                     dialogTitle="Выберите общую папку контекстов проектов"
                     testId="input-projects-context-folder"
                   />
+
+                  <div
+                    data-testid="media-cache-settings-card"
+                    className="space-y-2 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2.5 dark:border-slate-800 dark:bg-slate-950/50"
+                  >
+                    <div className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-100">
+                      <ImageIcon className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                      Кэш медиафайлов (картинки, голосовые, вложения)
+                    </div>
+                    <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                      Вложения всегда сохраняются в локальный кэш этого устройства (чтобы не
+                      пропадали после перезапуска) и автоматически удаляются при компактизации или
+                      удалении чата/проекта. Включите переключатели ниже, чтобы дублировать кэш в
+                      папки истории (например, для синхронизации через OneDrive):
+                    </div>
+                    <label className="flex cursor-pointer items-start gap-2 pt-0.5 text-[0.6875rem] text-slate-700 dark:text-slate-200">
+                      <input
+                        type="checkbox"
+                        data-testid="toggle-chat-media-history-folder"
+                        checked={Boolean(settings.saveChatMediaToHistoryFolder)}
+                        onChange={(e) =>
+                          onUpdateSettings({ saveChatMediaToHistoryFolder: e.target.checked })
+                        }
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
+                      />
+                      <span>
+                        <span className="font-medium">
+                          Сохранять медиа чатов в папку истории чатов
+                        </span>
+                        <span className="block font-mono text-[0.625rem] text-slate-500 dark:text-slate-400">
+                          &lt;папка чатов&gt;/_media/chat_&lt;id&gt;/
+                        </span>
+                      </span>
+                    </label>
+                    <label className="flex cursor-pointer items-start gap-2 text-[0.6875rem] text-slate-700 dark:text-slate-200">
+                      <input
+                        type="checkbox"
+                        data-testid="toggle-project-media-history-folder"
+                        checked={Boolean(settings.saveProjectMediaToHistoryFolder)}
+                        onChange={(e) =>
+                          onUpdateSettings({ saveProjectMediaToHistoryFolder: e.target.checked })
+                        }
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-600"
+                      />
+                      <span>
+                        <span className="font-medium">
+                          Сохранять медиа проектов в папку контекстов проектов
+                        </span>
+                        <span className="block font-mono text-[0.625rem] text-slate-500 dark:text-slate-400">
+                          &lt;папка контекстов проектов&gt;/_media/agent_&lt;id&gt;/
+                        </span>
+                      </span>
+                    </label>
+                  </div>
 
                   <PathPickerInput
                     id="watch-knowledge-folder-input"

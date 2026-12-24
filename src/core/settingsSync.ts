@@ -1964,6 +1964,8 @@ function extractSectionValue(
         generationParams: s.generationParams,
         webSearchEnabled: s.webSearchEnabled,
         syncPlansToKnowledgeFolder: s.syncPlansToKnowledgeFolder,
+        saveChatMediaToHistoryFolder: s.saveChatMediaToHistoryFolder,
+        saveProjectMediaToHistoryFolder: s.saveProjectMediaToHistoryFolder,
         watchDigestTemplate: s.watchDigestTemplate,
         watchAiAnalysis: s.watchAiAnalysis,
       };
@@ -2222,6 +2224,8 @@ export function buildConflictSectionDiffs(input: {
         ['autoCompactThresholdPct', 'Порог сжатия (%)'],
         ['webSearchEnabled', 'Веб-поиск'],
         ['syncPlansToKnowledgeFolder', 'Синк планов в Знания'],
+        ['saveChatMediaToHistoryFolder', 'Кэш медиа в папку чатов'],
+        ['saveProjectMediaToHistoryFolder', 'Кэш медиа в папку проектов'],
         ['watchAiAnalysis', 'ИИ-анализ Watch'],
         ['generationParams', 'Параметры генерации'],
       ];
@@ -2718,6 +2722,8 @@ export function resolveSyncConflictSelections(input: {
       generationParams: ls.generationParams,
       webSearchEnabled: ls.webSearchEnabled,
       syncPlansToKnowledgeFolder: ls.syncPlansToKnowledgeFolder,
+      saveChatMediaToHistoryFolder: ls.saveChatMediaToHistoryFolder,
+      saveProjectMediaToHistoryFolder: ls.saveProjectMediaToHistoryFolder,
       watchDigestTemplate: ls.watchDigestTemplate,
       watchAiAnalysis: ls.watchAiAnalysis,
     });

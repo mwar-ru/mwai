@@ -3333,6 +3333,97 @@ async fn telegram_download_file(
 }
 
 #[tauri::command]
+async fn save_media_cache_item(
+    state: State<'_, SharedState>,
+    scope_type: String,
+    scope_id: String,
+    cache_key: String,
+    data_base64: String,
+    save_to_history_folder: bool,
+    custom_history_dir: Option<String>,
+) -> Result<(), String> {
+    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    guard.save_media_cache_item(
+        &scope_type,
+        &scope_id,
+        &cache_key,
+        &data_base64,
+        save_to_history_folder,
+        custom_history_dir.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn load_media_cache_item(
+    state: State<'_, SharedState>,
+    scope_type: String,
+    scope_id: String,
+    cache_key: String,
+    custom_history_dir: Option<String>,
+) -> Result<Option<String>, String> {
+    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    guard.load_media_cache_item(
+        &scope_type,
+        &scope_id,
+        &cache_key,
+        custom_history_dir.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn prune_scope_media_cache(
+    state: State<'_, SharedState>,
+    scope_type: String,
+    scope_id: String,
+    keep_keys: Vec<String>,
+    custom_history_dir: Option<String>,
+) -> Result<(), String> {
+    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    guard.prune_scope_media_cache(
+        &scope_type,
+        &scope_id,
+        &keep_keys,
+        custom_history_dir.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn delete_scope_media_cache(
+    state: State<'_, SharedState>,
+    scope_type: String,
+    scope_id: String,
+    custom_history_dir: Option<String>,
+) -> Result<(), String> {
+    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    guard.delete_scope_media_cache(&scope_type, &scope_id, custom_history_dir.as_deref())
+}
+
+#[tauri::command]
+async fn copy_scope_media_cache(
+    state: State<'_, SharedState>,
+    from_scope_type: String,
+    from_scope_id: String,
+    to_scope_type: String,
+    to_scope_id: String,
+    cache_keys: Vec<String>,
+    save_to_history_folder: bool,
+    from_custom_history_dir: Option<String>,
+    to_custom_history_dir: Option<String>,
+) -> Result<usize, String> {
+    let guard = state.lock().map_err(|_| "state lock poisoned".to_string())?;
+    guard.copy_scope_media_cache(
+        &from_scope_type,
+        &from_scope_id,
+        &to_scope_type,
+        &to_scope_id,
+        &cache_keys,
+        save_to_history_folder,
+        from_custom_history_dir.as_deref(),
+        to_custom_history_dir.as_deref(),
+    )
+}
+
+#[tauri::command]
 async fn http_webhook_request(
     url: String,
     method: Option<String>,
@@ -3582,6 +3673,11 @@ pub fn run() {
             telegram_send_documents_group,
             telegram_poll_updates,
             telegram_download_file,
+            save_media_cache_item,
+            load_media_cache_item,
+            prune_scope_media_cache,
+            delete_scope_media_cache,
+            copy_scope_media_cache,
             http_webhook_request,
         ]);
 

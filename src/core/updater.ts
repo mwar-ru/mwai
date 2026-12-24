@@ -2,7 +2,7 @@ import type { PlatformKind } from '../types/mwai';
 import { parseChangelogMarkdownSections, type ReleaseHistoryItem } from './patchNotes';
 
 export const DEFAULT_GITHUB_REPO = 'mwar-ru/mwai';
-export const FALLBACK_APP_VERSION = '0.7.1';
+export const FALLBACK_APP_VERSION = '0.7.2';
 
 export interface AppVersionInfo {
   version: string;
@@ -138,6 +138,39 @@ export function selectAssetForPlatform(
     if (match) return match;
   }
   return null;
+}
+
+/**
+ * Builds the deterministic GitHub Releases CDN direct asset descriptor
+ * matching `.github/workflows/release.yml` naming rules so 1-click download
+ * works from patch notes (`CHANGELOG.md`) even when GitHub REST API returns 403.
+ */
+export function buildDirectReleaseAsset(
+  repo: string,
+  tag: string,
+  version: string,
+  platformKey: string,
+): ReleaseAssetInfo | null {
+  const safeRepo = sanitizeRepo(repo);
+  const cleanVer = version.trim().replace(/^[vV]+/, '');
+  if (!cleanVer) return null;
+  const safeTag = tag.trim() || `v${cleanVer}`;
+  let name = '';
+  if (platformKey === 'windows-x64') {
+    name = `mwai-v${cleanVer}-windows-x64.exe`;
+  } else if (platformKey === 'linux-x64') {
+    name = `mwai-v${cleanVer}-linux-x64.AppImage`;
+  } else if (platformKey === 'android-arm64') {
+    name = `mwai-v${cleanVer}-android-arm64.apk`;
+  } else {
+    return null;
+  }
+  return {
+    name,
+    size: 0,
+    sha256: '',
+    download_url: `https://github.com/${safeRepo}/releases/download/${safeTag}/${name}`,
+  };
 }
 
 export function isTrustedDownloadUrl(url: string): boolean {
@@ -344,16 +377,19 @@ export async function checkForUpdatesWeb(
         ? topHist.version
         : rawPkgVersion;
     const tag = `v${latestVersion}`;
+    const hasUpdate = compareSemver(latestVersion, currentVersion) === 1;
     return {
       current_version: currentVersion,
       latest_version: latestVersion,
       tag,
-      has_update: compareSemver(latestVersion, currentVersion) === 1,
+      has_update: hasUpdate,
       release_url: `https://github.com/${safeRepo}/releases/tag/${tag}`,
       published_at: topHist?.published_at ?? '',
       notes: topHist?.body ?? '',
       platform_key: platformKey,
-      matched_asset: null,
+      matched_asset: hasUpdate
+        ? buildDirectReleaseAsset(safeRepo, tag, latestVersion, platformKey)
+        : null,
     };
   }
 

@@ -284,7 +284,7 @@ export function mapAttachmentsToLlmPayloads(
     name: att.name,
     kind: att.kind,
     mime_type: att.mimeType ?? null,
-    data_base64: att.dataBase64 ?? null,
+    data_base64: att.skipBinaryForLlm ? null : (att.dataBase64 ?? null),
     text_content: att.textContent ?? null,
   }));
 }

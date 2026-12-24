@@ -1041,6 +1041,88 @@ async fn fetch_release_via_manifest_cdn(
     Ok(result)
 }
 
+fn build_direct_asset_candidates(
+    repo: &str,
+    tag: &str,
+    version: &str,
+    platform_key: &str,
+) -> Vec<(String, String)> {
+    let clean_ver = version.trim().trim_start_matches(['v', 'V']);
+    if clean_ver.is_empty() {
+        return Vec::new();
+    }
+    let clean_tag = if tag.trim().is_empty() {
+        format!("v{clean_ver}")
+    } else {
+        tag.trim().to_string()
+    };
+    let names: Vec<String> = match platform_key {
+        "windows-x64" => vec![
+            format!("mwai-v{clean_ver}-windows-x64.exe"),
+            format!("mwai-v{clean_ver}-windows-x64.msi"),
+        ],
+        "linux-x64" => vec![
+            format!("mwai-v{clean_ver}-linux-x64.AppImage"),
+            format!("mwai-v{clean_ver}-linux-x64.deb"),
+        ],
+        "android-arm64" => vec![format!("mwai-v{clean_ver}-android-arm64.apk")],
+        _ => Vec::new(),
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            let url = format!("https://github.com/{repo}/releases/download/{clean_tag}/{name}");
+            (name, url)
+        })
+        .collect()
+}
+
+/// Probes GitHub Releases CDN directly (zero GitHub REST API quota!) using deterministic
+/// release artifact filenames derived from the version tag / patch notes.
+async fn probe_direct_release_asset(
+    client: &reqwest::Client,
+    repo: &str,
+    tag: &str,
+    version: &str,
+    platform_key: &str,
+) -> Option<ReleaseAsset> {
+    let candidates = build_direct_asset_candidates(repo, tag, version, platform_key);
+    for (name, url) in candidates {
+        if !is_trusted_download_url(&url) {
+            continue;
+        }
+        if let Ok(resp) = client.head(&url).send().await {
+            if resp.status().is_success() {
+                let size = resp.content_length().unwrap_or(0);
+                return Some(ReleaseAsset {
+                    name,
+                    size,
+                    sha256: String::new(),
+                    download_url: url,
+                });
+            }
+        }
+        if let Ok(resp) = client.get(&url).header("Range", "bytes=0-0").send().await {
+            if resp.status().is_success() || resp.status().as_u16() == 206 {
+                let size = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.rsplit('/').next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .unwrap_or_else(|| resp.content_length().unwrap_or(0));
+                return Some(ReleaseAsset {
+                    name,
+                    size,
+                    sha256: String::new(),
+                    download_url: url,
+                });
+            }
+        }
+    }
+    None
+}
+
 async fn fetch_release_via_web_redirect(
     client: &reqwest::Client,
     repo: &str,
@@ -1080,6 +1162,9 @@ async fn fetch_release_via_web_redirect(
         }
     }
 
+    let direct_asset =
+        probe_direct_release_asset(client, repo, &tag, &latest_version, platform_key).await;
+
     Ok(UpdateCheckResult {
         current_version: CURRENT_VERSION.to_string(),
         latest_version: latest_version.clone(),
@@ -1089,7 +1174,7 @@ async fn fetch_release_via_web_redirect(
         published_at,
         notes,
         platform_key: platform_key.to_string(),
-        matched_asset: None,
+        matched_asset: direct_asset,
     })
 }
 
@@ -1129,6 +1214,10 @@ async fn fetch_release_via_raw_repo(
         }
     }
 
+    // Even if GitHub API returned 403 and manifest wasn't fetched, probe direct asset URL from patch notes version
+    let direct_asset =
+        probe_direct_release_asset(client, repo, &tag, &latest_version, platform_key).await;
+
     Ok(UpdateCheckResult {
         current_version: CURRENT_VERSION.to_string(),
         latest_version: latest_version.clone(),
@@ -1138,7 +1227,7 @@ async fn fetch_release_via_raw_repo(
         published_at: top.published_at,
         notes: top.body,
         platform_key: platform_key.to_string(),
-        matched_asset: None,
+        matched_asset: direct_asset,
     })
 }
 

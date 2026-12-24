@@ -135,6 +135,10 @@ export interface AttachmentItem {
   textContent?: string;
   previewText?: string;
   durationSec?: number;
+  /** Stable cache filename (`<id>.<ext>`) stored in device local cache and/or history folder. */
+  mediaCacheKey?: string;
+  /** When true (e.g. already transcribed via STT or extracted via OCR), do not send raw binary to LLM. */
+  skipBinaryForLlm?: boolean;
 }
 
 export interface ChatSession {
@@ -548,6 +552,10 @@ export interface SettingsState {
   uiScalePortrait: number;
   chatsFolder: string;
   projectsContextFolder: string;
+  /** Mirror chat media cache (images, voice notes) into the chats history folder for cloud sync. */
+  saveChatMediaToHistoryFolder?: boolean;
+  /** Mirror project media cache (images, voice notes) into the project contexts folder for cloud sync. */
+  saveProjectMediaToHistoryFolder?: boolean;
   watchKnowledgeFolder?: string;
   /** Default parent folder where project source code repositories are stored. */
   defaultProjectsDir?: string;

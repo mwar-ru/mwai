@@ -392,7 +392,7 @@ export function Composer({
           }
           prepared.push({
             ...att,
-            dataBase64: undefined,
+            skipBinaryForLlm: true,
             previewText: recognized ? 'Расшифровано (STT)' : att.previewText,
           });
         } else if (
@@ -411,7 +411,7 @@ export function Composer({
           }
           prepared.push({
             ...att,
-            dataBase64: undefined,
+            skipBinaryForLlm: true,
             previewText: extracted ? 'Текст извлечён (OCR)' : 'OCR: текст не найден',
           });
         } else {

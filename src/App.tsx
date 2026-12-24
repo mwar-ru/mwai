@@ -369,7 +369,22 @@ import {
   isDesktopPlatform,
   normalizeRuntimePlatform,
 } from './core/platformCopy';
-import { ChatMetaModal } from './components/modals/ChatMetaModal';
+import {
+  ChatMetaModal,
+  type CreateProjectFromChatInput,
+} from './components/modals/ChatMetaModal';
+import {
+  buildMediaCacheKey,
+  buildProjectSeedFromChat,
+  copyScopeMediaCache,
+  deleteScopeMediaCache,
+  hydrateMessagesMediaCache,
+  isBinaryCacheableAttachment,
+  persistAttachmentsToMediaCache,
+  pruneScopeMediaCache,
+  stripBinaryFromChatsForLocalStorage,
+  stripBinaryFromProjectsForLocalStorage,
+} from './core/mediaCache';
 import { MigrationModal } from './components/modals/MigrationModal';
 import { OsPathSetupModal } from './components/modals/OsPathSetupModal';
 import { SyncConfigHistoryModal } from './components/modals/SyncConfigHistoryModal';
@@ -1752,9 +1767,9 @@ export default function App() {
     if (settings.remoteConnectedHost?.trim()) return;
     const payload: PersistedWorkspace = {
       mode,
-      chats,
+      chats: stripBinaryFromChatsForLocalStorage(chats),
       activeChatId,
-      projects,
+      projects: stripBinaryFromProjectsForLocalStorage(projects),
       activeProjectId,
       agentSideTabDesktop,
       agentDesktopPanels,
@@ -1845,6 +1860,101 @@ export default function App() {
       window.removeEventListener('beforeunload', flushWorkspace);
     };
   }, []);
+
+  // Hydrate binary attachments (images, voice notes, files) from device/history media cache on demand
+  const mediaHydrateSettledRef = useRef<Set<string>>(new Set());
+  const mediaHydrateInFlightRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    const scopeType: AppMode = mode;
+    const scopeId = scopeType === 'chat' ? activeChatId : activeProjectId;
+    const scopeMessages =
+      scopeType === 'chat'
+        ? chats.find((c) => c.id === scopeId)?.messages
+        : projects.find((p) => p.id === scopeId)?.messages;
+    if (!scopeId || !scopeMessages || scopeMessages.length === 0) return;
+
+    const toHydrate: string[] = [];
+    for (const msg of scopeMessages) {
+      for (const att of msg.attachments ?? []) {
+        if (att.mediaCacheKey && !att.dataUrl) {
+          const token = `${scopeType}:${scopeId}:${att.mediaCacheKey}`;
+          if (
+            !mediaHydrateSettledRef.current.has(token) &&
+            !mediaHydrateInFlightRef.current.has(token)
+          ) {
+            toHydrate.push(token);
+          }
+        }
+      }
+    }
+    if (toHydrate.length === 0) return;
+    for (const token of toHydrate) {
+      mediaHydrateInFlightRef.current.add(token);
+    }
+
+    void hydrateMessagesMediaCache({
+      scopeType,
+      scopeId,
+      messages: scopeMessages,
+      settings: settingsRef.current,
+    })
+      .then((hydrated) => {
+        for (const token of toHydrate) {
+          mediaHydrateInFlightRef.current.delete(token);
+          mediaHydrateSettledRef.current.add(token);
+        }
+        if (!hydrated.changed) return;
+        const hydratedByMsgId = new Map(hydrated.messages.map((m) => [m.id, m.attachments]));
+        if (scopeType === 'chat') {
+          setChats((prev) =>
+            prev.map((c) =>
+              c.id !== scopeId
+                ? c
+                : {
+                    ...c,
+                    messages: c.messages.map((m) => {
+                      const nextAtts = hydratedByMsgId.get(m.id);
+                      if (!nextAtts) return m;
+                      return {
+                        ...m,
+                        attachments: (m.attachments ?? nextAtts).map((orig) => {
+                          const found = nextAtts.find((x) => x.id === orig.id);
+                          return found && found.dataUrl ? { ...orig, ...found } : orig;
+                        }),
+                      };
+                    }),
+                  },
+            ),
+          );
+        } else {
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id !== scopeId
+                ? p
+                : {
+                    ...p,
+                    messages: p.messages.map((m) => {
+                      const nextAtts = hydratedByMsgId.get(m.id);
+                      if (!nextAtts) return m;
+                      return {
+                        ...m,
+                        attachments: (m.attachments ?? nextAtts).map((orig) => {
+                          const found = nextAtts.find((x) => x.id === orig.id);
+                          return found && found.dataUrl ? { ...orig, ...found } : orig;
+                        }),
+                      };
+                    }),
+                  },
+            ),
+          );
+        }
+      })
+      .catch(() => {
+        for (const token of toHydrate) {
+          mediaHydrateInFlightRef.current.delete(token);
+        }
+      });
+  }, [mode, activeChatId, activeProjectId, chats, projects]);
 
   // Apply Dark/Light/System theme, dynamic accent/gradient CSS variables, and Android native system bars
   useEffect(() => {
@@ -2003,6 +2113,12 @@ export default function App() {
   ): MessageItem[] => {
     const { archived, active } = partitionCompactedMessagesForArchive(messages);
     if (archived.length === 0) return messages;
+    void pruneScopeMediaCache({
+      scopeType,
+      scopeId,
+      keepMessages: active,
+      settings: settingsRef.current,
+    });
     const key = archiveScopeKey(scopeType, scopeId);
     if (!isTauriRuntime()) {
       const map = readPreviewArchiveMap();
@@ -5907,6 +6023,7 @@ export default function App() {
   };
 
   const handleDeleteChat = (chatId: string) => {
+    if (chatsRef.current.length <= 1) return;
     setChats((prev) => {
       const next = prev.filter((c) => c.id !== chatId);
       if (next.length === 0) return prev;
@@ -5914,6 +6031,11 @@ export default function App() {
         setActiveChatId(next[0].id);
       }
       return next;
+    });
+    void deleteScopeMediaCache({
+      scopeType: 'chat',
+      scopeId: chatId,
+      settings: settingsRef.current,
     });
     if (isTauriRuntime()) {
       void invokeBackend('delete_chat_session', { chatId }).catch((err) => {
@@ -12596,6 +12718,22 @@ export default function App() {
       }
     }
 
+    const preparedAttachments: AttachmentItem[] = payload.attachments.map((att) =>
+      isBinaryCacheableAttachment(att) && !att.mediaCacheKey
+        ? { ...att, mediaCacheKey: buildMediaCacheKey(att) }
+        : att,
+    );
+    const persistPreparedMedia = () => {
+      if (preparedAttachments.some((a) => isBinaryCacheableAttachment(a))) {
+        void persistAttachmentsToMediaCache({
+          scopeType,
+          scopeId,
+          attachments: preparedAttachments,
+          settings: settingsRef.current,
+        });
+      }
+    };
+
     // Remote client mode: ALWAYS execute on Host (no local LLM requests!) and tag with client device label.
     if (isRemoteClientConnected() && !payload.fromRemoteClient && isTauriRuntime()) {
       const remoteHost = settingsRef.current.remoteConnectedHost!.trim();
@@ -12608,9 +12746,10 @@ export default function App() {
         createdAt: nowIsoTimestamp(),
         inContext: !payload.noContext && !payload.tempContext,
         temporaryContext: payload.tempContext,
-        attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+        attachments: preparedAttachments.length > 0 ? preparedAttachments : undefined,
         sourceDevice: deviceLabel,
       };
+      persistPreparedMedia();
       updateMessagesForScope(scopeType, scopeId, (prev) => [
         ...clearInterruptedFlags(prev),
         remoteUserMsg,
@@ -12709,9 +12848,10 @@ export default function App() {
       createdAt: nowIsoTimestamp(),
       inContext: !payload.noContext && !payload.tempContext,
       temporaryContext: payload.tempContext,
-      attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
+      attachments: preparedAttachments.length > 0 ? preparedAttachments : undefined,
       ...(payload.sourceDevice ? { sourceDevice: payload.sourceDevice } : {}),
     };
+    persistPreparedMedia();
 
     const isAgentPlanBlocked =
       scopeType === 'agent' &&
@@ -14615,6 +14755,11 @@ export default function App() {
       }
       return next;
     });
+    void deleteScopeMediaCache({
+      scopeType: 'agent',
+      scopeId: projectId,
+      settings: settingsRef.current,
+    });
     if (isTauriRuntime()) {
       void invokeBackend('remove_project', { projectId }).catch((err) => {
         appendLog('warn', 'project::remove', formatError(err, 'Не удалось удалить проект из списка'));
@@ -14798,6 +14943,141 @@ export default function App() {
         : resolvedPolicy === 'watch'
           ? `Watch-проект «${data.name}» добавлен`
           : `Проект «${data.name}» добавлен`,
+    );
+  };
+
+  const handleCreateProjectFromChat = (input: CreateProjectFromChatInput) => {
+    const sourceChat = chatsRef.current.find((c) => c.id === input.chatId);
+    if (!sourceChat) {
+      showToast('Исходный чат не найден');
+      return;
+    }
+    const projectName = input.projectName.trim() || sourceChat.title;
+    const rootPath = input.rootPath.trim();
+    const seed = buildProjectSeedFromChat(sourceChat, {
+      projectName,
+      includeMessages: input.includeMessages,
+      includeSystemPrompt: input.includeSystemPrompt,
+    });
+    const resolvedPolicy: AgentPolicy = input.initialPolicy || 'plan';
+
+    if (isTauriRuntime()) {
+      void (async () => {
+        try {
+          const created = await invokeBackend<RustProjectEntry>('add_project', {
+            name: projectName,
+            rootPath,
+            gitDirOverride: null,
+            remoteRepo: null,
+            initialPolicy: resolvedPolicy,
+            crossAccess: null,
+          });
+          if (!created) throw new Error('Backend не вернул проект');
+          if (seed.description) {
+            await invokeBackend('update_project', {
+              projectId: created.id,
+              name: projectName,
+              description: seed.description,
+              rootPath,
+              gitDirOverride: null,
+              remoteRepo: null,
+              policy: resolvedPolicy,
+            }).catch(() => {});
+          }
+          if (seed.initialMessages.length > 0) {
+            if (seed.referencedMediaKeys.length > 0) {
+              await copyScopeMediaCache({
+                fromScopeType: 'chat',
+                fromScopeId: sourceChat.id,
+                toScopeType: 'agent',
+                toScopeId: created.id,
+                cacheKeys: seed.referencedMediaKeys,
+                settings: settingsRef.current,
+              }).catch(() => {});
+            }
+            await invokeBackend('save_project_messages', {
+              projectId: created.id,
+              messages: mapUiMessagesToRust(seed.initialMessages),
+            }).catch(() => {});
+          }
+          const nextProj: ProjectSession = {
+            ...mapRustProjectToUi(created),
+            description: seed.description || created.description || undefined,
+            policy: resolvedPolicy,
+            messages: seed.initialMessages,
+            watchConfig: createDefaultWatchConfig(),
+            watchState: createDefaultWatchState(),
+          };
+          setProjects((prev) => [nextProj, ...prev.filter((p) => p.id !== nextProj.id)]);
+          setActiveProjectId(nextProj.id);
+          setMode('agent');
+          showToast(
+            `Проект «${nextProj.name}» создан из чата${
+              seed.initialMessages.length > 0 ? ` (${seed.initialMessages.length} сообщ.)` : ''
+            }`,
+          );
+          if (nextProj.rootPath.trim()) {
+            void hydrateProjectDetails(nextProj.id);
+          }
+        } catch (err) {
+          const msg = formatError(err, 'Не удалось создать проект из чата');
+          appendLog('error', 'project::from-chat', msg);
+          showToast(msg);
+        }
+      })();
+      return;
+    }
+
+    const newProjectId = `proj-${Date.now()}`;
+    const hasRoot = Boolean(rootPath);
+    const nextProj: ProjectSession = {
+      id: newProjectId,
+      name: projectName,
+      description: seed.description || undefined,
+      rootPath,
+      gitBranch: 'main',
+      policy: resolvedPolicy,
+      hasAgentsMd: false,
+      agentsFilesCount: 0,
+      previewRunning: false,
+      previewHtml: `<!doctype html><html><body style="font-family:sans-serif;padding:24px;background:#0f172a;color:#e2e8f0;"><h2>${projectName}</h2><p>Проект создан на основе чата «${sourceChat.title}».</p></body></html>`,
+      files: hasRoot
+        ? [
+            {
+              path: 'README.md',
+              name: 'README.md',
+              kind: 'file',
+              language: 'markdown',
+              sizeBytes: 120,
+              content: `# ${projectName}\n\nПуть: ${rootPath}`,
+            },
+          ]
+        : [],
+      messages: seed.initialMessages,
+      approvals: [],
+      ptyLines: [
+        `Проект «${projectName}» создан из чата «${sourceChat.title}» (перенесено сообщений: ${seed.initialMessages.length})`,
+      ],
+      watchConfig: createDefaultWatchConfig(),
+      watchState: createDefaultWatchState(),
+    };
+    if (seed.referencedMediaKeys.length > 0) {
+      void copyScopeMediaCache({
+        fromScopeType: 'chat',
+        fromScopeId: sourceChat.id,
+        toScopeType: 'agent',
+        toScopeId: newProjectId,
+        cacheKeys: seed.referencedMediaKeys,
+        settings: settingsRef.current,
+      });
+    }
+    setProjects((prev) => [nextProj, ...prev]);
+    setActiveProjectId(newProjectId);
+    setMode('agent');
+    showToast(
+      `Проект «${projectName}» создан из чата${
+        seed.initialMessages.length > 0 ? ` (${seed.initialMessages.length} сообщ.)` : ''
+      }`,
     );
   };
 
@@ -15665,8 +15945,10 @@ export default function App() {
       <ChatMetaModal
         key={editingChat?.id || 'none'}
         chat={editingChat}
+        defaultProjectsDir={settings.defaultProjectsDir}
         onClose={() => setEditingChat(null)}
         onSave={handleSaveChatMeta}
+        onCreateProjectFromChat={handleCreateProjectFromChat}
       />
 
       <MigrationModal

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDirectReleaseAsset,
   compareSemver,
   formatBytes,
   isTransientUpdaterError,
@@ -153,4 +154,22 @@ test('isTransientUpdaterError and runUpdaterCheckWithRetry handle cold-start man
     /404/,
   );
   assert.equal(nonTransientAttempts, 1);
+});
+
+test('buildDirectReleaseAsset derives direct GitHub Releases CDN links from patch notes version', () => {
+  const win = buildDirectReleaseAsset('mwar-ru/mwai', 'v0.7.2', '0.7.2', 'windows-x64');
+  assert.equal(win?.name, 'mwai-v0.7.2-windows-x64.exe');
+  assert.equal(
+    win?.download_url,
+    'https://github.com/mwar-ru/mwai/releases/download/v0.7.2/mwai-v0.7.2-windows-x64.exe',
+  );
+  assert.equal(isTrustedDownloadUrl(win!.download_url), true);
+
+  const lin = buildDirectReleaseAsset('mwar-ru/mwai', 'v0.7.2', '0.7.2', 'linux-x64');
+  assert.equal(lin?.name, 'mwai-v0.7.2-linux-x64.AppImage');
+
+  const apk = buildDirectReleaseAsset('mwar-ru/mwai', 'v0.7.2', '0.7.2', 'android-arm64');
+  assert.equal(apk?.name, 'mwai-v0.7.2-android-arm64.apk');
+
+  assert.equal(buildDirectReleaseAsset('mwar-ru/mwai', 'v0.7.2', '0.7.2', 'macos-arm64'), null);
 });

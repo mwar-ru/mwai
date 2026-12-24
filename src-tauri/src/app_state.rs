@@ -66,6 +66,26 @@ pub struct PersistedToolCall {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedAttachment {
+    pub id: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub kind: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub preview_text: Option<String>,
+    #[serde(default)]
+    pub text_content: Option<String>,
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
+    #[serde(default)]
+    pub media_cache_key: Option<String>,
+    #[serde(default)]
+    pub skip_binary_for_llm: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: String,
@@ -93,6 +113,8 @@ pub struct ChatMessage {
     pub source_device: Option<String>,
     #[serde(default)]
     pub tool_calls: Option<Vec<PersistedToolCall>>,
+    #[serde(default)]
+    pub attachments: Option<Vec<PersistedAttachment>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -471,6 +493,7 @@ impl AppState {
             if archive_path.exists() {
                 let _ = fs::remove_file(archive_path);
             }
+            let _ = self.delete_scope_media_cache("chat", chat_id, None);
             Ok(())
         } else {
             Err(format!("Chat not found: {chat_id}"))
@@ -830,7 +853,223 @@ impl AppState {
         if archive_path.exists() {
             let _ = fs::remove_file(archive_path);
         }
+        let _ = self.delete_scope_media_cache("agent", project_id, None);
         self.save_projects()
+    }
+
+    fn normalize_media_scope_folder(scope_type: &str, scope_id: &str) -> String {
+        let safe_scope = if scope_type.eq_ignore_ascii_case("agent") {
+            "agent"
+        } else {
+            "chat"
+        };
+        let safe_id = sanitize_storage_id(scope_id, "default");
+        format!("{safe_scope}_{safe_id}")
+    }
+
+    fn sanitize_media_filename(cache_key: &str) -> Result<String, String> {
+        let clean = cache_key.trim();
+        if clean.is_empty()
+            || clean.contains('/')
+            || clean.contains('\\')
+            || clean.contains("..")
+        {
+            return Err("Некорректное имя файла медиа-кэша".to_string());
+        }
+        let safe: String = clean
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .collect();
+        if safe.is_empty() || safe.starts_with('.') {
+            return Err("Некорректное имя файла медиа-кэша".to_string());
+        }
+        Ok(safe)
+    }
+
+    fn local_media_scope_dir(&self, scope_type: &str, scope_id: &str) -> PathBuf {
+        self.data_dir
+            .join("media_cache")
+            .join(Self::normalize_media_scope_folder(scope_type, scope_id))
+    }
+
+    fn history_media_scope_dir(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        custom_history_dir: Option<&str>,
+    ) -> PathBuf {
+        let folder = Self::normalize_media_scope_folder(scope_type, scope_id);
+        if let Some(custom) = custom_history_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("<AppData>"))
+        {
+            return PathBuf::from(custom).join("_media").join(folder);
+        }
+        if scope_type.eq_ignore_ascii_case("agent") {
+            self.chats_dir.join("projects").join("_media").join(folder)
+        } else {
+            self.chats_dir.join("_media").join(folder)
+        }
+    }
+
+    pub fn save_media_cache_item(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        cache_key: &str,
+        data_base64: &str,
+        save_to_history_folder: bool,
+        custom_history_dir: Option<&str>,
+    ) -> Result<(), String> {
+        use base64::Engine as _;
+        let safe_name = Self::sanitize_media_filename(cache_key)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_base64.trim())
+            .map_err(|e| format!("Ошибка декодирования base64 медиа: {e}"))?;
+
+        let local_dir = self.local_media_scope_dir(scope_type, scope_id);
+        fs::create_dir_all(&local_dir)
+            .map_err(|e| format!("Не удалось создать папку локального кэша медиа: {e}"))?;
+        fs::write(local_dir.join(&safe_name), &bytes)
+            .map_err(|e| format!("Не удалось записать локальный кэш медиа: {e}"))?;
+
+        if save_to_history_folder {
+            let hist_dir = self.history_media_scope_dir(scope_type, scope_id, custom_history_dir);
+            if fs::create_dir_all(&hist_dir).is_ok() {
+                let _ = fs::write(hist_dir.join(&safe_name), &bytes);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load_media_cache_item(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        cache_key: &str,
+        custom_history_dir: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        use base64::Engine as _;
+        let safe_name = Self::sanitize_media_filename(cache_key)?;
+        let local_path = self.local_media_scope_dir(scope_type, scope_id).join(&safe_name);
+        if let Ok(bytes) = fs::read(&local_path) {
+            return Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes)));
+        }
+        let hist_path = self
+            .history_media_scope_dir(scope_type, scope_id, custom_history_dir)
+            .join(&safe_name);
+        if let Ok(bytes) = fs::read(&hist_path) {
+            return Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes)));
+        }
+        let default_hist_path = self
+            .history_media_scope_dir(scope_type, scope_id, None)
+            .join(&safe_name);
+        if default_hist_path != hist_path {
+            if let Ok(bytes) = fs::read(&default_hist_path) {
+                return Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn prune_media_dir(dir: &std::path::Path, keep_set: &std::collections::HashSet<String>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut remaining = 0usize;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                remaining += 1;
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !keep_set.contains(&name) {
+                let _ = fs::remove_file(&path);
+            } else {
+                remaining += 1;
+            }
+        }
+        if remaining == 0 {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+
+    pub fn prune_scope_media_cache(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        keep_keys: &[String],
+        custom_history_dir: Option<&str>,
+    ) -> Result<(), String> {
+        let keep_set: std::collections::HashSet<String> = keep_keys
+            .iter()
+            .filter_map(|k| Self::sanitize_media_filename(k).ok())
+            .collect();
+        let local_dir = self.local_media_scope_dir(scope_type, scope_id);
+        Self::prune_media_dir(&local_dir, &keep_set);
+        let hist_dir = self.history_media_scope_dir(scope_type, scope_id, custom_history_dir);
+        Self::prune_media_dir(&hist_dir, &keep_set);
+        let default_hist_dir = self.history_media_scope_dir(scope_type, scope_id, None);
+        if default_hist_dir != hist_dir {
+            Self::prune_media_dir(&default_hist_dir, &keep_set);
+        }
+        Ok(())
+    }
+
+    pub fn delete_scope_media_cache(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        custom_history_dir: Option<&str>,
+    ) -> Result<(), String> {
+        let local_dir = self.local_media_scope_dir(scope_type, scope_id);
+        if local_dir.exists() {
+            let _ = fs::remove_dir_all(&local_dir);
+        }
+        let hist_dir = self.history_media_scope_dir(scope_type, scope_id, custom_history_dir);
+        if hist_dir.exists() {
+            let _ = fs::remove_dir_all(&hist_dir);
+        }
+        let default_hist_dir = self.history_media_scope_dir(scope_type, scope_id, None);
+        if default_hist_dir != hist_dir && default_hist_dir.exists() {
+            let _ = fs::remove_dir_all(&default_hist_dir);
+        }
+        Ok(())
+    }
+
+    pub fn copy_scope_media_cache(
+        &self,
+        from_scope_type: &str,
+        from_scope_id: &str,
+        to_scope_type: &str,
+        to_scope_id: &str,
+        cache_keys: &[String],
+        save_to_history_folder: bool,
+        from_custom_history_dir: Option<&str>,
+        to_custom_history_dir: Option<&str>,
+    ) -> Result<usize, String> {
+        let mut copied = 0usize;
+        for key in cache_keys {
+            if let Ok(Some(b64)) =
+                self.load_media_cache_item(from_scope_type, from_scope_id, key, from_custom_history_dir)
+            {
+                if self
+                    .save_media_cache_item(
+                        to_scope_type,
+                        to_scope_id,
+                        key,
+                        &b64,
+                        save_to_history_folder,
+                        to_custom_history_dir,
+                    )
+                    .is_ok()
+                {
+                    copied += 1;
+                }
+            }
+        }
+        Ok(copied)
     }
 
     pub fn save_projects(&self) -> Result<(), String> {

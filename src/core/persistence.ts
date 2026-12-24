@@ -19,6 +19,19 @@ export interface RustToolCallTrace {
   duration_ms?: number | null;
 }
 
+export interface RustAttachmentItem {
+  id: string;
+  name: string;
+  size_bytes: number;
+  kind: string;
+  mime_type?: string | null;
+  preview_text?: string | null;
+  text_content?: string | null;
+  duration_sec?: number | null;
+  media_cache_key?: string | null;
+  skip_binary_for_llm?: boolean;
+}
+
 export interface RustChatMessage {
   id: string;
   role: string;
@@ -38,6 +51,7 @@ export interface RustChatMessage {
   system_trigger_summary?: string | null;
   source_device?: string | null;
   tool_calls?: RustToolCallTrace[] | null;
+  attachments?: RustAttachmentItem[] | null;
 }
 
 export interface RustChatSession {
@@ -189,6 +203,22 @@ function normalizeToolStatus(raw: string): ToolCallTrace['status'] {
   return 'ok';
 }
 
+function normalizeAttachmentKind(
+  raw: string,
+): import('../types/mwai').AttachmentItem['kind'] {
+  if (
+    raw === 'image' ||
+    raw === 'audio' ||
+    raw === 'video' ||
+    raw === 'pdf' ||
+    raw === 'code' ||
+    raw === 'document'
+  ) {
+    return raw;
+  }
+  return 'document';
+}
+
 export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): MessageItem[] {
   return (messages ?? []).map((m) => ({
     id: m.id,
@@ -221,6 +251,21 @@ export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): Messag
           durationMs: typeof tc.duration_ms === 'number' ? tc.duration_ms : undefined,
         }))
       : undefined,
+    attachments:
+      Array.isArray(m.attachments) && m.attachments.length > 0
+        ? m.attachments.map((att) => ({
+            id: att.id,
+            name: att.name,
+            sizeBytes: Number(att.size_bytes) || 0,
+            kind: normalizeAttachmentKind(att.kind),
+            mimeType: att.mime_type ?? undefined,
+            previewText: att.preview_text ?? undefined,
+            textContent: att.text_content ?? undefined,
+            durationSec: typeof att.duration_sec === 'number' ? att.duration_sec : undefined,
+            mediaCacheKey: att.media_cache_key ?? undefined,
+            skipBinaryForLlm: att.skip_binary_for_llm ? true : undefined,
+          }))
+        : undefined,
   }));
 }
 
@@ -257,6 +302,21 @@ export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] 
           duration_ms: typeof tc.durationMs === 'number' ? tc.durationMs : null,
         }))
       : null,
+    attachments:
+      m.attachments && m.attachments.length > 0
+        ? m.attachments.map((att) => ({
+            id: att.id,
+            name: att.name,
+            size_bytes: Math.max(0, Math.round(att.sizeBytes || 0)),
+            kind: att.kind,
+            mime_type: att.mimeType ?? null,
+            preview_text: att.previewText ?? null,
+            text_content: att.textContent ?? null,
+            duration_sec: typeof att.durationSec === 'number' ? att.durationSec : null,
+            media_cache_key: att.mediaCacheKey ?? null,
+            skip_binary_for_llm: Boolean(att.skipBinaryForLlm),
+          }))
+        : null,
   }));
 }
 
