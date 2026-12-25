@@ -1689,6 +1689,22 @@ pub async fn execute_project_tool_async_guarded(
                 .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
         });
         let branch_filter = arg_str(args, &["branch"]).map(|s| s.trim().to_string());
+        let min_created_at_ms = if target_run_id.is_some() {
+            None
+        } else {
+            args.get("min_created_at_ms").and_then(|v| {
+                v.as_i64()
+                    .or_else(|| v.as_u64().and_then(|n| i64::try_from(n).ok()))
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+        };
+        let expected_head_sha = if target_run_id.is_some() {
+            None
+        } else {
+            arg_str(args, &["expected_head_sha", "head_sha"])
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        };
         let max_wait_secs = args
             .get("max_wait_secs")
             .and_then(|v| v.as_u64())
@@ -1920,6 +1936,37 @@ pub async fn execute_project_tool_async_guarded(
             )
         };
 
+        fn parse_rfc3339_ms(raw: Option<&str>) -> Option<i64> {
+            let trimmed = raw?.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            chrono::DateTime::parse_from_rfc3339(trimmed)
+                .ok()
+                .map(|dt| dt.timestamp_millis())
+        }
+        fn ci_run_matches_freshness(
+            created_at: Option<&str>,
+            run_sha: Option<&str>,
+            min_created_at_ms: Option<i64>,
+            expected_sha: Option<&str>,
+        ) -> bool {
+            if let (Some(exp), Some(actual)) = (
+                expected_sha.map(str::trim).filter(|s| !s.is_empty()),
+                run_sha.map(str::trim).filter(|s| !s.is_empty()),
+            ) {
+                let exp_low = exp.to_ascii_lowercase();
+                let act_low = actual.to_ascii_lowercase();
+                return act_low.starts_with(&exp_low) || exp_low.starts_with(&act_low);
+            }
+            if let (Some(min_ms), Some(created_ms)) =
+                (min_created_at_ms, parse_rfc3339_ms(created_at))
+            {
+                return created_ms >= min_ms;
+            }
+            true
+        }
+
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(max_wait_secs);
         let mut polls = 0u32;
 
@@ -1964,14 +2011,51 @@ pub async fn execute_project_tool_async_guarded(
                                 output: format!("{service_base}/{slug}/-/pipelines"),
                             };
                         }
-                        let latest_status = runs[0].get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
-                        let latest_id = runs[0].get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let picked = if target_run_id.is_some() {
+                            runs.first()
+                        } else {
+                            runs.iter().find(|r| {
+                                ci_run_matches_freshness(
+                                    r.get("created_at").and_then(|v| v.as_str()),
+                                    r.get("sha").and_then(|v| v.as_str()),
+                                    min_created_at_ms,
+                                    expected_head_sha.as_deref(),
+                                )
+                            })
+                        };
+                        let Some(latest_run) = picked else {
+                            if should_wait && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                                continue;
+                            }
+                            return AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: normalized.to_string(),
+                                summary: format!(
+                                    "GitLab CI ({slug}): ожидание регистрации нового пайплайна после push"
+                                ),
+                                output: format!(
+                                    "[CI_STATE:pending]\n[CI_NO_FRESH_RUN]\nПредыдущие пайплайны до push отфильтрованы. Ожидаем появления нового пайплайна…\n{service_base}/{slug}/-/pipelines"
+                                ),
+                            };
+                        };
+                        let latest_status = latest_run.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
+                        let latest_id = latest_run.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                         if should_wait && is_pending_ci_state(latest_status) && std::time::Instant::now() < deadline {
                             tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
                             continue;
                         }
                         let mut lines: Vec<String> = runs
                             .iter()
+                            .filter(|r| {
+                                target_run_id.is_some()
+                                    || ci_run_matches_freshness(
+                                        r.get("created_at").and_then(|v| v.as_str()),
+                                        r.get("sha").and_then(|v| v.as_str()),
+                                        min_created_at_ms,
+                                        expected_head_sha.as_deref(),
+                                    )
+                            })
                             .take(limit as usize)
                             .map(|r| {
                                 let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
@@ -2105,9 +2189,40 @@ pub async fn execute_project_tool_async_guarded(
                                 output: format!("{service_base}/{slug}/actions"),
                             };
                         }
-                        let target = target_run_id
-                            .and_then(|rid| runs.iter().find(|r| r.get("id").and_then(|v| v.as_u64()) == Some(rid)))
-                            .unwrap_or(&runs[0]);
+                        let target_opt = if let Some(rid) = target_run_id {
+                            runs.iter()
+                                .find(|r| r.get("id").and_then(|v| v.as_u64()) == Some(rid))
+                                .or_else(|| runs.first())
+                        } else {
+                            runs.iter().find(|r| {
+                                ci_run_matches_freshness(
+                                    r.get("created_at")
+                                        .or_else(|| r.get("created"))
+                                        .and_then(|v| v.as_str()),
+                                    r.get("head_sha")
+                                        .or_else(|| r.get("sha"))
+                                        .and_then(|v| v.as_str()),
+                                    min_created_at_ms,
+                                    expected_head_sha.as_deref(),
+                                )
+                            })
+                        };
+                        let Some(target) = target_opt else {
+                            if should_wait && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                                continue;
+                            }
+                            return AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: normalized.to_string(),
+                                summary: format!(
+                                    "Gitea/Forgejo CI ({slug}): ожидание регистрации нового запуска после push"
+                                ),
+                                output: format!(
+                                    "[CI_STATE:pending]\n[CI_NO_FRESH_RUN]\nПредыдущие запуски до push отфильтрованы. Ожидаем появления нового запуска CI…\n{service_base}/{slug}/actions"
+                                ),
+                            };
+                        };
                         let raw_status = target.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
                         let raw_conc = target.get("conclusion").and_then(|v| v.as_str()).unwrap_or("");
                         let latest_state = if !raw_conc.is_empty() { raw_conc } else { raw_status };
@@ -2117,6 +2232,19 @@ pub async fn execute_project_tool_async_guarded(
                         }
                         let mut lines: Vec<String> = runs
                             .iter()
+                            .filter(|r| {
+                                target_run_id.is_some()
+                                    || ci_run_matches_freshness(
+                                        r.get("created_at")
+                                            .or_else(|| r.get("created"))
+                                            .and_then(|v| v.as_str()),
+                                        r.get("head_sha")
+                                            .or_else(|| r.get("sha"))
+                                            .and_then(|v| v.as_str()),
+                                        min_created_at_ms,
+                                        expected_head_sha.as_deref(),
+                                    )
+                            })
                             .take(limit as usize)
                             .map(|r| {
                                 let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");
@@ -2209,13 +2337,58 @@ pub async fn execute_project_tool_async_guarded(
                                 .unwrap_or("?")
                                 .to_string()
                         };
-                        let latest_state = state_of(&runs[0]);
+                        let picked_bb = if let Some(rid) = target_run_id {
+                            runs.iter()
+                                .find(|r| r.get("build_number").and_then(|v| v.as_u64()) == Some(rid))
+                                .or_else(|| runs.first())
+                        } else {
+                            runs.iter().find(|r| {
+                                ci_run_matches_freshness(
+                                    r.get("created_on").and_then(|v| v.as_str()),
+                                    r.get("target")
+                                        .and_then(|t| t.get("commit"))
+                                        .and_then(|c| c.get("hash"))
+                                        .and_then(|v| v.as_str()),
+                                    min_created_at_ms,
+                                    expected_head_sha.as_deref(),
+                                )
+                            })
+                        };
+                        let Some(latest_bb) = picked_bb else {
+                            if should_wait && std::time::Instant::now() < deadline {
+                                tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                                continue;
+                            }
+                            return AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: normalized.to_string(),
+                                summary: format!(
+                                    "Bitbucket CI ({slug}): ожидание регистрации нового запуска после push"
+                                ),
+                                output: format!(
+                                    "[CI_STATE:pending]\n[CI_NO_FRESH_RUN]\nПредыдущие запуски до push отфильтрованы. Ожидаем появления нового запуска CI…\nhttps://bitbucket.org/{slug}/pipelines"
+                                ),
+                            };
+                        };
+                        let latest_state = state_of(latest_bb);
                         if should_wait && is_pending_ci_state(&latest_state) && std::time::Instant::now() < deadline {
                             tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
                             continue;
                         }
                         let mut lines: Vec<String> = runs
                             .iter()
+                            .filter(|r| {
+                                target_run_id.is_some()
+                                    || ci_run_matches_freshness(
+                                        r.get("created_on").and_then(|v| v.as_str()),
+                                        r.get("target")
+                                            .and_then(|t| t.get("commit"))
+                                            .and_then(|c| c.get("hash"))
+                                            .and_then(|v| v.as_str()),
+                                        min_created_at_ms,
+                                        expected_head_sha.as_deref(),
+                                    )
+                            })
                             .take(limit as usize)
                             .map(|r| {
                                 let state = state_of(r);
@@ -2324,7 +2497,36 @@ pub async fn execute_project_tool_async_guarded(
                             output: format!("https://github.com/{slug}/actions"),
                         };
                     }
-                    let latest = &runs[0];
+                    let picked_gh = if target_run_id.is_some() {
+                        runs.first()
+                    } else {
+                        runs.iter().find(|r| {
+                            ci_run_matches_freshness(
+                                r.get("created_at")
+                                    .or_else(|| r.get("run_started_at"))
+                                    .and_then(|v| v.as_str()),
+                                r.get("head_sha").and_then(|v| v.as_str()),
+                                min_created_at_ms,
+                                expected_head_sha.as_deref(),
+                            )
+                        })
+                    };
+                    let Some(latest) = picked_gh else {
+                        if should_wait && std::time::Instant::now() < deadline {
+                            tokio::time::sleep(std::time::Duration::from_secs(poll_interval_secs)).await;
+                            continue;
+                        }
+                        return AgentToolExecutionResult {
+                            status: "ok".to_string(),
+                            tool_name: normalized.to_string(),
+                            summary: format!(
+                                "CI ({slug}): ожидание регистрации нового запуска после push"
+                            ),
+                            output: format!(
+                                "[CI_STATE:pending]\n[CI_NO_FRESH_RUN]\nПредыдущие запуски до push отфильтрованы. Ожидаем появления нового запуска CI…\nhttps://github.com/{slug}/actions"
+                            ),
+                        };
+                    };
                     let latest_id = latest.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                     let latest_branch = latest
                         .get("head_branch")
@@ -2349,7 +2551,21 @@ pub async fn execute_project_tool_async_guarded(
                     }
 
                     let mut lines: Vec<String> = Vec::new();
-                    for r in runs.iter().take(limit as usize) {
+                    for r in runs
+                        .iter()
+                        .filter(|r| {
+                            target_run_id.is_some()
+                                || ci_run_matches_freshness(
+                                    r.get("created_at")
+                                        .or_else(|| r.get("run_started_at"))
+                                        .and_then(|v| v.as_str()),
+                                    r.get("head_sha").and_then(|v| v.as_str()),
+                                    min_created_at_ms,
+                                    expected_head_sha.as_deref(),
+                                )
+                        })
+                        .take(limit as usize)
+                    {
                         let id = r.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
                         let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("workflow");
                         let status = r.get("status").and_then(|v| v.as_str()).unwrap_or("?");

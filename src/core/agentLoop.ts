@@ -265,7 +265,7 @@ export function buildAgentToolsSpec(params: {
         ]),
     `- github_repo_manage: {"action": "repo_info|list_commits|list_branches|list_tags|list_releases|list_issues|get_issue|list_pulls|get_pull|list_workflows|list_runs|create_issue|update_issue|comment_issue|create_pull|comment_pull|create_release|update_repo", "repo": "owner/repo (опц.)", ...} — полноценная работа с данными и объектами GitHub-репозитория (кроме удаления репозитория; чужие репо без права записи — только чтение)`,
     `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5, "run_id": 0, "branch": "main"} — проверить текущий статус CI (GitHub / GitLab / Gitea / Bitbucket)`,
-    `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — фоновая задача ожидания CI (ставит задачу на паузу, освобождает слот и продолжает сразу после завершения CI)`,
+    `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — фоновая задача ожидания CI (автоматически выдерживает короткую паузу после push и отсеивает старые запуски, ставит задачу на паузу, освобождает слот и продолжает сразу после завершения CI)`,
     ``,
     `Команды, веб и память:`,
     shellLine,

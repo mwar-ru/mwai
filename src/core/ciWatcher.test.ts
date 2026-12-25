@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import {
   buildCiResumePrompt,
   buildWatchCiNotificationMarkdown,
+  CI_WAIT_MIN_INITIAL_DELAY_MS,
+  CI_WAIT_POST_PUSH_GRACE_MS,
+  isCiRunFresh,
+  isNoFreshRunCiOutput,
+  isPushShellCommand,
   parseCiToolOutcome,
+  resolveCiMinCreatedAtMs,
+  resolveCiWaitPreDelayMs,
   resolveProjectRepoWebUrl,
 } from './ciWatcher';
 
@@ -16,6 +23,15 @@ test('parseCiToolOutcome classifies pending, failure, and success CI states reli
   assert.equal(pending.phase, 'pending');
   assert.equal(pending.runId, 18422);
   assert.equal(pending.webUrl, 'https://github.com/mwar-ru/mwai/actions/runs/18422');
+
+  const noFreshYet = parseCiToolOutcome(
+    'CI (mwar-ru/mwai): ожидание регистрации нового запуска',
+    '[CI_STATE:pending]\n[CI_NO_FRESH_RUN]\nОжидаем появления нового запуска после push.\nhttps://github.com/mwar-ru/mwai/actions',
+    'ok',
+  );
+  assert.equal(noFreshYet.phase, 'pending');
+  assert.equal(noFreshYet.runId, undefined);
+  assert.equal(isNoFreshRunCiOutput('[CI_STATE:pending]\n[CI_NO_FRESH_RUN]'), true);
 
   const failed = parseCiToolOutcome(
     'CI (mwar-ru/mwai): #18422 — failure',
@@ -48,6 +64,84 @@ test('parseCiToolOutcome classifies pending, failure, and success CI states reli
   );
   assert.equal(noOrigin.phase, 'error');
   assert.equal(Boolean(noOrigin.isRateLimited), false);
+});
+
+test('resolveCiWaitPreDelayMs enforces grace window after git push and skips when run_id is explicit', () => {
+  const pushAt = 1_700_000_000_000;
+  assert.equal(
+    resolveCiWaitPreDelayMs({
+      recentPushAtMs: pushAt,
+      nowMs: pushAt + 1500,
+    }),
+    CI_WAIT_POST_PUSH_GRACE_MS - 1500,
+  );
+  assert.equal(
+    resolveCiWaitPreDelayMs({
+      recentPushAtMs: pushAt,
+      nowMs: pushAt + CI_WAIT_POST_PUSH_GRACE_MS + 500,
+    }),
+    0,
+  );
+  assert.equal(
+    resolveCiWaitPreDelayMs({
+      recentPushAtMs: undefined,
+      nowMs: pushAt + 1000,
+    }),
+    CI_WAIT_MIN_INITIAL_DELAY_MS,
+  );
+  assert.equal(
+    resolveCiWaitPreDelayMs({
+      hasExplicitRunId: true,
+      recentPushAtMs: pushAt,
+      nowMs: pushAt + 500,
+    }),
+    0,
+  );
+  assert.equal(
+    resolveCiWaitPreDelayMs({
+      skipInitialDelay: true,
+      recentPushAtMs: pushAt,
+      nowMs: pushAt + 500,
+    }),
+    0,
+  );
+});
+
+test('isPushShellCommand, resolveCiMinCreatedAtMs, and isCiRunFresh filter stale pre-push runs cleanly', () => {
+  assert.equal(isPushShellCommand('git push origin main'), true);
+  assert.equal(isPushShellCommand('git add . && git commit -m "x" && git -C repo push --tags'), true);
+  assert.equal(isPushShellCommand('git status --short'), false);
+
+  const pushAt = 1_700_000_100_000;
+  const minTs = resolveCiMinCreatedAtMs({ recentPushAtMs: pushAt });
+  assert.equal(minTs, pushAt - 5000);
+
+  assert.equal(
+    isCiRunFresh({ runCreatedAtMs: pushAt - 20_000, minCreatedAtMs: minTs }),
+    false,
+  );
+  assert.equal(
+    isCiRunFresh({ runCreatedAtMs: pushAt + 2000, minCreatedAtMs: minTs }),
+    true,
+  );
+  assert.equal(
+    isCiRunFresh({
+      runCreatedAtMs: pushAt + 2000,
+      minCreatedAtMs: minTs,
+      runHeadSha: 'deadbeef123456',
+      expectedHeadSha: 'cafe0000123456',
+    }),
+    false,
+  );
+  assert.equal(
+    isCiRunFresh({
+      runCreatedAtMs: pushAt - 9000,
+      minCreatedAtMs: minTs,
+      runHeadSha: 'abcdef1234567890',
+      expectedHeadSha: 'abcdef12',
+    }),
+    true,
+  );
 });
 
 test('buildCiResumePrompt generates clear continuation prompts for both failure and success', () => {

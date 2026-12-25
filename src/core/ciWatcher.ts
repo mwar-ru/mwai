@@ -1,5 +1,11 @@
 export type CiRunPhase = 'pending' | 'success' | 'failure' | 'error' | 'unknown';
 
+export const CI_WAIT_POST_PUSH_GRACE_MS = 7000;
+export const CI_WAIT_MIN_INITIAL_DELAY_MS = 4500;
+export const CI_WAIT_MAX_INITIAL_DELAY_MS = 30_000;
+export const CI_WAIT_CLOCK_SKEW_BUFFER_MS = 5000;
+export const CI_WAIT_STALE_RUN_GRACE_MS = 90_000;
+
 export interface ProjectCiWatch {
   id: string;
   projectId: string;
@@ -18,6 +24,95 @@ export interface ProjectCiWatch {
   webUrl?: string;
   providerId?: string;
   model?: string;
+  minCreatedAtMs?: number;
+  expectedHeadSha?: string;
+}
+
+export function isPushShellCommand(command?: string | null): boolean {
+  const raw = (command ?? '').trim();
+  if (!raw) return false;
+  return /(?:^|[;&|\n]\s*)(?:git\s+(?:[^\n;&|]*\s+)?push\b|gh\s+release\s+create\b)/i.test(raw);
+}
+
+export function resolveCiWaitPreDelayMs(params: {
+  hasExplicitRunId?: boolean;
+  recentPushAtMs?: number | null;
+  nowMs?: number;
+  skipInitialDelay?: boolean;
+  overrideDelayMs?: number | null;
+}): number {
+  if (params.skipInitialDelay || params.hasExplicitRunId) {
+    return 0;
+  }
+  if (
+    typeof params.overrideDelayMs === 'number' &&
+    Number.isFinite(params.overrideDelayMs)
+  ) {
+    return Math.max(0, Math.min(CI_WAIT_MAX_INITIAL_DELAY_MS, Math.round(params.overrideDelayMs)));
+  }
+
+  const now = typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
+  if (typeof params.recentPushAtMs === 'number' && Number.isFinite(params.recentPushAtMs) && params.recentPushAtMs > 0) {
+    const elapsedSincePush = Math.max(0, now - params.recentPushAtMs);
+    if (elapsedSincePush >= CI_WAIT_POST_PUSH_GRACE_MS) {
+      return 0;
+    }
+    return Math.max(0, CI_WAIT_POST_PUSH_GRACE_MS - elapsedSincePush);
+  }
+
+  return CI_WAIT_MIN_INITIAL_DELAY_MS;
+}
+
+export function resolveCiMinCreatedAtMs(params: {
+  recentPushAtMs?: number | null;
+  explicitMinCreatedAtMs?: number | null;
+  clockSkewBufferMs?: number;
+}): number | undefined {
+  if (
+    typeof params.explicitMinCreatedAtMs === 'number' &&
+    Number.isFinite(params.explicitMinCreatedAtMs) &&
+    params.explicitMinCreatedAtMs > 0
+  ) {
+    return Math.round(params.explicitMinCreatedAtMs);
+  }
+  if (
+    typeof params.recentPushAtMs === 'number' &&
+    Number.isFinite(params.recentPushAtMs) &&
+    params.recentPushAtMs > 0
+  ) {
+    const skew =
+      typeof params.clockSkewBufferMs === 'number' && Number.isFinite(params.clockSkewBufferMs)
+        ? Math.max(0, params.clockSkewBufferMs)
+        : CI_WAIT_CLOCK_SKEW_BUFFER_MS;
+    return Math.max(1, Math.round(params.recentPushAtMs - skew));
+  }
+  return undefined;
+}
+
+export function isCiRunFresh(params: {
+  runCreatedAtMs?: number | null;
+  minCreatedAtMs?: number | null;
+  runHeadSha?: string | null;
+  expectedHeadSha?: string | null;
+}): boolean {
+  const expectedSha = (params.expectedHeadSha ?? '').trim().toLowerCase();
+  const actualSha = (params.runHeadSha ?? '').trim().toLowerCase();
+  if (expectedSha && actualSha) {
+    return actualSha.startsWith(expectedSha) || expectedSha.startsWith(actualSha);
+  }
+  if (
+    typeof params.minCreatedAtMs === 'number' &&
+    Number.isFinite(params.minCreatedAtMs) &&
+    typeof params.runCreatedAtMs === 'number' &&
+    Number.isFinite(params.runCreatedAtMs)
+  ) {
+    return params.runCreatedAtMs >= params.minCreatedAtMs;
+  }
+  return true;
+}
+
+export function isNoFreshRunCiOutput(output?: string | null): boolean {
+  return /\[CI_NO_FRESH_RUN\]/i.test(output ?? '');
 }
 
 export interface ParsedCiCheckOutcome {

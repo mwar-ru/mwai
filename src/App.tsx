@@ -160,7 +160,12 @@ import { stripToolCallMarkup } from './core/parser';
 import {
   buildCiResumePrompt,
   buildWatchCiNotificationMarkdown,
+  CI_WAIT_STALE_RUN_GRACE_MS,
+  isNoFreshRunCiOutput,
+  isPushShellCommand,
   parseCiToolOutcome,
+  resolveCiMinCreatedAtMs,
+  resolveCiWaitPreDelayMs,
   resolveProjectRepoWebUrl,
   type ProjectCiWatch,
 } from './core/ciWatcher';
@@ -1130,6 +1135,14 @@ export default function App() {
   const providersRef = useRef<ProviderConfig[]>(providers);
   providersRef.current = providers;
   const ciPollingInFlightRef = useRef<Set<string>>(new Set());
+  const recentGitPushByProjectRef = useRef<Map<string, { pushedAtMs: number; branch?: string }>>(new Map());
+  const recordRecentGitPush = (projectId: string, branch?: string) => {
+    if (!projectId) return;
+    recentGitPushByProjectRef.current.set(projectId, {
+      pushedAtMs: Date.now(),
+      branch: branch?.trim() || undefined,
+    });
+  };
   const [composerMention, setComposerMention] = useState<{ text: string; seq: number } | null>(null);
   const [sidebarMobileOpen, setSidebarMobileOpen] = useState(false);
   const [agentSideTabDesktop, setAgentSideTabDesktop] = useState<AgentSidePanelTab>(() =>
@@ -9834,6 +9847,9 @@ export default function App() {
                     summary: 'Пустой ответ от диспетчера инструментов',
                     output: '',
                   };
+                  if (execResult.status === 'ok' && isPushShellCommand(rawCmd)) {
+                    recordRecentGitPush(shellTargetProj.id);
+                  }
                 } catch (err) {
                   execResult = {
                     status: 'error',
@@ -10233,77 +10249,169 @@ export default function App() {
                       }
                     }
                   }
-                } else if (!isTauriRuntime()) {
-                  if (isRemoteOnlyTool) {
-                    execResult = await executeRemoteRepoToolWeb({
-                      toolName: tc.name,
-                      args: effectiveArgs,
-                      currentProject: curProj,
-                      gitService: settingsRef.current.gitService || 'github',
-                      gitServiceUrl: settingsRef.current.gitServiceUrl || undefined,
-                      gitServiceToken: settingsRef.current.gitServiceToken || undefined,
-                    });
-                  } else {
-                    execResult = executePreviewCrossProjectTool({
-                      targetProject: execTargetProj,
-                      toolName: tc.name,
-                      args: effectiveArgs,
-                    });
-                    if (tc.name === 'project_read_file' && execResult.status === 'ok') {
-                      readOnlyCache.set(cacheKey, execResult);
+                } else {
+                  const isCiWaitCall =
+                    tc.name === 'git_ci_wait' ||
+                    (tc.name === 'git_ci_status' && Boolean(effectiveArgs?.wait));
+                  const recentPush = recentGitPushByProjectRef.current.get(execTargetProj.id);
+                  const hasExplicitRunId =
+                    typeof effectiveArgs?.run_id === 'number' ||
+                    (typeof effectiveArgs?.run_id === 'string' && effectiveArgs.run_id.trim().length > 0);
+                  const skipInitialDelay = Boolean(effectiveArgs?.skip_initial_delay);
+                  const overrideDelayMs =
+                    typeof effectiveArgs?.initial_delay_ms === 'number'
+                      ? effectiveArgs.initial_delay_ms
+                      : typeof effectiveArgs?.delay_secs === 'number'
+                        ? effectiveArgs.delay_secs * 1000
+                        : undefined;
+                  const ciPreDelayMs = isCiWaitCall
+                    ? resolveCiWaitPreDelayMs({
+                        hasExplicitRunId,
+                        recentPushAtMs: recentPush?.pushedAtMs,
+                        skipInitialDelay,
+                        overrideDelayMs,
+                      })
+                    : 0;
+                  let cancelledDuringCiGrace = false;
+                  if (ciPreDelayMs > 0) {
+                    const secLabel = Math.max(1, Math.round(ciPreDelayMs / 1000));
+                    markScopeRun(scopeType, scopeId, `Пауза ${secLabel}с перед проверкой CI…`);
+                    updateMessagesForScope(scopeType, scopeId, (prev) =>
+                      prev.map((m) =>
+                        m.id === stepMsgId
+                          ? {
+                              ...m,
+                              toolCalls: (m.toolCalls || []).map((c) =>
+                                c.id === cardId
+                                  ? {
+                                      ...c,
+                                      summary: `Ожидание регистрации нового запуска CI (${secLabel} с)…`,
+                                    }
+                                  : c,
+                              ),
+                            }
+                          : m,
+                      ),
+                    );
+                    const waitUntil = Date.now() + ciPreDelayMs;
+                    while (Date.now() < waitUntil) {
+                      if (isScopeRunCancelled(scopeType, scopeId)) {
+                        cancelledDuringCiGrace = true;
+                        break;
+                      }
+                      await new Promise((resolve) =>
+                        window.setTimeout(resolve, Math.min(250, Math.max(20, waitUntil - Date.now()))),
+                      );
                     }
                   }
-                } else {
-                  try {
-                    const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                      projectId: execTargetProj.id,
-                      policy: curProj.policy,
-                      toolName: tc.name,
-                      args: effectiveArgs,
-                      allowLocalShell: settingsRef.current.allowLocalShellTool,
-                      shellApproved: true,
-                      trustedAutoRelease:
-                        Boolean(execTargetProj.trustedAutoRelease) ||
-                        projectPerms.githubWrite === 'allow' ||
-                        projectPerms.gitLocalWrite === 'allow',
-                      crossProjectReadOnly: crossReadOnlyEnforced,
-                      gitService: settingsRef.current.gitService || 'github',
-                      gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                      gitServiceToken: settingsRef.current.gitServiceToken || null,
-                    });
-                    execResult = res || {
-                      status: 'error',
-                      tool_name: tc.name,
-                      summary: 'Пустой ответ от диспетчера инструментов',
-                      output: '',
-                    };
-                    if (tc.name === 'project_read_file' && execResult.status === 'ok') {
-                      readOnlyCache.set(cacheKey, execResult);
-                    }
-                    // Auto-link project.remoteRepo when github_repo_create or github_repo_find(link_remote) succeeds
-                    if (
-                      execResult.status === 'ok' &&
-                      !resolvedIsCrossProject &&
-                      (tc.name === 'github_repo_create' ||
-                        (tc.name === 'github_repo_find' && Boolean(effectiveArgs?.link_remote)))
-                    ) {
-                      const match = execResult.output.match(/REPO_FULL_NAME:\s*([^\s\r\n]+)/i);
-                      const linkedSlug = match?.[1]?.trim();
-                      if (linkedSlug) {
-                        setProjects((prev) =>
-                          prev.map((p) =>
-                            p.id === curProj.id ? { ...p, remoteRepo: linkedSlug } : p,
-                          ),
-                        );
-                      }
-                    }
-                  } catch (err) {
+
+                  const minCreatedAtMs =
+                    isCiWaitCall && !hasExplicitRunId
+                      ? resolveCiMinCreatedAtMs({
+                          recentPushAtMs: recentPush?.pushedAtMs,
+                          explicitMinCreatedAtMs:
+                            typeof effectiveArgs?.min_created_at_ms === 'number'
+                              ? effectiveArgs.min_created_at_ms
+                              : undefined,
+                        })
+                      : undefined;
+                  const invocationArgs =
+                    minCreatedAtMs !== undefined
+                      ? { ...effectiveArgs, min_created_at_ms: minCreatedAtMs }
+                      : effectiveArgs;
+
+                  if (cancelledDuringCiGrace) {
+                    stoppedByUser = true;
                     execResult = {
                       status: 'error',
                       tool_name: tc.name,
-                      summary: `Ошибка выполнения ${tc.name}`,
-                      output: formatError(err, 'unknown error'),
+                      summary: 'Ожидание CI остановлено пользователем',
+                      output: 'Пауза перед проверкой CI прервана пользователем.',
                     };
+                  } else if (!isTauriRuntime()) {
+                    if (isRemoteOnlyTool) {
+                      execResult = await executeRemoteRepoToolWeb({
+                        toolName: tc.name,
+                        args: invocationArgs,
+                        currentProject: curProj,
+                        gitService: settingsRef.current.gitService || 'github',
+                        gitServiceUrl: settingsRef.current.gitServiceUrl || undefined,
+                        gitServiceToken: settingsRef.current.gitServiceToken || undefined,
+                      });
+                    } else {
+                      execResult = executePreviewCrossProjectTool({
+                        targetProject: execTargetProj,
+                        toolName: tc.name,
+                        args: invocationArgs,
+                      });
+                      if (tc.name === 'project_read_file' && execResult.status === 'ok') {
+                        readOnlyCache.set(cacheKey, execResult);
+                      }
+                      if (tc.name === 'git_push' && execResult.status === 'ok') {
+                        recordRecentGitPush(
+                          execTargetProj.id,
+                          typeof invocationArgs?.branch === 'string' ? invocationArgs.branch : undefined,
+                        );
+                      }
+                    }
+                  } else {
+                    try {
+                      const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                        projectId: execTargetProj.id,
+                        policy: curProj.policy,
+                        toolName: tc.name,
+                        args: invocationArgs,
+                        allowLocalShell: settingsRef.current.allowLocalShellTool,
+                        shellApproved: true,
+                        trustedAutoRelease:
+                          Boolean(execTargetProj.trustedAutoRelease) ||
+                          projectPerms.githubWrite === 'allow' ||
+                          projectPerms.gitLocalWrite === 'allow',
+                        crossProjectReadOnly: crossReadOnlyEnforced,
+                        gitService: settingsRef.current.gitService || 'github',
+                        gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                        gitServiceToken: settingsRef.current.gitServiceToken || null,
+                      });
+                      execResult = res || {
+                        status: 'error',
+                        tool_name: tc.name,
+                        summary: 'Пустой ответ от диспетчера инструментов',
+                        output: '',
+                      };
+                      if (tc.name === 'project_read_file' && execResult.status === 'ok') {
+                        readOnlyCache.set(cacheKey, execResult);
+                      }
+                      if (tc.name === 'git_push' && execResult.status === 'ok') {
+                        recordRecentGitPush(
+                          execTargetProj.id,
+                          typeof invocationArgs?.branch === 'string' ? invocationArgs.branch : undefined,
+                        );
+                      }
+                      // Auto-link project.remoteRepo when github_repo_create or github_repo_find(link_remote) succeeds
+                      if (
+                        execResult.status === 'ok' &&
+                        !resolvedIsCrossProject &&
+                        (tc.name === 'github_repo_create' ||
+                          (tc.name === 'github_repo_find' && Boolean(effectiveArgs?.link_remote)))
+                      ) {
+                        const match = execResult.output.match(/REPO_FULL_NAME:\s*([^\s\r\n]+)/i);
+                        const linkedSlug = match?.[1]?.trim();
+                        if (linkedSlug) {
+                          setProjects((prev) =>
+                            prev.map((p) =>
+                              p.id === curProj.id ? { ...p, remoteRepo: linkedSlug } : p,
+                            ),
+                          );
+                        }
+                      }
+                    } catch (err) {
+                      execResult = {
+                        status: 'error',
+                        tool_name: tc.name,
+                        summary: `Ошибка выполнения ${tc.name}`,
+                        output: formatError(err, 'unknown error'),
+                      };
+                    }
                   }
                 }
               }
@@ -10407,6 +10515,13 @@ export default function App() {
             const pollIntervalSec = Number.isFinite(rawPoll)
               ? Math.max(8, Math.min(120, Math.round(rawPoll)))
               : 20;
+            const watchMinCreatedAtMs = resolveCiMinCreatedAtMs({
+              recentPushAtMs: recentGitPushByProjectRef.current.get(curProj.id)?.pushedAtMs,
+              explicitMinCreatedAtMs:
+                typeof tc.args?.min_created_at_ms === 'number'
+                  ? tc.args.min_created_at_ms
+                  : undefined,
+            });
             const watch: ProjectCiWatch = {
               id: `ci-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               projectId: scopeId,
@@ -10434,6 +10549,11 @@ export default function App() {
               webUrl: parsedCi.webUrl,
               providerId: provider.id,
               model: modelId,
+              minCreatedAtMs: watchMinCreatedAtMs,
+              expectedHeadSha:
+                typeof tc.args?.expected_head_sha === 'string' && tc.args.expected_head_sha.trim()
+                  ? tc.args.expected_head_sha.trim()
+                  : undefined,
             };
             setProjects((prev) =>
               prev.map((p) => (p.id === scopeId ? { ...p, ciWatch: watch } : p)),
@@ -10686,6 +10806,12 @@ export default function App() {
             ...(watch.repo ? { repo: normalizeRemoteRepoInput(watch.repo) } : {}),
             ...(watch.branch ? { branch: watch.branch } : {}),
             ...(typeof watch.runId === 'number' ? { run_id: watch.runId } : {}),
+            ...(typeof watch.runId !== 'number' && typeof watch.minCreatedAtMs === 'number'
+              ? { min_created_at_ms: watch.minCreatedAtMs }
+              : {}),
+            ...(typeof watch.runId !== 'number' && watch.expectedHeadSha
+              ? { expected_head_sha: watch.expectedHeadSha }
+              : {}),
             wait: false,
           },
           allowLocalShell: false,
@@ -10718,6 +10844,33 @@ export default function App() {
 
       const parsed = parseCiToolOutcome(res.summary, res.output, res.status);
       if (parsed.phase === 'pending' || parsed.phase === 'unknown') {
+        if (
+          isNoFreshRunCiOutput(res.output) &&
+          typeof watch.runId !== 'number' &&
+          !parsed.runId &&
+          Date.now() - watch.startedAt >= CI_WAIT_STALE_RUN_GRACE_MS
+        ) {
+          setProjects((prev) =>
+            prev.map((p) => (p.id === projectId ? { ...p, ciWatch: null } : p)),
+          );
+          updateMessagesForScope('agent', projectId, (prev) => [
+            ...prev,
+            {
+              id: `ci-none-${Date.now()}`,
+              role: 'user',
+              isSystemTrigger: true,
+              systemTriggerSummary: 'ℹ️ Новый запуск CI после push не появился — фоновое ожидание завершено',
+              content:
+                'В течение 90 секунд после push новый запуск CI не зарегистрировался (возможно, коммит содержит [skip ci] или сработал фильтр путей). Предыдущие старые запуски проигнорированы, фоновое ожидание остановлено.',
+              createdAt: nowIsoTimestamp(),
+              inContext: false,
+              temporaryContext: false,
+            },
+          ]);
+          appendLog('info', 'agent::ci_watch', `Новый запуск CI после push для ${targetProject.name} не появился за 90 с — ожидание снято`);
+          if (manual) showToast('Новый запуск CI после push не появился — ожидание снято');
+          return;
+        }
         setProjects((prev) =>
           prev.map((p) =>
             p.id === projectId && p.ciWatch
@@ -15067,6 +15220,9 @@ export default function App() {
     if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
       const ptyLive = hasProjectBinding && Boolean(ptySessions[projectId]?.running);
       if (ptyLive && !options?.onComplete) {
+        if (isPushShellCommand(trimmed)) {
+          recordRecentGitPush(projectId);
+        }
         void invokeBackend('pty_write_input', {
           projectId,
           data: `${trimmed}\r\n`,
@@ -15105,6 +15261,9 @@ export default function App() {
             (out?.combined || [out?.stdout || '', out?.stderr || ''].filter(Boolean).join('\n')).trim(),
           );
           const exitCode = typeof out?.exit_code === 'number' ? out.exit_code : 0;
+          if (hasProjectBinding && exitCode === 0 && isPushShellCommand(trimmed)) {
+            recordRecentGitPush(projectId);
+          }
           if (hasProjectBinding) {
             const outStamp = formatFullTime();
             const lines = stampPtyLines(
@@ -15406,6 +15565,12 @@ export default function App() {
           });
           const summary = res?.summary || `Инструмент ${approvedTool.name} выполнен`;
           const output = res?.output || '';
+          if (approvedTool.name === 'git_push' && res?.status === 'ok') {
+            recordRecentGitPush(
+              targetId,
+              typeof approvedTool.args?.branch === 'string' ? approvedTool.args.branch : undefined,
+            );
+          }
           const match = output.match(/REPO_FULL_NAME:\s*([^\s\r\n]+)/i);
           const linkedSlug = match?.[1]?.trim();
           setProjects((prev) =>
