@@ -88,8 +88,13 @@ import {
   type UpdateProgress,
 } from '../../core/updater';
 import {
+  buildProviderPatchFromPreset,
+  detectMatchingPresetId,
   findPresetsForProvider,
+  PROVIDER_AUTH_HEADER_OPTIONS,
   PROVIDER_PRESETS,
+  PROVIDER_PROTOCOL_OPTIONS,
+  summarizeProviderTransport,
   type ProviderPreset,
 } from '../../core/providerPresets';
 import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
@@ -170,7 +175,9 @@ import type {
   NotificationChannelConfig,
   PlatformKind,
   ProjectSession,
+  ProviderAuthHeader,
   ProviderConfig,
+  ProviderProtocolId,
   ReasoningEffort,
   SelfLearningCategory,
   SelfLearningRule,
@@ -308,7 +315,11 @@ interface SettingsDrawerProps {
     providerId: string,
     baseUrlOverride?: string,
     apiKeyOverride?: string,
-    options?: { hard?: boolean },
+    options?: {
+      hard?: boolean;
+      protocolOverride?: ProviderProtocolId;
+      authHeaderOverride?: ProviderAuthHeader;
+    },
   ) => Promise<string>;
   onDeleteProvider: (providerId: string) => void;
   onToggleMcp: (mcpId: string) => void;
@@ -657,7 +668,7 @@ export function SettingsDrawer({
 
   const onUpdateProvider = (providerId: string, patch: Partial<ProviderConfig>) => {
     onUpdateProviderProp(providerId, patch);
-    const provName = providers.find((p) => p.id === providerId)?.name;
+    const provName = patch.name ?? providers.find((p) => p.id === providerId)?.name;
     pushSaveFeedback('saved', provName ? `Провайдер «${provName}»` : 'Настройки провайдера');
   };
 
@@ -815,9 +826,14 @@ export function SettingsDrawer({
     'high',
   ]);
   const [newProvKeyHint, setNewProvKeyHint] = useState('API-ключ (необязательно для локальных серверов)');
+  const [newProvProtocol, setNewProvProtocol] = useState<ProviderProtocolId>('auto');
+  const [newProvAuthHeader, setNewProvAuthHeader] = useState<ProviderAuthHeader>('auto');
+  const [newProvNote, setNewProvNote] = useState('');
   const [selectedPresetGroup, setSelectedPresetGroup] = useState<'online' | 'local'>('online');
   const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [urlDrafts, setUrlDrafts] = useState<Record<string, string>>({});
+  const [nameDrafts, setNameDrafts] = useState<Record<string, string>>({});
+  const [expandedProvConfigIds, setExpandedProvConfigIds] = useState<Record<string, boolean>>({});
   const [refreshingProvId, setRefreshingProvId] = useState<string | null>(null);
   const [provStatus, setProvStatus] = useState<Record<string, { ok: boolean; text: string }>>({});
 
@@ -935,6 +951,9 @@ export function SettingsDrawer({
     setNewProvCtx(preset.contextLength);
     setNewProvEfforts(preset.reasoningEfforts);
     setNewProvKeyHint(preset.keyPlaceholder);
+    setNewProvProtocol(preset.protocol ?? 'auto');
+    setNewProvAuthHeader(preset.authHeader ?? 'auto');
+    setNewProvNote(preset.note ?? '');
   };
 
   const [rendered, setRendered] = useState(open);
@@ -2110,9 +2129,30 @@ export function SettingsDrawer({
                   >
                   {providers.map((prov) => {
                   const urlValue = urlDrafts[prov.id] ?? prov.baseUrl;
+                  const nameValue = nameDrafts[prov.id] ?? prov.name;
                   const keyValue = keyDrafts[prov.id] ?? '';
                   const isRefreshing = refreshingProvId === prov.id;
                   const statusNote = provStatus[prov.id];
+                  const isConfigExpanded = Boolean(expandedProvConfigIds[prov.id]);
+                  const matchedPresetId = detectMatchingPresetId({
+                    baseUrl: urlValue,
+                    protocol: prov.protocol,
+                    authHeader: prov.authHeader,
+                  });
+                  const transportSummary = summarizeProviderTransport({
+                    baseUrl: urlValue,
+                    protocol: prov.protocol,
+                    authHeader: prov.authHeader,
+                  });
+                  const templateOptions: AnimatedSelectOption<string>[] = [
+                    { value: '', label: 'Пользовательский (вручную)' },
+                    ...PROVIDER_PRESETS.map((preset) => ({
+                      value: preset.id,
+                      label: preset.label,
+                      hint: preset.baseUrl,
+                      group: preset.isOnline ? 'Онлайн API' : 'Локальные серверы',
+                    })),
+                  ];
 
                   return (
                     <div
@@ -2160,13 +2200,21 @@ export function SettingsDrawer({
                                   prov.id,
                                   urlValue,
                                   keyValue.trim() || undefined,
-                                  { hard },
+                                  {
+                                    hard,
+                                    protocolOverride: prov.protocol,
+                                    authHeaderOverride: prov.authHeader,
+                                  },
                                 );
                                 setProvStatus((prev) => ({
                                   ...prev,
                                   [prov.id]: { ok: true, text: msg },
                                 }));
                               } catch (err) {
+                                setExpandedProvConfigIds((prev) => ({
+                                  ...prev,
+                                  [prov.id]: true,
+                                }));
                                 setProvStatus((prev) => ({
                                   ...prev,
                                   [prov.id]: {
@@ -2257,6 +2305,163 @@ export function SettingsDrawer({
                         </div>
                       </div>
 
+                      <div className="space-y-1.5">
+                        <button
+                          type="button"
+                          aria-expanded={isConfigExpanded}
+                          data-testid={`provider-config-toggle-${prov.id}`}
+                          onClick={() =>
+                            setExpandedProvConfigIds((prev) => ({
+                              ...prev,
+                              [prov.id]: !prev[prov.id],
+                            }))
+                          }
+                          className="flex w-full items-center justify-between gap-2 rounded-md px-1.5 py-0.5 text-left text-[0.65625rem] text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-900/70 dark:hover:text-slate-200"
+                        >
+                          <span className="inline-flex items-center gap-1 font-medium whitespace-nowrap shrink-0">
+                            {isConfigExpanded ? (
+                              <ChevronDown className="h-3 w-3 shrink-0" />
+                            ) : (
+                              <ChevronRight className="h-3 w-3 shrink-0" />
+                            )}
+                            Шаблон и протокол
+                          </span>
+                          <span className="min-w-0 truncate text-[0.625rem] text-slate-500 dark:text-slate-400">
+                            {transportSummary}
+                          </span>
+                        </button>
+
+                        {isConfigExpanded && (
+                          <div className="grid grid-cols-1 gap-1.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2 sm:grid-cols-2 dark:border-slate-800 dark:bg-slate-950/40">
+                            <div className="flex flex-col gap-0.5 min-w-0">
+                              <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                Название
+                              </span>
+                              <input
+                                type="text"
+                                value={nameValue}
+                                aria-label={`Название провайдера ${prov.name}`}
+                                data-testid={`provider-name-input-${prov.id}`}
+                                onChange={(e) =>
+                                  setNameDrafts((prev) => ({ ...prev, [prov.id]: e.target.value }))
+                                }
+                                onBlur={() => {
+                                  const cleaned = nameValue.trim();
+                                  if (cleaned && cleaned !== prov.name) {
+                                    onUpdateProvider(prov.id, { name: cleaned });
+                                  } else if (!cleaned) {
+                                    setNameDrafts((prev) => {
+                                      const next = { ...prev };
+                                      delete next[prov.id];
+                                      return next;
+                                    });
+                                  }
+                                }}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter') {
+                                    e.currentTarget.blur();
+                                  }
+                                }}
+                                placeholder="Название провайдера"
+                                className="w-full rounded-md border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
+                              />
+                            </div>
+
+                            <div className="flex flex-col gap-0.5 min-w-0">
+                              <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                Шаблон
+                              </span>
+                              <AnimatedSelect<string>
+                                value={matchedPresetId}
+                                testId={`provider-preset-select-${prov.id}`}
+                                ariaLabel={`Шаблон для ${prov.name}`}
+                                title="Переключить шаблон провайдера без удаления API-ключа"
+                                searchable={true}
+                                searchPlaceholder="Найти шаблон..."
+                                size="xs"
+                                className="w-full"
+                                options={templateOptions}
+                                onChange={(presetId) => {
+                                  const preset = PROVIDER_PRESETS.find((p) => p.id === presetId);
+                                  if (!preset) {
+                                    onUpdateProvider(prov.id, {
+                                      protocol: 'auto',
+                                      authHeader: 'auto',
+                                    });
+                                    return;
+                                  }
+                                  const patch = buildProviderPatchFromPreset(
+                                    { ...prov, baseUrl: urlValue, name: nameValue },
+                                    preset,
+                                  );
+                                  if (patch.baseUrl !== undefined) {
+                                    setUrlDrafts((prev) => ({ ...prev, [prov.id]: patch.baseUrl! }));
+                                  }
+                                  if (patch.name !== undefined) {
+                                    setNameDrafts((prev) => ({ ...prev, [prov.id]: patch.name! }));
+                                  }
+                                  setProvStatus((prev) => {
+                                    if (!prev[prov.id]) return prev;
+                                    const next = { ...prev };
+                                    delete next[prov.id];
+                                    return next;
+                                  });
+                                  onUpdateProvider(prov.id, patch);
+                                }}
+                              />
+                            </div>
+
+                            <div className="flex flex-col gap-0.5 min-w-0">
+                              <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                Протокол API
+                              </span>
+                              <AnimatedSelect<ProviderProtocolId>
+                                value={prov.protocol ?? 'auto'}
+                                testId={`provider-protocol-select-${prov.id}`}
+                                ariaLabel={`Протокол API для ${prov.name}`}
+                                searchable={false}
+                                size="xs"
+                                className="w-full"
+                                options={PROVIDER_PROTOCOL_OPTIONS}
+                                onChange={(protocol) => {
+                                  setProvStatus((prev) => {
+                                    if (!prev[prov.id]) return prev;
+                                    const next = { ...prev };
+                                    delete next[prov.id];
+                                    return next;
+                                  });
+                                  onUpdateProvider(prov.id, { protocol });
+                                }}
+                              />
+                            </div>
+
+                            <div className="flex flex-col gap-0.5 min-w-0">
+                              <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                Заголовок ключа
+                              </span>
+                              <AnimatedSelect<ProviderAuthHeader>
+                                value={prov.authHeader ?? 'auto'}
+                                testId={`provider-auth-select-${prov.id}`}
+                                ariaLabel={`Заголовок авторизации для ${prov.name}`}
+                                searchable={false}
+                                size="xs"
+                                className="w-full"
+                                options={PROVIDER_AUTH_HEADER_OPTIONS}
+                                onChange={(authHeader) => {
+                                  setProvStatus((prev) => {
+                                    if (!prev[prov.id]) return prev;
+                                    const next = { ...prev };
+                                    delete next[prov.id];
+                                    return next;
+                                  });
+                                  onUpdateProvider(prov.id, { authHeader });
+                                }}
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
                       {(() => {
                         const quickAlts = findPresetsForProvider(prov.id, urlValue);
                         if (quickAlts.length < 2) return null;
@@ -2271,7 +2476,11 @@ export function SettingsDrawer({
                                 type="button"
                                 onClick={() => {
                                   setUrlDrafts((prev) => ({ ...prev, [prov.id]: alt.baseUrl }));
-                                  onUpdateProvider(prov.id, { baseUrl: alt.baseUrl });
+                                  onUpdateProvider(prov.id, {
+                                    baseUrl: alt.baseUrl,
+                                    ...(alt.protocol ? { protocol: alt.protocol } : {}),
+                                    ...(alt.authHeader ? { authHeader: alt.authHeader } : {}),
+                                  });
                                 }}
                                 className={`rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors ${
                                   urlValue.replace(/\/+$/, '') === alt.baseUrl
@@ -2417,7 +2626,7 @@ export function SettingsDrawer({
                                 }
                                 placeholder={`авто (${prov.contextLength})`}
                                 aria-label={`Лимит контекста модели ${selectedModel}`}
-                                className="w-24 rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-[0.65625rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                                className="w-28 rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-[0.65625rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
                               />
                               <button
                                 type="button"
@@ -2876,12 +3085,17 @@ export function SettingsDrawer({
                       reasoningEfforts: newProvEfforts,
                       status: 'ok',
                       timeoutSec: 300,
+                      protocol: newProvProtocol,
+                      authHeader: newProvAuthHeader,
                     },
                     newProvKey.trim() || undefined,
                   );
                   setNewProvName('');
                   setNewProvKey('');
                   setNewProvModelsList([]);
+                  setNewProvProtocol('auto');
+                  setNewProvAuthHeader('auto');
+                  setNewProvNote('');
                 }}
                 className="space-y-3 rounded-xl border border-dashed border-slate-300 p-3.5 dark:border-slate-700"
               >
@@ -2925,6 +3139,7 @@ export function SettingsDrawer({
                     <button
                       key={preset.id}
                       type="button"
+                      data-testid={`provider-preset-btn-${preset.id}`}
                       onClick={() => applyPresetToNewForm(preset)}
                       title={preset.baseUrl}
                       className={`rounded-md border px-2 py-1 text-[0.6875rem] font-medium transition-colors ${
@@ -2937,6 +3152,12 @@ export function SettingsDrawer({
                     </button>
                   ))}
                 </div>
+
+                {newProvNote && (
+                  <p className="text-[0.6875rem] leading-relaxed text-slate-600 dark:text-slate-400">
+                    {newProvNote}
+                  </p>
+                )}
 
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   <input
@@ -2956,22 +3177,56 @@ export function SettingsDrawer({
                     className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
                 </div>
-                <input
-                  type="text"
-                  value={newProvUrl}
-                  onChange={(e) => setNewProvUrl(e.target.value)}
-                  placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
-                  aria-label="Base URL нового провайдера"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                />
-                <input
-                  type="password"
-                  value={newProvKey}
-                  onChange={(e) => setNewProvKey(e.target.value)}
-                  placeholder={newProvKeyHint}
-                  aria-label="API-ключ нового провайдера"
-                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                />
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <input
+                    type="text"
+                    value={newProvUrl}
+                    onChange={(e) => setNewProvUrl(e.target.value)}
+                    placeholder="https://generativelanguage.googleapis.com/v1beta/openai"
+                    aria-label="Base URL нового провайдера"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                  <input
+                    type="password"
+                    value={newProvKey}
+                    onChange={(e) => setNewProvKey(e.target.value)}
+                    placeholder={newProvKeyHint}
+                    aria-label="API-ключ нового провайдера"
+                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                  />
+                </div>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="flex flex-col gap-0.5 min-w-0">
+                    <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                      Протокол API
+                    </span>
+                    <AnimatedSelect<ProviderProtocolId>
+                      value={newProvProtocol}
+                      testId="new-provider-protocol-select"
+                      ariaLabel="Протокол API нового провайдера"
+                      searchable={false}
+                      size="xs"
+                      className="w-full"
+                      options={PROVIDER_PROTOCOL_OPTIONS}
+                      onChange={setNewProvProtocol}
+                    />
+                  </div>
+                  <div className="flex flex-col gap-0.5 min-w-0">
+                    <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                      Заголовок ключа
+                    </span>
+                    <AnimatedSelect<ProviderAuthHeader>
+                      value={newProvAuthHeader}
+                      testId="new-provider-auth-select"
+                      ariaLabel="Заголовок авторизации нового провайдера"
+                      searchable={false}
+                      size="xs"
+                      className="w-full"
+                      options={PROVIDER_AUTH_HEADER_OPTIONS}
+                      onChange={setNewProvAuthHeader}
+                    />
+                  </div>
+                </div>
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[0.6875rem]">
                   <span className="text-slate-600 dark:text-slate-400">
                     Окно контекста (n_ctx):

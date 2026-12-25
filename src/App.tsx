@@ -131,7 +131,9 @@ import type {
   PortableProjectSyncEntry,
   PreviewServerStatus,
   ProjectSession,
+  ProviderAuthHeader,
   ProviderConfig,
+  ProviderProtocolId,
   ModelModality,
   ModelModalityOverrides,
   ReasoningEffort,
@@ -5674,13 +5676,19 @@ export default function App() {
     providerId: string,
     baseUrlOverride?: string,
     apiKeyOverride?: string,
-    options?: { hard?: boolean },
+    options?: {
+      hard?: boolean;
+      protocolOverride?: ProviderProtocolId;
+      authHeaderOverride?: ProviderAuthHeader;
+    },
   ): Promise<string> => {
     const target = providers.find((p) => p.id === providerId);
     if (!target) throw new Error('Провайдер не найден');
     const isHard = Boolean(options?.hard);
     const urlToUse = baseUrlOverride?.trim() || target.baseUrl;
     const trimmedKey = apiKeyOverride?.trim() || '';
+    const protocolToUse = options?.protocolOverride ?? target.protocol;
+    const authHeaderToUse = options?.authHeaderOverride ?? target.authHeader;
 
     const applyCapabilityRefresh = (
       activeModels: string[],
@@ -5726,16 +5734,31 @@ export default function App() {
         providerId,
         baseUrlOverride: urlToUse,
         apiKeyOverride: trimmedKey || null,
+        protocolOverride: protocolToUse ?? null,
+        authHeaderOverride: authHeaderToUse ?? null,
       });
       if (!updatedRust) throw new Error('Backend не вернул список моделей');
       const mapped = mapRustProviderToUi(updatedRust);
-      setProviders((prev) => prev.map((p) => (p.id === providerId ? mapped : p)));
+      setProviders((prev) =>
+        prev.map((p) =>
+          p.id === providerId
+            ? {
+                ...mapped,
+                favoriteModels: mapped.favoriteModels?.length
+                  ? mapped.favoriteModels
+                  : p.favoriteModels,
+              }
+            : p,
+        ),
+      );
       const details = await invokeBackend<{
         model_meta?: DiscoveredModelMeta[];
       }>('discover_provider_details', {
         providerId,
         baseUrlOverride: urlToUse,
         apiKeyOverride: trimmedKey || null,
+        protocolOverride: protocolToUse ?? null,
+        authHeaderOverride: authHeaderToUse ?? null,
       }).catch(() => null);
       const metaList: DiscoveredModelMeta[] = (details?.model_meta ?? []).map((m) => ({
         id: m.id,
@@ -5762,13 +5785,18 @@ export default function App() {
     }
 
     const sessionKey = trimmedKey || previewKeysRef.current.get(providerId);
-    const result = await fetchProviderModelsWeb(urlToUse, sessionKey);
+    const result = await fetchProviderModelsWeb(urlToUse, sessionKey, {
+      protocol: protocolToUse,
+      authHeader: authHeaderToUse,
+    });
     const savedUrl = result.resolvedUrl || urlToUse;
     const updatedTarget: ProviderConfig = {
       ...target,
       baseUrl: savedUrl,
       models: result.models,
       contextLength: result.contextLength ?? target.contextLength,
+      protocol: protocolToUse ?? target.protocol,
+      authHeader: authHeaderToUse ?? target.authHeader,
     };
     setProviders((prev) =>
       prev.map((p) => (p.id === providerId ? updatedTarget : p)),

@@ -318,8 +318,10 @@ async fn refresh_provider_models(
     provider_id: String,
     base_url_override: Option<String>,
     api_key_override: Option<String>,
+    protocol_override: Option<String>,
+    auth_header_override: Option<String>,
 ) -> Result<ProviderConfig, String> {
-    let (base_url, api_key) = {
+    let (base_url, api_key, protocol, auth_header) = {
         let guard = state.read().await;
         let prov = guard
             .providers
@@ -333,11 +335,24 @@ async fn refresh_provider_models(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| guard.get_provider_api_key(&provider_id));
-        (url, key)
+        let proto = protocol_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prov.protocol.clone());
+        let auth = auth_header_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prov.auth_header.clone());
+        (url, key, proto, auth)
     };
 
     let client = LlmHttpClient::new(60).map_err(|e| e.to_string())?;
-    let discovery = client.discover_provider(&base_url, api_key.as_deref()).await?;
+    let discovery = client
+        .discover_provider(
+            &base_url,
+            api_key.as_deref(),
+            protocol.as_deref(),
+            auth_header.as_deref(),
+        )
+        .await?;
 
     let mut guard = state.write().await;
     let prov = guard
@@ -346,6 +361,12 @@ async fn refresh_provider_models(
         .find(|p| p.id == provider_id)
         .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
     prov.base_url = base_url;
+    if let Some(p) = protocol {
+        prov.protocol = if p == "auto" { None } else { Some(p) };
+    }
+    if let Some(a) = auth_header {
+        prov.auth_header = if a == "auto" { None } else { Some(a) };
+    }
     prov.models = discovery.models;
     if let Some(ctx) = discovery.context_length {
         prov.context_length = ctx;
@@ -365,8 +386,10 @@ async fn discover_provider_details(
     provider_id: String,
     base_url_override: Option<String>,
     api_key_override: Option<String>,
+    protocol_override: Option<String>,
+    auth_header_override: Option<String>,
 ) -> Result<llm::client::ProviderDiscovery, String> {
-    let (base_url, api_key) = {
+    let (base_url, api_key, protocol, auth_header) = {
         let guard = state.read().await;
         let prov = guard
             .providers
@@ -380,10 +403,23 @@ async fn discover_provider_details(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .or_else(|| guard.get_provider_api_key(&provider_id));
-        (url, key)
+        let proto = protocol_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prov.protocol.clone());
+        let auth = auth_header_override
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| prov.auth_header.clone());
+        (url, key, proto, auth)
     };
     let client = LlmHttpClient::new(60).map_err(|e| e.to_string())?;
-    client.discover_provider(&base_url, api_key.as_deref()).await
+    client
+        .discover_provider(
+            &base_url,
+            api_key.as_deref(),
+            protocol.as_deref(),
+            auth_header.as_deref(),
+        )
+        .await
 }
 
 #[tauri::command]
@@ -425,7 +461,7 @@ async fn transcribe_audio_api(
     language: Option<String>,
 ) -> Result<String, String> {
     use base64::Engine as _;
-    let (base_url, api_key) = {
+    let (base_url, api_key, protocol, auth_header) = {
         let guard = state.read().await;
         let prov = guard
             .providers
@@ -433,7 +469,12 @@ async fn transcribe_audio_api(
             .find(|p| p.id == provider_id)
             .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
         let key = guard.get_provider_api_key(&provider_id);
-        (prov.base_url.clone(), key)
+        (
+            prov.base_url.clone(),
+            key,
+            prov.protocol.clone(),
+            prov.auth_header.clone(),
+        )
     };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(audio_base64.trim())
@@ -443,6 +484,8 @@ async fn transcribe_audio_api(
         .transcribe_audio(
             &base_url,
             api_key.as_deref(),
+            protocol.as_deref(),
+            auth_header.as_deref(),
             &model,
             &file_name,
             mime_type.as_deref(),
@@ -578,7 +621,7 @@ async fn ocr_image_api(
     image_base64: String,
     prompt: Option<String>,
 ) -> Result<String, String> {
-    let (base_url, api_key) = {
+    let (base_url, api_key, protocol, auth_header) = {
         let guard = state.read().await;
         let prov = guard
             .providers
@@ -586,13 +629,20 @@ async fn ocr_image_api(
             .find(|p| p.id == provider_id)
             .ok_or_else(|| format!("Provider not found: {provider_id}"))?;
         let key = guard.get_provider_api_key(&provider_id);
-        (prov.base_url.clone(), key)
+        (
+            prov.base_url.clone(),
+            key,
+            prov.protocol.clone(),
+            prov.auth_header.clone(),
+        )
     };
     let client = LlmHttpClient::new(180).map_err(|e| e.to_string())?;
     client
         .ocr_image_api(
             &base_url,
             api_key.as_deref(),
+            protocol.as_deref(),
+            auth_header.as_deref(),
             &model,
             mime_type.as_deref(),
             &image_base64,
@@ -722,7 +772,7 @@ async fn start_llm_stream(
 ) -> Result<StartStreamResponse, String> {
     let request_id = format!("req-{}", Uuid::new_v4());
 
-    let (base_url, api_key, timeout_secs, active_requests, keep_awake_active) = {
+    let (base_url, api_key, protocol, auth_header, timeout_secs, active_requests, keep_awake_active) = {
         let mut guard = state.write().await;
         let provider = guard
             .providers
@@ -744,6 +794,8 @@ async fn start_llm_stream(
         (
             provider.base_url,
             key,
+            provider.protocol,
+            provider.auth_header,
             timeout_secs,
             active,
             guard.keep_awake.is_active(),
@@ -766,6 +818,8 @@ async fn start_llm_stream(
                     .stream_chat_completion(
                         &base_url,
                         api_key.as_deref(),
+                        protocol.as_deref(),
+                        auth_header.as_deref(),
                         &model,
                         &messages,
                         reasoning_effort.as_deref(),

@@ -30,6 +30,8 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             context_length: 32768,
             reasoning_efforts: vec!["none".into(), "low".into(), "medium".into()],
             status: ProviderStatus::Ok,
+            protocol: None,
+            auth_header: None,
         },
         ProviderConfig {
             id: "llama-swap".to_string(),
@@ -51,6 +53,8 @@ pub fn default_providers() -> Vec<ProviderConfig> {
                 "high".into(),
             ],
             status: ProviderStatus::Ok,
+            protocol: None,
+            auth_header: None,
         },
         ProviderConfig {
             id: "ollama".to_string(),
@@ -64,6 +68,8 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             context_length: 32768,
             reasoning_efforts: vec!["none".into(), "medium".into()],
             status: ProviderStatus::Ok,
+            protocol: None,
+            auth_header: None,
         },
         ProviderConfig {
             id: "openrouter".to_string(),
@@ -87,6 +93,8 @@ pub fn default_providers() -> Vec<ProviderConfig> {
                 "high".into(),
             ],
             status: ProviderStatus::Ok,
+            protocol: None,
+            auth_header: None,
         },
         ProviderConfig {
             id: "openai".to_string(),
@@ -100,6 +108,8 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             context_length: 128000,
             reasoning_efforts: vec!["low".into(), "medium".into(), "high".into()],
             status: ProviderStatus::Ok,
+            protocol: None,
+            auth_header: None,
         },
         ProviderConfig {
             id: "anthropic".to_string(),
@@ -113,6 +123,8 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             context_length: 200000,
             reasoning_efforts: vec!["none".into(), "medium".into(), "high".into()],
             status: ProviderStatus::Ok,
+            protocol: None,
+            auth_header: None,
         },
         ProviderConfig {
             id: "gemini".to_string(),
@@ -126,6 +138,8 @@ pub fn default_providers() -> Vec<ProviderConfig> {
             context_length: 1048576,
             reasoning_efforts: vec!["none".into(), "low".into(), "medium".into(), "high".into()],
             status: ProviderStatus::Ok,
+            protocol: None,
+            auth_header: None,
         },
     ]
 }

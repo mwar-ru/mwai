@@ -2,7 +2,9 @@ import type {
   AttachmentItem,
   MessageItem,
   MessageUsageDetails,
+  ProviderAuthHeader,
   ProviderConfig,
+  ProviderProtocolId,
   ReasoningEffort,
 } from '../types/mwai';
 import { mapAttachmentsToLlmPayloads, type LlmAttachmentPayload } from './attachmentsSearch';
@@ -75,6 +77,8 @@ export interface RustProviderConfig {
   context_length: number;
   reasoning_efforts: string[];
   status: 'ok' | 'limit' | 'unavailable';
+  protocol?: string | null;
+  auth_header?: string | null;
 }
 
 export function mapRustUsageToUi(
@@ -144,6 +148,7 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
 
   const ctx =
     pickPositiveNum(rec.context_length) ??
+    pickPositiveNum(rec.context_window) ??
     pickPositiveNum(rec.inputTokenLimit) ??
     pickPositiveNum(rec.max_context_length) ??
     pickPositiveNum(rec.n_ctx_train) ??
@@ -279,6 +284,7 @@ function extractModelMetaFromEntry(rec: Record<string, unknown>, id: string): Di
   }
 
   if (typeof rec.supports_vision === 'boolean') supportsVision = rec.supports_vision;
+  if (typeof rec.vision === 'boolean') supportsVision = rec.vision;
   if (typeof rec.supports_audio === 'boolean') supportsAudio = rec.supports_audio;
   if (typeof rec.supports_video === 'boolean') supportsVideo = rec.supports_video;
   if (typeof rec.supports_pdf === 'boolean') supportsPdf = rec.supports_pdf;
@@ -322,46 +328,44 @@ export function parseModelsPayloadDetailed(payload: unknown): {
   if (!payload || typeof payload !== 'object') {
     return { models: [], modelDetails: [] };
   }
-  const obj = payload as Record<string, unknown>;
   const models: string[] = [];
   const modelDetails: DiscoveredModelMeta[] = [];
   let maxContext = 0;
 
-  if (Array.isArray(obj.data)) {
-    for (const item of obj.data) {
-      if (item && typeof item === 'object') {
-        const rec = item as Record<string, unknown>;
-        if (typeof rec.id === 'string') {
-          const id = stripModelPrefix(rec.id);
-          if (id && !models.includes(id)) {
-            models.push(id);
-            const meta = extractModelMetaFromEntry(rec, id);
-            modelDetails.push(meta);
-            if (meta.context_length && meta.context_length > maxContext) {
-              maxContext = meta.context_length;
-            }
-          }
+  const collectFromList = (list: unknown[], allowNameFallback: boolean) => {
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      if (rec.available === false) continue;
+      const rawId =
+        typeof rec.code === 'string' && rec.code.trim()
+          ? rec.code
+          : typeof rec.id === 'string' && rec.id.trim()
+            ? rec.id
+            : allowNameFallback && typeof rec.name === 'string'
+              ? rec.name
+              : '';
+      const id = stripModelPrefix(rawId);
+      if (id && !models.includes(id)) {
+        models.push(id);
+        const meta = extractModelMetaFromEntry(rec, id);
+        modelDetails.push(meta);
+        if (meta.context_length && meta.context_length > maxContext) {
+          maxContext = meta.context_length;
         }
       }
     }
-  }
+  };
 
-  if (models.length === 0 && Array.isArray(obj.models)) {
-    for (const item of obj.models) {
-      if (item && typeof item === 'object') {
-        const rec = item as Record<string, unknown>;
-        const raw =
-          typeof rec.name === 'string' ? rec.name : typeof rec.id === 'string' ? rec.id : '';
-        const clean = stripModelPrefix(raw);
-        if (clean && !models.includes(clean)) {
-          models.push(clean);
-          const meta = extractModelMetaFromEntry(rec, clean);
-          modelDetails.push(meta);
-          if (meta.context_length && meta.context_length > maxContext) {
-            maxContext = meta.context_length;
-          }
-        }
-      }
+  if (Array.isArray(payload)) {
+    collectFromList(payload, true);
+  } else {
+    const obj = payload as Record<string, unknown>;
+    if (Array.isArray(obj.data)) {
+      collectFromList(obj.data, false);
+    }
+    if (models.length === 0 && Array.isArray(obj.models)) {
+      collectFromList(obj.models, true);
     }
   }
 
@@ -510,6 +514,8 @@ export function mapRustProviderToUi(rp: RustProviderConfig): ProviderConfig {
       : ['none', 'medium', 'high']) as ReasoningEffort[],
     status: rp.status,
     timeoutSec: 300,
+    protocol: (rp.protocol || 'auto') as ProviderProtocolId,
+    authHeader: (rp.auth_header || 'auto') as ProviderAuthHeader,
   };
 }
 
@@ -526,12 +532,18 @@ export function mapUiProviderToRust(p: ProviderConfig): RustProviderConfig {
     context_length: p.contextLength,
     reasoning_efforts: p.reasoningEfforts,
     status: p.status,
+    protocol: p.protocol && p.protocol !== 'auto' ? p.protocol : null,
+    auth_header: p.authHeader && p.authHeader !== 'auto' ? p.authHeader : null,
   };
 }
 
 export async function fetchProviderModelsWeb(
   baseUrl: string,
   apiKey?: string,
+  options?: {
+    protocol?: ProviderProtocolId | null;
+    authHeader?: ProviderAuthHeader | null;
+  },
 ): Promise<{
   models: string[];
   modelDetails?: DiscoveredModelMeta[];
@@ -543,7 +555,7 @@ export async function fetchProviderModelsWeb(
     throw new Error('Некорректный Base URL (ожидается http:// или https://)');
   }
   const hasKey = Boolean(apiKey?.trim());
-  const candidates = buildModelsRequestCandidates(normalized, apiKey);
+  const candidates = buildModelsRequestCandidates(normalized, apiKey, options);
   let lastError = 'Не удалось загрузить список моделей';
 
   for (const candidate of candidates) {
@@ -563,7 +575,7 @@ export async function fetchProviderModelsWeb(
       }
       const resolvedUrl = candidate.url
         .replace(/\/api\/tags$/i, '/v1')
-        .replace(/\/models$/i, '');
+        .replace(/\/models(?:\?.*)?$/i, '');
       return {
         models: detailed.models,
         modelDetails: detailed.modelDetails,
@@ -575,6 +587,9 @@ export async function fetchProviderModelsWeb(
     }
   }
 
-  throw new Error(formatProviderConnectionError(lastError, normalized, hasKey, true));
+  throw new Error(
+    formatProviderConnectionError(lastError, normalized, hasKey, true, options?.protocol),
+  );
 }
+
 

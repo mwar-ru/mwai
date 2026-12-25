@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildOpenAiMessages,
+  mapRustProviderToUi,
+  mapUiProviderToRust,
   maskApiKey,
   normalizeBaseUrl,
   parseModelsPayload,
@@ -172,4 +174,58 @@ test('buildOpenAiMessages keeps key args on large tool calls and retains outputT
   assert.match(msgs[4].content, /RECENT_2_MARKER/);
   assert.match(msgs[6].content, /RECENT_3_MARKER/);
   assert.match(msgs[8].content, /RECENT_4_MARKER/);
+});
+
+test('parseModelsPayloadDetailed parses F5AI top-level array with code, available, context_window, and vision', () => {
+  const res = parseModelsPayloadDetailed([
+    {
+      code: 'gpt-5-mini',
+      name: 'GPT-5 Mini',
+      available: true,
+      vision: true,
+      context_window: 400000,
+    },
+    {
+      code: 'unavailable-model',
+      name: 'Disabled',
+      available: false,
+      context_window: 128000,
+    },
+    {
+      code: 'claude-sonnet-4',
+      name: 'Claude Sonnet 4',
+      available: true,
+      vision: false,
+      context_window: 200000,
+    },
+  ]);
+  assert.deepEqual(res.models, ['gpt-5-mini', 'claude-sonnet-4']);
+  assert.equal(res.contextLength, 400000);
+  assert.equal(res.modelDetails[0].supports_vision, true);
+  assert.equal(res.modelDetails[1].supports_vision, false);
+});
+
+test('mapUiProviderToRust and mapRustProviderToUi preserve protocol and authHeader fields', () => {
+  const rust = mapUiProviderToRust({
+    id: 'f5ai-1',
+    name: 'F5AI.ru',
+    baseUrl: 'https://api.f5ai.ru/v2',
+    isOnline: true,
+    allowParallel: true,
+    maxConcurrent: 3,
+    models: ['gpt-5-mini'],
+    favoriteModels: [],
+    contextLength: 128000,
+    reasoningEfforts: ['none', 'low', 'medium', 'high'],
+    status: 'ok',
+    timeoutSec: 300,
+    protocol: 'f5ai_v2',
+    authHeader: 'x-auth-token',
+  });
+  assert.equal(rust.protocol, 'f5ai_v2');
+  assert.equal(rust.auth_header, 'x-auth-token');
+
+  const ui = mapRustProviderToUi(rust);
+  assert.equal(ui.protocol, 'f5ai_v2');
+  assert.equal(ui.authHeader, 'x-auth-token');
 });

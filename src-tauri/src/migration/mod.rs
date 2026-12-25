@@ -160,6 +160,14 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                     "high".into(),
                 ],
                 status: ProviderStatus::Ok,
+                protocol: item
+                    .get("protocol")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
+                auth_header: item
+                    .get("auth_header")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string),
             });
             if !api_key.trim().is_empty() {
                 let _ = state.set_provider_api_key(&id, api_key);

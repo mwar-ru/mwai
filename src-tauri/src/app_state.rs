@@ -47,6 +47,10 @@ pub struct ProviderConfig {
     pub context_length: usize,
     pub reasoning_efforts: Vec<String>,
     pub status: ProviderStatus,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub auth_header: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

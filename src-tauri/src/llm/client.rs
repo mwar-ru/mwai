@@ -113,12 +113,34 @@ pub enum ProviderProtocol {
     GeminiNative,
     Anthropic,
     Ollama,
+    F5aiV2,
     OpenAiCompat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderAuthHeader {
+    Auto,
+    Bearer,
+    XAuthToken,
+    XApiKey,
+    XGoogApiKey,
+    None,
 }
 
 pub fn normalize_base_url(base_url: &str) -> String {
     let mut url = base_url.trim().trim_end_matches('/').to_string();
-    for suffix in ["/chat/completions", "/messages", "/models", "/api/tags"] {
+    if let Some(q_idx) = url.to_ascii_lowercase().find("/models?") {
+        url.truncate(q_idx);
+        url = url.trim_end_matches('/').to_string();
+    }
+    for suffix in [
+        "/chat/completions",
+        "/responses",
+        "/conversations",
+        "/messages",
+        "/models",
+        "/api/tags",
+    ] {
         if url.len() >= suffix.len() && url[url.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
             url.truncate(url.len() - suffix.len());
             url = url.trim_end_matches('/').to_string();
@@ -133,13 +155,17 @@ pub fn normalize_base_url(base_url: &str) -> String {
         || lower == "http://generativelanguage.googleapis.com"
     {
         url.push_str("/v1beta/openai");
+    } else if lower == "https://api.f5ai.ru" || lower == "http://api.f5ai.ru" {
+        url.push_str("/v2");
     }
     url
 }
 
 pub fn detect_protocol(base_url: &str) -> ProviderProtocol {
     let lower = normalize_base_url(base_url).to_ascii_lowercase();
-    if lower.contains("generativelanguage.googleapis.com") {
+    if lower.contains("api.f5ai.ru") {
+        ProviderProtocol::F5aiV2
+    } else if lower.contains("generativelanguage.googleapis.com") {
         if lower.contains("/openai") {
             ProviderProtocol::GeminiOpenAi
         } else {
@@ -152,6 +178,72 @@ pub fn detect_protocol(base_url: &str) -> ProviderProtocol {
     } else {
         ProviderProtocol::OpenAiCompat
     }
+}
+
+pub fn resolve_protocol(base_url: &str, protocol_override: Option<&str>) -> ProviderProtocol {
+    match protocol_override
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("f5ai_v2") => ProviderProtocol::F5aiV2,
+        Some("gemini_openai") => ProviderProtocol::GeminiOpenAi,
+        Some("gemini_native") => ProviderProtocol::GeminiNative,
+        Some("anthropic") => ProviderProtocol::Anthropic,
+        Some("ollama") => ProviderProtocol::Ollama,
+        Some("openai_compat") => ProviderProtocol::OpenAiCompat,
+        _ => detect_protocol(base_url),
+    }
+}
+
+pub fn resolve_auth_header(
+    protocol: ProviderProtocol,
+    auth_override: Option<&str>,
+) -> ProviderAuthHeader {
+    match auth_override
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("bearer") => ProviderAuthHeader::Bearer,
+        Some("x-auth-token") => ProviderAuthHeader::XAuthToken,
+        Some("x-api-key") => ProviderAuthHeader::XApiKey,
+        Some("x-goog-api-key") => ProviderAuthHeader::XGoogApiKey,
+        Some("none") => ProviderAuthHeader::None,
+        _ => match protocol {
+            ProviderProtocol::F5aiV2 => ProviderAuthHeader::XAuthToken,
+            ProviderProtocol::GeminiNative => ProviderAuthHeader::XGoogApiKey,
+            ProviderProtocol::Anthropic => ProviderAuthHeader::XApiKey,
+            _ => ProviderAuthHeader::Bearer,
+        },
+    }
+}
+
+fn apply_auth_headers(
+    mut req: reqwest::RequestBuilder,
+    protocol: ProviderProtocol,
+    auth_header: ProviderAuthHeader,
+    api_key: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if protocol == ProviderProtocol::Anthropic {
+        req = req.header("anthropic-version", "2023-06-01");
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        match auth_header {
+            ProviderAuthHeader::None => {}
+            ProviderAuthHeader::XAuthToken => {
+                req = req.header("X-Auth-Token", key);
+            }
+            ProviderAuthHeader::XApiKey => {
+                req = req.header("x-api-key", key);
+            }
+            ProviderAuthHeader::XGoogApiKey => {
+                req = req.header("x-goog-api-key", key);
+            }
+            ProviderAuthHeader::Bearer | ProviderAuthHeader::Auto => {
+                req = req.bearer_auth(key);
+            }
+        }
+    }
+    req
 }
 
 pub fn strip_model_prefix(raw: &str) -> String {
@@ -175,6 +267,7 @@ pub fn should_retry_without_optional_fields(status: reqwest::StatusCode, body: &
         || lower.contains("temperature")
         || lower.contains("top_p")
         || lower.contains("max_tokens")
+        || lower.contains("max_output_tokens")
         || lower.contains("unknown name")
         || lower.contains("unknown field")
         || lower.contains("unrecognized")
@@ -183,47 +276,55 @@ pub fn should_retry_without_optional_fields(status: reqwest::StatusCode, body: &
 
 pub fn parse_models_json(body: &serde_json::Value) -> Vec<String> {
     let mut out = Vec::new();
-    if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+    let collect_items = |arr: &Vec<serde_json::Value>, allow_name_fallback: bool, out: &mut Vec<String>| {
         for item in arr {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+            if item.get("available").and_then(|v| v.as_bool()) == Some(false) {
+                continue;
+            }
+            let raw = item
+                .get("code")
+                .or_else(|| item.get("id"))
+                .or_else(|| if allow_name_fallback { item.get("name") } else { None })
+                .and_then(|v| v.as_str());
+            if let Some(id) = raw {
                 let clean = strip_model_prefix(id);
                 if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
                     out.push(clean);
                 }
             }
         }
+    };
+
+    if let Some(arr) = body.as_array() {
+        collect_items(arr, true, &mut out);
+        return out;
+    }
+    if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+        collect_items(arr, false, &mut out);
     }
     if out.is_empty() {
         if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
-            for item in arr {
-                let name = item
-                    .get("name")
-                    .or_else(|| item.get("id"))
-                    .and_then(|v| v.as_str());
-                if let Some(n) = name {
-                    let clean = strip_model_prefix(n);
-                    if !clean.is_empty() && !out.iter().any(|x| x == &clean) {
-                        out.push(clean);
-                    }
-                }
-            }
+            collect_items(arr, true, &mut out);
         }
     }
     out
 }
 
 pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMeta> {
-    let arr = body
-        .get("data")
-        .and_then(|v| v.as_array())
-        .or_else(|| body.get("models").and_then(|v| v.as_array()));
-    let Some(items) = arr else {
+    let (items, allow_name_fallback) = if let Some(arr) = body.as_array() {
+        (arr, true)
+    } else if let Some(arr) = body.get("data").and_then(|v| v.as_array()) {
+        (arr, false)
+    } else if let Some(arr) = body.get("models").and_then(|v| v.as_array()) {
+        (arr, true)
+    } else {
         return Vec::new();
     };
 
     let pick_ctx = |item: &serde_json::Value| -> Option<usize> {
         let candidates = [
             item.get("context_length").and_then(|v| v.as_u64()),
+            item.get("context_window").and_then(|v| v.as_u64()),
             item.get("max_context_length").and_then(|v| v.as_u64()),
             item.pointer("/meta/context_length").and_then(|v| v.as_u64()),
             item.pointer("/meta/max_context_length").and_then(|v| v.as_u64()),
@@ -240,9 +341,13 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
 
     let mut out = Vec::new();
     for item in items {
+        if item.get("available").and_then(|v| v.as_bool()) == Some(false) {
+            continue;
+        }
         let raw_id = item
-            .get("id")
-            .or_else(|| item.get("name"))
+            .get("code")
+            .or_else(|| item.get("id"))
+            .or_else(|| if allow_name_fallback { item.get("name") } else { None })
             .and_then(|v| v.as_str());
         let Some(raw_id) = raw_id else {
             continue;
@@ -393,6 +498,9 @@ pub fn parse_models_meta_json(body: &serde_json::Value) -> Vec<DiscoveredModelMe
             }
         }
         if let Some(b) = item.get("supports_vision").and_then(|v| v.as_bool()) {
+            supports_vision = Some(b);
+        }
+        if let Some(b) = item.get("vision").and_then(|v| v.as_bool()) {
             supports_vision = Some(b);
         }
         if let Some(b) = item.get("supports_audio").and_then(|v| v.as_bool()) {
@@ -690,6 +798,82 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
                 delta.usage_tokens = Some(out_tok as usize);
                 has_usage = true;
             }
+        } else if ev_type == "response.output_text.delta" {
+            if let Some(t) = json.get("delta").and_then(|v| v.as_str()) {
+                delta.content.push_str(t);
+            }
+        } else if ev_type == "response.reasoning_summary_text.delta"
+            || ev_type == "response.reasoning_text.delta"
+            || ev_type == "response.reasoning.delta"
+        {
+            if let Some(t) = json.get("delta").and_then(|v| v.as_str()) {
+                delta.reasoning.push_str(t);
+            }
+        } else if ev_type == "response.completed"
+            || ev_type == "response.incomplete"
+            || ev_type == "response.failed"
+            || ev_type == "response.cancelled"
+        {
+            if let Some(resp_obj) = json.get("response") {
+                if let Some(ru) = resp_obj.get("usage").and_then(|v| v.as_object()) {
+                    if let Some(v) = ru.get("input_tokens").and_then(|v| v.as_u64()) {
+                        usage.input_tokens = Some(v as usize);
+                        has_usage = true;
+                    }
+                    if let Some(v) = ru.get("output_tokens").and_then(|v| v.as_u64()) {
+                        usage.output_tokens = Some(v as usize);
+                        has_usage = true;
+                    }
+                    if let Some(v) = ru.get("total_tokens").and_then(|v| v.as_u64()) {
+                        usage.total_tokens = Some(v as usize);
+                        delta.usage_tokens = Some(v as usize);
+                        has_usage = true;
+                    }
+                    if let Some(v) = resp_obj
+                        .pointer("/usage/output_tokens_details/reasoning_tokens")
+                        .or_else(|| ru.get("reasoning_tokens"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        usage.reasoning_tokens = Some(v as usize);
+                        has_usage = true;
+                    }
+                    if let Some(v) = resp_obj
+                        .pointer("/usage/input_tokens_details/cached_tokens")
+                        .and_then(|v| v.as_u64())
+                    {
+                        usage.cached_input_tokens = Some(v as usize);
+                        has_usage = true;
+                    }
+                }
+                if ev_type == "response.failed"
+                    || resp_obj.get("status").and_then(|v| v.as_str()) == Some("failed")
+                {
+                    if let Some(err_val) = resp_obj.get("error").filter(|v| !v.is_null()) {
+                        let msg = err_val
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| err_val.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| err_val.to_string());
+                        if !msg.is_empty() {
+                            delta.error = Some(msg);
+                        }
+                    } else {
+                        delta.error = Some("F5AI response failed".to_string());
+                    }
+                } else {
+                    let mapped_reason = match resp_obj.get("status").and_then(|v| v.as_str()) {
+                        Some("incomplete") => "length",
+                        Some("cancelled") => "cancelled",
+                        _ => "stop",
+                    };
+                    delta.finish_reason = Some(mapped_reason.to_string());
+                    usage.finish_reason = Some(mapped_reason.to_string());
+                    has_usage = true;
+                }
+            }
         } else if ev_type == "message_stop" {
             if usage.finish_reason.is_none() {
                 usage.finish_reason = Some("end_turn".to_string());
@@ -699,7 +883,41 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         }
     }
 
-    // 7. Ollama NDJSON chat chunk shape
+    // 6b. Non-streaming F5AI / OpenAI Responses JSON object fallback
+    if json.get("type").is_none()
+        && (json.get("object").and_then(|v| v.as_str()) == Some("response")
+            || (json.get("output").and_then(|v| v.as_array()).is_some()
+                && json.get("status").is_some()))
+    {
+        if let Some(output_arr) = json.get("output").and_then(|v| v.as_array()) {
+            for item in output_arr {
+                if let Some(content_arr) = item.get("content").and_then(|v| v.as_array()) {
+                    for part in content_arr {
+                        if part.get("type").and_then(|v| v.as_str()) == Some("output_text")
+                            || part.get("type").and_then(|v| v.as_str()) == Some("text")
+                        {
+                            if let Some(txt) = part.get("text").and_then(|v| v.as_str()) {
+                                delta.content.push_str(txt);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(st) = json.get("status").and_then(|v| v.as_str()) {
+            let reason = match st {
+                "incomplete" => "length",
+                "cancelled" => "cancelled",
+                "failed" => "error",
+                _ => "stop",
+            };
+            delta.finish_reason = Some(reason.to_string());
+            usage.finish_reason = Some(reason.to_string());
+            has_usage = true;
+        }
+    }
+
+    // 7. Ollama NDJSON chat chunk & F5AI legacy /v2/chat/completions root message shape
     if json.get("done").and_then(|v| v.as_bool()) == Some(true) {
         let reason = json
             .get("done_reason")
@@ -709,6 +927,16 @@ pub fn parse_sse_chunk(data_payload: &str) -> Option<StreamDelta> {
         delta.finish_reason = Some(reason.to_string());
         usage.finish_reason = Some(reason.to_string());
         has_usage = true;
+    } else if json.get("message").is_some() {
+        if let Some(fr) = json
+            .get("finish_reason")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            delta.finish_reason = Some(fr.to_string());
+            usage.finish_reason = Some(fr.to_string());
+            has_usage = true;
+        }
     }
     if let Some(msg) = json.get("message").and_then(|v| v.as_object()) {
         if let Some(c) = msg.get("content").and_then(|v| v.as_str()) {
@@ -1087,6 +1315,105 @@ fn build_anthropic_payload(
     payload
 }
 
+fn build_f5ai_responses_payload(
+    model: &str,
+    messages: &[LlmMessageInput],
+    reasoning_effort: Option<&str>,
+    generation_params: Option<&GenerationParamsInput>,
+) -> serde_json::Value {
+    let mut instructions = Vec::new();
+    let mut input_items = Vec::new();
+
+    for m in messages {
+        if m.role == "system" {
+            if !m.content.trim().is_empty() {
+                instructions.push(m.content.clone());
+            }
+            continue;
+        }
+
+        let role = if m.role == "assistant" { "assistant" } else { "user" };
+        let text_type = if role == "assistant" { "output_text" } else { "input_text" };
+        let combined_text = compose_text_with_file_attachments(m);
+        let mut content_parts = Vec::new();
+
+        if !combined_text.trim().is_empty() || m.attachments.is_empty() {
+            content_parts.push(serde_json::json!({
+                "type": text_type,
+                "text": combined_text
+            }));
+        }
+
+        for att in &m.attachments {
+            if att.kind == "image" {
+                if let Some(b64) = att.data_base64.as_deref().filter(|s| !s.is_empty()) {
+                    let mime = att
+                        .mime_type
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("image/png");
+                    content_parts.push(serde_json::json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{mime};base64,{b64}")
+                    }));
+                }
+            }
+        }
+
+        input_items.push(serde_json::json!({
+            "type": "message",
+            "role": role,
+            "content": content_parts
+        }));
+    }
+
+    let mut payload = serde_json::json!({
+        "model": model,
+        "input": input_items,
+        "background": false,
+        "stream": true
+    });
+
+    if let Some(obj) = payload.as_object_mut() {
+        if !instructions.is_empty() {
+            obj.insert(
+                "instructions".to_string(),
+                serde_json::Value::String(instructions.join("\n\n")),
+            );
+        }
+        if let Some(effort) = reasoning_effort.map(str::trim).filter(|e| !e.is_empty()) {
+            if !effort.eq_ignore_ascii_case("none") {
+                let mapped = if effort.eq_ignore_ascii_case("xhigh") || effort.eq_ignore_ascii_case("max") {
+                    "high"
+                } else {
+                    effort
+                };
+                obj.insert(
+                    "reasoning_effort".to_string(),
+                    serde_json::Value::String(mapped.to_string()),
+                );
+            }
+        }
+        if let Some(gp) = generation_params {
+            if let Some(t) = gp.temperature {
+                if let Some(n) = serde_json::Number::from_f64((t as f64).clamp(0.0, 2.0)) {
+                    obj.insert("temperature".to_string(), serde_json::Value::Number(n));
+                }
+            }
+            if let Some(tp) = gp.top_p {
+                if let Some(n) = serde_json::Number::from_f64((tp as f64).clamp(0.05, 1.0)) {
+                    obj.insert("top_p".to_string(), serde_json::Value::Number(n));
+                }
+            }
+            if let Some(mt) = gp.max_tokens.filter(|v| *v > 0) {
+                obj.insert("max_output_tokens".to_string(), serde_json::json!(mt));
+            }
+        }
+    }
+
+    payload
+}
+
 pub struct LlmHttpClient {
     http: Client,
     pub timeout_secs: u64,
@@ -1266,31 +1593,15 @@ impl LlmHttpClient {
         &self,
         url: &str,
         protocol: ProviderProtocol,
+        auth_header: ProviderAuthHeader,
         api_key: Option<&str>,
     ) -> Result<(Vec<String>, Vec<DiscoveredModelMeta>), String> {
-        let mut req = self
+        let req = self
             .http
             .get(url)
             .header("Accept", "application/json")
             .timeout(Duration::from_secs(15));
-
-        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            match protocol {
-                ProviderProtocol::GeminiNative => {
-                    req = req.header("x-goog-api-key", key);
-                }
-                ProviderProtocol::Anthropic => {
-                    req = req
-                        .header("x-api-key", key)
-                        .header("anthropic-version", "2023-06-01");
-                }
-                _ => {
-                    req = req.bearer_auth(key);
-                }
-            }
-        } else if protocol == ProviderProtocol::Anthropic {
-            req = req.header("anthropic-version", "2023-06-01");
-        }
+        let req = apply_auth_headers(req, protocol, auth_header, api_key);
 
         let resp = req
             .send()
@@ -1320,28 +1631,65 @@ impl LlmHttpClient {
         &self,
         base_url: &str,
         api_key: Option<&str>,
+        protocol_override: Option<&str>,
+        auth_override: Option<&str>,
     ) -> Result<(Vec<String>, Vec<DiscoveredModelMeta>), String> {
         let normalized = normalize_base_url(base_url);
         if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
             return Err("Некорректный Base URL (ожидается http:// или https://)".to_string());
         }
 
-        let protocol = detect_protocol(&normalized);
-        let mut candidates = vec![(format!("{normalized}/models"), protocol)];
+        let protocol = resolve_protocol(&normalized, protocol_override);
+        let auth_header = resolve_auth_header(protocol, auth_override);
+        let mut candidates: Vec<(String, ProviderProtocol, ProviderAuthHeader)> = Vec::new();
 
         match protocol {
-            ProviderProtocol::GeminiOpenAi => {
-                let native_base = normalized.trim_end_matches("/openai").trim_end_matches('/');
+            ProviderProtocol::F5aiV2 => {
                 candidates.push((
-                    format!("{native_base}/models"),
-                    ProviderProtocol::GeminiNative,
+                    format!("{normalized}/models?type=llm"),
+                    ProviderProtocol::F5aiV2,
+                    auth_header,
+                ));
+                candidates.push((
+                    format!("{normalized}/models"),
+                    ProviderProtocol::F5aiV2,
+                    auth_header,
                 ));
             }
+            ProviderProtocol::GeminiOpenAi => {
+                candidates.push((
+                    format!("{normalized}/models"),
+                    ProviderProtocol::GeminiOpenAi,
+                    auth_header,
+                ));
+                if auth_override.is_none() || auth_override == Some("auto") {
+                    let native_base = normalized.trim_end_matches("/openai").trim_end_matches('/');
+                    candidates.push((
+                        format!("{native_base}/models"),
+                        ProviderProtocol::GeminiNative,
+                        ProviderAuthHeader::XGoogApiKey,
+                    ));
+                }
+            }
             ProviderProtocol::Ollama => {
+                candidates.push((
+                    format!("{normalized}/models"),
+                    ProviderProtocol::Ollama,
+                    auth_header,
+                ));
                 let root = normalized.trim_end_matches("/v1").trim_end_matches('/');
-                candidates.push((format!("{root}/api/tags"), ProviderProtocol::Ollama));
+                candidates.push((
+                    format!("{root}/api/tags"),
+                    ProviderProtocol::Ollama,
+                    auth_header,
+                ));
             }
             ProviderProtocol::OpenAiCompat => {
+                candidates.push((
+                    format!("{normalized}/models"),
+                    ProviderProtocol::OpenAiCompat,
+                    auth_header,
+                ));
                 let lower = normalized.to_ascii_lowercase();
                 if !lower.contains("/v1")
                     && !lower.contains("/v2")
@@ -1351,15 +1699,21 @@ impl LlmHttpClient {
                     candidates.push((
                         format!("{normalized}/v1/models"),
                         ProviderProtocol::OpenAiCompat,
+                        auth_header,
                     ));
                 }
             }
-            _ => {}
+            _ => {
+                candidates.push((format!("{normalized}/models"), protocol, auth_header));
+            }
         }
 
         let mut last_err = String::from("Не удалось получить список моделей");
-        for (url, proto) in candidates {
-            match self.try_fetch_models_detailed_once(&url, proto, api_key).await {
+        for (url, proto, auth) in candidates {
+            match self
+                .try_fetch_models_detailed_once(&url, proto, auth, api_key)
+                .await
+            {
                 Ok(res) => return Ok(res),
                 Err(e) => last_err = e,
             }
@@ -1372,7 +1726,9 @@ impl LlmHttpClient {
         base_url: &str,
         api_key: Option<&str>,
     ) -> Result<Vec<String>, String> {
-        let (models, _) = self.fetch_models_detailed(base_url, api_key).await?;
+        let (models, _) = self
+            .fetch_models_detailed(base_url, api_key, None, None)
+            .await?;
         Ok(models)
     }
 
@@ -1380,8 +1736,12 @@ impl LlmHttpClient {
         &self,
         base_url: &str,
         api_key: Option<&str>,
+        protocol_override: Option<&str>,
+        auth_override: Option<&str>,
     ) -> Result<ProviderDiscovery, String> {
-        let (models, model_meta) = self.fetch_models_detailed(base_url, api_key).await?;
+        let (models, model_meta) = self
+            .fetch_models_detailed(base_url, api_key, protocol_override, auth_override)
+            .await?;
         let is_local = base_url.contains("127.0.0.1")
             || base_url.contains("localhost")
             || base_url.contains("192.168.")
@@ -1401,10 +1761,13 @@ impl LlmHttpClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn transcribe_audio(
         &self,
         base_url: &str,
         api_key: Option<&str>,
+        protocol_override: Option<&str>,
+        auth_override: Option<&str>,
         model: &str,
         file_name: &str,
         mime_type: Option<&str>,
@@ -1469,7 +1832,9 @@ impl LlmHttpClient {
         body.extend_from_slice(audio_bytes);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
-        let mut req = self
+        let protocol = resolve_protocol(&normalized, protocol_override);
+        let auth_header = resolve_auth_header(protocol, auth_override);
+        let req = self
             .http
             .post(&endpoint)
             .header(
@@ -1478,9 +1843,7 @@ impl LlmHttpClient {
             )
             .timeout(Duration::from_secs(180))
             .body(body);
-        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
-        }
+        let req = apply_auth_headers(req, protocol, auth_header, api_key);
 
         let resp = req
             .send()
@@ -1500,10 +1863,13 @@ impl LlmHttpClient {
         Ok(text_body.trim().to_string())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn ocr_image_api(
         &self,
         base_url: &str,
         api_key: Option<&str>,
+        protocol_override: Option<&str>,
+        auth_override: Option<&str>,
         model: &str,
         mime_type: Option<&str>,
         image_base64: &str,
@@ -1513,19 +1879,9 @@ impl LlmHttpClient {
         if !normalized.starts_with("http://") && !normalized.starts_with("https://") {
             return Err("Некорректный Base URL OCR-провайдера".to_string());
         }
+        let protocol = resolve_protocol(&normalized, protocol_override);
+        let auth_header = resolve_auth_header(protocol, auth_override);
         let lower = normalized.to_ascii_lowercase();
-        let endpoint = if lower.ends_with("/chat/completions") {
-            normalized.clone()
-        } else if lower.ends_with("/v1")
-            || lower.ends_with("/v2")
-            || lower.ends_with("/v4")
-            || lower.ends_with("/openai")
-        {
-            format!("{normalized}/chat/completions")
-        } else {
-            format!("{normalized}/v1/chat/completions")
-        };
-
         let mime = mime_type
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1537,30 +1893,65 @@ impl LlmHttpClient {
             prompt.trim()
         };
 
-        let payload = serde_json::json!({
-            "model": model.trim(),
-            "temperature": 0,
-            "max_tokens": 4096,
-            "messages": [
-                {
-                    "role": "user",
-                    "content": [
-                        { "type": "text", "text": prompt_text },
-                        { "type": "image_url", "image_url": { "url": data_url } }
+        let (endpoint, payload) = if protocol == ProviderProtocol::F5aiV2 {
+            (
+                format!("{normalized}/responses"),
+                serde_json::json!({
+                    "model": model.trim(),
+                    "background": false,
+                    "stream": false,
+                    "temperature": 0,
+                    "max_output_tokens": 4096,
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [
+                                { "type": "input_text", "text": prompt_text },
+                                { "type": "input_image", "image_url": data_url }
+                            ]
+                        }
                     ]
-                }
-            ]
-        });
+                }),
+            )
+        } else {
+            let ep = if lower.ends_with("/chat/completions") {
+                normalized.clone()
+            } else if lower.ends_with("/v1")
+                || lower.ends_with("/v2")
+                || lower.ends_with("/v4")
+                || lower.ends_with("/openai")
+            {
+                format!("{normalized}/chat/completions")
+            } else {
+                format!("{normalized}/v1/chat/completions")
+            };
+            (
+                ep,
+                serde_json::json!({
+                    "model": model.trim(),
+                    "temperature": 0,
+                    "max_tokens": 4096,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                { "type": "text", "text": prompt_text },
+                                { "type": "image_url", "image_url": { "url": data_url } }
+                            ]
+                        }
+                    ]
+                }),
+            )
+        };
 
-        let mut req = self
+        let req = self
             .http
             .post(&endpoint)
             .header("Content-Type", "application/json")
             .timeout(Duration::from_secs(180))
             .json(&payload);
-        if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-            req = req.bearer_auth(key);
-        }
+        let req = apply_auth_headers(req, protocol, auth_header, api_key);
 
         let resp = req
             .send()
@@ -1574,24 +1965,37 @@ impl LlmHttpClient {
         }
         let json: serde_json::Value = serde_json::from_str(&text_body)
             .map_err(|e| format!("Некорректный JSON-ответ от OCR {endpoint}: {e}"))?;
-        let raw_content = json
-            .get("choices")
-            .and_then(|c| c.get(0))
-            .and_then(|c0| c0.get("message"))
-            .and_then(|m| m.get("content"))
-            .map(|val| {
-                if let Some(s) = val.as_str() {
-                    s.to_string()
-                } else if let Some(arr) = val.as_array() {
+        let raw_content = if protocol == ProviderProtocol::F5aiV2 {
+            json.get("output")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
                     arr.iter()
+                        .filter_map(|item| item.get("content").and_then(|c| c.as_array()))
+                        .flatten()
                         .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
                         .collect::<Vec<_>>()
                         .join("")
-                } else {
-                    String::new()
-                }
-            })
-            .unwrap_or_default();
+                })
+                .unwrap_or_default()
+        } else {
+            json.get("choices")
+                .and_then(|c| c.get(0))
+                .and_then(|c0| c0.get("message"))
+                .and_then(|m| m.get("content"))
+                .map(|val| {
+                    if let Some(s) = val.as_str() {
+                        s.to_string()
+                    } else if let Some(arr) = val.as_array() {
+                        arr.iter()
+                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    } else {
+                        String::new()
+                    }
+                })
+                .unwrap_or_default()
+        };
 
         let think_re = regex::Regex::new(r"(?is)<think>.*?</think>").ok();
         let cleaned = if let Some(re) = think_re.as_ref() {
@@ -1607,6 +2011,8 @@ impl LlmHttpClient {
         &self,
         base_url: &str,
         api_key: Option<&str>,
+        protocol_override: Option<&str>,
+        auth_override: Option<&str>,
         model: &str,
         messages: &[LlmMessageInput],
         reasoning_effort: Option<&str>,
@@ -1618,7 +2024,8 @@ impl LlmHttpClient {
         F: FnMut(&StreamDelta),
     {
         let normalized = normalize_base_url(base_url);
-        let protocol = detect_protocol(&normalized);
+        let protocol = resolve_protocol(&normalized, protocol_override);
+        let auth_header = resolve_auth_header(protocol, auth_override);
         let clean_model = strip_model_prefix(model);
 
         let (url, initial_payload) = match protocol {
@@ -1629,6 +2036,15 @@ impl LlmHttpClient {
             ProviderProtocol::Anthropic => (
                 format!("{normalized}/messages"),
                 build_anthropic_payload(&clean_model, messages, generation_params),
+            ),
+            ProviderProtocol::F5aiV2 => (
+                format!("{normalized}/responses"),
+                build_f5ai_responses_payload(
+                    &clean_model,
+                    messages,
+                    reasoning_effort,
+                    generation_params,
+                ),
             ),
             _ => {
                 let mut payload = serde_json::json!({
@@ -1695,28 +2111,13 @@ impl LlmHttpClient {
         };
 
         let send_request = |body: &serde_json::Value| {
-            let mut req = self
+            let req = self
                 .http
                 .post(&url)
                 .header("Accept", "text/event-stream")
                 .header("Content-Type", "application/json")
                 .json(body);
-
-            if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
-                match protocol {
-                    ProviderProtocol::GeminiNative => {
-                        req = req.header("x-goog-api-key", key);
-                    }
-                    ProviderProtocol::Anthropic => {
-                        req = req
-                            .header("x-api-key", key)
-                            .header("anthropic-version", "2023-06-01");
-                    }
-                    _ => {
-                        req = req.bearer_auth(key);
-                    }
-                }
-            }
+            let req = apply_auth_headers(req, protocol, auth_header, api_key);
             req.send()
         };
 
@@ -1741,7 +2142,8 @@ impl LlmHttpClient {
                 || initial_payload.get("stream_options").is_some()
                 || initial_payload.get("temperature").is_some()
                 || initial_payload.get("top_p").is_some()
-                || initial_payload.get("max_tokens").is_some())
+                || initial_payload.get("max_tokens").is_some()
+                || initial_payload.get("max_output_tokens").is_some())
                 && should_retry_without_optional_fields(status, &text)
             {
                 let mut fallback_payload = initial_payload.clone();
@@ -1752,6 +2154,7 @@ impl LlmHttpClient {
                     obj.remove("temperature");
                     obj.remove("top_p");
                     obj.remove("max_tokens");
+                    obj.remove("max_output_tokens");
                 }
                 resp = tokio::select! {
                     _ = cancel_rx.wait_for(|v| *v) => {
@@ -2017,5 +2420,73 @@ mod tests {
         )
         .expect("usage");
         assert_eq!(clean_reason.finish_reason.as_deref(), Some("stop"));
+    }
+
+    #[test]
+    fn test_f5ai_protocol_auth_models_sse_and_payload() {
+        assert_eq!(
+            normalize_base_url("https://api.f5ai.ru/"),
+            "https://api.f5ai.ru/v2"
+        );
+        assert_eq!(
+            normalize_base_url("https://api.f5ai.ru/v2/models?type=llm"),
+            "https://api.f5ai.ru/v2"
+        );
+        assert_eq!(
+            detect_protocol("https://api.f5ai.ru/v2"),
+            ProviderProtocol::F5aiV2
+        );
+        assert_eq!(
+            resolve_protocol("https://custom.gateway/v2", Some("f5ai_v2")),
+            ProviderProtocol::F5aiV2
+        );
+        assert_eq!(
+            resolve_auth_header(ProviderProtocol::F5aiV2, None),
+            ProviderAuthHeader::XAuthToken
+        );
+        assert_eq!(
+            resolve_auth_header(ProviderProtocol::OpenAiCompat, Some("x-auth-token")),
+            ProviderAuthHeader::XAuthToken
+        );
+
+        let f5ai_models = serde_json::json!([
+            { "code": "gpt-5-mini", "available": true, "vision": true, "context_window": 400000 },
+            { "code": "hidden-model", "available": false, "vision": false, "context_window": 128000 }
+        ]);
+        assert_eq!(parse_models_json(&f5ai_models), vec!["gpt-5-mini"]);
+        let f5ai_meta = parse_models_meta_json(&f5ai_models);
+        assert_eq!(f5ai_meta.len(), 1);
+        assert_eq!(f5ai_meta[0].context_length, Some(400000));
+        assert_eq!(f5ai_meta[0].supports_vision, Some(true));
+
+        let delta_raw = r#"{"type":"response.output_text.delta","delta":"Привет"}"#;
+        let d = parse_sse_chunk(delta_raw).expect("f5ai text delta");
+        assert_eq!(d.content, "Привет");
+
+        let done_raw = r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":7,"total_tokens":19}}}"#;
+        let done = parse_sse_chunk(done_raw).expect("f5ai completed");
+        assert_eq!(done.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(done.usage_tokens, Some(19));
+
+        let msgs = vec![
+            LlmMessageInput {
+                role: "system".to_string(),
+                content: "You are concise.".to_string(),
+                attachments: vec![],
+            },
+            LlmMessageInput {
+                role: "user".to_string(),
+                content: "Hi".to_string(),
+                attachments: vec![],
+            },
+        ];
+        let payload = build_f5ai_responses_payload("gpt-5-mini", &msgs, Some("medium"), None);
+        assert_eq!(payload["model"], "gpt-5-mini");
+        assert_eq!(payload["background"], false);
+        assert_eq!(payload["stream"], true);
+        assert_eq!(payload["instructions"], "You are concise.");
+        assert_eq!(payload["reasoning_effort"], "medium");
+        assert_eq!(payload["input"][0]["type"], "message");
+        assert_eq!(payload["input"][0]["content"][0]["type"], "input_text");
     }
 }

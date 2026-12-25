@@ -43,7 +43,7 @@ export const TEMPLATE_VARIABLE_SETS: Record<TemplateContextKey, {
       { token: '{{url_line}}', key: 'url_line', label: 'Строка со ссылкой на событие / CI run', example: '🔗 https://github.com/...' },
       { token: '{{repo_url}}', key: 'repo_url', label: 'Прямая ссылка на репозиторий', example: 'https://github.com/mwar-ru/mwai' },
       { token: '{{repo_url_line}}', key: 'repo_url_line', label: 'Строка с прямой ссылкой на репозиторий', example: '📦 Репозиторий: https://github.com/mwar-ru/mwai' },
-      { token: '{{release_line}}', key: 'release_line', label: 'Заголовок и ссылка нового релиза (если есть)', example: '📦 Релиз v0.7.11 · https://github.com/.../releases/tag/v0.7.11' },
+      { token: '{{release_line}}', key: 'release_line', label: 'Заголовок и ссылка нового релиза (если есть)', example: '📦 Релиз v0.7.12 · https://github.com/.../releases/tag/v0.7.12' },
       { token: '{{release_notes}}', key: 'release_notes', label: 'Описание обновления (release notes, если включено)', example: '• Объединение CI + релиз...' },
       { token: '{{timestamp}}', key: 'timestamp', label: 'Время отправки (ЧЧ:ММ:СС)', example: '15:42:10' },
     ],

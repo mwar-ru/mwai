@@ -4,6 +4,21 @@ export type AppMode = 'chat' | 'agent';
 export type AgentPolicy = 'auto' | 'plan' | 'build' | 'watch';
 export type ReasoningEffort = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh';
 export type ProviderStatus = 'ok' | 'limit' | 'unavailable';
+export type ProviderProtocolId =
+  | 'auto'
+  | 'openai_compat'
+  | 'f5ai_v2'
+  | 'gemini_openai'
+  | 'gemini_native'
+  | 'anthropic'
+  | 'ollama';
+export type ProviderAuthHeader =
+  | 'auto'
+  | 'bearer'
+  | 'x-auth-token'
+  | 'x-api-key'
+  | 'x-goog-api-key'
+  | 'none';
 export type ThemeMode = 'dark' | 'light' | 'system';
 export type WallpaperStyle =
   | 'none'
@@ -64,6 +79,10 @@ export interface ProviderConfig {
   reasoningEfforts: ReasoningEffort[];
   status: ProviderStatus;
   timeoutSec: number;
+  /** Optional explicit API protocol override (defaults to URL auto-detection). */
+  protocol?: ProviderProtocolId;
+  /** Optional explicit HTTP auth header override (defaults to protocol default). */
+  authHeader?: ProviderAuthHeader;
 }
 
 export interface ToolCallTrace {
