@@ -372,14 +372,22 @@ export function formatWebSearchContext(response: WebSearchResponse): string {
 }
 
 export function simulatePreviewWebSearch(query: string): WebSearchResponse {
-  const clean = query.trim() || 'mwai';
+  const firstLine =
+    query
+      .split(/\r?\n/)
+      .map((line) => line.replace(/[`*_#<>]/g, ' ').replace(/\s+/g, ' ').trim())
+      .find((line) => line.length > 0) || 'mwai';
+  const clean =
+    firstLine.length > 64 ? `${firstLine.slice(0, 61).trimEnd()}...` : firstLine;
+  const urlQuery =
+    firstLine.length > 48 ? firstLine.slice(0, 48).trimEnd() : firstLine;
   return {
     query: clean,
     engine: 'DuckDuckGo (Превью)',
     hits: [
       {
         title: `Результаты поиска: ${clean}`,
-        url: `https://duckduckgo.com/?q=${encodeURIComponent(clean)}`,
+        url: `https://duckduckgo.com/?q=${encodeURIComponent(urlQuery)}`,
         snippet: `В собранном приложении Tauri v2 (Windows/Linux/Android) веб-поиск выполняется напрямую из Rust-бэкенда без CORS и без API-ключей.`,
       },
       {

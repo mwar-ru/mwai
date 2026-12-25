@@ -1,4 +1,9 @@
-import type { MessageItem, ProjectTaskPlan, ToolCallTrace } from '../types/mwai';
+import type {
+  AgentPolicy,
+  MessageItem,
+  ProjectTaskPlan,
+  ToolCallTrace,
+} from '../types/mwai';
 import { resolveActivePlanStepSummary } from './agentPlan';
 
 export interface StepActivityDescription {
@@ -159,6 +164,47 @@ function normalizeStableTopic(raw?: string | null, maxLen = 78): string | null {
   return compact.length > maxLen ? `${compact.slice(0, maxLen - 1)}…` : compact;
 }
 
+export function describeOffPlanDefault(params: {
+  phase: 'running' | 'done';
+  hasThinking: boolean;
+  policy?: AgentPolicy;
+  topic?: string | null;
+  planCompleted?: boolean;
+}): string {
+  const { phase, hasThinking, policy, topic, planCompleted = false } = params;
+  if (phase === 'running') {
+    if (hasThinking) {
+      if (topic) return `Модель размышляет: ${topic}`;
+      if (policy === 'plan') return 'Модель анализирует проект и формирует план…';
+      if (policy === 'build') return 'Модель продумывает реализацию и правки…';
+      if (policy === 'watch') return 'Модель анализирует изменения в режиме Watch…';
+      return 'Модель размышляет над задачей…';
+    }
+    if (topic) return `Модель работает по задаче: ${topic}`;
+    if (planCompleted) {
+      return policy === 'build'
+        ? 'Основной план выполнен — модель готовит дополнительную правку…'
+        : 'Основной план выполнен — модель выполняет внеплановый шаг…';
+    }
+    if (policy === 'plan') return 'Режим Plan: изучение проекта и подготовка плана…';
+    if (policy === 'build') return 'Режим Build: анализ файлов и подготовка правок…';
+    if (policy === 'watch') return 'Режим Watch: проверка состояния проекта и CI…';
+    return 'Модель изучает контекст проекта и готовит шаг…';
+  }
+
+  if (hasThinking) {
+    if (topic) return `Размышление модели: ${topic}`;
+    if (planCompleted) return 'Дополнительный анализ модели вне плана завершён';
+    return 'Модель завершила размышление над задачей';
+  }
+  if (topic) return `Промежуточный шаг анализа: ${topic}`;
+  if (planCompleted) return 'Дополнительный шаг после завершения плана выполнен';
+  if (policy === 'plan') return 'Промежуточный шаг исследования в режиме Plan выполнен';
+  if (policy === 'build') return 'Промежуточный шаг подготовки правок в режиме Build выполнен';
+  if (policy === 'watch') return 'Промежуточный шаг проверки в режиме Watch выполнен';
+  return 'Промежуточный шаг анализа модели завершён';
+}
+
 export function describeAgentStepActivity(params: {
   message: MessageItem;
   isStreaming: boolean;
@@ -166,8 +212,17 @@ export function describeAgentStepActivity(params: {
   activePlan?: ProjectTaskPlan | null;
   busyLabel?: string | null;
   taskTopic?: string | null;
+  projectPolicy?: AgentPolicy;
 }): StepActivityDescription | null {
-  const { message, isStreaming, isLatestMessage, activePlan, busyLabel, taskTopic } = params;
+  const {
+    message,
+    isStreaming,
+    isLatestMessage,
+    activePlan,
+    busyLabel,
+    taskTopic,
+    projectPolicy,
+  } = params;
   if (message.role !== 'assistant' || message.isSystemTrigger) return null;
 
   const isLiveCard = isStreaming && isLatestMessage;
@@ -203,11 +258,14 @@ export function describeAgentStepActivity(params: {
   }
 
   const activePlanStep = resolveActivePlanStepSummary(activePlan);
-  const stableSubject =
-    normalizeStableTopic(activePlanStep?.activeSubStep?.title, 82) ??
-    normalizeStableTopic(activePlanStep?.title, 82) ??
-    normalizeStableTopic(activePlan?.title, 82) ??
-    normalizeStableTopic(taskTopic, 82);
+  const planCompleted = Boolean(activePlan && activePlan.steps.length > 0 && !activePlanStep);
+  const stableTopic = normalizeStableTopic(taskTopic, 82);
+  const stableSubject = activePlanStep
+    ? normalizeStableTopic(activePlanStep.activeSubStep?.title, 82) ??
+      normalizeStableTopic(activePlanStep.title, 82) ??
+      normalizeStableTopic(activePlan?.title, 82) ??
+      stableTopic
+    : stableTopic;
   const hasThinking = Boolean(message.thinking && message.thinking.trim().length > 0);
 
   if (isLiveCard) {
@@ -215,10 +273,22 @@ export function describeAgentStepActivity(params: {
       return { text: busyLabel, phase: 'running' };
     }
     if (hasThinking) {
+      if (activePlanStep) {
+        return {
+          text: stableSubject
+            ? `Модель размышляет: ${stableSubject}`
+            : 'Модель размышляет над задачей…',
+          phase: 'running',
+        };
+      }
       return {
-        text: stableSubject
-          ? `Модель размышляет: ${stableSubject}`
-          : 'Модель размышляет над задачей…',
+        text: describeOffPlanDefault({
+          phase: 'running',
+          hasThinking: true,
+          policy: projectPolicy,
+          topic: stableTopic,
+          planCompleted,
+        }),
         phase: 'running',
       };
     }
@@ -234,17 +304,17 @@ export function describeAgentStepActivity(params: {
         phase: 'running',
       };
     }
-    if (stableSubject) {
-      return {
-        text: `Модель готовит шаг: ${stableSubject}`,
-        phase: 'running',
-      };
-    }
     if (busyLabel?.trim()) {
       return { text: `Модель: ${busyLabel.trim()}`, phase: 'running' };
     }
     return {
-      text: 'Модель изучает контекст и готовит следующий шаг…',
+      text: describeOffPlanDefault({
+        phase: 'running',
+        hasThinking: false,
+        policy: projectPolicy,
+        topic: stableTopic,
+        planCompleted,
+      }),
       phase: 'running',
     };
   }
@@ -253,7 +323,7 @@ export function describeAgentStepActivity(params: {
     return {
       text: hasThinking
         ? `Размышление по подшагу: ${activePlanStep.activeSubStep.title}`
-        : `Служебный шаг по подшагу: ${activePlanStep.activeSubStep.title}`,
+        : `Промежуточный шаг по подшагу: ${activePlanStep.activeSubStep.title}`,
       phase: 'done',
     };
   }
@@ -262,22 +332,19 @@ export function describeAgentStepActivity(params: {
     return {
       text: hasThinking
         ? `Размышление по шагу: ${activePlanStep.title}`
-        : `Служебный шаг по шагу: ${activePlanStep.title}`,
-      phase: 'done',
-    };
-  }
-
-  if (hasThinking) {
-    return {
-      text: stableSubject
-        ? `Размышление модели: ${stableSubject}`
-        : 'Модель завершила размышление (раскройте блок размышлений для подробностей).',
+        : `Промежуточный шаг по шагу: ${activePlanStep.title}`,
       phase: 'done',
     };
   }
 
   return {
-    text: 'Служебный шаг модели завершён (раскройте детали при наличии).',
+    text: describeOffPlanDefault({
+      phase: 'done',
+      hasThinking,
+      policy: projectPolicy,
+      topic: stableTopic,
+      planCompleted,
+    }),
     phase: 'done',
   };
 }
@@ -288,8 +355,18 @@ export function describeStreamingBanner(params: {
   latestMessage?: MessageItem | null;
   busyLabel?: string | null;
   queuePosition?: number;
+  taskTopic?: string | null;
+  projectPolicy?: AgentPolicy;
 }): StreamingBannerContent {
-  const { isChatMode, activePlan, latestMessage, busyLabel, queuePosition = 0 } = params;
+  const {
+    isChatMode,
+    activePlan,
+    latestMessage,
+    busyLabel,
+    queuePosition = 0,
+    taskTopic,
+    projectPolicy,
+  } = params;
 
   if (queuePosition > 0) {
     return {
@@ -315,6 +392,9 @@ export function describeStreamingBanner(params: {
       };
     }
 
+    const planCompleted = Boolean(activePlan && activePlan.steps.length > 0 && !activePlanStep);
+    const stableTopic = normalizeStableTopic(taskTopic, 78);
+
     if (latestMessage && latestMessage.role === 'assistant') {
       const liveActivity = describeAgentStepActivity({
         message: latestMessage,
@@ -322,14 +402,37 @@ export function describeStreamingBanner(params: {
         isLatestMessage: true,
         activePlan,
         busyLabel,
+        taskTopic: stableTopic,
+        projectPolicy,
       });
       if (liveActivity) {
         return {
           primary: liveActivity.text,
+          secondary: 'Вне активного плана — можно свободно переключаться между чатами и проектами',
           isPlan: false,
         };
       }
     }
+
+    if (busyLabel?.trim()) {
+      return {
+        primary: busyLabel.trim(),
+        secondary: 'Можно свободно переключаться между чатами и проектами',
+        isPlan: false,
+      };
+    }
+
+    return {
+      primary: describeOffPlanDefault({
+        phase: 'running',
+        hasThinking: false,
+        policy: projectPolicy,
+        topic: stableTopic,
+        planCompleted,
+      }),
+      secondary: 'Можно свободно переключаться между чатами и проектами',
+      isPlan: false,
+    };
   }
 
   if (busyLabel?.trim()) {
@@ -340,9 +443,7 @@ export function describeStreamingBanner(params: {
   }
 
   return {
-    primary: isChatMode
-      ? 'Модель формирует ответ…'
-      : 'Агент выполняет задачу — можно свободно переключаться между чатами и проектами.',
+    primary: 'Модель формирует ответ…',
     isPlan: false,
   };
 }

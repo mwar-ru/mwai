@@ -271,6 +271,10 @@ export function buildAgentToolsSpec(params: {
     shellLine,
     searchLine,
     ...memoryLines,
+    ``,
+    `Встроенное живое превью (вкладка «HTML-демо» в mwai):`,
+    `- Главная точка входа вкладки «HTML-демо» — файл \`.mwai_preview/index.html\` (локальные ассеты превью также кладутся в \`.mwai_preview/\`, папка автоматически исключается в \`.gitignore\` и обслуживается локальным сервером с live-reload).`,
+    `- Если пользователь просит сделать, обновить или показать HTML-демо / веб-превью проекта — пиши именно в \`.mwai_preview/index.html\`, НЕ создавай отдельную папку \`demo/\`, НЕ правь \`README.md\` и НЕ делай \`git_commit\` / \`git_push\`, если пользователь явно не просил выложить демо в репозиторий.`,
     ...(mcpPromptSection?.trim() ? ['', mcpPromptSection.trim()] : []),
     ...(customCommandsPromptSection?.trim() ? ['', customCommandsPromptSection.trim()] : []),
   ].join('\n');

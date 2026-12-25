@@ -1295,9 +1295,9 @@ export function MessageFeed({
                                       [tc.id]: !prev[tc.id],
                                     }))
                                   }
-                                  className="flex w-full flex-wrap items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-slate-200/55 dark:hover:bg-slate-900/60"
+                                  className="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2 text-left transition-colors hover:bg-slate-200/55 dark:hover:bg-slate-900/60"
                                 >
-                                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  <div className="flex min-w-0 flex-1 basis-[140px] items-center gap-2 overflow-hidden">
                                     <Wrench className="h-3.5 w-3.5 text-slate-400 shrink-0" />
                                     <span className="font-mono text-slate-500 tabular-nums shrink-0">
                                       {tc.timestamp}
@@ -1309,7 +1309,7 @@ export function MessageFeed({
                                       {tc.summary}
                                     </span>
                                   </div>
-                                  <div className="flex items-center gap-2 shrink-0">
+                                  <div className="ml-auto flex items-center gap-2 shrink-0">
                                     {typeof tc.durationMs === 'number' && (
                                       <span className="font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400 tabular-nums">
                                         {formatDurationMs(tc.durationMs)}
@@ -1539,6 +1539,7 @@ export function MessageFeed({
                                 activePlan,
                                 busyLabel,
                                 taskTopic: nearestUserTopic,
+                                projectPolicy,
                               })
                             : null;
 
@@ -1836,12 +1837,22 @@ export function MessageFeed({
             )}
 
           {isStreaming && (() => {
+            let latestUserTopic: string | null = null;
+            for (let back = messages.length - 1; back >= 0; back -= 1) {
+              const prev = messages[back];
+              if (prev.role === 'user' && !prev.isSystemTrigger && prev.content.trim()) {
+                latestUserTopic = prev.content;
+                break;
+              }
+            }
             const banner = describeStreamingBanner({
               isChatMode,
               activePlan,
               latestMessage: messages[messages.length - 1] ?? null,
               busyLabel,
               queuePosition,
+              taskTopic: latestUserTopic,
+              projectPolicy,
             });
             return (
               <div

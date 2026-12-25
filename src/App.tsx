@@ -88,6 +88,13 @@ import {
   type WorkspaceWidthTier,
 } from './core/splitLayout';
 import type { GitExternalPreviewRequest, GitHistoryCommit } from './core/gitHistory';
+import {
+  buildHtmlDemoGenerationPrompt,
+  buildSimulatedProjectPreviewHtml,
+  collectSampleProjectPaths,
+  isPlaceholderPreviewHtml,
+  resolvePolicyForHtmlDemoGeneration,
+} from './core/htmlDemo';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
   SEED_CHATS,
@@ -2597,6 +2604,80 @@ export default function App() {
       appendLog('error', 'project::preview', msg);
       showToast(msg);
     }
+  };
+
+  const handleGenerateHtmlDemo = (options?: { hasExistingDemo?: boolean }) => {
+    const projectId = activeProject.id;
+    const curProj = projectsRef.current.find((p) => p.id === projectId) || activeProject;
+    const alreadyRunning = activeSlotsRef.current.some(
+      (s) => s.scopeType === 'agent' && s.scopeId === projectId,
+    );
+    if (alreadyRunning) {
+      showToast('Агент уже выполняет задачу — дождитесь завершения');
+      return;
+    }
+
+    const { nextPolicy, switched } = resolvePolicyForHtmlDemoGeneration(curProj.policy);
+    if (switched) {
+      const nextPortablePolicy = nextPolicy === 'watch' ? curProj.portablePolicy : nextPolicy;
+      projectsRef.current = projectsRef.current.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              policy: nextPolicy,
+              portablePolicy: nextPortablePolicy,
+            }
+          : p,
+      );
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                policy: nextPolicy,
+                portablePolicy: nextPortablePolicy,
+              }
+            : p,
+        ),
+      );
+      persistProjectPolicyToDisk(projectId, nextPolicy);
+    }
+
+    if (isTauriRuntime() && !curProj.previewRunning) {
+      void handleTogglePreviewServer(true);
+    }
+
+    const hasExistingDemo =
+      options?.hasExistingDemo ?? !isPlaceholderPreviewHtml(curProj.previewHtml);
+    const samplePaths = collectSampleProjectPaths(curProj.files, 16);
+    const prompt = buildHtmlDemoGenerationPrompt({
+      projectName: curProj.name,
+      rootPath: curProj.rootPath,
+      hasExistingDemo,
+      samplePaths,
+    });
+
+    appendLog(
+      'info',
+      'project::preview',
+      `${hasExistingDemo ? 'Запущено обновление' : 'Запущена генерация'} HTML-демо (.mwai_preview/index.html) для «${curProj.name}»${switched ? ` (политика → ${nextPolicy})` : ''}`,
+    );
+    showToast(
+      switched
+        ? `Режим Build: ${hasExistingDemo ? 'обновляю' : 'создаю'} .mwai_preview/index.html`
+        : hasExistingDemo
+          ? 'Обновляю .mwai_preview/index.html'
+          : 'Создаю .mwai_preview/index.html',
+    );
+
+    handleSendMessage({
+      text: prompt,
+      noContext: false,
+      tempContext: false,
+      attachments: [],
+      overrideScopeType: 'agent',
+      overrideScopeId: projectId,
+    });
   };
 
   const handleApplyChatsFolder = async (
@@ -6006,7 +6087,11 @@ export default function App() {
 
   const handleToggleDesktopPanel = (panel: keyof AgentDesktopPanels) => {
     setWorkspaceSplitTree((prev) => {
-      const next = togglePanelInSplitTree(prev, panel);
+      const next = togglePanelInSplitTree(
+        prev,
+        panel,
+        activeWorkspaceTierRef.current === 'cols1' ? 'vertical' : undefined,
+      );
       syncDerivedPanelsFromSplitTree(next);
       return next;
     });
@@ -13864,13 +13949,23 @@ export default function App() {
     const isAgentPlanBlocked =
       scopeType === 'agent' &&
       (targetProject.policy === 'plan' || targetProject.policy === 'watch') &&
-      /(исправ|запиш|удал|edit|write|commit|push|создай файл)/i.test(effectiveText);
+      /(исправ|запиш|удал|edit|write|commit|push|создай файл|\.mwai_preview)/i.test(effectiveText);
+    const isHtmlDemoTask =
+      scopeType === 'agent' &&
+      /\.mwai_preview\/index\.html|интерактивное\s+html-демо|html[- ]?демо/i.test(effectiveText);
 
-    const plannedTool = isAgentPlanBlocked ? 'project_edit_file' : 'project_read_file';
+    const plannedTool = isAgentPlanBlocked
+      ? 'project_edit_file'
+      : isHtmlDemoTask
+        ? 'project_write_file'
+        : 'project_read_file';
     const toolAllowed = isAgentToolAllowed(targetProject.policy, plannedTool);
 
     const previewWebNote =
-      settings.webSearchEnabled && effectiveText.trim()
+      settings.webSearchEnabled &&
+      scopeType === 'chat' &&
+      effectiveText.trim() &&
+      !isHtmlDemoTask
         ? `\n\n${formatWebSearchContext(simulatePreviewWebSearch(effectiveText))}`
         : '';
     const previewAttNote =
@@ -13892,7 +13987,9 @@ export default function App() {
           }Этот поток выполняется независимо: вы можете прямо сейчас переключиться в другой чат или в режим **Агент** и запустить параллельную задачу.`
         : !toolAllowed
           ? `${previewResumePrefix}Режим **Plan** активно заблокировал мутирующий вызов \`${plannedTool}\`.\n\n### Предложенный план действий\n1. Проанализировать затронутые модули проекта \`${targetProject.name}\`.\n2. После переключения политики в **Auto** или **Build** применить правки с последующей проверкой \`cargo check\`.`
-          : `${previewResumePrefix}Шаг выполнен в проекте **${targetProject.name}** (политика \`${targetProject.policy}\`).${previewAttNote}${previewWebNote}\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${targetProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
+          : isHtmlDemoTask
+            ? `${previewResumePrefix}Интерактивное HTML-демо проекта **${targetProject.name}** сохранено в \`.mwai_preview/index.html\`.${previewAttNote}${previewWebNote}\n\n- Обновлена только папка \`.mwai_preview/\` (исключённая в \`.gitignore\`) без создания лишней директории \`demo/\` и без коммита.\n- Встроенный предпросмотр обновлён и запущен во вкладке **HTML-демо**.`
+            : `${previewResumePrefix}Шаг выполнен в проекте **${targetProject.name}** (политика \`${targetProject.policy}\`).${previewAttNote}${previewWebNote}\n\n\`\`\`diff src-tauri/src/app_state.rs\n@@ -42,3 +42,4 @@\n     pub concurrency: ConcurrencyManager,\n     pub keep_awake: KeepAwakeCoordinator,\n+    // Verified parallel slot isolation for ${targetProject.name}\n }\n\`\`\`\n\nИзменения проверены без конфликтов.`;
 
     const isNativeChatStream = isTauriRuntime() && scopeType === 'chat';
     const isNativeAgentLoop = isTauriRuntime() && scopeType === 'agent';
@@ -13959,14 +14056,22 @@ export default function App() {
                 timestamp: formatFullTime(),
                 status: toolAllowed ? 'running' : 'blocked',
                 summary: toolAllowed
-                  ? `Чтение контекста проекта ${activeProject.name}`
+                  ? isHtmlDemoTask
+                    ? `Запись интерактивного HTML-демо в .mwai_preview/index.html`
+                    : `Чтение контекста проекта ${activeProject.name}`
                   : 'Отклонено политикой Plan (только чтение)',
-                argsPreview: `{"project": "${activeProject.name}"}`,
+                argsPreview: isHtmlDemoTask
+                  ? `{"path": ".mwai_preview/index.html"}`
+                  : `{"project": "${activeProject.name}"}`,
                 argsText: JSON.stringify(
                   {
                     project: activeProject.name,
-                    policy: activeProject.policy,
-                    path: plannedTool === 'project_read_file' ? 'src-tauri/src/app_state.rs' : 'src/App.tsx',
+                    policy: targetProject.policy,
+                    path: isHtmlDemoTask
+                      ? '.mwai_preview/index.html'
+                      : plannedTool === 'project_read_file'
+                        ? 'src-tauri/src/app_state.rs'
+                        : 'src/App.tsx',
                   },
                   null,
                   2,
@@ -14808,8 +14913,14 @@ export default function App() {
                           ? {
                               ...tc,
                               status: 'ok',
-                              summary: `Прочитан файл контекста (${activeProject.name})`,
-                              outputText: `Файл проверен и проанализирован в рамках политики ${activeProject.policy}.\nСинтаксических и структурных конфликтов не выявлено.`,
+                              summary:
+                                tc.toolName === 'project_write_file' && isHtmlDemoTask
+                                  ? 'Сохранено HTML-демо в .mwai_preview/index.html'
+                                  : `Прочитан файл контекста (${activeProject.name})`,
+                              outputText:
+                                tc.toolName === 'project_write_file' && isHtmlDemoTask
+                                  ? `Файл .mwai_preview/index.html записан в политике ${activeProject.policy}.\nЛокальный сервер HTML-демо обновлён.`
+                                  : `Файл проверен и проанализирован в рамках политики ${activeProject.policy}.\nСинтаксических и структурных конфликтов не выявлено.`,
                               durationMs: genMs,
                             }
                           : {
@@ -14829,6 +14940,29 @@ export default function App() {
         clearInterval(timer);
         streamTimersRef.current.delete(requestId);
         setActiveSlots((prev) => prev.filter((s) => s.requestId !== requestId));
+        if (isHtmlDemoTask && toolAllowed && scopeType === 'agent') {
+          const generatedHtml = buildSimulatedProjectPreviewHtml({
+            projectName: targetProject.name,
+            branch: targetProject.gitBranch,
+            rootPath: targetProject.rootPath,
+            policy: targetProject.policy,
+            filePaths: collectSampleProjectPaths(targetProject.files, 20),
+            updatedAtLabel: formatFullTime(),
+          });
+          const previewUrl = 'http://127.0.0.1:4173/.mwai_preview/index.html';
+          projectsRef.current = projectsRef.current.map((p) =>
+            p.id === scopeId
+              ? { ...p, previewHtml: generatedHtml, previewRunning: true, previewUrl }
+              : p,
+          );
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === scopeId
+                ? { ...p, previewHtml: generatedHtml, previewRunning: true, previewUrl }
+                : p,
+            ),
+          );
+        }
         setCapabilityCache((prev) =>
           learnCapabilityFromResponse(prev, {
             providerId: provider.id,
@@ -16864,6 +16998,7 @@ export default function App() {
                       onTogglePreviewServer={(start) => {
                         void handleTogglePreviewServer(start);
                       }}
+                      onGenerateHtmlDemo={handleGenerateHtmlDemo}
                       onOpenExternalUrl={(url) => {
                         void handleOpenExternalUrl(url);
                       }}
@@ -17143,6 +17278,7 @@ export default function App() {
                     onTogglePreviewServer={(start) => {
                       void handleTogglePreviewServer(start);
                     }}
+                    onGenerateHtmlDemo={handleGenerateHtmlDemo}
                     onOpenExternalUrl={(url) => {
                       void handleOpenExternalUrl(url);
                     }}

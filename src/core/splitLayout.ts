@@ -405,8 +405,9 @@ export function toggleWorkspacePaneInSplitTree(
 export function togglePanelInSplitTree(
   tree: SplitLayoutNode,
   panel: AgentPanelKey,
+  preferDirection?: SplitDirection,
 ): SplitLayoutNode {
-  return toggleWorkspacePaneInSplitTree(tree, panel);
+  return toggleWorkspacePaneInSplitTree(tree, panel, preferDirection);
 }
 
 export function deriveDesktopPanelsFromTree(tree: SplitLayoutNode): AgentDesktopPanels {

@@ -1186,7 +1186,7 @@ export function Composer({
                 testId="composer-policy-select"
                 ariaLabel="Политика режима Агент"
                 title={`Текущий режим агента: ${agentPolicy === 'watch' ? 'Watch' : agentPolicy.toUpperCase()}`}
-                className="shrink-0 min-w-[66px]"
+                className="shrink-0 min-w-[54px]"
                 triggerClassName={
                   agentPolicy === 'plan'
                     ? 'border-amber-500/70 bg-amber-500 text-slate-950 font-semibold'
@@ -1247,7 +1247,7 @@ export function Composer({
                 }
                 className={
                   toolbarLayout.compactEffortIconOnly
-                    ? 'shrink-0 w-[44px]'
+                    ? 'shrink-0 w-[38px]'
                     : 'shrink-0 min-w-[78px]'
                 }
               />

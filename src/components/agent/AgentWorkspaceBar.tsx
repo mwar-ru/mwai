@@ -40,6 +40,7 @@ import {
   Rows2,
   Search,
   ShieldAlert,
+  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -63,6 +64,7 @@ import {
   normalizeAssetPreviewFromRaw,
   type ProjectFilePreviewData,
 } from '../../core/assetPreview';
+import { isPlaceholderPreviewHtml } from '../../core/htmlDemo';
 import { AgentPlanPanel } from './AgentPlanPanel';
 import { AssetImageViewport } from './AssetImageViewport';
 import { GitHistoryPanel } from './GitHistoryPanel';
@@ -964,6 +966,7 @@ interface AgentSidePanelProps {
   onCreateManualPlan?: (goal: string, steps: string[]) => void;
   onClearPlan?: () => void;
   onTogglePreviewServer?: (start: boolean) => void;
+  onGenerateHtmlDemo?: (options?: { hasExistingDemo?: boolean }) => void;
   onOpenExternalUrl?: (url: string) => void;
   fileTreeSearchOpen?: boolean;
   onFileTreeSearchOpenChange?: (open: boolean) => void;
@@ -1275,6 +1278,7 @@ export function AgentSidePanel({
   onCreateManualPlan,
   onClearPlan,
   onTogglePreviewServer,
+  onGenerateHtmlDemo,
   onOpenExternalUrl,
   fileTreeSearchOpen,
   onFileTreeSearchOpenChange,
@@ -1532,11 +1536,46 @@ export function AgentSidePanel({
       setPreviewActiveMatchIdx(-1);
     }
   };
+  const [diskPreviewHtml, setDiskPreviewHtml] = useState<string | null | undefined>(undefined);
+  const onReadProjectFileRef = useRef(onReadProjectFile);
+  onReadProjectFileRef.current = onReadProjectFile;
+
+  useEffect(() => {
+    if (tab !== 'preview' || !isTauri || !onReadProjectFileRef.current) {
+      setDiskPreviewHtml(undefined);
+      return;
+    }
+    let cancelled = false;
+    onReadProjectFileRef
+      .current('.mwai_preview/index.html')
+      .then((content) => {
+        if (!cancelled) {
+          setDiskPreviewHtml(content ?? null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDiskPreviewHtml(null);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, isTauri, project.id, previewNonce, isAgentRunning]);
+
+  const effectivePreviewHtml =
+    isTauri && diskPreviewHtml !== undefined
+      ? diskPreviewHtml || project.previewHtml
+      : project.previewHtml;
   const previewSrcDoc = useMemo(
-    () => injectPreviewSearchScript(project.previewHtml),
-    [project.previewHtml],
+    () => injectPreviewSearchScript(effectivePreviewHtml),
+    [effectivePreviewHtml],
   );
   const isLiveExternalPreview = Boolean(project.previewRunning && project.previewUrl && isTauri);
+  const isDemoPlaceholder = isPlaceholderPreviewHtml(
+    isTauri && diskPreviewHtml !== undefined ? diskPreviewHtml : project.previewHtml,
+  );
+  const hasExistingDemo = !isDemoPlaceholder;
 
   useEffect(() => {
     if (tab !== 'preview' || isLiveExternalPreview) return;
@@ -3771,6 +3810,17 @@ export function AgentSidePanel({
                   onSelect: () => setPreviewNonce((n) => n + 1),
                 },
               ];
+              if (onGenerateHtmlDemo) {
+                items.unshift({
+                  id: 'preview-generate-demo',
+                  label: hasExistingDemo
+                    ? 'Обновить HTML-демо (Build)'
+                    : 'Создать HTML-демо (Build)',
+                  icon: <Sparkles className="h-3.5 w-3.5" />,
+                  disabled: isAgentRunning,
+                  onSelect: () => onGenerateHtmlDemo({ hasExistingDemo }),
+                });
+              }
               if (project.previewUrl && onOpenExternalUrl) {
                 items.push({
                   id: 'preview-open-browser',
@@ -3822,6 +3872,39 @@ export function AgentSidePanel({
               </span>
             </div>
             <div className="flex shrink-0 flex-nowrap items-center gap-1">
+              {onGenerateHtmlDemo && (
+                <button
+                  type="button"
+                  data-testid="preview-generate-demo-btn"
+                  disabled={isAgentRunning}
+                  onClick={() => onGenerateHtmlDemo({ hasExistingDemo })}
+                  title={
+                    isAgentRunning
+                      ? 'Агент сейчас выполняет задачу — дождитесь завершения'
+                      : hasExistingDemo
+                        ? 'Обновить интерактивное HTML-демо проекта в .mwai_preview/index.html (режим Build)'
+                        : 'Создать интерактивное HTML-демо проекта в .mwai_preview/index.html (режим Build)'
+                  }
+                  className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
+                    hasExistingDemo
+                      ? 'border-slate-300 text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'
+                      : 'mwai-accent-btn border-transparent'
+                  }`}
+                >
+                  {isAgentRunning ? (
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3 w-3 shrink-0" />
+                  )}
+                  <span>
+                    {panelWidth < 370
+                      ? 'Демо'
+                      : hasExistingDemo
+                        ? 'Обновить демо'
+                        : 'Создать демо'}
+                  </span>
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="preview-live-reload-toggle"
@@ -3832,7 +3915,7 @@ export function AgentSidePanel({
                     ? `Автообновление при изменении файлов (последнее: ${lastReloadAt})`
                     : 'Автообновление превью при изменении файлов'
                 }
-                className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[0.6875rem] font-medium transition-colors ${
+                className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-0.5 text-[0.6875rem] font-medium transition-colors ${
                   liveReload
                     ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                     : 'border-slate-300 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800'
@@ -3847,23 +3930,23 @@ export function AgentSidePanel({
                         : 'bg-slate-400'
                   }`}
                 />
-                Авто
+                {panelWidth >= 340 && <span>Авто</span>}
               </button>
               {onTogglePreviewServer && (
                 <button
                   type="button"
                   onClick={() => onTogglePreviewServer(!project.previewRunning)}
-                  className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-0.5 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                  className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border border-slate-300 px-2 py-0.5 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
                   {project.previewRunning ? (
                     <>
                       <Square className="h-2.5 w-2.5 text-rose-500" />
-                      Стоп
+                      {panelWidth >= 330 && <span>Стоп</span>}
                     </>
                   ) : (
                     <>
                       <Play className="h-2.5 w-2.5 text-emerald-500" />
-                      Старт
+                      {panelWidth >= 330 && <span>Старт</span>}
                     </>
                   )}
                 </button>
@@ -3873,7 +3956,7 @@ export function AgentSidePanel({
                 onClick={() => setPreviewNonce((n) => n + 1)}
                 title="Обновить превью"
                 aria-label="Обновить превью"
-                className="rounded border border-slate-300 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                className="shrink-0 rounded border border-slate-300 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 <RefreshCw className="h-3 w-3" />
               </button>
@@ -3883,13 +3966,42 @@ export function AgentSidePanel({
                   onClick={() => onOpenExternalUrl(project.previewUrl!)}
                   title="Открыть в браузере"
                   aria-label="Открыть в браузере"
-                  className="rounded border border-slate-300 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  className="shrink-0 rounded border border-slate-300 p-1 text-slate-600 hover:bg-slate-200/70 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                 >
                   <ExternalLink className="h-3 w-3" />
                 </button>
               )}
             </div>
           </div>
+          {isDemoPlaceholder && onGenerateHtmlDemo && (
+            <div
+              data-testid="preview-empty-guide"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 bg-slate-100/80 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/75"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="font-medium text-slate-800 dark:text-slate-100">
+                  HTML-демо ещё не создано
+                </div>
+                <div className="text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                  Агент сгенерирует <code className="font-mono">.mwai_preview/index.html</code> в режиме Build — без лишних папок и коммитов.
+                </div>
+              </div>
+              <button
+                type="button"
+                data-testid="preview-empty-generate-btn"
+                disabled={isAgentRunning}
+                onClick={() => onGenerateHtmlDemo({ hasExistingDemo: false })}
+                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isAgentRunning ? (
+                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3 w-3 shrink-0" />
+                )}
+                <span>Создать HTML-демо</span>
+              </button>
+            </div>
+          )}
           {project.previewRunning && project.previewUrl && isTauri ? (
             <iframe
               key={`${project.previewUrl}-${previewNonce}`}

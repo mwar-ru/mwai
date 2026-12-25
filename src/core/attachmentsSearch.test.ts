@@ -88,3 +88,12 @@ test('formatWebSearchContext formats hits with links', () => {
   assert.ok(ctx.includes('tauri v2'));
   assert.ok(ctx.includes('https://v2.tauri.app/'));
 });
+
+test('simulatePreviewWebSearch compacts multi-line prompts to a short URL query', () => {
+  const res = simulatePreviewWebSearch(
+    'Создай интерактивное HTML-демо проекта «llama-swap-configs» строго во встроенной папке\n\n1. Много деталей',
+  );
+  assert.ok(res.query.length <= 64);
+  assert.ok(!res.hits[0].url.includes('%0A'));
+  assert.ok(res.hits[0].url.length < 350);
+});

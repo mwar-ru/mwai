@@ -145,4 +145,69 @@ test('describeStreamingBanner shows active plan step + substep, or queue status 
   });
   assert.equal(queuedBanner.isQueued, true);
   assert.match(queuedBanner.primary, /#2/);
+
+  const offPlanBuildBanner = describeStreamingBanner({
+    isChatMode: false,
+    activePlan: null,
+    latestMessage: null,
+    projectPolicy: 'build',
+  });
+  assert.equal(offPlanBuildBanner.isPlan, false);
+  assert.match(offPlanBuildBanner.primary, /Режим Build/);
+  assert.match(offPlanBuildBanner.secondary || '', /переключаться/);
 });
+
+test('describeAgentStepActivity uses policy-aware off-plan stubs and ignores stale finished plan titles', () => {
+  const finishedPlan: ProjectTaskPlan = {
+    ...SAMPLE_PLAN,
+    steps: SAMPLE_PLAN.steps.map((s) => ({
+      ...s,
+      status: 'done',
+      substeps: s.substeps?.map((sub) => ({ ...sub, status: 'done' })),
+    })),
+  };
+
+  const liveEmpty: MessageItem = {
+    id: 'm-off-1',
+    role: 'assistant',
+    content: '',
+    createdAt: '2026-12-25T02:00:00Z',
+    inContext: true,
+    temporaryContext: false,
+    stepNumber: 12,
+  };
+
+  const buildStub = describeAgentStepActivity({
+    message: liveEmpty,
+    isStreaming: true,
+    isLatestMessage: true,
+    activePlan: null,
+    projectPolicy: 'build',
+  });
+  assert.ok(buildStub);
+  assert.equal(buildStub.phase, 'running');
+  assert.match(buildStub.text, /Режим Build/);
+
+  const postPlanWithNewTopic = describeAgentStepActivity({
+    message: { ...liveEmpty, thinking: 'Inspect package.json' },
+    isStreaming: true,
+    isLatestMessage: true,
+    activePlan: finishedPlan,
+    taskTopic: 'Создать интерактивное HTML-демо проекта',
+    projectPolicy: 'build',
+  });
+  assert.ok(postPlanWithNewTopic);
+  assert.equal(postPlanWithNewTopic.text, 'Модель размышляет: Создать интерактивное HTML-демо проекта');
+
+  const postPlanNoTopicDone = describeAgentStepActivity({
+    message: liveEmpty,
+    isStreaming: false,
+    isLatestMessage: false,
+    activePlan: finishedPlan,
+    projectPolicy: 'auto',
+  });
+  assert.ok(postPlanNoTopicDone);
+  assert.equal(postPlanNoTopicDone.phase, 'done');
+  assert.match(postPlanNoTopicDone.text, /после завершения плана/i);
+});
+

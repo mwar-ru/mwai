@@ -328,7 +328,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex max-w-full items-center gap-1.5 px-2 py-1 rounded-lg border text-xs transition-colors ${
+        className={`inline-flex min-w-0 max-w-full overflow-hidden items-center gap-1.5 px-2 py-1 rounded-lg border text-xs transition-colors ${
           showProviderInline ? 'max-w-[290px]' : 'max-w-[210px]'
         } ${
           open
