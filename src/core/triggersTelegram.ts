@@ -8,6 +8,16 @@ import {
   renderTemplateString,
 } from './templateVariables';
 
+export interface TriggerReleaseAttachment {
+  tagName: string;
+  name?: string;
+  url?: string;
+  publishedAt?: string;
+  notes?: string;
+  assetsCount?: number;
+  mergedWithCi?: boolean;
+}
+
 export interface TriggerEventPayload {
   kind: TriggerEventKind;
   projectId?: string;
@@ -24,6 +34,8 @@ export interface TriggerEventPayload {
   timestampIso?: string;
   deviceName?: string;
   aiAnalyzed?: boolean;
+  release?: TriggerReleaseAttachment;
+  includeReleaseNotes?: boolean;
 }
 
 export function normalizeTelegramDeviceName(raw?: string | null): string {
@@ -344,6 +356,11 @@ export const TRIGGER_EVENT_DESCRIPTORS: TriggerEventDescriptor[] = [
     description: 'Сообщать, когда отслеживаемая сборка CI успешно завершилась',
   },
   {
+    kind: 'release_published',
+    label: 'Новый релиз',
+    description: 'Уведомлять при публикации нового релиза (если не объединён с успешным CI)',
+  },
+  {
     kind: 'watch_alert',
     label: 'Событие режима Watch (Слежение)',
     description: 'Новые коммиты, расхождения, риски или обновлённая сводка проекта',
@@ -372,11 +389,13 @@ export function createDefaultTelegramTriggerConfig(): TelegramTriggerConfig {
     botUsername: '',
     targetChatId: '',
     attachMarkdownDigest: true,
+    includeReleaseNotes: true,
     interactivePollingEnabled: true,
     pollIntervalSec: 4,
     events: {
       ci_failed: true,
       ci_passed: false,
+      release_published: true,
       watch_alert: true,
       agent_finished: true,
       agent_approval_needed: true,
@@ -1117,6 +1136,7 @@ export function saveSavedTelegramOffset(botToken: string, offset: number): void 
 const KIND_EMOJI: Record<TriggerEventKind, string> = {
   ci_failed: '❌',
   ci_passed: '✅',
+  release_published: '🚀',
   watch_alert: '👁️',
   agent_finished: '🤖',
   agent_approval_needed: '⚠️',
@@ -1230,6 +1250,42 @@ function extractRepoDisplayLabel(repoUrl: string): string {
   }
 }
 
+function summarizeReleaseNotesForTelegram(raw?: string | null, maxChars = 950): string {
+  const cleanedLines = (raw ?? '')
+    .replace(/\r\n/g, '\n')
+    .replace(/```[\s\S]*?```/g, '')
+    .split('\n')
+    .map((line) =>
+      line
+        .replace(/^#{1,6}\s*/, '')
+        .replace(/^\s*[-*•]\s+/, '• ')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/`([^`]+)`/g, '$1')
+        .replace(/\*\*([^*]+)\*\*/g, '$1')
+        .trimEnd(),
+    )
+    .filter((line) => line.trim().length > 0);
+  if (cleanedLines.length === 0) return '';
+  const out: string[] = [];
+  let len = 0;
+  for (const line of cleanedLines) {
+    const trimmed = line.trim();
+    const nextLen = len + (out.length > 0 ? 1 : 0) + trimmed.length;
+    if (nextLen > maxChars) {
+      const rem = maxChars - len - (out.length > 0 ? 1 : 0);
+      if (rem > 24) {
+        out.push(`${trimmed.slice(0, rem - 1).trimEnd()}…`);
+      } else if (out.length === 0) {
+        out.push(`${trimmed.slice(0, Math.max(20, maxChars - 1)).trimEnd()}…`);
+      }
+      break;
+    }
+    out.push(trimmed);
+    len = nextLen;
+  }
+  return out.join('\n').trim();
+}
+
 export function formatTelegramTriggerMessage(
   payload: TriggerEventPayload,
   customTemplate?: string | null,
@@ -1247,6 +1303,15 @@ export function formatTelegramTriggerMessage(
   const repoUrl = (payload.repoUrl || '').trim();
   const effectiveRepoLine =
     repoUrl && repoUrl !== url ? `📦 Репозиторий: ${repoUrl}` : '';
+  const rel = payload.release;
+  const relUrl = (rel?.url || '').trim();
+  const relTag = (rel?.tagName || '').trim();
+  const relTitlePart = rel?.name?.trim() && rel.name.trim() !== relTag ? ` — ${rel.name.trim()}` : '';
+  const releaseLine = relTag
+    ? `🚀 Релиз: ${relTag}${relTitlePart}${relUrl && relUrl !== url ? ` (${relUrl})` : ''}`
+    : '';
+  const wantsNotes = payload.includeReleaseNotes !== false;
+  const releaseNotes = rel && wantsNotes ? summarizeReleaseNotesForTelegram(rel.notes, 750) : '';
   const title = payload.title.trim();
   const nowTime = new Date().toLocaleTimeString('ru-RU', {
     hour: '2-digit',
@@ -1255,7 +1320,9 @@ export function formatTelegramTriggerMessage(
   });
 
   const template = customTemplate?.trim() || DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE;
-  const rendered = renderTemplateString(
+  const hasReleaseLineToken = /\{\{\s*release_line\s*\}\}/i.test(template);
+  const hasReleaseNotesToken = /\{\{\s*release_notes\s*\}\}/i.test(template);
+  let rendered = renderTemplateString(
     template,
     {
       emoji,
@@ -1272,11 +1339,23 @@ export function formatTelegramTriggerMessage(
       url_line: url ? `🔗 ${url}` : '',
       repo_url: repoUrl,
       repo_url_line: effectiveRepoLine,
+      release_line: releaseLine,
+      release_notes: releaseNotes ? `Описание обновления:\n${releaseNotes}` : '',
       timestamp: nowTime,
     },
     { dropEmptyTokenLines: true },
   );
-  return rendered.slice(0, 1500);
+  const extraParts: string[] = [];
+  if (releaseLine && !hasReleaseLineToken && !rendered.includes(relTag)) {
+    extraParts.push(releaseLine);
+  }
+  if (releaseNotes && !hasReleaseNotesToken) {
+    extraParts.push(`Описание обновления (${relTag}):\n${releaseNotes}`);
+  }
+  if (extraParts.length > 0) {
+    rendered = `${rendered}\n\n${extraParts.join('\n')}`;
+  }
+  return rendered.slice(0, 2200);
 }
 
 /**
@@ -1311,14 +1390,17 @@ export function formatTelegramTriggerMessageHtml(
     : escapedProject;
 
   const isGitLabUrl = /gitlab/i.test(url) || /\/-\/pipelines/i.test(url);
+  const isReleaseUrl = /\/releases\/(?:tag\/)?/i.test(url) && !/\/actions\/|\/pipelines/i.test(url);
   const urlLinkLabel =
     repoUrl && url === repoUrl
       ? 'Открыть репозиторий'
-      : /\/actions\/|\/pipelines/i.test(url)
-        ? isGitLabUrl
-          ? 'Открыть пайплайн в GitLab'
-          : 'Открыть запуск на GitHub'
-        : 'Открыть событие';
+      : isReleaseUrl
+        ? 'Открыть релиз'
+        : /\/actions\/|\/pipelines/i.test(url)
+          ? isGitLabUrl
+            ? 'Открыть пайплайн в GitLab'
+            : 'Открыть запуск на GitHub'
+          : 'Открыть событие';
 
   const urlLineHtml = url
     ? `🔗 <a href="${escapeTelegramHtml(url)}">${escapeTelegramHtml(urlLinkLabel)}</a>`
@@ -1328,14 +1410,33 @@ export function formatTelegramTriggerMessageHtml(
       ? `📦 Репозиторий: <a href="${escapeTelegramHtml(repoUrl)}">${escapeTelegramHtml(extractRepoDisplayLabel(repoUrl))}</a>`
       : '';
 
+  const rel = payload.release;
+  const relTag = (rel?.tagName || '').trim();
+  const relUrl = sanitizeHttpLink(rel?.url);
+  const relLabel = rel?.name?.trim() && rel.name.trim() !== relTag
+    ? `${relTag} — ${rel.name.trim()}`
+    : relTag;
+  const releaseLineHtml = relTag
+    ? relUrl
+      ? `🚀 Релиз: <a href="${escapeTelegramHtml(relUrl)}">${escapeTelegramHtml(relLabel)}</a>`
+      : `🚀 Релиз: <b>${escapeTelegramHtml(relLabel)}</b>`
+    : '';
+  const wantsNotes = payload.includeReleaseNotes !== false;
+  const cleanReleaseNotes = rel && wantsNotes ? summarizeReleaseNotesForTelegram(rel.notes, 1100) : '';
+  const releaseNotesHtml = cleanReleaseNotes
+    ? `<b>Описание обновления (${escapeTelegramHtml(relTag)}):</b>\n<blockquote expandable>${escapeTelegramHtml(cleanReleaseNotes)}</blockquote>`
+    : '';
+
   // Escape literal HTML in template first while preserving {{token}} placeholders
   const rawTemplate = customTemplate?.trim() || DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE;
+  const hasReleaseLineToken = /\{\{\s*release_line\s*\}\}/i.test(rawTemplate);
+  const hasReleaseNotesToken = /\{\{\s*release_notes\s*\}\}/i.test(rawTemplate);
   const escapedTemplate = rawTemplate
     .split(/(\{\{\s*[a-z0-9_]+\s*\}\})/gi)
     .map((part, idx) => (idx % 2 === 1 ? part : escapeTelegramHtml(part)))
     .join('');
 
-  const rendered = renderTemplateString(
+  let rendered = renderTemplateString(
     escapedTemplate,
     {
       emoji: escapeTelegramHtml(emoji),
@@ -1352,11 +1453,29 @@ export function formatTelegramTriggerMessageHtml(
       url_line: urlLineHtml,
       repo_url: repoUrl ? escapeTelegramHtml(repoUrl) : '',
       repo_url_line: repoLineHtml,
+      release_line: releaseLineHtml,
+      release_notes: releaseNotesHtml,
       timestamp: escapeTelegramHtml(nowTime),
     },
     { dropEmptyTokenLines: true },
   );
-  return rendered.slice(0, 3800);
+
+  const appendHtml: string[] = [];
+  if (releaseLineHtml && !hasReleaseLineToken && !rendered.includes(escapeTelegramHtml(relTag))) {
+    appendHtml.push(releaseLineHtml);
+  }
+  if (releaseNotesHtml && !hasReleaseNotesToken) {
+    appendHtml.push(releaseNotesHtml);
+  }
+  if (appendHtml.length > 0) {
+    const candidate = `${rendered}\n\n${appendHtml.join('\n')}`;
+    if (candidate.length <= 3800) {
+      rendered = candidate;
+    } else if (releaseLineHtml && `${rendered}\n\n${releaseLineHtml}`.length <= 3800) {
+      rendered = `${rendered}\n\n${releaseLineHtml}`;
+    }
+  }
+  return rendered.length <= 3800 ? rendered : rendered.slice(0, 3800);
 }
 
 export function buildCiFailureDigestMarkdown(params: {

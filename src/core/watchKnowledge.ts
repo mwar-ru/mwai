@@ -41,6 +41,7 @@ export function createDefaultWatchAiAnalysisConfig(): WatchAiAnalysisConfig {
       ci_failed: true,
       agent_error: true,
       ci_passed: false,
+      release_published: false,
       watch_alert: false,
       agent_finished: false,
       agent_approval_needed: false,
@@ -863,6 +864,9 @@ export function createDefaultWatchConfig(): ProjectWatchConfig {
     watchCi: true,
     watchGit: true,
     watchFiles: true,
+    watchReleases: true,
+    showReleaseNotesInFeed: true,
+    mergeReleaseWithCi: true,
     autoUpdateDigest: true,
     customFocus: '',
   };

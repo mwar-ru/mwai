@@ -610,6 +610,24 @@ export function WatchTelegramSettingsPanel({
           />
         </label>
 
+        <label className="flex items-center justify-between gap-3 rounded-lg border border-slate-200/80 bg-white/70 px-3 py-2 dark:border-slate-800 dark:bg-slate-900/50">
+          <div>
+            <div className="font-medium text-slate-800 dark:text-slate-100">
+              Показывать описание обновления при новых релизах в ленте проекта (Watch / Build)
+            </div>
+            <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+              Публикует текст релиза (changelog) прямо в карточке ленты при новом релизе или в объединённом сообщении об успешном CI, который выпустил релиз.
+            </div>
+          </div>
+          <input
+            type="checkbox"
+            data-testid="watch-release-notes-feed-toggle"
+            checked={settings.showReleaseNotesInFeed ?? true}
+            onChange={(e) => onUpdateSettings({ showReleaseNotesInFeed: e.target.checked })}
+            className="h-4 w-4 accent-teal-600 shrink-0"
+          />
+        </label>
+
         <div>
           <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
             <label
@@ -1569,6 +1587,25 @@ export function WatchTelegramSettingsPanel({
                 </span>
               </span>
             </label>
+
+            <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/60 px-3 py-2 sm:col-span-2 dark:border-slate-800 dark:bg-slate-950/45">
+              <input
+                type="checkbox"
+                data-testid="tg-include-release-notes-toggle"
+                checked={tg.includeReleaseNotes ?? true}
+                onChange={(e) => patchTelegram({ includeReleaseNotes: e.target.checked })}
+                className="mt-0.5 h-3.5 w-3.5 accent-sky-600 shrink-0"
+              />
+              <span>
+                <span className="flex items-center gap-1 font-medium text-slate-800 dark:text-slate-100">
+                  <Sparkles className="h-3.5 w-3.5 text-sky-500" />
+                  Показывать описание обновления при новых релизах
+                </span>
+                <span className="block text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                  Добавляет сворачиваемый блок с текстом релиза в Telegram и объединяет его с отчётом об успешном CI, если этот CI выпустил сборку.
+                </span>
+              </span>
+            </label>
           </div>
 
           {/* Customizable Telegram notification template */}
@@ -2499,6 +2536,18 @@ export function WatchTelegramSettingsPanel({
                         className="h-3.5 w-3.5 accent-cyan-600"
                       />
                       .md-детали
+                    </label>
+                    <label className="inline-flex items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        data-testid="channel-include-release-notes-toggle"
+                        checked={ch.includeReleaseNotes ?? true}
+                        onChange={(e) =>
+                          patchChannel(ch.id, { includeReleaseNotes: e.target.checked })
+                        }
+                        className="h-3.5 w-3.5 accent-cyan-600"
+                      />
+                      Описание релиза
                     </label>
                   </div>
 

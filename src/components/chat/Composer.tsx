@@ -1247,7 +1247,7 @@ export function Composer({
                 }
                 className={
                   toolbarLayout.compactEffortIconOnly
-                    ? 'shrink-0 w-[38px]'
+                    ? 'shrink-0 min-w-[46px]'
                     : 'shrink-0 min-w-[78px]'
                 }
               />

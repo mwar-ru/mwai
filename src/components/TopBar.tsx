@@ -52,7 +52,7 @@ export interface TopBarAgentControls {
   panelOrder?: AgentPanelKey[];
   pinnedFiles: boolean;
   onResetWorkspaceLayout?: () => void;
-  onChangePolicy: (policy: AgentPolicy) => void;
+  onChangePolicy?: (policy: AgentPolicy) => void;
   onChangeSideTab: (tab: AgentSidePanelTab) => void;
   onToggleDesktopPanel?: (panel: keyof AgentDesktopPanels) => void;
   onReorderPanel?: (from: AgentPanelKey, to: AgentPanelKey) => void;
@@ -226,9 +226,8 @@ export function TopBar({
     showWordmarkInline &&
     headerWidth >= (mode === 'agent' ? 660 : 500);
   const showTitleInline = headerWidth >= 420;
-  const showPolicyInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 820;
-  const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
-  const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1260;
+  const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 940;
+  const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1140;
   const planActive = mode === 'agent' && agentControls?.project.policy === 'plan';
   const watchActive = mode === 'agent' && agentControls?.project.policy === 'watch';
   const ciWatchActive = mode === 'agent' && Boolean(agentControls?.project.ciWatch);
@@ -298,7 +297,6 @@ export function TopBar({
     mode === 'agent' &&
     Boolean(agentControls) &&
     (!showTitleInline ||
-      !showPolicyInline ||
       !showPanelsInline ||
       (watchActive && !showWatchFull && Boolean(agentControls.onOpenWatchDigest)) ||
       (filesActive && !showPinInline) ||
@@ -638,73 +636,6 @@ export function TopBar({
   const handleDrawerSwipeEnd = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'touch') return;
     finishSwipe(e.clientX, e.clientY);
-  };
-
-  const renderPolicyControl = (compact: boolean) => {
-    if (!agentControls) return null;
-    const partitionedRemote = partitionRemoteWatchDevices(
-      agentControls.project.remoteWatchDevices,
-      { projectIntervalSec: agentControls.project.watchConfig?.intervalSec, nowMs: watchNowMs },
-    );
-    return (
-      <div
-        role="group"
-        aria-label="Политика режима Агент"
-        className={`flex shrink-0 items-center gap-0.5 rounded-md bg-slate-200/80 p-0.5 dark:bg-slate-900 ${
-          compact ? '' : 'w-full justify-between'
-        }`}
-      >
-        {(['auto', 'plan', 'build', 'watch'] as AgentPolicy[]).map((pol) => {
-          const hasLiveRemoteWatch = pol === 'watch' && partitionedRemote.live.length > 0;
-          const hasOnlyStaleRemoteWatch =
-            pol === 'watch' &&
-            partitionedRemote.live.length === 0 &&
-            partitionedRemote.stale.length > 0;
-          const watchTitle =
-            pol === 'watch'
-              ? hasLiveRemoteWatch
-                ? `Локальный Watch (уже активен на: ${partitionedRemote.live.map((d) => d.deviceName).join(', ')})`
-                : hasOnlyStaleRemoteWatch
-                  ? `Локальный Watch (ранее на ${partitionedRemote.stale.map((d) => d.deviceName).join(', ')}, сейчас нет пинга)`
-                  : 'Локальный режим наблюдения Watch (только для этого устройства)'
-              : undefined;
-          return (
-          <button
-            key={pol}
-            type="button"
-            data-testid={`agent-policy-${pol}`}
-            onClick={() => agentControls.onChangePolicy(pol)}
-            aria-pressed={agentControls.project.policy === pol}
-            title={watchTitle}
-            className={`rounded font-medium capitalize transition-colors whitespace-nowrap ${
-              compact
-                ? 'px-1.5 py-0.5 text-[0.6875rem]'
-                : 'flex-1 px-2 py-1.5 text-xs'
-            } ${
-              agentControls.project.policy === pol
-                ? pol === 'plan'
-                  ? 'bg-amber-500 text-slate-950'
-                  : pol === 'watch'
-                    ? 'bg-teal-600 text-white'
-                    : 'mwai-accent-soft shadow-xs'
-                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-            }`}
-          >
-            {pol === 'watch' ? 'Watch' : pol}
-            {(hasLiveRemoteWatch || hasOnlyStaleRemoteWatch) &&
-              agentControls.project.policy !== 'watch' && (
-                <span
-                  aria-hidden="true"
-                  className={`ml-1 inline-block h-1.5 w-1.5 rounded-full align-middle ${
-                    hasLiveRemoteWatch ? 'bg-sky-500' : 'bg-slate-400 dark:bg-slate-500'
-                  }`}
-                />
-              )}
-          </button>
-          );
-        })}
-      </div>
-    );
   };
 
   const renderPanelToggles = (inDrawer: boolean) => {
@@ -1200,32 +1131,8 @@ export function TopBar({
           </div>
         )}
 
-        {/* Right: inline agent controls (on wide desktop) + compact policy status when narrow + Search + Updates + Settings */}
+        {/* Right: inline agent controls (on wide desktop) + Search + Updates + Settings */}
         <div className="flex shrink-0 flex-nowrap items-center gap-1 sm:gap-1.5">
-          {showPolicyInline
-            ? renderPolicyControl(true)
-            : mode === 'agent' && agentControls ? (
-                <button
-                  type="button"
-                  data-testid="topbar-policy-badge"
-                  onClick={() => setDrawerOpenSafe(!isDrawerOpen)}
-                  aria-label={`Текущий режим агента: ${agentControls.project.policy}`}
-                  title={`Текущий режим агента: ${
-                    agentControls.project.policy === 'watch'
-                      ? 'Watch'
-                      : agentControls.project.policy.toUpperCase()
-                  } — нажмите, чтобы переключить`}
-                  className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[0.6875rem] font-semibold capitalize transition-colors whitespace-nowrap ${
-                    agentControls.project.policy === 'plan'
-                      ? 'border-amber-500/60 bg-amber-500 text-slate-950'
-                      : agentControls.project.policy === 'watch'
-                        ? 'border-teal-500/60 bg-teal-600 text-white'
-                        : 'mwai-accent-soft'
-                  }`}
-                >
-                  {agentControls.project.policy === 'watch' ? 'Watch' : agentControls.project.policy}
-                </button>
-              ) : null}
           {showPanelsInline && renderPanelToggles(false)}
           {showPinInline && agentControls && (
             <button
@@ -1425,8 +1332,6 @@ export function TopBar({
 
             {mode === 'agent' && agentControls && (
               <>
-                {!showPolicyInline && renderPolicyControl(false)}
-
                 {watchActive && !showWatchFull && agentControls.onOpenWatchDigest && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-teal-400/50 bg-teal-500/10 px-2.5 py-1.5 text-xs text-teal-900 dark:border-teal-500/40 dark:bg-teal-950/45 dark:text-teal-100">
                     <div className="min-w-0 flex-1 truncate">

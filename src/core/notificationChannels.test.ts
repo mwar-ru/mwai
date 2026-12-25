@@ -56,6 +56,7 @@ test('getMatchingNotificationChannels filters by project scope, event toggle, an
     events: {
       ci_failed: true,
       ci_passed: true,
+      release_published: false,
       watch_alert: false,
       agent_finished: false,
       agent_approval_needed: false,

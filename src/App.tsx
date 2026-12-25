@@ -179,6 +179,19 @@ import {
   type ProjectCiWatch,
 } from './core/ciWatcher';
 import {
+  buildMergedCiReleaseFeedMarkdown,
+  buildMergedCiReleaseTriggerPayload,
+  buildReleaseFeedMarkdown,
+  buildReleaseFingerprint,
+  buildReleasePublishedTriggerPayload,
+  doesCiRunCorrelateWithRelease,
+  isNewUnseenRelease,
+  shouldMergeReleaseWithCi,
+  shouldShowReleaseNotesInFeed,
+  shouldWatchReleases,
+  type ProjectReleaseInfo,
+} from './core/releaseWatch';
+import {
   formatError,
   invokeBackend,
   isTauriRuntime,
@@ -1359,6 +1372,15 @@ export default function App() {
   const [topbarDrawerOpen, setTopbarDrawerOpen] = useState(false);
   const [activeSearchZone, setActiveSearchZone] = useState<SearchZone>('feed');
   const lastPointerZoneRef = useRef<SearchZone | null>(null);
+  const zoneInteractionSeqRef = useRef(0);
+  const lastPointerZoneSeqRef = useRef<{ zone: SearchZone | null; seq: number }>({
+    zone: null,
+    seq: 0,
+  });
+  const lastFocusZoneSeqRef = useRef<{ zone: SearchZone | null; seq: number }>({
+    zone: null,
+    seq: 0,
+  });
   const [watchDigestModal, setWatchDigestModal] = useState<{
     open: boolean;
     projectId: string;
@@ -6333,7 +6355,9 @@ export default function App() {
     const isGitPanelVisible =
       mode === 'agent' &&
       (!canUseSplitWorkspace ? agentSideTab === 'git' : Boolean(desktopPanelsFromSplit.git));
-    const isSidebarVisible = (!isVerticalLayout && sidebarPinned) || sidebarMobileOpen;
+    const isSidebarVisible = (viewportSize.width >= 1024 && sidebarPinned) || sidebarMobileOpen;
+    const pointerNewerThanFocus =
+      lastPointerZoneSeqRef.current.seq > lastFocusZoneSeqRef.current.seq;
     return resolveContextualSearchZone({
       sidebarMobileOpen,
       filesVisible: isFilesPanelVisible,
@@ -6343,12 +6367,13 @@ export default function App() {
       sidebarVisible: isSidebarVisible,
       activeElementZone: extractSearchZoneFromElement(activeEl),
       lastPointerZone: lastPointerZoneRef.current,
+      pointerNewerThanFocus,
     });
   };
 
   const isSearchZoneAvailable = (zone: SearchZone): boolean => {
     if (zone === 'feed') return true;
-    if (zone === 'sidebar') return (!isVerticalLayout && sidebarPinned) || sidebarMobileOpen;
+    if (zone === 'sidebar') return (viewportSize.width >= 1024 && sidebarPinned) || sidebarMobileOpen;
     if (mode !== 'agent') return false;
     if (zone === 'files') {
       return !canUseSplitWorkspace ? agentSideTab === 'files' : Boolean(desktopPanelsFromSplit.files);
@@ -6398,17 +6423,24 @@ export default function App() {
   };
 
   useEffect(() => {
-    const updateZoneFromEvent = (target: EventTarget | null) => {
+    const updateZoneFromEvent = (target: EventTarget | null, source: 'pointer' | 'focus') => {
       if (!(target instanceof Element)) return;
       if (target.closest('[data-testid="global-search-button"]')) return;
       const zone = extractSearchZoneFromElement(target);
       if (zone) {
-        lastPointerZoneRef.current = zone;
+        zoneInteractionSeqRef.current += 1;
+        const seq = zoneInteractionSeqRef.current;
+        if (source === 'pointer') {
+          lastPointerZoneRef.current = zone;
+          lastPointerZoneSeqRef.current = { zone, seq };
+        } else {
+          lastFocusZoneSeqRef.current = { zone, seq };
+        }
         setActiveSearchZone(zone);
       }
     };
-    const onPointerDown = (e: PointerEvent) => updateZoneFromEvent(e.target);
-    const onFocusIn = (e: FocusEvent) => updateZoneFromEvent(e.target);
+    const onPointerDown = (e: PointerEvent) => updateZoneFromEvent(e.target, 'pointer');
+    const onFocusIn = (e: FocusEvent) => updateZoneFromEvent(e.target, 'focus');
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('focusin', onFocusIn, true);
     return () => {
@@ -10675,29 +10707,149 @@ export default function App() {
             if (!emittedCiOutcomeKeysInRun.has(ciDedupKey)) {
               emittedCiOutcomeKeysInRun.add(ciDedupKey);
               const isSuccess = parsedCi.phase === 'success';
-              void dispatchTriggerEvent({
-                kind: isSuccess ? 'ci_passed' : 'ci_failed',
-                projectId: curProj.id,
-                projectName: curProj.name,
-                title: isSuccess
-                  ? `Сборка CI${parsedCi.runId ? ` #${parsedCi.runId}` : ''} прошла успешно (${curProj.policy.toUpperCase()})`
-                  : `Сборка CI${parsedCi.runId ? ` #${parsedCi.runId}` : ''} упала (${curProj.policy.toUpperCase()})`,
-                summary: execResult.summary,
-                actionRequired: isSuccess
-                  ? undefined
-                  : 'агент получил ошибку CI — проверьте детали во вложении.',
-                detailsMarkdown: isSuccess
-                  ? `# CI Passed · ${curProj.name}\n\n- **Режим:** ${curProj.policy.toUpperCase()}\n- **Ветка:** ${parsedCi.branch ?? curProj.gitBranch}\n- **Run ID:** ${parsedCi.runId ?? '—'}\n${parsedCi.webUrl ? `- **Ссылка:** ${parsedCi.webUrl}\n` : ''}\n\`\`\`\n${execResult.output.slice(0, 12000)}\n\`\`\`\n`
-                  : buildCiFailureDigestMarkdown({
-                      projectName: curProj.name,
-                      summary: execResult.summary,
-                      rawOutput: execResult.output,
-                      runId: parsedCi.runId,
-                      branch: parsedCi.branch ?? curProj.gitBranch,
-                      webUrl: parsedCi.webUrl,
-                    }),
-                url: parsedCi.webUrl,
+              const projSnap = projectsRef.current.find((p) => p.id === curProj.id) || curProj;
+              const ciTitle = isSuccess
+                ? `Сборка CI${parsedCi.runId ? ` #${parsedCi.runId}` : ''} прошла успешно (${projSnap.policy.toUpperCase()})`
+                : `Сборка CI${parsedCi.runId ? ` #${parsedCi.runId}` : ''} упала (${projSnap.policy.toUpperCase()})`;
+              const ciRepoUrl = resolveProjectRepoWebUrl({
+                remoteRepo: projSnap.remoteRepo,
+                gitService: settingsRef.current.gitService,
+                gitServiceUrl: settingsRef.current.gitServiceUrl,
+                ciRunUrl: parsedCi.webUrl,
+                ciSummaryText: `${ciTitle} ${execResult.summary}`,
               });
+              void (async () => {
+                let latestRelease: ProjectReleaseInfo | null = null;
+                if (isSuccess && shouldWatchReleases(projSnap.watchConfig)) {
+                  latestRelease = await fetchLatestReleaseForProject(projSnap);
+                }
+                const showFeedNotes = shouldShowReleaseNotesInFeed({
+                  projectWatchConfig: projSnap.watchConfig,
+                  globalShowReleaseNotesInFeed: settingsRef.current.showReleaseNotesInFeed,
+                });
+                const isUnseenRelease = Boolean(
+                  latestRelease && isNewUnseenRelease(latestRelease, projSnap.watchState),
+                );
+                const correlatesWithCi = Boolean(
+                  latestRelease &&
+                    isSuccess &&
+                    isUnseenRelease &&
+                    doesCiRunCorrelateWithRelease(
+                      {
+                        runId: parsedCi.runId,
+                        branch: parsedCi.branch ?? projSnap.gitBranch,
+                        workflowName: parsedCi.workflowName,
+                        runTitle: parsedCi.runTitle,
+                        summary: execResult.summary,
+                        output: execResult.output,
+                      },
+                      latestRelease,
+                    ).correlates,
+                );
+                if (isSuccess && latestRelease && correlatesWithCi && shouldMergeReleaseWithCi(projSnap.watchConfig)) {
+                  markProjectReleaseSeen(projSnap.id, latestRelease);
+                  if (showFeedNotes && (projSnap.policy === 'build' || projSnap.policy === 'watch')) {
+                    const feedMd = buildMergedCiReleaseFeedMarkdown({
+                      prefixLabel: `CI (${projSnap.policy.toUpperCase()})`,
+                      projectName: projSnap.name,
+                      ciSummary: execResult.summary,
+                      release: latestRelease,
+                      runUrl: parsedCi.webUrl,
+                      repoUrl: ciRepoUrl,
+                      showReleaseNotes: showFeedNotes,
+                    });
+                    updateMessagesForScope('agent', projSnap.id, (prev) => [
+                      ...prev,
+                      {
+                        id: `ci-release-${Date.now()}`,
+                        role: 'assistant',
+                        isSystemTrigger: true,
+                        systemTriggerSummary: `CI + Релиз ${latestRelease!.tagName} (${projSnap.name})`,
+                        content: feedMd,
+                        createdAt: nowIsoTimestamp(),
+                        inContext: false,
+                        temporaryContext: false,
+                      },
+                    ]);
+                  }
+                  void dispatchTriggerEvent(
+                    buildMergedCiReleaseTriggerPayload({
+                      projectId: projSnap.id,
+                      projectName: projSnap.name,
+                      ciTitle,
+                      ciSummary: execResult.summary,
+                      ciRunId: parsedCi.runId,
+                      ciBranch: parsedCi.branch ?? projSnap.gitBranch,
+                      ciWebUrl: parsedCi.webUrl,
+                      repoUrl: ciRepoUrl,
+                      release: latestRelease,
+                    }),
+                  );
+                  return;
+                }
+
+                void dispatchTriggerEvent({
+                  kind: isSuccess ? 'ci_passed' : 'ci_failed',
+                  projectId: projSnap.id,
+                  projectName: projSnap.name,
+                  title: ciTitle,
+                  summary: execResult.summary,
+                  actionRequired: isSuccess
+                    ? undefined
+                    : 'агент получил ошибку CI — проверьте детали во вложении.',
+                  detailsMarkdown: isSuccess
+                    ? `# CI Passed · ${projSnap.name}\n\n- **Режим:** ${projSnap.policy.toUpperCase()}\n- **Ветка:** ${parsedCi.branch ?? projSnap.gitBranch}\n- **Run ID:** ${parsedCi.runId ?? '—'}\n${parsedCi.webUrl ? `- **Ссылка:** ${parsedCi.webUrl}\n` : ''}\n\`\`\`\n${execResult.output.slice(0, 12000)}\n\`\`\`\n`
+                    : buildCiFailureDigestMarkdown({
+                        projectName: projSnap.name,
+                        summary: execResult.summary,
+                        rawOutput: execResult.output,
+                        runId: parsedCi.runId,
+                        branch: parsedCi.branch ?? projSnap.gitBranch,
+                        webUrl: parsedCi.webUrl,
+                      }),
+                  url: parsedCi.webUrl,
+                  repoUrl: ciRepoUrl,
+                });
+
+                if (
+                  isSuccess &&
+                  latestRelease &&
+                  isUnseenRelease &&
+                  projSnap.policy === 'build'
+                ) {
+                  markProjectReleaseSeen(projSnap.id, latestRelease);
+                  if (showFeedNotes) {
+                    updateMessagesForScope('agent', projSnap.id, (prev) => [
+                      ...prev,
+                      {
+                        id: `build-release-${Date.now()}`,
+                        role: 'assistant',
+                        isSystemTrigger: true,
+                        systemTriggerSummary: `Build: опубликован релиз ${latestRelease!.tagName}`,
+                        content: buildReleaseFeedMarkdown({
+                          projectName: projSnap.name,
+                          release: latestRelease!,
+                          repoUrl: ciRepoUrl,
+                          showReleaseNotes: showFeedNotes,
+                          sourceModeLabel: 'Build',
+                        }),
+                        createdAt: nowIsoTimestamp(),
+                        inContext: false,
+                        temporaryContext: false,
+                      },
+                    ]);
+                  }
+                  void dispatchTriggerEvent(
+                    buildReleasePublishedTriggerPayload({
+                      projectId: projSnap.id,
+                      projectName: projSnap.name,
+                      release: latestRelease,
+                      repoUrl: ciRepoUrl,
+                      sourceLabel: 'Build',
+                    }),
+                  );
+                }
+              })();
             }
           }
 
@@ -11156,6 +11308,50 @@ export default function App() {
       );
 
       const isSuccess = parsed.phase === 'success';
+      const ciTitle = isSuccess
+        ? `Сборка CI${watch.runId ? ` #${watch.runId}` : ''} прошла успешно`
+        : `Сборка CI${watch.runId ? ` #${watch.runId}` : ''} упала`;
+      const ciWebUrl = parsed.webUrl ?? watch.webUrl;
+      const ciRepoUrl = resolveProjectRepoWebUrl({
+        remoteRepo: targetProject.remoteRepo,
+        gitService: settingsRef.current.gitService,
+        gitServiceUrl: settingsRef.current.gitServiceUrl,
+        ciRunUrl: ciWebUrl,
+        ciSummaryText: `${ciTitle} ${res.summary}`,
+      });
+      const latestRelease =
+        isSuccess && shouldWatchReleases(targetProject.watchConfig)
+          ? await fetchLatestReleaseForProject(targetProject)
+          : null;
+      const isUnseenRelease = Boolean(
+        latestRelease && isNewUnseenRelease(latestRelease, targetProject.watchState),
+      );
+      const releaseCorrelatesWithCi = Boolean(
+        isSuccess &&
+          latestRelease &&
+          isUnseenRelease &&
+          doesCiRunCorrelateWithRelease(
+            {
+              runId: parsed.runId ?? watch.runId,
+              branch: parsed.branch ?? watch.branch ?? targetProject.gitBranch,
+              workflowName: parsed.workflowName,
+              runTitle: parsed.runTitle,
+              summary: res.summary,
+              output: res.output,
+              expectedHeadSha: watch.expectedHeadSha,
+              ciStartedAtMs: watch.startedAt,
+            },
+            latestRelease,
+          ).correlates,
+      );
+      const mergedCiRelease = Boolean(
+        releaseCorrelatesWithCi && shouldMergeReleaseWithCi(targetProject.watchConfig),
+      );
+      const showFeedReleaseNotes = shouldShowReleaseNotesInFeed({
+        projectWatchConfig: targetProject.watchConfig,
+        globalShowReleaseNotesInFeed: settingsRef.current.showReleaseNotesInFeed,
+      });
+
       playUiSound(
         isSuccess ? 'response_done' : 'approval_needed',
         settingsRef.current.soundsEnabled,
@@ -11165,30 +11361,68 @@ export default function App() {
         scopeId: targetProject.id,
       });
       dispatchDesktopNotification(
-        isSuccess ? `mwai · CI зелёный (${targetProject.name})` : `mwai · CI упал (${targetProject.name})`,
+        isSuccess
+          ? mergedCiRelease && latestRelease
+            ? `mwai · CI + Релиз ${latestRelease.tagName} (${targetProject.name})`
+            : `mwai · CI зелёный (${targetProject.name})`
+          : `mwai · CI упал (${targetProject.name})`,
         res.summary,
         settingsRef.current.notificationsEnabled,
       );
-      void dispatchTriggerEvent({
-        kind: isSuccess ? 'ci_passed' : 'ci_failed',
-        projectId: targetProject.id,
-        projectName: targetProject.name,
-        title: isSuccess
-          ? `Сборка CI${watch.runId ? ` #${watch.runId}` : ''} прошла успешно`
-          : `Сборка CI${watch.runId ? ` #${watch.runId}` : ''} упала`,
-        summary: res.summary,
-        detailsMarkdown: isSuccess
-          ? `# CI Passed · ${targetProject.name}\n\n- **Ветка:** ${parsed.branch ?? watch.branch ?? targetProject.gitBranch}\n- **Run ID:** ${parsed.runId ?? watch.runId ?? '—'}\n${parsed.webUrl || watch.webUrl ? `- **Ссылка:** ${parsed.webUrl || watch.webUrl}\n` : ''}\n\`\`\`\n${res.output.slice(0, 12000)}\n\`\`\`\n`
-          : buildCiFailureDigestMarkdown({
+
+      if (mergedCiRelease && latestRelease) {
+        markProjectReleaseSeen(targetProject.id, latestRelease);
+        void dispatchTriggerEvent(
+          buildMergedCiReleaseTriggerPayload({
+            projectId: targetProject.id,
+            projectName: targetProject.name,
+            ciTitle,
+            ciSummary: res.summary,
+            ciRunId: parsed.runId ?? watch.runId,
+            ciBranch: parsed.branch ?? watch.branch ?? targetProject.gitBranch,
+            ciWebUrl,
+            repoUrl: ciRepoUrl,
+            release: latestRelease,
+          }),
+        );
+      } else {
+        void dispatchTriggerEvent({
+          kind: isSuccess ? 'ci_passed' : 'ci_failed',
+          projectId: targetProject.id,
+          projectName: targetProject.name,
+          title: ciTitle,
+          summary: res.summary,
+          detailsMarkdown: isSuccess
+            ? `# CI Passed · ${targetProject.name}\n\n- **Ветка:** ${parsed.branch ?? watch.branch ?? targetProject.gitBranch}\n- **Run ID:** ${parsed.runId ?? watch.runId ?? '—'}\n${ciWebUrl ? `- **Ссылка:** ${ciWebUrl}\n` : ''}\n\`\`\`\n${res.output.slice(0, 12000)}\n\`\`\`\n`
+            : buildCiFailureDigestMarkdown({
+                projectName: targetProject.name,
+                summary: res.summary,
+                rawOutput: res.output,
+                runId: parsed.runId ?? watch.runId,
+                branch: parsed.branch ?? watch.branch ?? targetProject.gitBranch,
+                webUrl: ciWebUrl,
+              }),
+          url: ciWebUrl,
+          repoUrl: ciRepoUrl,
+        });
+        if (
+          isSuccess &&
+          latestRelease &&
+          isUnseenRelease &&
+          (targetProject.policy === 'build' || targetProject.policy === 'watch')
+        ) {
+          markProjectReleaseSeen(targetProject.id, latestRelease);
+          void dispatchTriggerEvent(
+            buildReleasePublishedTriggerPayload({
+              projectId: targetProject.id,
               projectName: targetProject.name,
-              summary: res.summary,
-              rawOutput: res.output,
-              runId: parsed.runId ?? watch.runId,
-              branch: parsed.branch ?? watch.branch ?? targetProject.gitBranch,
-              webUrl: parsed.webUrl ?? watch.webUrl,
+              release: latestRelease,
+              repoUrl: ciRepoUrl,
+              sourceLabel: targetProject.policy === 'build' ? 'Build' : 'Watch',
             }),
-        url: parsed.webUrl ?? watch.webUrl,
-      });
+          );
+        }
+      }
       appendLog(
         isSuccess ? 'info' : 'warn',
         'agent::ci_watch',
@@ -11226,6 +11460,38 @@ export default function App() {
           inContext: true,
           temporaryContext: false,
         },
+        ...(isSuccess && latestRelease && isUnseenRelease && showFeedReleaseNotes
+          ? [
+              {
+                id: `ci-done-release-${Date.now()}`,
+                role: 'assistant' as const,
+                isSystemTrigger: true,
+                systemTriggerSummary: mergedCiRelease
+                  ? `CI + Релиз ${latestRelease.tagName}`
+                  : `Новый релиз ${latestRelease.tagName}`,
+                content: mergedCiRelease
+                  ? buildMergedCiReleaseFeedMarkdown({
+                      prefixLabel: 'CI + Релиз',
+                      projectName: targetProject.name,
+                      ciSummary: res.summary,
+                      release: latestRelease,
+                      runUrl: ciWebUrl,
+                      repoUrl: ciRepoUrl,
+                      showReleaseNotes: showFeedReleaseNotes,
+                    })
+                  : buildReleaseFeedMarkdown({
+                      projectName: targetProject.name,
+                      release: latestRelease,
+                      repoUrl: ciRepoUrl,
+                      showReleaseNotes: showFeedReleaseNotes,
+                      sourceModeLabel: 'Build',
+                    }),
+                createdAt: nowIsoTimestamp(),
+                inContext: false,
+                temporaryContext: false,
+              },
+            ]
+          : []),
       ]);
 
       const modelToUse =
@@ -11373,6 +11639,52 @@ export default function App() {
     }
   };
 
+  const fetchLatestReleaseForProject = async (
+    proj: ProjectSession,
+  ): Promise<ProjectReleaseInfo | null> => {
+    if (!isTauriRuntime()) return null;
+    if (!proj.remoteRepo?.trim() && !proj.rootPath?.trim()) return null;
+    try {
+      const res = await invokeBackend<ProjectReleaseInfo | null>(
+        'fetch_project_latest_release',
+        {
+          rootPath: proj.rootPath?.trim() || null,
+          gitDirOverride: proj.gitDirOverride?.trim() || null,
+          remoteRepo: proj.remoteRepo?.trim()
+            ? normalizeRemoteRepoInput(proj.remoteRepo)
+            : null,
+          gitService: settingsRef.current.gitService || 'github',
+          gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+          gitServiceToken: settingsRef.current.gitServiceToken || null,
+        },
+      );
+      if (!res || !res.tagName?.trim() || res.draft) return null;
+      return res;
+    } catch {
+      return null;
+    }
+  };
+
+  const markProjectReleaseSeen = (projectId: string, release: ProjectReleaseInfo) => {
+    const fp = buildReleaseFingerprint(release);
+    const nowIso = new Date().toISOString();
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== projectId) return p;
+        const prevState = p.watchState ?? createDefaultWatchState();
+        return {
+          ...p,
+          watchState: {
+            ...prevState,
+            lastReleaseTag: release.tagName,
+            lastReleaseFingerprint: fp || prevState.lastReleaseFingerprint,
+            lastReleasePublishedAt: release.publishedAt || nowIso,
+          },
+        };
+      }),
+    );
+  };
+
   const dispatchTriggerEvent = async (payload: TriggerEventPayload): Promise<boolean> => {
     const cfg = settingsRef.current.telegramConfig;
     const deviceName = payload.deviceName || getClientDeviceLabel();
@@ -11464,9 +11776,16 @@ export default function App() {
           .map((s) => s.trim())
           .filter(Boolean)[0];
         if (!chatId) continue;
-        const msgPayload = ch.includeDeviceSignature
-          ? signedPayload
-          : { ...effectivePayload, deviceName: undefined };
+        const channelWantsReleaseNotes =
+          ch.id === '__legacy_telegram_default__'
+            ? (cfg?.includeReleaseNotes ?? true)
+            : (ch.includeReleaseNotes ?? true);
+        const msgPayload: TriggerEventPayload = {
+          ...(ch.includeDeviceSignature
+            ? signedPayload
+            : { ...effectivePayload, deviceName: undefined }),
+          includeReleaseNotes: channelWantsReleaseNotes,
+        };
         const plainText = formatTelegramTriggerMessage(msgPayload, cfg?.notificationTemplate);
         const htmlText = formatTelegramTriggerMessageHtml(msgPayload, cfg?.notificationTemplate);
 
@@ -11535,6 +11854,7 @@ export default function App() {
             (Boolean(effectivePayload.detailsMarkdown) ||
               effectivePayload.kind === 'ci_failed' ||
               effectivePayload.kind === 'watch_alert' ||
+              effectivePayload.kind === 'release_published' ||
               effectivePayload.kind === 'agent_finished');
           if (shouldAttachMd) {
             const docs = buildTriggerDigestAttachments(msgPayload);
@@ -11594,10 +11914,15 @@ export default function App() {
         const url = (ch.webhookUrl || '').trim();
         const valid = validateWebhookUrl(url);
         if (!valid.ok) continue;
-        const envelope = buildUnifiedNotificationEnvelope(
-          ch.includeDeviceSignature
+        const channelWantsReleaseNotes = ch.includeReleaseNotes ?? true;
+        const webhookPayload: TriggerEventPayload = {
+          ...(ch.includeDeviceSignature
             ? signedPayload
-            : { ...effectivePayload, deviceName: undefined },
+            : { ...effectivePayload, deviceName: undefined }),
+          includeReleaseNotes: channelWantsReleaseNotes,
+        };
+        const envelope = buildUnifiedNotificationEnvelope(
+          webhookPayload,
           ch.includeDeviceSignature ? deviceName : null,
           ch.includeDeviceSignature,
         );
@@ -11981,6 +12306,11 @@ export default function App() {
       let ciErrorDigestMd = '';
       let ciRunId: number | undefined;
       let ciPhase: 'pending' | 'success' | 'failure' | 'error' | 'unknown' = 'unknown';
+      let parsedCiBranch: string | undefined;
+      let parsedCiWorkflowName: string | undefined;
+      let parsedCiRunTitle: string | undefined;
+      let ciRawOutput = '';
+      let latestRelease: ProjectReleaseInfo | null = null;
 
       if (isTauriRuntime()) {
         if (proj.rootPath.trim()) {
@@ -12032,6 +12362,10 @@ export default function App() {
                 ciPhase = parsed.phase;
                 ciRunId = parsed.runId;
                 ciAlertUrl = parsed.webUrl;
+                parsedCiBranch = parsed.branch;
+                parsedCiWorkflowName = parsed.workflowName;
+                parsedCiRunTitle = parsed.runTitle;
+                ciRawOutput = ciRes.output;
                 const refHint =
                   parsed.branch && !ciRes.summary.includes(parsed.branch)
                     ? ` (${parsed.branch})`
@@ -12062,6 +12396,10 @@ export default function App() {
               ciSummary = `Ошибка проверки CI — ${formatError(ciErr, 'недоступен API')}`;
               alertsText = ciSummary;
             }
+          }
+
+          if (shouldWatchReleases(proj.watchConfig)) {
+            latestRelease = await fetchLatestReleaseForProject(proj);
           }
         }
       } else {
@@ -12159,6 +12497,17 @@ export default function App() {
       });
 
       const shouldPostToChat = settingsRef.current.watchPostToChat ?? true;
+      const showFeedReleaseNotes = shouldShowReleaseNotesInFeed({
+        projectWatchConfig: proj.watchConfig,
+        globalShowReleaseNotesInFeed: settingsRef.current.showReleaseNotesInFeed,
+      });
+      const hadReleaseBaseline = Boolean(
+        proj.watchState?.lastReleaseFingerprint || proj.watchState?.lastReleaseTag,
+      );
+      const hasUnseenRelease = Boolean(
+        latestRelease && isNewUnseenRelease(latestRelease, proj.watchState),
+      );
+      let releaseHandledByCiMerge = false;
       const prevCi = watchLastCiStateRef.current.get(proj.id);
       const hadBaseline = Boolean(prevCi);
       const nextCiKey = ciAlertKey || (ciRunId ? String(ciRunId) : ciSummary);
@@ -12447,12 +12796,36 @@ export default function App() {
           const title = recoveredFromFailure
             ? 'Watch: сборка восстановлена'
             : 'Watch: сборка успешно завершена';
+          const canCorrelateRelease = Boolean(
+            latestRelease &&
+              shouldWatchReleases(proj.watchConfig) &&
+              shouldMergeReleaseWithCi(proj.watchConfig) &&
+              (hasUnseenRelease || manual) &&
+              doesCiRunCorrelateWithRelease(
+                {
+                  runId: ciRunId,
+                  branch: parsedCiBranch ?? proj.gitBranch,
+                  workflowName: parsedCiWorkflowName,
+                  runTitle: parsedCiRunTitle,
+                  summary: ciSummary,
+                  output: ciRawOutput,
+                },
+                latestRelease,
+              ).correlates,
+          );
+          if (canCorrelateRelease && latestRelease) {
+            releaseHandledByCiMerge = true;
+            markProjectReleaseSeen(proj.id, latestRelease);
+          }
+          const mergedReleaseForSuccess = canCorrelateRelease ? latestRelease : null;
           let deferredSuccessProvider: string | null = null;
           const aiSuccessReport = await runWatchAiAnalysisForEvent({
             project: proj,
             projectName: proj.name,
             eventKind: 'ci_passed',
-            eventTitle: title,
+            eventTitle: mergedReleaseForSuccess
+              ? `${title} + Релиз ${mergedReleaseForSuccess.tagName}`
+              : title,
             summary: ciSummary,
             rawDetails: `${title}\n${ciSummary}\n\n${gitSummary}\n\n${digestMd}`,
             branch: proj.gitBranch,
@@ -12512,39 +12885,80 @@ export default function App() {
                 id: `watch-ok-${Date.now()}`,
                 role: 'assistant',
                 isSystemTrigger: true,
-                systemTriggerSummary: `${title} — ${ciSummary}`,
-                content: buildWatchCiNotificationMarkdown({
-                  prefixLabel: title,
-                  projectName: proj.name,
-                  summary: ciSummary,
-                  runUrl: ciAlertUrl,
-                  repoUrl: ciRepoUrl,
-                  aiChatBlock,
-                }),
+                systemTriggerSummary: mergedReleaseForSuccess
+                  ? `${title} + Релиз ${mergedReleaseForSuccess.tagName} — ${ciSummary}`
+                  : `${title} — ${ciSummary}`,
+                content: mergedReleaseForSuccess
+                  ? buildMergedCiReleaseFeedMarkdown({
+                      prefixLabel: title,
+                      projectName: proj.name,
+                      ciSummary,
+                      release: mergedReleaseForSuccess,
+                      runUrl: ciAlertUrl,
+                      repoUrl: ciRepoUrl,
+                      showReleaseNotes: showFeedReleaseNotes,
+                      aiChatBlock,
+                    })
+                  : buildWatchCiNotificationMarkdown({
+                      prefixLabel: title,
+                      projectName: proj.name,
+                      summary: ciSummary,
+                      runUrl: ciAlertUrl,
+                      repoUrl: ciRepoUrl,
+                      aiChatBlock,
+                    }),
                 createdAt: nowIsoTimestamp(),
                 inContext: false,
                 temporaryContext: false,
               },
             ]);
           }
-          void dispatchTriggerEvent({
-            kind: 'ci_passed',
-            projectId: proj.id,
-            projectName: proj.name,
-            title,
-            summary: aiSuccessReport
-              ? `${ciSummary}\n\nИИ-разбор (${aiSuccessReport.modelLabel}):\n${aiSuccessReport.chatSummary.slice(0, 650)}`
-              : deferredSuccessProvider
-                ? `${ciSummary}\n\n⏳ Провайдер «${deferredSuccessProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`
-                : ciSummary,
-            detailsMarkdown: aiSuccessReport?.reportMarkdown,
-            attachmentFilename: aiSuccessReport?.filename,
-            rawDetailsMarkdown: aiSuccessReport?.rawMarkdown || undefined,
-            rawAttachmentFilename: aiSuccessReport?.rawFilename,
-            url: ciAlertUrl,
-            repoUrl: ciRepoUrl,
-            aiAnalyzed: true,
-          });
+          if (mergedReleaseForSuccess) {
+            const baseMerged = buildMergedCiReleaseTriggerPayload({
+              projectId: proj.id,
+              projectName: proj.name,
+              ciTitle: title,
+              ciSummary: aiSuccessReport
+                ? `${ciSummary}\n\nИИ-разбор (${aiSuccessReport.modelLabel}):\n${aiSuccessReport.chatSummary.slice(0, 650)}`
+                : deferredSuccessProvider
+                  ? `${ciSummary}\n\n⏳ Провайдер «${deferredSuccessProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`
+                  : ciSummary,
+              ciRunId,
+              ciBranch: parsedCiBranch ?? proj.gitBranch,
+              ciWebUrl: ciAlertUrl,
+              repoUrl: ciRepoUrl,
+              release: mergedReleaseForSuccess,
+            });
+            void dispatchTriggerEvent({
+              ...baseMerged,
+              ...(aiSuccessReport?.reportMarkdown
+                ? { detailsMarkdown: aiSuccessReport.reportMarkdown }
+                : {}),
+              attachmentFilename: aiSuccessReport?.filename,
+              rawDetailsMarkdown: aiSuccessReport?.rawMarkdown || baseMerged.detailsMarkdown,
+              rawAttachmentFilename: aiSuccessReport?.rawFilename,
+              aiAnalyzed: true,
+            });
+          } else {
+            void dispatchTriggerEvent({
+              kind: 'ci_passed',
+              projectId: proj.id,
+              projectName: proj.name,
+              title,
+              summary: aiSuccessReport
+                ? `${ciSummary}\n\nИИ-разбор (${aiSuccessReport.modelLabel}):\n${aiSuccessReport.chatSummary.slice(0, 650)}`
+                : deferredSuccessProvider
+                  ? `${ciSummary}\n\n⏳ Провайдер «${deferredSuccessProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`
+                  : ciSummary,
+              detailsMarkdown: aiSuccessReport?.reportMarkdown,
+              attachmentFilename: aiSuccessReport?.filename,
+              rawDetailsMarkdown: aiSuccessReport?.rawMarkdown || undefined,
+              rawAttachmentFilename: aiSuccessReport?.rawFilename,
+              url: ciAlertUrl,
+              repoUrl: ciRepoUrl,
+              aiAnalyzed: true,
+            });
+          }
         }
         if (manual) {
           showToast(`Watch [${proj.name}]: ${ciSummary}`);
@@ -12555,6 +12969,48 @@ export default function App() {
         }
       } else if (manual) {
         showToast(summaryLine);
+      }
+
+      if (shouldWatchReleases(proj.watchConfig) && latestRelease && !releaseHandledByCiMerge) {
+        if (!hadReleaseBaseline && !manual) {
+          // Silently capture initial baseline release when starting Watch
+          markProjectReleaseSeen(proj.id, latestRelease);
+        } else if (hasUnseenRelease) {
+          markProjectReleaseSeen(proj.id, latestRelease);
+          if (!manual) {
+            notifyModelOutcome('result', { scopeType: 'agent', scopeId: proj.id });
+          }
+          if (shouldPostToChat) {
+            updateMessagesForScope('agent', proj.id, (prev) => [
+              ...prev,
+              {
+                id: `watch-release-${Date.now()}`,
+                role: 'assistant',
+                isSystemTrigger: true,
+                systemTriggerSummary: `Watch: новый релиз ${latestRelease!.tagName}`,
+                content: buildReleaseFeedMarkdown({
+                  projectName: proj.name,
+                  release: latestRelease!,
+                  repoUrl: ciRepoUrl,
+                  showReleaseNotes: showFeedReleaseNotes,
+                  sourceModeLabel: 'Watch',
+                }),
+                createdAt: nowIsoTimestamp(),
+                inContext: false,
+                temporaryContext: false,
+              },
+            ]);
+          }
+          void dispatchTriggerEvent(
+            buildReleasePublishedTriggerPayload({
+              projectId: proj.id,
+              projectName: proj.name,
+              release: latestRelease,
+              repoUrl: ciRepoUrl,
+              sourceLabel: 'Watch',
+            }),
+          );
+        }
       }
     } catch (err) {
       const msg = formatError(err, 'Ошибка проверки Watch');

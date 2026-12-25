@@ -771,8 +771,9 @@ export function Sidebar({
       aria-label="История чатов и проектов"
       data-search-zone="sidebar"
       data-testid={isDesktopColumn ? 'desktop-sidebar' : 'drawer-sidebar'}
+      tabIndex={-1}
       style={isDesktopColumn && widthPx ? { width: `${widthPx}px` } : undefined}
-      className={`flex h-full shrink-0 flex-col border-r ${
+      className={`flex h-full shrink-0 flex-col border-r outline-none ${
         isDesktopColumn ? 'mwai-sidebar' : 'mwai-sidebar-drawer shadow-2xl'
       } ${isDesktopColumn && widthPx ? '' : 'w-[248px]'}`}
     >
@@ -862,8 +863,6 @@ export function Sidebar({
           title="Поиск по чатам и проектам (Ctrl+F)"
           aria-label="Поиск по чатам и проектам"
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border transition-colors ${
-            pinned ? 'lg:hidden' : ''
-          } ${
             searchOpen
               ? 'mwai-accent-soft'
               : 'border-slate-400/45 bg-white/55 text-slate-700 hover:bg-white/85 dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-200 dark:hover:bg-slate-800/80'

@@ -390,6 +390,7 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   officeDocumentToolsEnabled: 'Инструменты PDF и офисных документов',
   showGitignoredFiles: 'Файлы .gitignore в дереве',
   watchPostToChat: 'Уведомления Watch в чат',
+  showReleaseNotesInFeed: 'Описание релиза в ленте проекта',
   generationParams: 'Параметры генерации LLM',
   autoCompactThresholdPct: 'Порог авто-компактификации',
   promptTemplates: 'Базовые инструкции',

@@ -14,6 +14,7 @@ import type {
   SettingsState,
   SettingsSyncHistoryEntry,
   SlashCommandConfig,
+  TriggerEventKind,
 } from '../types/mwai';
 import { compareSemver } from './updater';
 import { normalizeWatchAiAnalysisConfig } from './watchKnowledge';
@@ -332,6 +333,13 @@ export function stripPortableWatchConfig(
     watchGit: Boolean(cfg.watchGit),
     watchFiles: Boolean(cfg.watchFiles),
     autoUpdateDigest: Boolean(cfg.autoUpdateDigest),
+    ...(typeof cfg.watchReleases === 'boolean' ? { watchReleases: cfg.watchReleases } : {}),
+    ...(typeof cfg.showReleaseNotesInFeed === 'boolean'
+      ? { showReleaseNotesInFeed: cfg.showReleaseNotesInFeed }
+      : {}),
+    ...(typeof cfg.mergeReleaseWithCi === 'boolean'
+      ? { mergeReleaseWithCi: cfg.mergeReleaseWithCi }
+      : {}),
     ...(cfg.customFocus?.trim() ? { customFocus: cfg.customFocus.trim() } : {}),
   };
 }
@@ -692,6 +700,21 @@ export function mergePortableProjects(
           watchGit: Boolean(baseWatchCfg.watchGit),
           watchFiles: Boolean(baseWatchCfg.watchFiles),
           autoUpdateDigest: Boolean(baseWatchCfg.autoUpdateDigest),
+          ...(typeof baseWatchCfg.watchReleases === 'boolean'
+            ? { watchReleases: baseWatchCfg.watchReleases }
+            : typeof existing?.watchConfig?.watchReleases === 'boolean'
+              ? { watchReleases: existing.watchConfig.watchReleases }
+              : {}),
+          ...(typeof baseWatchCfg.showReleaseNotesInFeed === 'boolean'
+            ? { showReleaseNotesInFeed: baseWatchCfg.showReleaseNotesInFeed }
+            : typeof existing?.watchConfig?.showReleaseNotesInFeed === 'boolean'
+              ? { showReleaseNotesInFeed: existing.watchConfig.showReleaseNotesInFeed }
+              : {}),
+          ...(typeof baseWatchCfg.mergeReleaseWithCi === 'boolean'
+            ? { mergeReleaseWithCi: baseWatchCfg.mergeReleaseWithCi }
+            : typeof existing?.watchConfig?.mergeReleaseWithCi === 'boolean'
+              ? { mergeReleaseWithCi: existing.watchConfig.mergeReleaseWithCi }
+              : {}),
           ...(baseWatchCfg.customFocus?.trim()
             ? { customFocus: baseWatchCfg.customFocus.trim() }
             : {}),
@@ -851,6 +874,7 @@ export function computePortableSettingsDiff(
   if (
     ps.allowLocalShellTool !== ns.allowLocalShellTool ||
     (ps.officeDocumentToolsEnabled !== false) !== (ns.officeDocumentToolsEnabled !== false) ||
+    (ps.showReleaseNotesInFeed !== false) !== (ns.showReleaseNotesInFeed !== false) ||
     ps.maxAgentSteps !== ns.maxAgentSteps ||
     ps.unlimitedAgentSteps !== ns.unlimitedAgentSteps ||
     ps.autoSelfLearn !== ns.autoSelfLearn ||
@@ -1541,11 +1565,28 @@ export function parseAndMergePortableSettings(
     targetPlatform,
   );
 
+  const normalizeEvents = (
+    primary?: Partial<Record<TriggerEventKind, boolean>>,
+    secondary?: Partial<Record<TriggerEventKind, boolean>>,
+  ): Record<TriggerEventKind, boolean> => ({
+    ci_failed: primary?.ci_failed ?? secondary?.ci_failed ?? true,
+    ci_passed: primary?.ci_passed ?? secondary?.ci_passed ?? false,
+    release_published: primary?.release_published ?? secondary?.release_published ?? true,
+    watch_alert: primary?.watch_alert ?? secondary?.watch_alert ?? true,
+    agent_finished: primary?.agent_finished ?? secondary?.agent_finished ?? true,
+    agent_approval_needed: primary?.agent_approval_needed ?? secondary?.agent_approval_needed ?? true,
+    agent_error: primary?.agent_error ?? secondary?.agent_error ?? true,
+  });
+
   const mergedTelegram =
     incomingSettings.telegramConfig || current.settings.telegramConfig
       ? {
           ...(current.settings.telegramConfig ?? incomingSettings.telegramConfig!),
           ...(incomingSettings.telegramConfig ?? {}),
+          events: normalizeEvents(
+            incomingSettings.telegramConfig?.events,
+            current.settings.telegramConfig?.events,
+          ),
           botToken: current.settings.telegramConfig?.botToken,
           relayAuthToken: current.settings.telegramConfig?.relayAuthToken,
         }
@@ -1560,6 +1601,7 @@ export function parseAndMergePortableSettings(
   const mergedChannels = Array.isArray(incomingSettings.notificationChannels)
     ? incomingSettings.notificationChannels.map((ch) => ({
         ...ch,
+        events: normalizeEvents(ch.events),
         webhookAuthHeaderValue: localWebhookSecretById.get(ch.id) ?? undefined,
       }))
     : current.settings.notificationChannels;
@@ -2069,6 +2111,7 @@ function extractSectionValue(
         syncPlansToKnowledgeFolder: s.syncPlansToKnowledgeFolder,
         saveChatMediaToHistoryFolder: s.saveChatMediaToHistoryFolder,
         saveProjectMediaToHistoryFolder: s.saveProjectMediaToHistoryFolder,
+        showReleaseNotesInFeed: s.showReleaseNotesInFeed !== false,
         watchDigestTemplate: s.watchDigestTemplate,
         watchAiAnalysis: normalizeWatchAiAnalysisConfig(s.watchAiAnalysis),
       };
@@ -2339,6 +2382,13 @@ export function buildConflictSectionDiffs(input: {
         is.officeDocumentToolsEnabled !== false,
       );
 
+      pushFieldDiff(
+        'showReleaseNotesInFeed',
+        'Описание релиза в ленте проекта',
+        ls.showReleaseNotesInFeed !== false,
+        is.showReleaseNotesInFeed !== false,
+      );
+
       // Human-readable per-field diff for normalized Watch AI analysis config
       const lw = normalizeWatchAiAnalysisConfig(ls.watchAiAnalysis);
       const iw = normalizeWatchAiAnalysisConfig(is.watchAiAnalysis);
@@ -2386,6 +2436,7 @@ export function buildConflictSectionDiffs(input: {
       const eventLabels: Array<[keyof typeof lw.events, string]> = [
         ['ci_failed', 'Падение CI'],
         ['ci_passed', 'Успех CI'],
+        ['release_published', 'Новый релиз'],
         ['agent_error', 'Ошибка агента'],
         ['agent_finished', 'Завершение агента'],
         ['agent_approval_needed', 'Запрос подтверждения'],

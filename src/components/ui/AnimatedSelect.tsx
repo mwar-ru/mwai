@@ -264,8 +264,10 @@ export function AnimatedSelect<T extends string = string>({
         onClick={() => {
           if (!disabled) setOpen((v) => !v);
         }}
-        className={`w-full inline-flex items-center justify-between border transition-colors ${
-          compactIconOnly ? 'px-1.5 py-1 text-xs rounded-lg gap-0.5' : sizeStyles
+        className={`w-full inline-flex items-center border transition-colors ${
+          compactIconOnly
+            ? 'justify-center px-1.5 py-1 text-xs rounded-lg gap-1'
+            : `justify-between ${sizeStyles}`
         } ${
           mono ? 'font-mono' : ''
         } ${
@@ -278,8 +280,12 @@ export function AnimatedSelect<T extends string = string>({
                 : 'bg-white/85 dark:bg-slate-900/85 border-slate-300/85 dark:border-slate-700/85 text-slate-800 dark:text-slate-100 hover:border-[var(--mwai-accent)]'
         }`}
       >
-        <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-          {prefix}
+        <span
+          className={`inline-flex items-center ${
+            compactIconOnly ? 'shrink-0' : 'gap-1.5 min-w-0 truncate'
+          }`}
+        >
+          {prefix && <span className="inline-flex shrink-0 items-center">{prefix}</span>}
           {!compactIconOnly && (
             <span className="truncate font-medium">
               {selectedOption?.label ?? placeholder ?? value}

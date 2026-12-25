@@ -346,6 +346,9 @@ export interface ProjectWatchConfig {
   watchCi: boolean;
   watchGit: boolean;
   watchFiles: boolean;
+  watchReleases?: boolean;
+  showReleaseNotesInFeed?: boolean;
+  mergeReleaseWithCi?: boolean;
   autoUpdateDigest: boolean;
   customFocus?: string;
 }
@@ -360,6 +363,9 @@ export interface ProjectWatchState {
   lastError?: string | null;
   lastCiFingerprint?: string;
   lastGitFingerprint?: string;
+  lastReleaseTag?: string;
+  lastReleaseFingerprint?: string;
+  lastReleasePublishedAt?: string;
 }
 
 export interface ProjectPlatformPathsConfig {
@@ -504,6 +510,7 @@ export type GitServiceKind = 'github' | 'gitlab' | 'gitea' | 'bitbucket' | 'cust
 export type TriggerEventKind =
   | 'ci_failed'
   | 'ci_passed'
+  | 'release_published'
   | 'watch_alert'
   | 'agent_finished'
   | 'agent_approval_needed'
@@ -523,6 +530,7 @@ export interface TelegramTriggerConfig {
   botUsername?: string;
   targetChatId: string;
   attachMarkdownDigest: boolean;
+  includeReleaseNotes?: boolean;
   interactivePollingEnabled: boolean;
   pollIntervalSec: number;
   updateTransport?: TelegramUpdateTransport;
@@ -546,6 +554,7 @@ export interface NotificationChannelConfig {
   events: Record<TriggerEventKind, boolean>;
   includeDeviceSignature: boolean;
   attachMarkdownDigest: boolean;
+  includeReleaseNotes?: boolean;
   // Telegram destination fields (uses global bot token by default)
   telegramChatId?: string;
   telegramLabel?: string;
@@ -649,6 +658,7 @@ export interface SettingsState {
   officeDocumentToolsEnabled?: boolean;
   showGitignoredFiles?: boolean;
   watchPostToChat?: boolean;
+  showReleaseNotesInFeed?: boolean;
   maxAgentSteps: number;
   unlimitedAgentSteps?: boolean;
   autoSelfLearn?: boolean;

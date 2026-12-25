@@ -9,6 +9,7 @@ import {
   createDefaultTelegramTriggerConfig,
   normalizeTelegramDeviceName,
   type TriggerEventPayload,
+  type TriggerReleaseAttachment,
 } from './triggersTelegram';
 
 export interface UnifiedNotificationEnvelope {
@@ -27,6 +28,7 @@ export interface UnifiedNotificationEnvelope {
   repoUrl?: string;
   detailsMarkdown?: string;
   rawDetailsMarkdown?: string;
+  release?: TriggerReleaseAttachment;
   availableActions: string[];
 }
 
@@ -58,6 +60,7 @@ export function createDefaultTelegramChannel(
     events: overrides?.events ?? { ...(cfg?.events ?? createDefaultNotificationEvents()) },
     includeDeviceSignature: overrides?.includeDeviceSignature ?? true,
     attachMarkdownDigest: overrides?.attachMarkdownDigest ?? Boolean(cfg?.attachMarkdownDigest ?? true),
+    includeReleaseNotes: overrides?.includeReleaseNotes ?? (cfg?.includeReleaseNotes ?? true),
     telegramChatId: overrides?.telegramChatId ?? firstChatId,
     telegramLabel: overrides?.telegramLabel,
   };
@@ -75,6 +78,7 @@ export function createDefaultWebhookChannel(
     events: overrides?.events ?? createDefaultNotificationEvents(),
     includeDeviceSignature: overrides?.includeDeviceSignature ?? true,
     attachMarkdownDigest: overrides?.attachMarkdownDigest ?? false,
+    includeReleaseNotes: overrides?.includeReleaseNotes ?? true,
     webhookUrl: overrides?.webhookUrl ?? '',
     webhookMethod: overrides?.webhookMethod ?? 'POST',
     webhookAuthHeaderName: overrides?.webhookAuthHeaderName ?? 'Authorization',
@@ -154,6 +158,15 @@ export function buildUnifiedNotificationEnvelope(
   const cleanDevice = includeDeviceSignature
     ? normalizeTelegramDeviceName(deviceName || payload.deviceName)
     : '';
+  const wantsNotes = payload.includeReleaseNotes !== false;
+  const release = payload.release
+    ? wantsNotes
+      ? payload.release
+      : (() => {
+          const { notes: _omitNotes, ...rest } = payload.release;
+          return rest;
+        })()
+    : undefined;
   return {
     format: 'mwai-event-v1',
     eventId: `evt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
@@ -170,6 +183,7 @@ export function buildUnifiedNotificationEnvelope(
     repoUrl: payload.repoUrl,
     detailsMarkdown: payload.detailsMarkdown,
     rawDetailsMarkdown: payload.rawDetailsMarkdown,
+    ...(release ? { release } : {}),
     availableActions: ['status', 'check', 'ci', 'plan', 'build', 'auto', 'watch', 'compact', 'stop', 'prompt'],
   };
 }

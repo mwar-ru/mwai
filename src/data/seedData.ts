@@ -659,6 +659,7 @@ export const SEED_SETTINGS: SettingsState = {
   watchKnowledgeFolder: DEFAULT_WATCH_KNOWLEDGE_FOLDER,
   watchDigestTemplate: DEFAULT_WATCH_DIGEST_TEMPLATE,
   watchAiAnalysis: createDefaultWatchAiAnalysisConfig(),
+  showReleaseNotesInFeed: true,
   syncPlansToKnowledgeFolder: true,
   telegramConfig: createDefaultTelegramTriggerConfig(),
 };
@@ -669,7 +670,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.7.10 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.7.11 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

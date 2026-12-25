@@ -93,7 +93,7 @@ import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 import { PortalPopover } from '../ui/PortalPopover';
 import { PaneSearchBar } from '../ui/PaneSearchBar';
-import { filterProjectFileTree } from '../../core/contextualSearch';
+import { extractSearchZoneFromElement, filterProjectFileTree } from '../../core/contextualSearch';
 import { splitTextBySearchQuery, stepFeedSearchIndex } from '../../core/feedSearch';
 import {
   buildLineMatchStartMap,
@@ -1015,6 +1015,7 @@ function FileTreeItem({
   desktop,
   bindContextMenu,
   onSelect,
+  onDoubleClickFile,
   onOpenGitPreview,
   onOpenInSystem,
   onRevealInExplorer,
@@ -1031,6 +1032,7 @@ function FileTreeItem({
   desktop: boolean;
   bindContextMenu: ReturnType<typeof useContextMenuBinder>;
   onSelect: (node: ProjectFileNode) => void;
+  onDoubleClickFile?: (node: ProjectFileNode) => void;
   onOpenGitPreview?: (node: ProjectFileNode) => void;
   onOpenInSystem?: (relativePath: string) => void;
   onRevealInExplorer?: (relativePath: string) => void;
@@ -1128,6 +1130,7 @@ function FileTreeItem({
               desktop={desktop}
               bindContextMenu={bindContextMenu}
               onSelect={onSelect}
+              onDoubleClickFile={onDoubleClickFile}
               onOpenGitPreview={onOpenGitPreview}
               onOpenInSystem={onOpenInSystem}
               onRevealInExplorer={onRevealInExplorer}
@@ -1148,7 +1151,7 @@ function FileTreeItem({
         id: 'file-preview',
         label: 'Просмотреть в mwai',
         icon: <Eye className="h-3.5 w-3.5" />,
-        onSelect: () => onSelect(node),
+        onSelect: () => (onDoubleClickFile ?? onSelect)(node),
       },
     ];
     if (onOpenGitPreview) {
@@ -1210,6 +1213,7 @@ function FileTreeItem({
       type="button"
       data-testid={`file-tree-node-${node.path}`}
       onClick={() => onSelect(node)}
+      onDoubleClick={onDoubleClickFile ? () => onDoubleClickFile(node) : undefined}
       {...fileMenu}
       style={{ paddingLeft: `${depth * 12 + 22}px` }}
       className={`flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs ${
@@ -1363,6 +1367,7 @@ export function AgentSidePanel({
   const [panelSwitcherOpen, setPanelSwitcherOpen] = useState(false);
   const panelSwitcherBtnRef = useRef<HTMLButtonElement | null>(null);
   const filesContainerRef = useRef<HTMLDivElement | null>(null);
+  const filesPreviewPaneRef = useRef<HTMLDivElement | null>(null);
   const [filesContainerSize, setFilesContainerSize] = useState<{ w: number; h: number }>({
     w: 420,
     h: 600,
@@ -1370,6 +1375,7 @@ export function AgentSidePanel({
   const [tightPaneStage, setTightPaneStage] = useState<'tree' | 'preview'>('tree');
   const [internalFileSearchOpen, setInternalFileSearchOpen] = useState(false);
   const [fileTreeQuery, setFileTreeQuery] = useState('');
+  const [fileTreeLocalSearchNonce, setFileTreeLocalSearchNonce] = useState(0);
   const fileTreeSearchInputRef = useRef<HTMLInputElement | null>(null);
   const isFileTreeSearchOpen =
     fileTreeSearchOpen !== undefined ? fileTreeSearchOpen : internalFileSearchOpen;
@@ -1383,6 +1389,23 @@ export function AgentSidePanel({
   );
   const hasFileTreeQuery = Boolean(fileTreeQuery.trim());
 
+  const isTightSpace =
+    filesContainerSize.h > 0 &&
+    (filesContainerSize.h < FILES_AUTO_SINGLE_HEIGHT_PX ||
+      filesContainerSize.w < FILES_AUTO_SINGLE_WIDTH_PX);
+  const resolvedFilesLayout: 'horizontal' | 'vertical' | 'tree' | 'preview' =
+    activeFilesLayoutMode === 'auto'
+      ? isTightSpace
+        ? tightPaneStage === 'preview' && selectedFile
+          ? 'preview'
+          : 'tree'
+        : filesContainerSize.w >= 540
+          ? 'horizontal'
+          : 'vertical'
+      : activeFilesLayoutMode;
+  const isSinglePaneFilesMode =
+    resolvedFilesLayout === 'tree' || resolvedFilesLayout === 'preview';
+
   useEffect(() => {
     if (!isFileTreeSearchOpen || tab !== 'files') return;
     const raf = window.requestAnimationFrame(() => {
@@ -1390,7 +1413,7 @@ export function AgentSidePanel({
       fileTreeSearchInputRef.current?.select();
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [isFileTreeSearchOpen, fileTreeSearchFocusNonce, tab]);
+  }, [isFileTreeSearchOpen, fileTreeSearchFocusNonce, fileTreeLocalSearchNonce, tab]);
 
   useEffect(() => {
     const el = panelSectionRef.current;
@@ -1817,13 +1840,27 @@ export function AgentSidePanel({
     };
   }, [fileTreeProjectKey, selectedFile, onReadProjectFilePreview, onReadProjectFile]);
 
-  const handleSelectFile = async (node: ProjectFileNode) => {
+  const handleSelectFile = async (
+    node: ProjectFileNode,
+    options: { openPreview?: boolean } = {},
+  ) => {
+    const openPreview = options.openPreview ?? true;
     setSelectedFile(node);
     saveProjectFileTreeState(fileTreeProjectKey, {
       expandedDirs,
       selectedFilePath: node.path,
     });
-    setTightPaneStage('preview');
+    if (openPreview) {
+      setTightPaneStage('preview');
+      if (activeFilesLayoutMode === 'tree') {
+        handleSetFilesLayoutMode('preview');
+      }
+      if (isSinglePaneFilesMode) {
+        window.requestAnimationFrame(() => {
+          filesPreviewPaneRef.current?.focus({ preventScroll: true });
+        });
+      }
+    }
     setFileError(null);
     setImageDims(null);
     setSvgImgError(false);
@@ -1888,9 +1925,54 @@ export function AgentSidePanel({
   const handleOpenFileGitPreviewFromTree = (node: ProjectFileNode) => {
     setPreviewMode('git');
     setPreviewGitCommitHash(null);
-    void handleSelectFile(node);
+    void handleSelectFile(node, { openPreview: true });
     onActivePreviewChange?.(node.path, null);
   };
+
+  // In single-pane Files mode ("preview" / tight auto preview), Esc returns back to the file tree
+  useEffect(() => {
+    if (tab !== 'files' || resolvedFilesLayout !== 'preview') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) {
+        return;
+      }
+      if (panelMenuOpen || panelSwitcherOpen || codeSearchOpen || isFileTreeSearchOpen) {
+        return;
+      }
+      const activeEl =
+        typeof document !== 'undefined' && document.activeElement instanceof Element
+          ? document.activeElement
+          : null;
+      if (activeEl?.closest('[role="dialog"], [role="menu"]')) return;
+      if (document.querySelector('[role="dialog"], [data-testid="mobile-sidebar-drawer"]')) return;
+      if (
+        activeEl &&
+        (activeEl.tagName === 'INPUT' ||
+          activeEl.tagName === 'TEXTAREA' ||
+          activeEl.tagName === 'SELECT')
+      ) {
+        const zone = extractSearchZoneFromElement(activeEl);
+        if (zone !== 'files') return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (activeFilesLayoutMode === 'preview') {
+        handleSetFilesLayoutMode('tree');
+      } else {
+        setTightPaneStage('tree');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [
+    tab,
+    resolvedFilesLayout,
+    activeFilesLayoutMode,
+    panelMenuOpen,
+    panelSwitcherOpen,
+    codeSearchOpen,
+    isFileTreeSearchOpen,
+  ]);
 
   const handlePtyKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'ArrowUp' && cmdHistory.length > 0) {
@@ -2180,16 +2262,26 @@ export function AgentSidePanel({
               type="button"
               data-testid="files-search-button"
               onClick={() => {
+                if (resolvedFilesLayout === 'preview') {
+                  if (activeFilesLayoutMode === 'preview') {
+                    handleSetFilesLayoutMode('tree');
+                  }
+                  setTightPaneStage('tree');
+                  setFileTreeSearchOpenSafe(true);
+                  setFileTreeLocalSearchNonce((n) => n + 1);
+                  return;
+                }
                 const next = !isFileTreeSearchOpen;
                 setFileTreeSearchOpenSafe(next);
                 if (next) {
                   setTightPaneStage('tree');
+                  setFileTreeLocalSearchNonce((n) => n + 1);
                 }
               }}
               aria-pressed={isFileTreeSearchOpen}
               title="Поиск по файлам проекта (Ctrl+F)"
               aria-label="Поиск по файлам проекта"
-              className={`${isOverlay ? 'inline-flex' : 'inline-flex lg:hidden'} rounded p-1 transition-colors ${
+              className={`inline-flex rounded p-1 transition-colors ${
                 isFileTreeSearchOpen
                   ? 'mwai-accent-soft'
                   : 'text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
@@ -3022,21 +3114,6 @@ export function AgentSidePanel({
       )}
 
       {activeTab === 'files' && (() => {
-        const isTightSpace =
-          filesContainerSize.h > 0 &&
-          (filesContainerSize.h < FILES_AUTO_SINGLE_HEIGHT_PX ||
-            filesContainerSize.w < FILES_AUTO_SINGLE_WIDTH_PX);
-        const resolvedFilesLayout: 'horizontal' | 'vertical' | 'tree' | 'preview' =
-          activeFilesLayoutMode === 'auto'
-            ? isTightSpace
-              ? tightPaneStage === 'preview' && selectedFile
-                ? 'preview'
-                : 'tree'
-              : filesContainerSize.w >= 540
-                ? 'horizontal'
-                : 'vertical'
-            : activeFilesLayoutMode;
-
         const showTreePane = resolvedFilesLayout !== 'preview';
         const showPreviewPane = resolvedFilesLayout !== 'tree';
         const isHorizontalFiles = resolvedFilesLayout === 'horizontal';
@@ -3122,12 +3199,19 @@ export function AgentSidePanel({
                       </button>
                     </div>
                   )}
-                  {isTightSpace && activeFilesLayoutMode === 'auto' && selectedFile && resolvedFilesLayout === 'tree' && (
+                  {resolvedFilesLayout === 'tree' && selectedFile && (
                     <button
                       type="button"
                       data-testid="files-tight-open-preview"
-                      onClick={() => setTightPaneStage('preview')}
-                      className="mb-1 flex w-full items-center justify-between rounded border border-slate-300/80 bg-slate-100/70 px-2 py-1 text-[0.6875rem] font-medium mwai-accent-text hover:bg-slate-200/70 dark:border-slate-800 dark:bg-slate-900/70 dark:hover:bg-slate-800"
+                      onClick={() => {
+                        if (activeFilesLayoutMode === 'tree') {
+                          handleSetFilesLayoutMode('preview');
+                        } else {
+                          setTightPaneStage('preview');
+                        }
+                      }}
+                      title="Открыть предпросмотр выбранного файла (или двойной клик по файлу)"
+                      className="mb-1 flex w-full items-center justify-between gap-2 rounded border border-slate-300/80 bg-slate-100/70 px-2 py-1 text-[0.6875rem] font-medium mwai-accent-text hover:bg-slate-200/70 dark:border-slate-800 dark:bg-slate-900/70 dark:hover:bg-slate-800"
                     >
                       <span className="truncate font-mono">{selectedFile.name}</span>
                       <span className="shrink-0">Просмотр →</span>
@@ -3159,7 +3243,13 @@ export function AgentSidePanel({
                         onSelect={(n) => {
                           setPreviewMode('file');
                           setPreviewGitCommitHash(null);
-                          void handleSelectFile(n);
+                          void handleSelectFile(n, { openPreview: !isSinglePaneFilesMode });
+                          onActivePreviewChange?.(n.path, null);
+                        }}
+                        onDoubleClickFile={(n) => {
+                          setPreviewMode('file');
+                          setPreviewGitCommitHash(null);
+                          void handleSelectFile(n, { openPreview: true });
                           onActivePreviewChange?.(n.path, null);
                         }}
                         onOpenGitPreview={handleOpenFileGitPreviewFromTree}
@@ -3211,8 +3301,10 @@ export function AgentSidePanel({
 
               {showPreviewPane && (
                 <div
+                  ref={filesPreviewPaneRef}
+                  tabIndex={-1}
                   data-testid="files-preview-pane"
-                  className="flex flex-1 flex-col min-h-0 min-w-0 overflow-hidden p-1.5"
+                  className="flex flex-1 flex-col min-h-0 min-w-0 overflow-hidden p-1.5 outline-none"
                 >
                   {selectedFile ? (
                     <div className="flex flex-1 flex-col min-h-0 min-w-0">

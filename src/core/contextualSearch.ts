@@ -11,11 +11,12 @@ export interface ContextualSearchZoneInput {
   sidebarVisible: boolean;
   activeElementZone: SearchZone | null;
   lastPointerZone: SearchZone | null;
+  pointerNewerThanFocus?: boolean;
 }
 
 /**
  * Resolves which searchable surface should respond to Ctrl+F or the single top-bar search button.
- * Priority: mobile drawer -> currently focused DOM element -> last interacted visible zone -> feed.
+ * Priority: mobile drawer -> currently focused DOM element (unless a newer pointer click targeted another visible zone) -> last interacted visible zone -> feed.
  */
 export function resolveContextualSearchZone(input: ContextualSearchZoneInput): SearchZone {
   if (input.sidebarMobileOpen) return 'sidebar';
@@ -31,11 +32,18 @@ export function resolveContextualSearchZone(input: ContextualSearchZoneInput): S
     return false;
   };
 
-  if (input.activeElementZone && isZoneVisible(input.activeElementZone)) {
+  if (
+    !input.pointerNewerThanFocus &&
+    input.activeElementZone &&
+    isZoneVisible(input.activeElementZone)
+  ) {
     return input.activeElementZone;
   }
   if (input.lastPointerZone && isZoneVisible(input.lastPointerZone)) {
     return input.lastPointerZone;
+  }
+  if (input.activeElementZone && isZoneVisible(input.activeElementZone)) {
+    return input.activeElementZone;
   }
 
   return 'feed';

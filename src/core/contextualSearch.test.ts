@@ -98,6 +98,19 @@ test('resolveContextualSearchZone prioritizes mobile drawer, focused element, la
     }),
     'preview',
   );
+
+  // Clicking non-focusable area in pinned sidebar while composer/feed retains focus still routes Ctrl+F to sidebar
+  assert.equal(
+    resolveContextualSearchZone({
+      sidebarMobileOpen: false,
+      filesVisible: true,
+      sidebarVisible: true,
+      activeElementZone: 'feed',
+      lastPointerZone: 'sidebar',
+      pointerNewerThanFocus: true,
+    }),
+    'sidebar',
+  );
 });
 
 test('filterProjectFileTree filters by name/path while retaining matching parent directories', () => {

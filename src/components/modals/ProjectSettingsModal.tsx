@@ -222,6 +222,9 @@ export function ProjectSettingsModal({
   const [watchCi, setWatchCi] = useState(true);
   const [watchGit, setWatchGit] = useState(true);
   const [watchFiles, setWatchFiles] = useState(true);
+  const [watchReleases, setWatchReleases] = useState(true);
+  const [showReleaseNotesInFeed, setShowReleaseNotesInFeed] = useState(true);
+  const [mergeReleaseWithCi, setMergeReleaseWithCi] = useState(true);
   const [watchAutoDigest, setWatchAutoDigest] = useState(true);
   const [watchCustomFocus, setWatchCustomFocus] = useState('');
   const [saving, setSaving] = useState(false);
@@ -266,6 +269,9 @@ export function ProjectSettingsModal({
     setWatchCi(project.watchConfig?.watchCi ?? true);
     setWatchGit(project.watchConfig?.watchGit ?? true);
     setWatchFiles(project.watchConfig?.watchFiles ?? true);
+    setWatchReleases(project.watchConfig?.watchReleases ?? true);
+    setShowReleaseNotesInFeed(project.watchConfig?.showReleaseNotesInFeed ?? true);
+    setMergeReleaseWithCi(project.watchConfig?.mergeReleaseWithCi ?? true);
     setWatchAutoDigest(project.watchConfig?.autoUpdateDigest ?? true);
     setWatchCustomFocus(project.watchConfig?.customFocus ?? '');
     setCopiedKey(null);
@@ -580,6 +586,9 @@ export function ProjectSettingsModal({
           watchCi,
           watchGit,
           watchFiles,
+          watchReleases,
+          showReleaseNotesInFeed,
+          mergeReleaseWithCi,
           autoUpdateDigest: watchAutoDigest,
           customFocus: watchCustomFocus.trim() || undefined,
         },
@@ -1565,11 +1574,58 @@ export function ProjectSettingsModal({
               <label className="inline-flex items-center gap-1.5">
                 <input
                   type="checkbox"
+                  data-testid="project-watch-releases-toggle"
+                  checked={watchReleases}
+                  onChange={(e) => setWatchReleases(e.target.checked)}
+                  className="h-3.5 w-3.5 mwai-accent-checkbox"
+                />
+                Новые релизы
+              </label>
+              <label className="inline-flex items-center gap-1.5">
+                <input
+                  type="checkbox"
                   checked={watchAutoDigest}
                   onChange={(e) => setWatchAutoDigest(e.target.checked)}
                   className="h-3.5 w-3.5 mwai-accent-checkbox"
                 />
                 Авто-сводка (.md)
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 rounded-lg border border-slate-200/80 bg-white/70 p-2.5 text-[0.6875rem] text-slate-700 sm:grid-cols-2 dark:border-slate-800 dark:bg-slate-950/45 dark:text-slate-300">
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  data-testid="project-watch-release-notes-feed-toggle"
+                  checked={showReleaseNotesInFeed}
+                  onChange={(e) => setShowReleaseNotesInFeed(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 mwai-accent-checkbox"
+                />
+                <span>
+                  <span className="block font-medium text-slate-800 dark:text-slate-200">
+                    Описание обновления в ленте
+                  </span>
+                  <span className="block text-[0.625rem] text-slate-500 dark:text-slate-400">
+                    Показывать release notes при новых релизах в Watch и после сборки Build.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2">
+                <input
+                  type="checkbox"
+                  data-testid="project-watch-merge-release-ci-toggle"
+                  checked={mergeReleaseWithCi}
+                  onChange={(e) => setMergeReleaseWithCi(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 mwai-accent-checkbox"
+                />
+                <span>
+                  <span className="block font-medium text-slate-800 dark:text-slate-200">
+                    Объединять CI и релиз
+                  </span>
+                  <span className="block text-[0.625rem] text-slate-500 dark:text-slate-400">
+                    Склеивать успех CI с описанием релиза, если этот CI выпустил сборку.
+                  </span>
+                </span>
               </label>
             </div>
 

@@ -2880,6 +2880,458 @@ pub struct RemoteGitRepoSummary {
     pub language: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectLatestReleaseInfo {
+    pub service: String,
+    pub repo_slug: String,
+    pub tag_name: String,
+    pub name: String,
+    pub body: String,
+    pub html_url: String,
+    pub target_commitish: Option<String>,
+    pub published_at: Option<String>,
+    pub prerelease: bool,
+    pub draft: bool,
+    pub assets_count: usize,
+}
+
+fn extract_remote_slug_for_service(raw: &str, service: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_part = if let Some(rest) = trimmed.strip_prefix("git@") {
+        rest.split_once(':').map(|(_, p)| p).unwrap_or("")
+    } else if let Some(idx) = trimmed.find("://") {
+        let after = &trimmed[idx + 3..];
+        after.split_once('/').map(|(_, p)| p).unwrap_or("")
+    } else {
+        trimmed
+    };
+    let clean = path_part
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches('/')
+        .trim_end_matches(".git")
+        .trim_matches('/');
+    let parts: Vec<&str> = clean.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    if service == "gitlab" {
+        Some(parts.join("/"))
+    } else {
+        Some(format!("{}/{}", parts[0], parts[1]))
+    }
+}
+
+fn decode_atom_xml_entities(input: &str) -> String {
+    input
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+
+fn strip_atom_html_to_text(input: &str) -> String {
+    let normalized = input
+        .replace("<br/>", "\n")
+        .replace("<br />", "\n")
+        .replace("<br>", "\n")
+        .replace("</li>", "\n")
+        .replace("</p>", "\n\n")
+        .replace("</h1>", "\n\n")
+        .replace("</h2>", "\n\n")
+        .replace("</h3>", "\n\n")
+        .replace("<li>", "- ");
+    let mut out = String::with_capacity(normalized.len());
+    let mut in_tag = false;
+    for ch in normalized.chars() {
+        if ch == '<' {
+            in_tag = true;
+        } else if ch == '>' {
+            in_tag = false;
+        } else if !in_tag {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn extract_atom_tag_body(block: &str, tag_name: &str) -> Option<String> {
+    let open_prefix = format!("<{tag_name}");
+    let start_pos = block.find(&open_prefix)?;
+    let after_open = &block[start_pos + open_prefix.len()..];
+    let gt_pos = after_open.find('>')?;
+    let content_start = &after_open[gt_pos + 1..];
+    let close_tag = format!("</{tag_name}>");
+    let end_pos = content_start.find(&close_tag)?;
+    Some(content_start[..end_pos].to_string())
+}
+
+fn parse_latest_github_atom_entry(
+    xml: &str,
+    web_base: &str,
+    slug: &str,
+) -> Option<ProjectLatestReleaseInfo> {
+    let entry_start = xml.find("<entry>")?;
+    let rest = &xml[entry_start + "<entry>".len()..];
+    let entry_end = rest.find("</entry>")?;
+    let block = &rest[..entry_end];
+
+    let href = block
+        .find("href=\"")
+        .and_then(|i| {
+            let tail = &block[i + 6..];
+            let end = tail.find('"')?;
+            Some(decode_atom_xml_entities(&tail[..end]).trim().to_string())
+        })
+        .unwrap_or_default();
+
+    let tag_from_href = href
+        .split("/releases/tag/")
+        .nth(1)
+        .map(|s| s.split(['?', '#']).next().unwrap_or("").trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let title_raw = extract_atom_tag_body(block, "title")
+        .map(|s| decode_atom_xml_entities(&s).trim().to_string())
+        .unwrap_or_default();
+
+    let tag_name = tag_from_href.or_else(|| {
+        if !title_raw.is_empty() {
+            Some(title_raw.clone())
+        } else {
+            None
+        }
+    })?;
+
+    let updated = extract_atom_tag_body(block, "updated")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let body = extract_atom_tag_body(block, "content")
+        .map(|s| strip_atom_html_to_text(&decode_atom_xml_entities(&s)))
+        .unwrap_or_default();
+
+    let html_url = if !href.is_empty() {
+        href
+    } else {
+        format!("{}/{}/releases/tag/{}", web_base.trim_end_matches('/'), slug, tag_name)
+    };
+
+    Some(ProjectLatestReleaseInfo {
+        service: "github".to_string(),
+        repo_slug: slug.to_string(),
+        tag_name: tag_name.clone(),
+        name: if title_raw.is_empty() {
+            tag_name
+        } else {
+            title_raw
+        },
+        body,
+        html_url,
+        target_commitish: None,
+        published_at: updated,
+        prerelease: false,
+        draft: false,
+        assets_count: 0,
+    })
+}
+
+fn parse_github_release_json(v: &Value, service: &str, slug: &str) -> Option<ProjectLatestReleaseInfo> {
+    let tag_name = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tag_name)
+        .to_string();
+    let body = v
+        .get("body")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let html_url = v
+        .get("html_url")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let target_commitish = v
+        .get("target_commitish")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let published_at = v
+        .get("published_at")
+        .or_else(|| v.get("created_at"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let prerelease = v.get("prerelease").and_then(|x| x.as_bool()).unwrap_or(false);
+    let draft = v.get("draft").and_then(|x| x.as_bool()).unwrap_or(false);
+    let assets_count = v
+        .get("assets")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.len())
+        .unwrap_or(0);
+
+    Some(ProjectLatestReleaseInfo {
+        service: service.to_string(),
+        repo_slug: slug.to_string(),
+        tag_name,
+        name,
+        body,
+        html_url,
+        target_commitish,
+        published_at,
+        prerelease,
+        draft,
+        assets_count,
+    })
+}
+
+pub async fn fetch_project_latest_release_api(
+    root_path: Option<&str>,
+    git_dir_override: Option<&str>,
+    remote_repo: Option<&str>,
+    git_service: Option<&str>,
+    git_service_url: Option<&str>,
+    git_service_token: Option<&str>,
+) -> Result<Option<ProjectLatestReleaseInfo>, String> {
+    let (service, api_base) = resolve_git_api_endpoint(git_service, git_service_url);
+    let origin_remote = root_path
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|rp| {
+            project::run_git_args(rp, git_dir_override, &["remote", "get-url", "origin"]).ok()
+        })
+        .unwrap_or_default();
+
+    let slug = remote_repo
+        .and_then(|r| extract_remote_slug_for_service(r, service))
+        .or_else(|| extract_remote_slug_for_service(&origin_remote, service));
+    let Some(slug) = slug else {
+        return Ok(None);
+    };
+
+    let token = resolve_github_token(git_service_token);
+    let client = build_github_client()?;
+
+    if service == "gitlab" {
+        let encoded = percent_encode_component(&slug);
+        let url = format!("{api_base}/projects/{encoded}/releases?per_page=1");
+        let mut req = client.get(&url).header("Accept", "application/json");
+        if let Some(ref tok) = token {
+            req = req.header("PRIVATE-TOKEN", tok.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Сетевая ошибка при получении релиза GitLab: {e}"))?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(format!(
+                "GitLab releases вернул HTTP {}",
+                resp.status()
+            ));
+        }
+        let items: Vec<Value> = resp.json().await.unwrap_or_default();
+        let Some(first) = items.first() else {
+            return Ok(None);
+        };
+        let Some(tag_name) = first
+            .get("tag_name")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+        else {
+            return Ok(None);
+        };
+        let name = first
+            .get("name")
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&tag_name)
+            .to_string();
+        let body = first
+            .get("description")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let web_base = git_service_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://gitlab.com")
+            .trim_end_matches('/');
+        let html_url = first
+            .get("_links")
+            .and_then(|l| l.get("self"))
+            .and_then(|x| x.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{web_base}/{slug}/-/releases/{tag_name}"));
+        let target_commitish = first
+            .get("commit")
+            .and_then(|c| c.get("id"))
+            .and_then(|x| x.as_str())
+            .map(ToString::to_string);
+        let published_at = first
+            .get("released_at")
+            .or_else(|| first.get("created_at"))
+            .and_then(|x| x.as_str())
+            .map(ToString::to_string);
+        let prerelease = first
+            .get("upcoming_release")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let links_count = first
+            .get("assets")
+            .and_then(|a| a.get("links"))
+            .and_then(|x| x.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let sources_count = first
+            .get("assets")
+            .and_then(|a| a.get("sources"))
+            .and_then(|x| x.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+
+        return Ok(Some(ProjectLatestReleaseInfo {
+            service: "gitlab".to_string(),
+            repo_slug: slug,
+            tag_name,
+            name,
+            body,
+            html_url,
+            target_commitish,
+            published_at,
+            prerelease,
+            draft: false,
+            assets_count: links_count + sources_count,
+        }));
+    }
+
+    if service == "gitea" {
+        let mut req = client
+            .get(format!("{api_base}/repos/{slug}/releases/latest"))
+            .header("Accept", "application/json");
+        if let Some(ref tok) = token {
+            req = req.header("Authorization", format!("token {tok}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Сетевая ошибка при получении релиза Gitea: {e}"))?;
+        if resp.status().is_success() {
+            let v: Value = resp.json().await.unwrap_or_default();
+            return Ok(parse_github_release_json(&v, "gitea", &slug));
+        }
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            let mut list_req = client
+                .get(format!("{api_base}/repos/{slug}/releases?limit=5&draft=false"))
+                .header("Accept", "application/json");
+            if let Some(ref tok) = token {
+                list_req = list_req.header("Authorization", format!("token {tok}"));
+            }
+            if let Ok(lr) = list_req.send().await {
+                if lr.status().is_success() {
+                    let arr: Vec<Value> = lr.json().await.unwrap_or_default();
+                    for item in arr {
+                        if let Some(parsed) = parse_github_release_json(&item, "gitea", &slug) {
+                            if !parsed.draft {
+                                return Ok(Some(parsed));
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
+        return Err(format!("Gitea releases вернул HTTP {}", resp.status()));
+    }
+
+    // GitHub: prefer authenticated REST API when token is set; otherwise / on rate-limit use zero-quota releases.atom
+    if let Some(ref tok) = token {
+        let latest_resp = client
+            .get(format!("{api_base}/repos/{slug}/releases/latest"))
+            .header("Accept", "application/vnd.github+json")
+            .bearer_auth(tok.as_str())
+            .send()
+            .await;
+
+        match latest_resp {
+            Ok(r) if r.status().is_success() => {
+                let v: Value = r.json().await.unwrap_or_default();
+                return Ok(parse_github_release_json(&v, "github", &slug));
+            }
+            Ok(r) if r.status() == reqwest::StatusCode::NOT_FOUND => {
+                // Fallback: repository may only have prereleases; check recent releases list
+                if let Ok(lr) = client
+                    .get(format!("{api_base}/repos/{slug}/releases?per_page=5"))
+                    .header("Accept", "application/vnd.github+json")
+                    .bearer_auth(tok.as_str())
+                    .send()
+                    .await
+                {
+                    if lr.status().is_success() {
+                        let arr: Vec<Value> = lr.json().await.unwrap_or_default();
+                        for item in arr {
+                            if let Some(parsed) = parse_github_release_json(&item, "github", &slug) {
+                                if !parsed.draft {
+                                    return Ok(Some(parsed));
+                                }
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+            Ok(r) if matches!(r.status().as_u16(), 403 | 429) => {
+                // Fall through to Atom feed below
+            }
+            Ok(r) => {
+                return Err(format!("GitHub releases вернул HTTP {}", r.status()));
+            }
+            Err(e) => {
+                return Err(format!("Сетевая ошибка при получении релиза GitHub: {e}"));
+            }
+        }
+    }
+
+    // Zero-quota public Atom feed fallback for GitHub
+    let web_base = git_service_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("api.github.com"))
+        .unwrap_or("https://github.com")
+        .trim_end_matches('/');
+    let atom_url = format!("{web_base}/{slug}/releases.atom");
+    if let Ok(resp) = client.get(&atom_url).send().await {
+        if resp.status().is_success() {
+            if let Ok(xml) = resp.text().await {
+                return Ok(parse_latest_github_atom_entry(&xml, web_base, &slug));
+            }
+        }
+    }
+    Ok(None)
+}
+
 fn percent_encode_component(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for byte in raw.as_bytes() {

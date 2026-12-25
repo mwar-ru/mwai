@@ -120,6 +120,8 @@ export interface ParsedCiCheckOutcome {
   runId?: number;
   branch?: string;
   webUrl?: string;
+  workflowName?: string;
+  runTitle?: string;
   statusLabel: string;
   isRateLimited?: boolean;
 }
@@ -138,6 +140,11 @@ export function parseCiToolOutcome(summary: string, output: string, toolStatus?:
   const webUrl = urlMatch ? urlMatch[0] : undefined;
   const branchMatch = combined.match(/\(([^)\s]+)\)/);
   const branch = branchMatch && !/^\d/.test(branchMatch[1]) && !branchMatch[1].includes('/') ? branchMatch[1] : undefined;
+  const runLineMatch = output.match(
+    /^-\s*\[[^\]]+\]\s*#\d+\s+([^(\n—]+?)(?:\s*\([^)]+\))?(?:\s*[—-]\s*([^\n]+))?$/m,
+  );
+  const workflowName = runLineMatch?.[1]?.trim() || undefined;
+  const runTitle = runLineMatch?.[2]?.trim() || undefined;
   const isRateLimited = RATE_LIMIT_RE.test(combined);
 
   // Explicit structured tag emitted by Rust backend takes highest precedence.
@@ -149,6 +156,8 @@ export function parseCiToolOutcome(summary: string, output: string, toolStatus?:
       runId,
       branch,
       webUrl,
+      workflowName,
+      runTitle,
       statusLabel:
         phase === 'pending'
           ? 'В очереди / выполняется'

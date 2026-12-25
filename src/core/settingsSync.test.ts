@@ -2123,6 +2123,7 @@ test('watchAiAnalysis and officeDocumentToolsEnabled normalize defaults in sync 
       ci_failed: true,
       agent_error: true,
       ci_passed: false,
+      release_published: false,
       watch_alert: false,
       agent_finished: true,
       agent_approval_needed: false,

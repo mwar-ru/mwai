@@ -3131,6 +3131,27 @@ async fn list_user_git_repos(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn fetch_project_latest_release(
+    root_path: Option<String>,
+    git_dir_override: Option<String>,
+    remote_repo: Option<String>,
+    git_service: Option<String>,
+    git_service_url: Option<String>,
+    git_service_token: Option<String>,
+) -> Result<Option<agent::ProjectLatestReleaseInfo>, String> {
+    agent::fetch_project_latest_release_api(
+        root_path.as_deref(),
+        git_dir_override.as_deref(),
+        remote_repo.as_deref(),
+        git_service.as_deref(),
+        git_service_url.as_deref(),
+        git_service_token.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
 async fn github_find_repo_for_project(
     repo_name: String,
     owner: Option<String>,
@@ -3733,6 +3754,7 @@ pub fn run() {
             restore_sync_settings_backup,
             apply_git_identity,
             list_user_git_repos,
+            fetch_project_latest_release,
             github_find_repo_for_project,
             github_create_repo_for_project,
             save_project_knowledge_doc,
