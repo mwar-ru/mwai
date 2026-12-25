@@ -1,12 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  KEEP_AWAKE_STORAGE_KEY,
   autoGenerateChatTitle,
   canAcquireProviderSlot,
   describeKeepAwakeState,
   evaluateKeepAwake,
   getActiveWatchProjectIds,
+  getEffectiveConcurrencyLimit,
   isAgentToolAllowed,
   normalizeKeepAwakeMode,
+  parseStoredKeepAwakeMode,
+  resolveHydratedKeepAwakeMode,
 } from './core/concurrency';
 import { resolveBackAction, type BackNavigationSource } from './core/backStack';
 import { getVisualViewportBounds, isSoftKeyboardLikelyOpen } from './core/viewport';
@@ -107,10 +111,12 @@ import type {
   ChatSession,
   CrossProjectAccessConfig,
   GodotImportReport,
+  KeepAwakeMode,
   McpServerConfig,
   MessageItem,
   ModelCapabilityRecord,
   NotificationChannelConfig,
+  PlanQuestionAnswer,
   PlanStepStatus,
   PlatformKind,
   PortableProjectSyncEntry,
@@ -191,8 +197,21 @@ import {
   formatUserCommentDirective,
   getUnreadUserPlanComments,
   reconcileStaleLeadingInProgressSteps,
+  splitPlanStep,
+  submitPlanQuestionnaireAnswers,
   updatePlanStep,
+  updatePlanSubStep,
 } from './core/agentPlan';
+import {
+  buildRepetitionRecoveryPrompt,
+  detectStreamingRepetitionLoop,
+  trimRepeatedTail,
+  type RepetitionDetectionResult,
+} from './core/repetitionGuard';
+import {
+  globalProviderSlotQueue,
+  isProviderBusyErrorText,
+} from './core/providerQueue';
 import {
   buildChatSystemPromptFromTemplate,
   buildSelfLearningReflectionPrompt,
@@ -686,6 +705,14 @@ function loadWorkspace(): PersistedWorkspace {
   } catch {
     nav = {};
   }
+  let dedicatedKeepAwakeMode: KeepAwakeMode | null = null;
+  try {
+    dedicatedKeepAwakeMode = parseStoredKeepAwakeMode(
+      localStorage.getItem(KEEP_AWAKE_STORAGE_KEY),
+    );
+  } catch {
+    dedicatedKeepAwakeMode = null;
+  }
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
@@ -797,11 +824,23 @@ function loadWorkspace(): PersistedWorkspace {
               : Array.isArray(parsed.slashCommands)
                 ? parsed.slashCommands
                 : SEED_SLASH_COMMANDS,
-          settings: {
-            ...SEED_SETTINGS,
-            ...(parsed.settings || {}),
-            remoteConnectedHost: null,
-          },
+          settings: (() => {
+            const merged = {
+              ...SEED_SETTINGS,
+              ...(parsed.settings || {}),
+              remoteConnectedHost: null,
+            };
+            const resolvedKeep = resolveHydratedKeepAwakeMode({
+              dedicatedLocalMode: dedicatedKeepAwakeMode,
+              workspaceLocalMode: merged.keepAwakeMode,
+              workspaceLegacyEnabled: merged.keepAwakeDesktop,
+            });
+            return {
+              ...merged,
+              keepAwakeMode: resolvedKeep,
+              keepAwakeDesktop: resolvedKeep !== 'off',
+            };
+          })(),
         };
       }
     }
@@ -838,7 +877,18 @@ function loadWorkspace(): PersistedWorkspace {
     reasoningEffort: 'medium',
     mcpServers: SEED_MCP_SERVERS,
     slashCommands: SEED_SLASH_COMMANDS,
-    settings: SEED_SETTINGS,
+    settings: (() => {
+      const resolvedKeep = resolveHydratedKeepAwakeMode({
+        dedicatedLocalMode: dedicatedKeepAwakeMode,
+        workspaceLocalMode: SEED_SETTINGS.keepAwakeMode,
+        workspaceLegacyEnabled: SEED_SETTINGS.keepAwakeDesktop,
+      });
+      return {
+        ...SEED_SETTINGS,
+        keepAwakeMode: resolvedKeep,
+        keepAwakeDesktop: resolvedKeep !== 'off',
+      };
+    })(),
   };
 }
 
@@ -951,6 +1001,7 @@ export default function App() {
   const settingsRef = useRef<SettingsState>(settings);
   settingsRef.current = settings;
   const hydratedFromDiskRef = useRef(false);
+  const userChangedKeepAwakeRef = useRef(false);
   const [hydratedReady, setHydratedReady] = useState(false);
 
   useEffect(() => {
@@ -991,8 +1042,81 @@ export default function App() {
     activeScopeRunsRef.current = copy;
     setActiveScopeRuns(copy);
   };
+  const [queuePositionByScope, setQueuePositionByScope] = useState<Record<string, number>>({});
+  const scopeQueueAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const [focusPlanQuestionnaireNonce, setFocusPlanQuestionnaireNonce] = useState(0);
+
+  const setScopeQueuePosition = (st: AppMode, sid: string, pos: number) => {
+    const key = getScopeRunKey(st, sid);
+    setQueuePositionByScope((prev) => {
+      const cur = prev[key] ?? 0;
+      if (pos <= 0) {
+        if (cur === 0) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      if (cur === pos) return prev;
+      return { ...prev, [key]: pos };
+    });
+  };
+
+  const acquireScopeProviderSlot = async (params: {
+    provider: ProviderConfig;
+    scopeType: AppMode;
+    scopeId: string;
+    label: string;
+  }): Promise<() => void> => {
+    const key = getScopeRunKey(params.scopeType, params.scopeId);
+    const prevAc = scopeQueueAbortRef.current.get(key);
+    if (prevAc) {
+      prevAc.abort();
+      scopeQueueAbortRef.current.delete(key);
+    }
+    const ac = new AbortController();
+    scopeQueueAbortRef.current.set(key, ac);
+    try {
+      const liveProvider =
+        providersRef.current.find((p) => p.id === params.provider.id) ?? params.provider;
+      const maxConcurrent = getEffectiveConcurrencyLimit(liveProvider);
+      const release = await globalProviderSlotQueue.acquire({
+        providerId: liveProvider.id,
+        maxConcurrent,
+        label: params.label,
+        signal: ac.signal,
+        onQueueChange: ({ position }) => {
+          setScopeQueuePosition(params.scopeType, params.scopeId, position);
+          if (position > 0) {
+            markScopeRun(
+              params.scopeType,
+              params.scopeId,
+              `Очередь провайдера (#${position})…`,
+            );
+          }
+        },
+      });
+      setScopeQueuePosition(params.scopeType, params.scopeId, 0);
+      if (scopeQueueAbortRef.current.get(key) === ac) {
+        scopeQueueAbortRef.current.delete(key);
+      }
+      return release;
+    } catch (err) {
+      setScopeQueuePosition(params.scopeType, params.scopeId, 0);
+      if (scopeQueueAbortRef.current.get(key) === ac) {
+        scopeQueueAbortRef.current.delete(key);
+      }
+      throw err;
+    }
+  };
+
   const cancelScopeRun = (st: AppMode, sid: string) => {
     const key = getScopeRunKey(st, sid);
+    const queuedAc = scopeQueueAbortRef.current.get(key);
+    if (queuedAc) {
+      queuedAc.abort();
+      scopeQueueAbortRef.current.delete(key);
+    }
+    setScopeQueuePosition(st, sid, 0);
     const existing = activeScopeRunsRef.current[key];
     if (!existing) return;
     const next = { ...existing, cancelled: true, label: 'Остановка…' };
@@ -1167,6 +1291,7 @@ export default function App() {
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [feedFindFocusNonce, setFeedFindFocusNonce] = useState(0);
+  const [feedScrollToBottomNonce, setFeedScrollToBottomNonce] = useState(0);
   const [sidebarSearchOpen, setSidebarSearchOpen] = useState(false);
   const [sidebarSearchFocusNonce, setSidebarSearchFocusNonce] = useState(0);
   const [sidebarPinned, setSidebarPinned] = useState<boolean>(() => {
@@ -3805,11 +3930,152 @@ export default function App() {
     );
   };
 
+  const handleUpdatePlanSubStepStatus = (
+    stepId: string,
+    subStepId: string,
+    status: PlanStepStatus,
+  ) => {
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== activeProject.id || !p.plan) return p;
+        return { ...p, plan: updatePlanSubStep(p.plan, stepId, subStepId, { status }) };
+      }),
+    );
+  };
+
+  const handleSplitPlanStep = (stepId: string, substeps: string[]) => {
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== activeProject.id || !p.plan) return p;
+        return { ...p, plan: splitPlanStep(p.plan, stepId, substeps) };
+      }),
+    );
+    showToast(`Шаг разбит на подшаги (${substeps.length})`);
+  };
+
   const handleClearPlan = () => {
     setProjects((prev) =>
       prev.map((p) => (p.id === activeProject.id ? { ...p, plan: undefined } : p)),
     );
     showToast('План задачи очищен');
+  };
+
+  const handleOpenPlanQuestionnaire = () => {
+    if (canUseSplitWorkspace) {
+      if (!collectTreePanels(workspaceSplitTree).includes('plan')) {
+        handleToggleDesktopPanel('plan');
+      }
+    } else {
+      handleChangeAgentSideTab('plan');
+    }
+    setFocusPlanQuestionnaireNonce((n) => n + 1);
+  };
+
+  const handleSubmitPlanQuestionnaire = (answers: PlanQuestionAnswer[]) => {
+    const projectId = activeProject.id;
+    const curProj = projectsRef.current.find((p) => p.id === projectId) || activeProject;
+    if (!curProj.plan?.questionnaire) return;
+    const qId = curProj.plan.questionnaire.id;
+    const outcome = submitPlanQuestionnaireAnswers(curProj.plan, answers);
+    projectsRef.current = projectsRef.current.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            plan: outcome.plan,
+            messages: p.messages.map((m) =>
+              m.planQuestionnaireCard?.questionnaireId === qId
+                ? {
+                    ...m,
+                    planQuestionnaireCard: {
+                      ...m.planQuestionnaireCard,
+                      status: 'submitted',
+                      summaryMarkdown: outcome.summaryMarkdown,
+                    },
+                  }
+                : m,
+            ),
+          }
+        : p,
+    );
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              plan: outcome.plan,
+              messages: p.messages.map((m) =>
+                m.planQuestionnaireCard?.questionnaireId === qId
+                  ? {
+                      ...m,
+                      planQuestionnaireCard: {
+                        ...m.planQuestionnaireCard,
+                        status: 'submitted',
+                        summaryMarkdown: outcome.summaryMarkdown,
+                      },
+                    }
+                  : m,
+              ),
+            }
+          : p,
+      ),
+    );
+    appendLog('info', 'agent::plan', 'Пользователь отправил ответы на уточняющие вопросы плана');
+    showToast('Ответы отправлены агенту');
+    handleSendMessage({
+      text: outcome.promptDirective,
+      noContext: false,
+      tempContext: false,
+      attachments: [],
+    });
+  };
+
+  const handleStartPlanExecution = () => {
+    const projectId = activeProject.id;
+    const curProj = projectsRef.current.find((p) => p.id === projectId) || activeProject;
+    if (!curProj.plan) return;
+    const startedPlan = {
+      ...curProj.plan,
+      executionStartedAt: nowIsoTimestamp(),
+      updatedAt: nowIsoTimestamp(),
+    };
+    const nextPolicy: AgentPolicy = curProj.policy === 'plan' ? 'auto' : curProj.policy;
+    projectsRef.current = projectsRef.current.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            plan: startedPlan,
+            policy: nextPolicy,
+            portablePolicy: nextPolicy === 'watch' ? p.portablePolicy : nextPolicy,
+          }
+        : p,
+    );
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              plan: startedPlan,
+              policy: nextPolicy,
+              portablePolicy: nextPolicy === 'watch' ? p.portablePolicy : nextPolicy,
+            }
+          : p,
+      ),
+    );
+    if (curProj.policy === 'plan') {
+      persistProjectPolicyToDisk(projectId, nextPolicy);
+    }
+    appendLog(
+      'info',
+      'agent::plan',
+      `Запущено выполнение утверждённого плана (${startedPlan.steps.length} шаг., policy=${nextPolicy})`,
+    );
+    showToast('Приступаю к выполнению плана');
+    handleSendMessage({
+      text: 'План утверждён. Приступай к выполнению шагов плана по порядку, обновляя статусы шагов и подшагов.',
+      noContext: false,
+      tempContext: false,
+      attachments: [],
+    });
   };
 
   const handleAddPlanComment = (text: string, stepId?: string) => {
@@ -3954,18 +4220,31 @@ export default function App() {
             self_learning_rules?: SelfLearningRule[];
             minimize_to_tray?: boolean;
             autostart_enabled?: boolean;
+            keep_awake_mode_saved?: KeepAwakeMode | null;
             is_desktop?: boolean;
           }>('get_workspace_snapshot');
           const resolvedRuntimePlatform =
             detectedPlatform ??
             (snap?.is_desktop === false ? 'android' : settingsRef.current.platform);
+          const backendKeepAwakeSaved =
+            !userChangedKeepAwakeRef.current
+              ? parseStoredKeepAwakeMode(snap?.keep_awake_mode_saved ?? null)
+              : null;
           if (
             !cancelled &&
             (detectedPlatform ||
               snap?.chats_dir ||
               typeof snap?.minimize_to_tray === 'boolean' ||
-              typeof snap?.autostart_enabled === 'boolean')
+              typeof snap?.autostart_enabled === 'boolean' ||
+              backendKeepAwakeSaved !== null)
           ) {
+            if (backendKeepAwakeSaved) {
+              try {
+                localStorage.setItem(KEEP_AWAKE_STORAGE_KEY, backendKeepAwakeSaved);
+              } catch {
+                // Ignore storage quota issues
+              }
+            }
             const hydratedSettings: SettingsState = {
               ...settingsRef.current,
               platform:
@@ -3980,6 +4259,12 @@ export default function App() {
                 typeof snap?.autostart_enabled === 'boolean'
                   ? snap.autostart_enabled
                   : settingsRef.current.autostartEnabled,
+              ...(backendKeepAwakeSaved
+                ? {
+                    keepAwakeMode: backendKeepAwakeSaved,
+                    keepAwakeDesktop: backendKeepAwakeSaved !== 'off',
+                  }
+                : {}),
             };
             settingsRef.current = hydratedSettings;
             setSettings(hydratedSettings);
@@ -5569,16 +5854,35 @@ export default function App() {
   const handleUpdateSettings = (patch: Partial<SettingsState>): void | Promise<void> => {
     const normalizedPatch: Partial<SettingsState> = { ...patch };
     if (patch.keepAwakeMode !== undefined || typeof patch.keepAwakeDesktop === 'boolean') {
+      const explicitMode =
+        patch.keepAwakeMode !== undefined
+          ? patch.keepAwakeMode
+          : patch.keepAwakeDesktop === false
+            ? 'off'
+            : settingsRef.current.keepAwakeMode === 'off'
+              ? 'model'
+              : settingsRef.current.keepAwakeMode;
       const resolvedKeepMode = normalizeKeepAwakeMode(
-        patch.keepAwakeMode,
+        explicitMode,
         typeof patch.keepAwakeDesktop === 'boolean'
           ? patch.keepAwakeDesktop
           : settingsRef.current.keepAwakeDesktop,
       );
       normalizedPatch.keepAwakeMode = resolvedKeepMode;
       normalizedPatch.keepAwakeDesktop = resolvedKeepMode !== 'off';
+      userChangedKeepAwakeRef.current = true;
+      try {
+        localStorage.setItem(KEEP_AWAKE_STORAGE_KEY, resolvedKeepMode);
+      } catch {
+        // Ignore storage quota issues
+      }
     }
-    setSettings((prev) => ({ ...prev, ...normalizedPatch }));
+    settingsRef.current = { ...settingsRef.current, ...normalizedPatch };
+    setSettings((prev) => {
+      const next = { ...prev, ...normalizedPatch };
+      settingsRef.current = next;
+      return next;
+    });
     if (isTauriRuntime() && typeof normalizedPatch.minimizeToTray === 'boolean') {
       return invokeBackend('set_minimize_to_tray', { enabled: normalizedPatch.minimizeToTray })
         .then(() => undefined)
@@ -7634,121 +7938,141 @@ export default function App() {
     const waitDeadline = Date.now() + busyWaitTimeoutMs;
     let notifiedWaiting = false;
 
-    const checkCurrentSlotAvailable = () => {
-      const liveProv = providersRef.current.find((p) => p.id === provider.id) || provider;
-      return canAcquireProviderSlot(liveProv, activeSlotsRef.current).allowed;
-    };
+    const liveProv = providersRef.current.find((p) => p.id === provider.id) || provider;
+    const maxConcurrent = getEffectiveConcurrencyLimit(liveProv);
+    const isSlotBusyNow =
+      !canAcquireProviderSlot(liveProv, activeSlotsRef.current).allowed ||
+      globalProviderSlotQueue.getActiveCount(liveProv.id) >= maxConcurrent ||
+      globalProviderSlotQueue.getWaitingCount(liveProv.id) > 0;
 
-    if (!checkCurrentSlotAvailable()) {
-      if (!waitForBusySlot) {
-        options?.onFailureReason?.(`провайдер «${provider.name}» занят`);
-        return null;
-      }
-      notifiedWaiting = true;
-      options?.onWaitingForSlot?.(provider.name);
-      const waitRes = await waitForWatchAiProviderSlot({
-        isSlotAvailable: checkCurrentSlotAvailable,
-        maxWaitMs: Math.max(0, waitDeadline - Date.now()),
-        pollIntervalMs: 500,
+    if (isSlotBusyNow && !waitForBusySlot) {
+      options?.onFailureReason?.(`провайдер «${provider.name}» занят`);
+      return null;
+    }
+
+    const queueAc = new AbortController();
+    const queueTimer = window.setTimeout(() => queueAc.abort(), busyWaitTimeoutMs);
+    let releaseQueueSlot: (() => void) | null = null;
+    try {
+      releaseQueueSlot = await globalProviderSlotQueue.acquire({
+        providerId: liveProv.id,
+        maxConcurrent,
+        label: 'Watch / фоновый ИИ-анализ',
+        signal: queueAc.signal,
+        onQueueChange: ({ position }) => {
+          if (position > 0 && !notifiedWaiting) {
+            notifiedWaiting = true;
+            options?.onWaitingForSlot?.(provider.name);
+          }
+        },
       });
-      if (!waitRes.acquired) {
-        options?.onFailureReason?.(`провайдер «${provider.name}» не освободился за время ожидания`);
-        return null;
-      }
+    } catch {
+      options?.onFailureReason?.(`провайдер «${provider.name}» не освободился за время ожидания`);
+      return null;
+    } finally {
+      window.clearTimeout(queueTimer);
     }
 
     const cap = resolveModelCapability(capabilityCacheRef.current, provider, model);
     let effort: ReasoningEffort = clampReasoningEffortForModel('none', cap);
     const maxTokens = Math.max(256, Math.min(8192, options?.maxTokens ?? 2048));
 
-    let effortAttempts = 0;
-    while (effortAttempts < 2) {
-      try {
-        const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
-          providerId: provider.id,
-          model,
-          messages: [{ role: 'user', content: prompt }],
-          reasoningEffort: effort,
-          generationParams: { temperature: 0.2, max_tokens: maxTokens },
-          scopeId: `bg-helper-${Date.now()}`,
-        });
-        if (!started?.request_id) {
-          options?.onFailureReason?.('бэкенд не вернул request_id стрима');
-          return null;
-        }
-        const deadline = Date.now() + timeoutMs;
-        let retryWithAdaptedEffort = false;
-        while (Date.now() < deadline) {
-          await new Promise((r) => window.setTimeout(r, 250));
-          const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
-            requestId: started.request_id,
-          }).catch(() => null);
-          if (!snap) {
-            options?.onFailureReason?.('потеряна связь со стримом ответа');
+    try {
+      let effortAttempts = 0;
+      while (effortAttempts < 2) {
+        try {
+          const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
+            providerId: provider.id,
+            model,
+            messages: [{ role: 'user', content: prompt }],
+            reasoningEffort: effort,
+            generationParams: { temperature: 0.2, max_tokens: maxTokens },
+            scopeId: `bg-helper-${Date.now()}`,
+          });
+          if (!started?.request_id) {
+            options?.onFailureReason?.('бэкенд не вернул request_id стрима');
             return null;
           }
-          if (snap.status === 'done') {
-            recordLocalTextModelActivity(provider, model);
-            const text = snap.content.trim();
-            if (text) return text;
-            const hasThinkingOnly = Boolean(snap.reasoning && snap.reasoning.trim());
-            options?.onFailureReason?.(
-              hasThinkingOnly
-                ? `модель израсходовала лимит (${maxTokens} токенов) на размышления и вернула пустой текст`
-                : 'модель вернула пустой ответ',
-            );
-            return null;
-          }
-          if (snap.status === 'error') {
-            if (effortAttempts === 0 && snap.error) {
-              const adapted = handleReasoningEffortError(provider.id, model, snap.error);
-              if (adapted) {
-                effort = adapted.levels[0] ?? adapted.fallbackEffort;
-                retryWithAdaptedEffort = true;
-                break;
-              }
+          const deadline = Date.now() + timeoutMs;
+          let retryWithAdaptedEffort = false;
+          while (Date.now() < deadline) {
+            await new Promise((r) => window.setTimeout(r, 250));
+            const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+              requestId: started.request_id,
+            }).catch(() => null);
+            if (!snap) {
+              options?.onFailureReason?.('потеряна связь со стримом ответа');
+              return null;
             }
-            options?.onFailureReason?.(snap.error || 'ошибка генерации у провайдера');
-            return null;
+            if (snap.status === 'done') {
+              recordLocalTextModelActivity(provider, model);
+              const text = snap.content.trim();
+              if (text) return text;
+              const hasThinkingOnly = Boolean(snap.reasoning && snap.reasoning.trim());
+              options?.onFailureReason?.(
+                hasThinkingOnly
+                  ? `модель израсходовала лимит (${maxTokens} токенов) на размышления и вернула пустой текст`
+                  : 'модель вернула пустой ответ',
+              );
+              return null;
+            }
+            if (snap.status === 'error') {
+              if (effortAttempts === 0 && snap.error) {
+                const adapted = handleReasoningEffortError(provider.id, model, snap.error);
+                if (adapted) {
+                  effort = adapted.levels[0] ?? adapted.fallbackEffort;
+                  retryWithAdaptedEffort = true;
+                  break;
+                }
+              }
+              options?.onFailureReason?.(snap.error || 'ошибка генерации у провайдера');
+              return null;
+            }
+            if (snap.status === 'stopped') {
+              options?.onFailureReason?.('запрос был остановлен');
+              return null;
+            }
           }
-          if (snap.status === 'stopped') {
-            options?.onFailureReason?.('запрос был остановлен');
-            return null;
-          }
-        }
-        if (retryWithAdaptedEffort) {
-          effortAttempts += 1;
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          void invokeBackend('stop_llm_request', { requestId: started.request_id }).catch(() => {});
-          options?.onFailureReason?.(`таймаут ответа модели (${Math.round(timeoutMs / 1000)} с)`);
-          return null;
-        }
-        return null;
-      } catch (err) {
-        const errMsg = formatError(err, '');
-        if (waitForBusySlot && isProviderBusyErrorMessage(errMsg) && Date.now() < waitDeadline) {
-          if (!notifiedWaiting) {
-            notifiedWaiting = true;
-            options?.onWaitingForSlot?.(provider.name);
-          }
-          await new Promise((r) => window.setTimeout(r, 600));
-          continue;
-        }
-        if (effortAttempts === 0) {
-          const adapted = handleReasoningEffortError(provider.id, model, errMsg);
-          if (adapted) {
-            effort = adapted.levels[0] ?? adapted.fallbackEffort;
+          if (retryWithAdaptedEffort) {
             effortAttempts += 1;
             continue;
           }
+          if (Date.now() >= deadline) {
+            void invokeBackend('stop_llm_request', { requestId: started.request_id }).catch(() => {});
+            options?.onFailureReason?.(`таймаут ответа модели (${Math.round(timeoutMs / 1000)} с)`);
+            return null;
+          }
+          return null;
+        } catch (err) {
+          const errMsg = formatError(err, '');
+          if (
+            waitForBusySlot &&
+            (isProviderBusyErrorMessage(errMsg) || isProviderBusyErrorText(errMsg)) &&
+            Date.now() < waitDeadline
+          ) {
+            if (!notifiedWaiting) {
+              notifiedWaiting = true;
+              options?.onWaitingForSlot?.(provider.name);
+            }
+            await new Promise((r) => window.setTimeout(r, 500));
+            continue;
+          }
+          if (effortAttempts === 0) {
+            const adapted = handleReasoningEffortError(provider.id, model, errMsg);
+            if (adapted) {
+              effort = adapted.levels[0] ?? adapted.fallbackEffort;
+              effortAttempts += 1;
+              continue;
+            }
+          }
+          options?.onFailureReason?.(errMsg || 'сбой запуска запроса к провайдеру');
+          return null;
         }
-        options?.onFailureReason?.(errMsg || 'сбой запуска запроса к провайдеру');
-        return null;
       }
+      return null;
+    } finally {
+      releaseQueueSlot?.();
     }
-    return null;
   };
 
   type WatchAiReportResult = {
@@ -8201,6 +8525,7 @@ export default function App() {
     setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: false }));
 
     let truncatedRetries = 0;
+    let repetitionRecoveries = 0;
     let consecutiveNoToolNudges = 0;
     let totalNoToolNudges = 0;
     let streamContinuationRetries = 0;
@@ -8385,11 +8710,23 @@ export default function App() {
       let snap: StreamSnapshot | null = null;
       let streamAttempt = 0;
       let retriedReasoningEffort = false;
+      let repetitionDetected: RepetitionDetectionResult | null = null;
       const maxStreamRetries = 3;
 
       while (streamAttempt <= maxStreamRetries) {
         let nativeReqId = '';
+        let releaseProviderSlot: (() => void) | null = null;
         try {
+          releaseProviderSlot = await acquireScopeProviderSlot({
+            provider,
+            scopeType,
+            scopeId,
+            label: `Агент: ${scopeTitle} (шаг ${stepNumber})`,
+          });
+          if (isScopeRunCancelled(scopeType, scopeId)) {
+            stoppedByUser = true;
+            break;
+          }
           const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
             providerId: provider.id,
             model: modelId,
@@ -8401,8 +8738,8 @@ export default function App() {
           if (!started) throw new Error('Не удалось запустить поток LLM для агента');
 
           nativeReqId = started.request_id;
-          setActiveSlots((prev) => [
-            ...prev,
+          activeSlotsRef.current = [
+            ...activeSlotsRef.current,
             {
               requestId: nativeReqId,
               providerId: provider.id,
@@ -8412,7 +8749,8 @@ export default function App() {
               scopeTitle,
               startedAt: Date.now(),
             },
-          ]);
+          ];
+          setActiveSlots(activeSlotsRef.current);
           appendLog(
             'info',
             'agent::loop',
@@ -8447,9 +8785,80 @@ export default function App() {
             let lastEventAt = Date.now();
             let pendingSnap: StreamSnapshot | null = null;
             let rafId: number | null = null;
+            let lastRepetitionCheckLen = 0;
+            let lastReasoningCheckLen = 0;
 
             const flushAgentSnap = (cur: StreamSnapshot) => {
               if (cur.request_id !== nativeReqId || settled) return;
+              // Live intra-response repetition / degeneration guard
+              if (cur.status === 'streaming') {
+                const visibleNow = stripToolCallMarkup(cur.content);
+                if (visibleNow.length >= 220 && visibleNow.length - lastRepetitionCheckLen >= 110) {
+                  lastRepetitionCheckLen = visibleNow.length;
+                  const rep = detectStreamingRepetitionLoop(visibleNow);
+                  if (rep.detected) {
+                    repetitionDetected = rep;
+                    const cleanedTail = trimRepeatedTail(visibleNow, rep.repeatedPhrase);
+                    void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
+                    updateMessagesForScope(scopeType, scopeId, (prev) =>
+                      prev.map((m) =>
+                        m.id === stepMsgId
+                          ? {
+                              ...m,
+                              content: cleanedTail,
+                              rawContent: cur.content || m.rawContent,
+                              thinking: cur.reasoning || m.thinking,
+                              stepIssueLabel: 'автостоп зацикливания текста',
+                            }
+                          : m,
+                      ),
+                    );
+                    settleResolve({
+                      ...cur,
+                      status: 'done',
+                      content: cleanedTail,
+                    });
+                    return;
+                  }
+                }
+                const reasoningNow = cur.reasoning || '';
+                if (
+                  reasoningNow.length >= 420 &&
+                  reasoningNow.length - lastReasoningCheckLen >= 180
+                ) {
+                  lastReasoningCheckLen = reasoningNow.length;
+                  const repReason = detectStreamingRepetitionLoop(reasoningNow, {
+                    minLength: 420,
+                    minClauseRepeats: 6,
+                  });
+                  if (repReason.detected) {
+                    repetitionDetected = repReason;
+                    const cleanedTail = trimRepeatedTail(visibleNow, repReason.repeatedPhrase);
+                    void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
+                    updateMessagesForScope(scopeType, scopeId, (prev) =>
+                      prev.map((m) =>
+                        m.id === stepMsgId
+                          ? {
+                              ...m,
+                              content: cleanedTail,
+                              rawContent: cur.content || m.rawContent,
+                              thinking: trimRepeatedTail(reasoningNow, repReason.repeatedPhrase),
+                              stepIssueLabel: 'автостоп зацикливания размышлений',
+                            }
+                          : m,
+                      ),
+                    );
+                    settleResolve({
+                      ...cur,
+                      status: 'done',
+                      content: cleanedTail,
+                      reasoning: trimRepeatedTail(reasoningNow, repReason.repeatedPhrase),
+                    });
+                    return;
+                  }
+                }
+              }
+
               const mappedUsage = mapRustUsageToUi(cur.usage, {
                 tokensUsed: cur.tokens_used > 0 ? cur.tokens_used : undefined,
                 tokPerSec: cur.tok_per_sec > 0 ? cur.tok_per_sec : undefined,
@@ -8563,9 +8972,24 @@ export default function App() {
             streamTimersRef.current.set(nativeReqId, pollTimer);
           });
         } catch (err) {
+          if ((err as Error)?.name === 'AbortError' || isScopeRunCancelled(scopeType, scopeId)) {
+            stoppedByUser = true;
+            break;
+          }
           const msg = formatError(err, 'Ошибка запуска шага агента');
           if (nativeReqId) {
-            setActiveSlots((prev) => prev.filter((s) => s.requestId !== nativeReqId));
+            activeSlotsRef.current = activeSlotsRef.current.filter((s) => s.requestId !== nativeReqId);
+            setActiveSlots(activeSlotsRef.current);
+          }
+          // Transient Rust provider busy lock while previous stream finishes unwinding — wait & retry cleanly
+          if (isProviderBusyErrorText(msg)) {
+            markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…');
+            await new Promise((r) => setTimeout(r, 480));
+            if (isScopeRunCancelled(scopeType, scopeId)) {
+              stoppedByUser = true;
+              break;
+            }
+            continue;
           }
           if (!retriedReasoningEffort) {
             const learned = handleReasoningEffortError(provider.id, modelId, msg);
@@ -8608,8 +9032,19 @@ export default function App() {
           showToast(msg);
           hadFatalError = true;
           break;
+        } finally {
+          releaseProviderSlot?.();
         }
 
+        if (snap?.status === 'error' && snap.error && isProviderBusyErrorText(snap.error)) {
+          markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…');
+          await new Promise((r) => setTimeout(r, 480));
+          if (isScopeRunCancelled(scopeType, scopeId)) {
+            stoppedByUser = true;
+            break;
+          }
+          continue;
+        }
         if (snap?.status === 'error' && snap.error && !retriedReasoningEffort) {
           const learned = handleReasoningEffortError(provider.id, modelId, snap.error);
           if (learned) {
@@ -8665,6 +9100,24 @@ export default function App() {
 
       if (typeof snap.usage?.input_tokens === 'number' && snap.usage.input_tokens > 0) {
         lastObservedInputTokens = snap.usage.input_tokens;
+      }
+
+      // Guardrail #0: intra-response repetition / degeneration recovery
+      if (repetitionDetected && repetitionRecoveries < 2) {
+        repetitionRecoveries += 1;
+        const repInfo: RepetitionDetectionResult = repetitionDetected;
+        runErrorsAndGuardrails.push(`RepetitionGuard: ${repInfo.reason || 'зацикливание текста'}`);
+        appendLog(
+          'warn',
+          'agent::guard',
+          `Автостоп зацикливания текста #${repetitionRecoveries} на шаге ${stepNumber}: ${repInfo.reason || ''}`,
+        );
+        const recoveryPrompt = buildRepetitionRecoveryPrompt(repInfo.repeatedPhrase);
+        if (snap.content.trim()) {
+          conversation.push({ role: 'assistant', content: snap.content.trim() });
+        }
+        conversation.push({ role: 'user', content: recoveryPrompt });
+        continue;
       }
 
       const parsed = extractAgentToolCalls(snap.content);
@@ -9139,18 +9592,25 @@ export default function App() {
         let execResult: AgentToolExecutionResult;
         const curProj = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
 
-        // 1. Local Plan tools (plan_create, plan_update_step, plan_add_comment)
+        // 1. Local Plan tools (plan_create, plan_update_step, plan_split_step, plan_add_comment, plan_ask_questions)
+        let pauseRunForQuestionnaire = false;
         if (
           tc.name === 'plan_create' ||
           tc.name === 'plan_update_step' ||
-          tc.name === 'plan_add_comment'
+          tc.name === 'plan_split_step' ||
+          tc.name === 'plan_add_comment' ||
+          tc.name === 'plan_ask_questions'
         ) {
+          const lastUserMsgId = [...curProj.messages]
+            .reverse()
+            .find((m) => m.role === 'user' && !m.isSystemTrigger)?.id;
           const planOutcome = applyPlanAgentToolCall(
             curProj.plan,
             tc.name,
             tc.args,
             stepNumber,
             curProj.policy,
+            lastUserMsgId,
           );
           if (planOutcome.nextPlan) {
             const nextPlan = planOutcome.nextPlan;
@@ -9160,6 +9620,31 @@ export default function App() {
             setProjects((prev) =>
               prev.map((p) => (p.id === scopeId ? { ...p, plan: nextPlan } : p)),
             );
+            if (planOutcome.pauseForQuestionnaire && nextPlan.questionnaire) {
+              const q = nextPlan.questionnaire;
+              pauseRunForQuestionnaire = true;
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === stepMsgId
+                    ? {
+                        ...m,
+                        planQuestionnaireCard: {
+                          questionnaireId: q.id,
+                          title: q.title,
+                          questionCount: q.questions.length,
+                          status: 'pending',
+                        },
+                      }
+                    : m,
+                ),
+              );
+              appendLog(
+                'info',
+                'agent::plan',
+                `Агент подготовил пошаговый опросник (${q.questions.length} вопр.) — ожидание ответов пользователя`,
+              );
+              showToast(`Уточняющие вопросы открыты в панели «План» (${q.questions.length})`);
+            }
           }
           execResult = {
             status: planOutcome.status,
@@ -9986,6 +10471,11 @@ export default function App() {
             break;
           }
         }
+
+        if (pauseRunForQuestionnaire) {
+          completedCleanly = true;
+          break;
+        }
       }
 
       if (completedCleanly || stoppedByUser || isScopeRunCancelled(scopeType, scopeId)) {
@@ -10116,9 +10606,8 @@ export default function App() {
     }
     const targetProject = activeProject;
     const provider = providers.find((p) => p.id === selectedProviderId) || providers[0];
-    const check = canAcquireProviderSlot(provider, activeSlots);
-    if (!check.allowed) {
-      showToast(check.reason || 'Провайдер занят');
+    if (provider.status === 'unavailable') {
+      showToast(`Провайдер «${provider.name}» недоступен.`);
       return;
     }
 
@@ -13053,6 +13542,15 @@ export default function App() {
     const scopeId =
       payload.overrideScopeId ??
       (scopeType === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current);
+    const activeUiScopeId =
+      modeRef.current === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current;
+    if (
+      !payload.fromRemoteClient &&
+      scopeType === modeRef.current &&
+      scopeId === activeUiScopeId
+    ) {
+      setFeedScrollToBottomNonce((n) => n + 1);
+    }
     const targetChat =
       chatsRef.current.find((c) => c.id === scopeId) || activeChat;
     const targetProject =
@@ -13168,9 +13666,8 @@ export default function App() {
       );
     }
 
-    const check = canAcquireProviderSlot(provider, activeSlotsRef.current);
-    if (!check.allowed) {
-      showToast(check.reason || 'Провайдер занят');
+    if (provider.status === 'unavailable') {
+      showToast(`Провайдер «${provider.name}» недоступен.`);
       return;
     }
     setRecentModels((prev) => recordRecentModel(prev, provider.id, effectiveModel));
@@ -13583,61 +14080,185 @@ export default function App() {
               scopeId,
               step === 0 ? 'Генерация ответа…' : `Обработка результата (шаг ${step + 1})…`,
             );
-            const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
-              providerId: provider.id,
-              model: effectiveModel,
-              messages: conversation,
-              reasoningEffort: effectiveEffort,
-              generationParams: toRustGenerationParams(),
-              scopeId,
-            });
-            if (!started) throw new Error('Не удалось запустить поток LLM');
-
-            const nativeReqId = started.request_id;
-            activeSlotsRef.current = [
-              ...activeSlotsRef.current,
-              {
-                requestId: nativeReqId,
-                providerId: provider.id,
-                model: effectiveModel,
+            let finalSnap!: StreamSnapshot;
+            let chatBusyRetries = 0;
+            let releaseChatSlot: (() => void) | null = null;
+            try {
+              releaseChatSlot = await acquireScopeProviderSlot({
+                provider,
                 scopeType,
                 scopeId,
-                scopeTitle,
-                startedAt: Date.now(),
-              },
-            ];
-            setActiveSlots(activeSlotsRef.current);
-            if (step === 0) {
-              appendLog(
-                'info',
-                'llm::stream',
-                `Запущен реальный поток ${effectiveModel} (${provider.name}) в «${scopeTitle}»`,
-              );
-            }
+                label: `Чат: ${scopeTitle}`,
+              });
+              if (isScopeRunCancelled(scopeType, scopeId)) break;
 
-            const finalSnap = await new Promise<StreamSnapshot>((resolve) => {
-              let settled = false;
-              const settleResolve = (val: StreamSnapshot) => {
-                if (settled) return;
-                settled = true;
-                streamResolversRef.current.delete(nativeReqId);
-                streamLatestSnapRef.current.delete(nativeReqId);
-                clearInterval(pollTimer);
-                streamTimersRef.current.delete(nativeReqId);
-                const unlisten = streamUnlistenRef.current.get(nativeReqId);
-                if (unlisten) {
-                  unlisten();
-                  streamUnlistenRef.current.delete(nativeReqId);
+              let started: StartStreamResponse | null = null;
+              while (true) {
+                try {
+                  started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
+                    providerId: provider.id,
+                    model: effectiveModel,
+                    messages: conversation,
+                    reasoningEffort: effectiveEffort,
+                    generationParams: toRustGenerationParams(),
+                    scopeId,
+                  });
+                  break;
+                } catch (startErr) {
+                  const errText = formatError(startErr, '');
+                  if (isProviderBusyErrorText(errText) && chatBusyRetries < 12) {
+                    chatBusyRetries += 1;
+                    markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…');
+                    await new Promise((r) => setTimeout(r, 480));
+                    if (isScopeRunCancelled(scopeType, scopeId)) {
+                      started = null;
+                      break;
+                    }
+                    continue;
+                  }
+                  throw startErr;
                 }
-                activeSlotsRef.current = activeSlotsRef.current.filter(
-                  (s) => s.requestId !== nativeReqId,
+              }
+              if (isScopeRunCancelled(scopeType, scopeId)) break;
+              if (!started) throw new Error('Не удалось запустить поток LLM');
+
+              const nativeReqId = started.request_id;
+              activeSlotsRef.current = [
+                ...activeSlotsRef.current,
+                {
+                  requestId: nativeReqId,
+                  providerId: provider.id,
+                  model: effectiveModel,
+                  scopeType,
+                  scopeId,
+                  scopeTitle,
+                  startedAt: Date.now(),
+                },
+              ];
+              setActiveSlots(activeSlotsRef.current);
+              if (step === 0) {
+                appendLog(
+                  'info',
+                  'llm::stream',
+                  `Запущен реальный поток ${effectiveModel} (${provider.name}) в «${scopeTitle}»`,
                 );
-                setActiveSlots(activeSlotsRef.current);
-                resolve(val);
-              };
-              streamResolversRef.current.set(nativeReqId, (s) => {
-                settleResolve(
-                  s ?? {
+              }
+
+              finalSnap = await new Promise<StreamSnapshot>((resolve) => {
+                let settled = false;
+                let lastChatRepetitionCheckLen = 0;
+                const settleResolve = (val: StreamSnapshot) => {
+                  if (settled) return;
+                  settled = true;
+                  streamResolversRef.current.delete(nativeReqId);
+                  streamLatestSnapRef.current.delete(nativeReqId);
+                  clearInterval(pollTimer);
+                  streamTimersRef.current.delete(nativeReqId);
+                  const unlisten = streamUnlistenRef.current.get(nativeReqId);
+                  if (unlisten) {
+                    unlisten();
+                    streamUnlistenRef.current.delete(nativeReqId);
+                  }
+                  activeSlotsRef.current = activeSlotsRef.current.filter(
+                    (s) => s.requestId !== nativeReqId,
+                  );
+                  setActiveSlots(activeSlotsRef.current);
+                  resolve(val);
+                };
+                streamResolversRef.current.set(nativeReqId, (s) => {
+                  settleResolve(
+                    s ?? {
+                      request_id: nativeReqId,
+                      status: 'stopped',
+                      content: '',
+                      reasoning: '',
+                      error: null,
+                      tokens_used: 0,
+                      tok_per_sec: 0,
+                      usage: { finish_reason: 'stopped' },
+                    },
+                  );
+                });
+
+                const applySnap = (snap: StreamSnapshot) => {
+                  if (snap.request_id !== nativeReqId || settled) return;
+                  streamLatestSnapRef.current.set(nativeReqId, snap);
+                  const liveVisible = hasAnyChatTool
+                    ? stripCompleteToolCallTags(snap.content)
+                    : snap.content;
+
+                  if (
+                    snap.status === 'streaming' &&
+                    liveVisible.length >= 220 &&
+                    liveVisible.length - lastChatRepetitionCheckLen >= 110
+                  ) {
+                    lastChatRepetitionCheckLen = liveVisible.length;
+                    const rep = detectStreamingRepetitionLoop(liveVisible);
+                    if (rep.detected) {
+                      const cleaned = trimRepeatedTail(liveVisible, rep.repeatedPhrase);
+                      void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(
+                        () => {},
+                      );
+                      appendLog(
+                        'warn',
+                        'llm::guard',
+                        `Автостоп зацикливания текста в чате: ${rep.reason || ''}`,
+                      );
+                      updateMessagesForScope(scopeType, scopeId, (prev) =>
+                        prev.map((m) =>
+                          m.id === assistantMsgId
+                            ? {
+                                ...m,
+                                content: cleaned,
+                                rawContent: snap.content || m.rawContent,
+                                thinking: snap.reasoning || m.thinking,
+                                stepIssueLabel: 'автостоп зацикливания текста',
+                              }
+                            : m,
+                        ),
+                      );
+                      settleResolve({ ...snap, status: 'done', content: cleaned });
+                      return;
+                    }
+                  }
+
+                  const mappedUsage = mapRustUsageToUi(snap.usage, {
+                    tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
+                    tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
+                    providerName: provider.name,
+                    modelId: effectiveModel,
+                  });
+
+                  updateMessagesForScope(scopeType, scopeId, (prev) =>
+                    prev.map((m) =>
+                      m.id === assistantMsgId
+                        ? {
+                            ...m,
+                            content:
+                              snap.status === 'error'
+                                ? `${liveVisible}\n\n**Ошибка LLM:** ${snap.error || 'неизвестный сбой'}`.trim()
+                                : liveVisible,
+                            rawContent: snap.content || m.rawContent,
+                            thinking: snap.reasoning || m.thinking,
+                            interrupted: snap.status === 'stopped',
+                            tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
+                            tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
+                            usage: mappedUsage ?? m.usage,
+                            toolCalls:
+                              recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                          }
+                        : m,
+                    ),
+                  );
+
+                  if (snap.status !== 'streaming') {
+                    settleResolve(snap);
+                  }
+                };
+
+                if (isScopeRunCancelled(scopeType, scopeId)) {
+                  void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
+                  settleResolve({
                     request_id: nativeReqId,
                     status: 'stopped',
                     content: '',
@@ -13646,94 +14267,42 @@ export default function App() {
                     tokens_used: 0,
                     tok_per_sec: 0,
                     usage: { finish_reason: 'stopped' },
+                  });
+                  return;
+                }
+
+                let lastChatEventAt = Date.now();
+                const applySnapEvent = (snap: StreamSnapshot) => {
+                  if (snap.request_id !== nativeReqId || settled) return;
+                  lastChatEventAt = Date.now();
+                  applySnap(snap);
+                };
+
+                void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applySnapEvent).then(
+                  (unlisten) => {
+                    if (settled) unlisten();
+                    else streamUnlistenRef.current.set(nativeReqId, unlisten);
                   },
                 );
+
+                const pollTimer = setInterval(async () => {
+                  if (settled) return;
+                  if (Date.now() - lastChatEventAt < 750) return;
+                  try {
+                    const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
+                      requestId: nativeReqId,
+                    });
+                    if (snap) applySnapEvent(snap);
+                  } catch {
+                    // Ignore transient poll error
+                  }
+                }, 400);
+
+                streamTimersRef.current.set(nativeReqId, pollTimer);
               });
-
-              const applySnap = (snap: StreamSnapshot) => {
-                if (snap.request_id !== nativeReqId || settled) return;
-                streamLatestSnapRef.current.set(nativeReqId, snap);
-                const mappedUsage = mapRustUsageToUi(snap.usage, {
-                  tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
-                  tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
-                  providerName: provider.name,
-                  modelId: effectiveModel,
-                });
-                const liveVisible = hasAnyChatTool
-                  ? stripCompleteToolCallTags(snap.content)
-                  : snap.content;
-
-                updateMessagesForScope(scopeType, scopeId, (prev) =>
-                  prev.map((m) =>
-                    m.id === assistantMsgId
-                      ? {
-                          ...m,
-                          content:
-                            snap.status === 'error'
-                              ? `${liveVisible}\n\n**Ошибка LLM:** ${snap.error || 'неизвестный сбой'}`.trim()
-                              : liveVisible,
-                          rawContent: snap.content || m.rawContent,
-                          thinking: snap.reasoning || m.thinking,
-                          interrupted: snap.status === 'stopped',
-                          tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
-                          tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
-                          usage: mappedUsage ?? m.usage,
-                          toolCalls:
-                            recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
-                        }
-                      : m,
-                  ),
-                );
-
-                if (snap.status !== 'streaming') {
-                  settleResolve(snap);
-                }
-              };
-
-              if (isScopeRunCancelled(scopeType, scopeId)) {
-                void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
-                settleResolve({
-                  request_id: nativeReqId,
-                  status: 'stopped',
-                  content: '',
-                  reasoning: '',
-                  error: null,
-                  tokens_used: 0,
-                  tok_per_sec: 0,
-                  usage: { finish_reason: 'stopped' },
-                });
-                return;
-              }
-
-              let lastChatEventAt = Date.now();
-              const applySnapEvent = (snap: StreamSnapshot) => {
-                if (snap.request_id !== nativeReqId || settled) return;
-                lastChatEventAt = Date.now();
-                applySnap(snap);
-              };
-
-              void listenBackendEvent<StreamSnapshot>('mwai://llm-stream', applySnapEvent).then(
-                (unlisten) => {
-                  if (settled) unlisten();
-                  else streamUnlistenRef.current.set(nativeReqId, unlisten);
-                },
-              );
-
-              const pollTimer = setInterval(async () => {
-                if (settled) return;
-                if (Date.now() - lastChatEventAt < 750) return;
-                try {
-                  const snap = await invokeBackend<StreamSnapshot | null>('poll_llm_stream', {
-                    requestId: nativeReqId,
-                  });
-                  if (snap) applySnapEvent(snap);
-                } catch {
-                  // Ignore transient poll error
-                }
-              }, 400);
-
-              streamTimersRef.current.set(nativeReqId, pollTimer);
-            });
+            } finally {
+              releaseChatSlot?.();
+            }
 
             if (finalSnap.status !== 'done') {
               const capStatus: 'error' | 'stopped' =
@@ -13993,6 +14562,14 @@ export default function App() {
             clearScopeRun(scopeType, scopeId);
           }
         } catch (err) {
+          if ((err as Error)?.name === 'AbortError' || isScopeRunCancelled(scopeType, scopeId)) {
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId ? { ...m, interrupted: true } : m,
+              ),
+            );
+            return;
+          }
           const msg = formatError(err, 'Ошибка запуска LLM');
           handleReasoningEffortError(provider.id, effectiveModel, msg);
           updateMessagesForScope(scopeType, scopeId, (prev) =>
@@ -14244,7 +14821,15 @@ export default function App() {
       void (async () => {
         markScopeRun(scopeType, scopeId, 'Продолжение ответа с места обрыва…');
         let nativeReqId = '';
+        let releaseContSlot: (() => void) | null = null;
         try {
+          releaseContSlot = await acquireScopeProviderSlot({
+            provider,
+            scopeType,
+            scopeId,
+            label: `Продолжение: ${scopeTitle}`,
+          });
+          if (isScopeRunCancelled(scopeType, scopeId)) return;
           const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
             providerId: provider.id,
             model: selectedModel,
@@ -14374,8 +14959,11 @@ export default function App() {
             );
             setActiveSlots(activeSlotsRef.current);
           }
-          showToast(formatError(err, 'Не удалось продолжить ответ'));
+          if ((err as Error)?.name !== 'AbortError') {
+            showToast(formatError(err, 'Не удалось продолжить ответ'));
+          }
         } finally {
+          releaseContSlot?.();
           clearScopeRun(scopeType, scopeId);
         }
       })();
@@ -15482,6 +16070,35 @@ export default function App() {
   };
 
   const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
+  const currentScopeQueuePosition =
+    queuePositionByScope[getScopeRunKey(mode, currentScopeId)] ?? 0;
+
+  const scopeAnalyticsControlNode = (
+    <ScopeAnalyticsControl
+      compact
+      mode={mode}
+      scopeTitle={mode === 'chat' ? activeChat.title : activeProject.name}
+      contextUsage={currentScopeContextUsage}
+      taskStats={currentScopeTaskStats}
+      isStreaming={isCurrentScopeBusy}
+      onRunCompact={() => runManualScopeCompaction()}
+      compactDisabled={Boolean(currentProjectCiWatch)}
+      contextLimitOverride={activeModelContextOverride ?? null}
+      providerContextLength={currentProviderForStats?.contextLength ?? 32768}
+      modelCapabilityContextLength={currentModelCap?.contextLength}
+      activeModelLabel={selectedModel}
+      onUpdateContextLimitOverride={
+        currentProviderForStats && selectedModel
+          ? (limit) =>
+              handleUpdateModelContextOverride(
+                currentProviderForStats.id,
+                selectedModel,
+                limit,
+              )
+          : undefined
+      }
+    />
+  );
 
   return (
     <ContextMenuProvider
@@ -15601,31 +16218,6 @@ export default function App() {
         onDrawerOpenChange={setTopbarDrawerOpen}
         showSidebarToggleOnDesktop={!sidebarPinned}
         onTriggerSearch={() => triggerContextualSearch()}
-        analyticsSlot={
-          <ScopeAnalyticsControl
-            mode={mode}
-            scopeTitle={mode === 'chat' ? activeChat.title : activeProject.name}
-            contextUsage={currentScopeContextUsage}
-            taskStats={currentScopeTaskStats}
-            isStreaming={isCurrentScopeBusy}
-            onRunCompact={() => runManualScopeCompaction()}
-            compactDisabled={Boolean(currentProjectCiWatch)}
-            contextLimitOverride={activeModelContextOverride ?? null}
-            providerContextLength={currentProviderForStats?.contextLength ?? 32768}
-            modelCapabilityContextLength={currentModelCap?.contextLength}
-            activeModelLabel={selectedModel}
-            onUpdateContextLimitOverride={
-              currentProviderForStats && selectedModel
-                ? (limit) =>
-                    handleUpdateModelContextOverride(
-                      currentProviderForStats.id,
-                      selectedModel,
-                      limit,
-                    )
-                : undefined
-            }
-          />
-        }
         onChangeMode={setMode}
         onToggleSidebar={() => setSidebarMobileOpen((v) => !v)}
         onOpenSettings={() => {
@@ -15852,6 +16444,7 @@ export default function App() {
                           canClose={countTreeLeaves(workspaceSplitTree) > 1}
                           showReset={countTreeLeaves(workspaceSplitTree) > 1}
                           tierLabel={getWorkspaceWidthTierLabel(activeWorkspaceTier)}
+                          analyticsSlot={scopeAnalyticsControlNode}
                           onSplitHorizontal={() => onSplit('horizontal')}
                           onSplitVertical={() => onSplit('vertical')}
                           onClose={onClose}
@@ -15873,11 +16466,17 @@ export default function App() {
                           onLoadOlderArchive={() => handleLoadOlderArchive(mode, activeProject.id)}
                           isChatMode={false}
                           isStreaming={isCurrentScopeBusy}
+                          activePlan={activeProject.plan ?? null}
                           activeRequestStartedAt={
                             currentScopeSlot?.startedAt ??
                             taskStartedAtRef.current[getScopeRunKey(mode, currentScopeId)] ??
                             null
                           }
+                          busyLabel={currentScopeBusyLabel}
+                          queuePosition={currentScopeQueuePosition}
+                          projectPolicy={activeProject.policy}
+                          onOpenPlanQuestionnaire={handleOpenPlanQuestionnaire}
+                          onStartPlanExecution={handleStartPlanExecution}
                           emptyTitle={`Проект «${activeProject.name}» готов к задачам`}
                           emptyDescription="Выберите политику Auto / Plan / Build / Watch и поставьте задачу. Вы можете переключаться в чаты или другие проекты прямо во время работы агента."
                           onToggleContext={handleToggleContext}
@@ -15887,6 +16486,7 @@ export default function App() {
                           onContinueAgentTask={handleContinueAgentTask}
                           findOpen={findOpen}
                           findFocusNonce={feedFindFocusNonce}
+                          scrollToBottomNonce={feedScrollToBottomNonce}
                           onFindOpenChange={setFindOpen}
                           platform={settings.platform}
                           onOpenExternalUrl={(url) => {
@@ -15933,6 +16533,7 @@ export default function App() {
                           busyLabel={currentScopeBusyLabel}
                           interruptNotice={currentScopeInterruptNotice}
                           queuedCount={0}
+                          queuePosition={currentScopeQueuePosition}
                           webSearchEnabled={settings.webSearchEnabled}
                           chatProjectContextEnabled={chatProjectContextEnabled}
                           chatLinkedProjectId={chatLinkedProjectId || activeProject.id}
@@ -16082,6 +16683,10 @@ export default function App() {
                       }}
                       onAddPlanComment={handleAddPlanComment}
                       onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                      onUpdatePlanSubStepStatus={handleUpdatePlanSubStepStatus}
+                      onSplitPlanStep={handleSplitPlanStep}
+                      onSubmitPlanQuestionnaire={handleSubmitPlanQuestionnaire}
+                      focusPlanQuestionnaireNonce={focusPlanQuestionnaireNonce}
                       onCreateManualPlan={handleCreateManualPlan}
                       onClearPlan={handleClearPlan}
                       onTogglePreviewServer={(start) => {
@@ -16097,6 +16702,19 @@ export default function App() {
             ) : (
               <>
                 <div className="flex flex-1 flex-col min-h-0 min-w-0">
+                  <div
+                    data-testid="active-feed-header"
+                    className="@container flex h-8 min-h-8 shrink-0 items-center justify-between gap-2 border-b mwai-chrome px-3 text-[0.71875rem]"
+                  >
+                    <span className="min-w-0 truncate font-semibold text-slate-700 dark:text-slate-200">
+                      {mode === 'chat'
+                        ? `Диалог · ${activeChat.title}`
+                        : `Диалог · ${activeProject.name}`}
+                    </span>
+                    <div data-testid="feed-header-analytics" className="shrink-0">
+                      {scopeAnalyticsControlNode}
+                    </div>
+                  </div>
                   <MessageFeed
                     scopeKey={buildFeedScopeKey(
                       mode,
@@ -16111,11 +16729,19 @@ export default function App() {
                     onLoadOlderArchive={() => handleLoadOlderArchive(mode, currentScopeId)}
                     isChatMode={mode === 'chat'}
                     isStreaming={isCurrentScopeBusy}
+                    activePlan={mode === 'agent' ? activeProject.plan ?? null : null}
                     activeRequestStartedAt={
                       currentScopeSlot?.startedAt ??
                       taskStartedAtRef.current[getScopeRunKey(mode, currentScopeId)] ??
                       null
                     }
+                    busyLabel={currentScopeBusyLabel}
+                    queuePosition={currentScopeQueuePosition}
+                    projectPolicy={mode === 'agent' ? activeProject.policy : undefined}
+                    onOpenPlanQuestionnaire={
+                      mode === 'agent' ? handleOpenPlanQuestionnaire : undefined
+                    }
+                    onStartPlanExecution={mode === 'agent' ? handleStartPlanExecution : undefined}
                     emptyTitle={
                       mode === 'chat'
                         ? 'Новый чистый диалог'
@@ -16135,6 +16761,7 @@ export default function App() {
                     onContinueAgentTask={handleContinueAgentTask}
                     findOpen={findOpen}
                     findFocusNonce={feedFindFocusNonce}
+                    scrollToBottomNonce={feedScrollToBottomNonce}
                     onFindOpenChange={setFindOpen}
                     platform={settings.platform}
                     onOpenExternalUrl={(url) => {
@@ -16182,6 +16809,7 @@ export default function App() {
                     busyLabel={currentScopeBusyLabel}
                     interruptNotice={currentScopeInterruptNotice}
                     queuedCount={0}
+                    queuePosition={currentScopeQueuePosition}
                     webSearchEnabled={settings.webSearchEnabled}
                     chatProjectContextEnabled={chatProjectContextEnabled}
                     chatLinkedProjectId={chatLinkedProjectId || activeProject.id}
@@ -16324,6 +16952,10 @@ export default function App() {
                     }}
                     onAddPlanComment={handleAddPlanComment}
                     onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
+                    onUpdatePlanSubStepStatus={handleUpdatePlanSubStepStatus}
+                    onSplitPlanStep={handleSplitPlanStep}
+                    onSubmitPlanQuestionnaire={handleSubmitPlanQuestionnaire}
+                    focusPlanQuestionnaireNonce={focusPlanQuestionnaireNonce}
                     onCreateManualPlan={handleCreateManualPlan}
                     onClearPlan={handleClearPlan}
                     onTogglePreviewServer={(start) => {

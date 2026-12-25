@@ -124,6 +124,14 @@ export interface MessageItem {
   attachments?: AttachmentItem[];
   sourceDevice?: string;
   interrupted?: boolean;
+  activityHint?: string;
+  planQuestionnaireCard?: {
+    questionnaireId: string;
+    title: string;
+    questionCount: number;
+    status: 'pending' | 'submitted';
+    summaryMarkdown?: string;
+  };
 }
 
 export interface AttachmentItem {
@@ -209,6 +217,13 @@ export interface PlanComment {
   acknowledged?: boolean;
 }
 
+export interface PlanSubStep {
+  id: string;
+  title: string;
+  status: PlanStepStatus;
+  aiNote?: string;
+}
+
 export interface PlanStep {
   id: string;
   title: string;
@@ -216,6 +231,39 @@ export interface PlanStep {
   aiNote?: string;
   verificationHint?: string;
   linkedStepNumbers?: number[];
+  substeps?: PlanSubStep[];
+}
+
+export interface PlanQuestionOption {
+  id: string;
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface PlanQuestionItem {
+  id: string;
+  question: string;
+  hint?: string;
+  multiSelect?: boolean;
+  options: PlanQuestionOption[];
+}
+
+export interface PlanQuestionAnswer {
+  questionId: string;
+  selectedOptionIds: string[];
+  customText?: string;
+}
+
+export interface PlanQuestionnaire {
+  id: string;
+  title: string;
+  intro?: string;
+  status: 'pending' | 'submitted';
+  createdAt: string;
+  submittedAt?: string;
+  questions: PlanQuestionItem[];
+  answers: PlanQuestionAnswer[];
 }
 
 export interface ProjectTaskPlan {
@@ -226,6 +274,9 @@ export interface ProjectTaskPlan {
   updatedAt: string;
   steps: PlanStep[];
   comments: PlanComment[];
+  questionnaire?: PlanQuestionnaire;
+  createdAfterMessageId?: string;
+  executionStartedAt?: string;
 }
 
 export type SelfLearningScope = 'global' | 'project';

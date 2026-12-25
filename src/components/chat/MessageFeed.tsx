@@ -9,18 +9,33 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  ClipboardList,
   Clock,
   Cog,
   Copy,
   FileText,
   Film,
+  ListChecks,
   Play,
   Search,
+  Sparkles,
   Trash2,
   Wrench,
   X,
 } from 'lucide-react';
-import type { AttachmentItem, MessageItem, MessageUsageDetails, PlatformKind } from '../../types/mwai';
+import type {
+  AgentPolicy,
+  AttachmentItem,
+  MessageItem,
+  MessageUsageDetails,
+  PlatformKind,
+  ProjectTaskPlan,
+} from '../../types/mwai';
+import { shouldShowStartPlanExecutionButton } from '../../core/agentPlan';
+import {
+  describeAgentStepActivity,
+  describeStreamingBanner,
+} from '../../core/stepActivity';
 import { base64ToBytes } from '../../core/officeDocuments';
 import {
   computeFeedNavState,
@@ -53,6 +68,7 @@ interface MessageFeedProps {
   messages: MessageItem[];
   isChatMode: boolean;
   isStreaming: boolean;
+  activePlan?: ProjectTaskPlan | null;
   activeRequestStartedAt?: number | null;
   emptyTitle: string;
   emptyDescription: string;
@@ -70,6 +86,12 @@ interface MessageFeedProps {
   archivedCount?: number;
   loadingArchive?: boolean;
   onLoadOlderArchive?: () => void;
+  scrollToBottomNonce?: number;
+  busyLabel?: string | null;
+  queuePosition?: number;
+  projectPolicy?: AgentPolicy;
+  onOpenPlanQuestionnaire?: () => void;
+  onStartPlanExecution?: () => void;
 }
 
 function formatDurationMs(ms?: number): string {
@@ -135,6 +157,7 @@ export function MessageFeed({
   messages,
   isChatMode,
   isStreaming,
+  activePlan = null,
   activeRequestStartedAt = null,
   emptyTitle,
   emptyDescription,
@@ -152,6 +175,12 @@ export function MessageFeed({
   archivedCount = 0,
   loadingArchive = false,
   onLoadOlderArchive,
+  scrollToBottomNonce = 0,
+  busyLabel = null,
+  queuePosition = 0,
+  projectPolicy,
+  onOpenPlanQuestionnaire,
+  onStartPlanExecution,
 }: MessageFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -161,6 +190,8 @@ export function MessageFeed({
   const activeScopeKeyRef = useRef(scopeKey);
   const saveScrollTimerRef = useRef<number | null>(null);
   const programmaticScrollUntilRef = useRef(0);
+  const forcePinUntilRef = useRef(0);
+  const lastScrollNonceRef = useRef(scrollToBottomNonce);
   const lastProgrammaticTopRef = useRef(0);
   const userScrollCooldownUntilRef = useRef(0);
   const touchStartYRef = useRef<number | null>(null);
@@ -370,10 +401,13 @@ export function MessageFeed({
     const distanceFromBottom = el.scrollHeight - el.clientHeight - el.scrollTop;
     const now = Date.now();
     const inProgrammaticScroll = now < programmaticScrollUntilRef.current;
+    const inForcePin = now < forcePinUntilRef.current;
     const userScrolledAboveProgrammatic =
       el.scrollTop < lastProgrammaticTopRef.current - 6;
 
-    if (userScrolledAboveProgrammatic && distanceFromBottom > 28) {
+    if (inForcePin) {
+      isPinnedToBottomRef.current = true;
+    } else if (userScrolledAboveProgrammatic && distanceFromBottom > 28) {
       // User moved upward even while a streaming update ran — unlock immediately.
       isPinnedToBottomRef.current = false;
       programmaticScrollUntilRef.current = 0;
@@ -471,6 +505,7 @@ export function MessageFeed({
     if (e.deltaY < 0) {
       isPinnedToBottomRef.current = false;
       programmaticScrollUntilRef.current = 0;
+      forcePinUntilRef.current = 0;
       userScrollCooldownUntilRef.current = Date.now() + 260;
     }
   }, []);
@@ -486,6 +521,7 @@ export function MessageFeed({
       // Finger dragging downward = scrolling feed upward.
       isPinnedToBottomRef.current = false;
       programmaticScrollUntilRef.current = 0;
+      forcePinUntilRef.current = 0;
       userScrollCooldownUntilRef.current = Date.now() + 300;
     }
   }, []);
@@ -497,6 +533,7 @@ export function MessageFeed({
     const rect = el.getBoundingClientRect();
     if (e.clientX >= rect.right - 20) {
       programmaticScrollUntilRef.current = 0;
+      forcePinUntilRef.current = 0;
       userScrollCooldownUntilRef.current = Date.now() + 400;
     }
   }, []);
@@ -591,18 +628,45 @@ export function MessageFeed({
     }
   }, [messages.length, firstMsgId, loadingArchive, updateScrollState]);
 
+  const forcePinAndScrollToBottom = useCallback(
+    (smooth = false) => {
+      isPinnedToBottomRef.current = true;
+      userScrollCooldownUntilRef.current = 0;
+      forcePinUntilRef.current = Date.now() + (smooth ? 600 : 380);
+      stickToBottomIfPinned(smooth, true);
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          if (
+            isPinnedToBottomRef.current &&
+            Date.now() >= userScrollCooldownUntilRef.current
+          ) {
+            stickToBottomIfPinned(false, true);
+          }
+        });
+      });
+    },
+    [stickToBottomIfPinned],
+  );
+
+  // Explicit UI submit signal: immediately scroll to bottom and re-enable auto-follow.
   useEffect(() => {
-    const added = messages.length > prevCountRef.current;
+    if (scrollToBottomNonce > 0 && scrollToBottomNonce !== lastScrollNonceRef.current) {
+      lastScrollNonceRef.current = scrollToBottomNonce;
+      forcePinAndScrollToBottom(false);
+    }
+  }, [scrollToBottomNonce, forcePinAndScrollToBottom]);
+
+  useEffect(() => {
     prevCountRef.current = messages.length;
     const newUserMessageSent =
-      lastUserMsgId !== null && lastUserMsgId !== lastUserMsgIdRef.current && added;
+      !restoringScopeRef.current &&
+      lastUserMsgId !== null &&
+      lastUserMsgId !== lastUserMsgIdRef.current;
     lastUserMsgIdRef.current = lastUserMsgId;
 
     if (pendingPrependRef.current) return;
     if (newUserMessageSent) {
-      isPinnedToBottomRef.current = true;
-      userScrollCooldownUntilRef.current = 0;
-      stickToBottomIfPinned(false, true);
+      forcePinAndScrollToBottom(false);
     } else if (isPinnedToBottomRef.current && Date.now() >= userScrollCooldownUntilRef.current) {
       stickToBottomIfPinned(false, false);
     }
@@ -613,6 +677,7 @@ export function MessageFeed({
     lastContentLen,
     lastThinkingLen,
     isStreaming,
+    forcePinAndScrollToBottom,
     stickToBottomIfPinned,
   ]);
 
@@ -622,6 +687,7 @@ export function MessageFeed({
     const targetNode = el.querySelector<HTMLElement>(`[data-feed-msg-index="${targetIdx}"]`);
     if (!targetNode) return;
     isPinnedToBottomRef.current = false;
+    forcePinUntilRef.current = 0;
     programmaticScrollUntilRef.current = Date.now() + 450;
     const scrollRect = el.getBoundingClientRect();
     const nodeRect = targetNode.getBoundingClientRect();
@@ -631,12 +697,7 @@ export function MessageFeed({
 
   const scrollToBottom = () => {
     if (!scrollRef.current) return;
-    isPinnedToBottomRef.current = true;
-    programmaticScrollUntilRef.current = Date.now() + 550;
-    scrollRef.current.scrollTo({
-      top: scrollRef.current.scrollHeight,
-      behavior: 'smooth',
-    });
+    forcePinAndScrollToBottom(true);
   };
 
   const handleCopy = (msg: MessageItem, rawMode = false) => {
@@ -1456,33 +1517,110 @@ export function MessageFeed({
                           !isUser && !msg.isSystemTrigger
                             ? stripToolCallMarkup(msg.content)
                             : msg.content;
-                        if (
-                          !isUser &&
-                          !msg.isSystemTrigger &&
-                          !displayContent &&
-                          (!msg.toolCalls || msg.toolCalls.length === 0) &&
-                          msg.content.trim().length > 0 &&
-                          !isStreaming
-                        ) {
-                          return (
-                            <p className="text-xs italic text-slate-500 dark:text-slate-400">
-                              Служебный вызов инструмента был оборван или скрыт.
-                            </p>
-                          );
-                        }
+                        const hasQuestionnaireCard = Boolean(msg.planQuestionnaireCard);
+                        const qCard = msg.planQuestionnaireCard;
+                        const isLatestMsg = idx === messages.length - 1;
+                        const stepActivity =
+                          !isUser && !msg.isSystemTrigger && !displayContent && !hasQuestionnaireCard
+                            ? describeAgentStepActivity({
+                                message: msg,
+                                isStreaming,
+                                isLatestMessage: isLatestMsg,
+                                activePlan,
+                                busyLabel,
+                              })
+                            : null;
+
                         return (
-                          <MarkdownRenderer
-                            content={displayContent}
-                            showReplaceSourceAction={isChatMode && !isUser}
-                            onReplaceSource={onReplaceSource}
-                            onOpenExternalUrl={onOpenExternalUrl}
-                            highlightQuery={findQuery.trim() || undefined}
-                            activeHighlightOccurrence={
-                              activeMatch?.messageId === msg.id && activeMatch.field === 'content'
-                                ? activeMatch.occurrenceInField
-                                : null
-                            }
-                          />
+                          <>
+                            {displayContent ? (
+                              <MarkdownRenderer
+                                content={displayContent}
+                                showReplaceSourceAction={isChatMode && !isUser}
+                                onReplaceSource={onReplaceSource}
+                                onOpenExternalUrl={onOpenExternalUrl}
+                                highlightQuery={findQuery.trim() || undefined}
+                                activeHighlightOccurrence={
+                                  activeMatch?.messageId === msg.id && activeMatch.field === 'content'
+                                    ? activeMatch.occurrenceInField
+                                    : null
+                                }
+                              />
+                            ) : stepActivity ? (
+                              <div
+                                data-testid="step-activity-line"
+                                className="flex items-center gap-2 py-0.5 text-xs text-slate-600 dark:text-slate-300"
+                              >
+                                {stepActivity.phase === 'running' ? (
+                                  <span className="h-2 w-2 shrink-0 rounded-full bg-sky-500 animate-pulse" />
+                                ) : (
+                                  <Activity className="h-3.5 w-3.5 shrink-0 text-slate-400 dark:text-slate-500" />
+                                )}
+                                <span
+                                  className={
+                                    stepActivity.phase === 'running'
+                                      ? 'font-medium text-slate-700 dark:text-slate-200'
+                                      : 'italic text-slate-500 dark:text-slate-400'
+                                  }
+                                >
+                                  {stepActivity.text}
+                                </span>
+                              </div>
+                            ) : null}
+
+                            {qCard && (
+                              <div
+                                data-testid="feed-questionnaire-card"
+                                data-status={qCard.status}
+                                className={`mt-2 rounded-xl border p-3 text-xs ${
+                                  qCard.status === 'submitted'
+                                    ? 'border-emerald-500/35 bg-emerald-500/8 dark:bg-emerald-950/25'
+                                    : 'mwai-accent-soft'
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <ClipboardList className="h-4 w-4 shrink-0" />
+                                    <div className="min-w-0">
+                                      <div className="font-semibold truncate">
+                                        {qCard.title || 'Уточняющие вопросы по плану'}
+                                      </div>
+                                      <div className="text-[0.6875rem] opacity-80">
+                                        {qCard.status === 'submitted'
+                                          ? 'Ответы сохранены и переданы агенту'
+                                          : `Вопросов: ${qCard.questionCount} · пошаговый опросник открыт в панели «План»`}
+                                      </div>
+                                    </div>
+                                  </div>
+                                  {onOpenPlanQuestionnaire && (
+                                    <button
+                                      type="button"
+                                      data-testid="feed-open-questionnaire-btn"
+                                      onClick={onOpenPlanQuestionnaire}
+                                      className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold whitespace-nowrap ${
+                                        qCard.status === 'submitted'
+                                          ? 'border border-emerald-500/40 bg-white/80 text-emerald-800 hover:bg-white dark:bg-slate-900/70 dark:text-emerald-200'
+                                          : 'mwai-accent-btn'
+                                      }`}
+                                    >
+                                      <ListChecks className="h-3.5 w-3.5" />
+                                      {qCard.status === 'submitted'
+                                        ? 'Посмотреть в «Плане»'
+                                        : 'Ответить в «Плане»'}
+                                    </button>
+                                  )}
+                                </div>
+                                {qCard.status === 'submitted' && qCard.summaryMarkdown && (
+                                  <div className="mt-2 border-t border-emerald-500/25 pt-2">
+                                    <MarkdownRenderer
+                                      content={qCard.summaryMarkdown}
+                                      onOpenExternalUrl={onOpenExternalUrl}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </>
                         );
                       })()}
 
@@ -1649,14 +1787,76 @@ export function MessageFeed({
             </div>
           )}
 
-          {isStreaming && (
-            <div className="flex items-center gap-2.5 rounded-xl border mwai-accent-soft px-4 py-2.5 text-xs mwai-anim-msg-enter">
-              <span className="h-2 w-2 rounded-full mwai-accent-dot animate-pulse shrink-0" />
-              <span>
-                Потоковая генерация в реальном времени — можно свободно переключаться между чатами и проектами.
-              </span>
-            </div>
-          )}
+          {!isChatMode &&
+            onStartPlanExecution &&
+            shouldShowStartPlanExecutionButton({
+              plan: activePlan,
+              messages,
+              isStreaming,
+              policy: projectPolicy,
+            }) && (
+              <div
+                data-testid="start-plan-execution-bar"
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-emerald-500/40 bg-emerald-500/10 px-4 py-2.5 text-xs dark:border-emerald-500/35 dark:bg-emerald-950/35 mwai-anim-msg-enter"
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <Sparkles className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-emerald-900 dark:text-emerald-200 truncate">
+                      План готов к запуску ({activePlan?.steps.length ?? 0} шаг.)
+                    </div>
+                    {activePlan?.title && (
+                      <div className="text-[0.6875rem] text-emerald-800/80 dark:text-emerald-300/80 truncate">
+                        {activePlan.title}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="start-plan-execution-btn"
+                  onClick={onStartPlanExecution}
+                  className="inline-flex items-center gap-1.5 rounded-lg mwai-accent-btn px-3.5 py-1.5 font-semibold whitespace-nowrap"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Приступить к выполнению
+                </button>
+              </div>
+            )}
+
+          {isStreaming && (() => {
+            const banner = describeStreamingBanner({
+              isChatMode,
+              activePlan,
+              latestMessage: messages[messages.length - 1] ?? null,
+              busyLabel,
+              queuePosition,
+            });
+            return (
+              <div
+                data-testid={banner.isPlan ? 'feed-streaming-plan-step' : 'feed-streaming-banner'}
+                className={`flex items-start gap-2.5 rounded-xl border px-3.5 py-2 text-xs mwai-anim-msg-enter ${
+                  banner.isQueued
+                    ? 'border-sky-500/40 bg-sky-500/10 text-sky-900 dark:border-sky-400/35 dark:bg-sky-950/35 dark:text-sky-200'
+                    : 'mwai-accent-soft'
+                }`}
+              >
+                <span
+                  className={`mt-1 h-2 w-2 rounded-full animate-pulse shrink-0 ${
+                    banner.isQueued ? 'bg-sky-500' : 'mwai-accent-dot'
+                  }`}
+                />
+                <div className="min-w-0 flex-1">
+                  <div className="leading-snug font-medium break-words">{banner.primary}</div>
+                  {banner.secondary && (
+                    <div className="mt-0.5 text-[0.6875rem] opacity-85 leading-snug break-words">
+                      {banner.secondary}
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
         </div>
       </div>
 

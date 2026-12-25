@@ -104,19 +104,45 @@ export interface KeepAwakeEvaluation {
   activeTriggers: KeepAwakeTrigger[];
 }
 
+export const KEEP_AWAKE_STORAGE_KEY = 'mwai_keep_awake_mode_v1';
+
+export function parseStoredKeepAwakeMode(raw?: string | null): KeepAwakeMode | null {
+  const trimmed = (raw ?? '').trim();
+  if (
+    trimmed === 'off' ||
+    trimmed === 'model' ||
+    trimmed === 'model_and_watch' ||
+    trimmed === 'always'
+  ) {
+    return trimmed;
+  }
+  return null;
+}
+
 export function normalizeKeepAwakeMode(
   mode?: KeepAwakeMode | string | null,
   legacyEnabled?: boolean,
 ): KeepAwakeMode {
-  if (
-    mode === 'off' ||
-    mode === 'model' ||
-    mode === 'model_and_watch' ||
-    mode === 'always'
-  ) {
-    return mode;
-  }
+  const parsed = parseStoredKeepAwakeMode(typeof mode === 'string' ? mode : null);
+  if (parsed) return parsed;
   return legacyEnabled === false ? 'off' : 'model';
+}
+
+export function resolveHydratedKeepAwakeMode(input: {
+  dedicatedLocalMode?: KeepAwakeMode | string | null;
+  workspaceLocalMode?: KeepAwakeMode | string | null;
+  workspaceLegacyEnabled?: boolean;
+  backendSavedMode?: KeepAwakeMode | string | null;
+}): KeepAwakeMode {
+  const backend = parseStoredKeepAwakeMode(
+    typeof input.backendSavedMode === 'string' ? input.backendSavedMode : null,
+  );
+  if (backend) return backend;
+  const dedicated = parseStoredKeepAwakeMode(
+    typeof input.dedicatedLocalMode === 'string' ? input.dedicatedLocalMode : null,
+  );
+  if (dedicated) return dedicated;
+  return normalizeKeepAwakeMode(input.workspaceLocalMode, input.workspaceLegacyEnabled);
 }
 
 export function getActiveWatchProjectIds(projects: readonly ProjectSession[]): string[] {

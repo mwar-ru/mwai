@@ -48,6 +48,7 @@ import {
 } from 'lucide-react';
 import type {
   AgentPolicy,
+  PlanQuestionAnswer,
   PlanStepStatus,
   ProjectFileNode,
   ProjectSession,
@@ -956,6 +957,10 @@ interface AgentSidePanelProps {
   onRefreshProjectFiles?: () => void;
   onAddPlanComment?: (text: string, stepId?: string) => void;
   onUpdatePlanStepStatus?: (stepId: string, status: PlanStepStatus) => void;
+  onUpdatePlanSubStepStatus?: (stepId: string, subStepId: string, status: PlanStepStatus) => void;
+  onSplitPlanStep?: (stepId: string, substeps: string[]) => void;
+  onSubmitPlanQuestionnaire?: (answers: PlanQuestionAnswer[]) => void;
+  focusPlanQuestionnaireNonce?: number;
   onCreateManualPlan?: (goal: string, steps: string[]) => void;
   onClearPlan?: () => void;
   onTogglePreviewServer?: (start: boolean) => void;
@@ -1263,6 +1268,10 @@ export function AgentSidePanel({
   onRefreshProjectFiles,
   onAddPlanComment,
   onUpdatePlanStepStatus,
+  onUpdatePlanSubStepStatus,
+  onSplitPlanStep,
+  onSubmitPlanQuestionnaire,
+  focusPlanQuestionnaireNonce = 0,
   onCreateManualPlan,
   onClearPlan,
   onTogglePreviewServer,
@@ -2926,6 +2935,18 @@ export function AgentSidePanel({
           isAgentRunning={isAgentRunning}
           onAddUserComment={(text, stepId) => onAddPlanComment?.(text, stepId)}
           onUpdateStepStatus={(stepId, status) => onUpdatePlanStepStatus?.(stepId, status)}
+          onUpdateSubStepStatus={
+            onUpdatePlanSubStepStatus
+              ? (stepId, subStepId, status) => onUpdatePlanSubStepStatus(stepId, subStepId, status)
+              : undefined
+          }
+          onSplitStep={
+            onSplitPlanStep
+              ? (stepId, substeps) => onSplitPlanStep(stepId, substeps)
+              : undefined
+          }
+          onSubmitQuestionnaire={onSubmitPlanQuestionnaire}
+          focusQuestionnaireNonce={focusPlanQuestionnaireNonce}
           onCreateManualPlan={(goal, steps) => onCreateManualPlan?.(goal, steps)}
           onClearPlan={() => onClearPlan?.()}
         />

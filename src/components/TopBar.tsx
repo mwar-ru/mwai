@@ -243,11 +243,11 @@ export function TopBar({
   const showSyncMetaInline =
     Boolean(syncConfigMeta) &&
     showVersionInline &&
-    headerWidth >= (mode === 'agent' ? 820 : 680);
+    headerWidth >= (mode === 'agent' ? 1040 : 820);
   const showSyncMetaFullInline =
     Boolean(syncConfigMeta) &&
     showSyncMetaInline &&
-    headerWidth >= (mode === 'agent' ? (hasAnyAgentInlineBadge ? 1420 : 1220) : 960);
+    headerWidth >= (mode === 'agent' ? (hasAnyAgentInlineBadge ? 1480 : 1280) : 1020);
   const hasInlineStatuses =
     showPlanInline ||
     showWatchInline ||
@@ -883,47 +883,87 @@ export function TopBar({
           hasDrawerContent ? 'cursor-pointer select-none touch-pan-x sm:cursor-default' : ''
         }`}
       >
-        {/* Left: menu, wordmark, mode switcher, active scope title (shrinks cleanly so middle gap stays real empty space) */}
-        <div className="flex min-w-0 shrink items-center gap-1 sm:gap-2.5 overflow-hidden">
-          <button
-            type="button"
-            data-testid="sidebar-toggle-button"
-            onClick={onToggleSidebar}
-            aria-label="Открыть или скрыть боковую панель"
-            title="Открыть список чатов и проектов"
-            className={`flex h-8 w-8 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/70 ${
-              showSidebarToggleOnDesktop ? '' : 'lg:hidden'
-            }`}
-          >
-            <Menu className="h-4 w-4" />
-          </button>
+        {/* Left: menu, wordmark, mode switcher (never clipped), then shrinkable sync meta + active scope title */}
+        <div className="flex min-w-0 shrink items-center gap-1.5 sm:gap-2.5">
+          <div className="flex shrink-0 items-center gap-1 sm:gap-2">
+            <button
+              type="button"
+              data-testid="sidebar-toggle-button"
+              onClick={onToggleSidebar}
+              aria-label="Открыть или скрыть боковую панель"
+              title="Открыть список чатов и проектов"
+              className={`flex h-8 w-8 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/70 ${
+                showSidebarToggleOnDesktop ? '' : 'lg:hidden'
+              }`}
+            >
+              <Menu className="h-4 w-4" />
+            </button>
 
-          {showWordmarkInline && (
-            <div className="flex min-w-0 items-center gap-1.5 shrink-0">
-              <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0">
-                mwai
-              </span>
-              {showVersionInline && appVersion && (
-                onOpenVersionHistory ? (
-                  <button
-                    type="button"
-                    data-testid="topbar-app-version"
-                    onClick={onOpenVersionHistory}
-                    title={`Версия приложения mwai v${appVersion} — открыть историю версий`}
-                    className="rounded px-1 py-0.5 font-mono text-[0.65625rem] font-medium text-slate-500/90 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400/90 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 whitespace-nowrap shrink-0 transition-colors"
-                  >
-                    v{appVersion}
-                  </button>
-                ) : (
-                  <span
-                    data-testid="topbar-app-version"
-                    title={`Версия приложения mwai v${appVersion}`}
-                    className="font-mono text-[0.65625rem] font-medium text-slate-500/90 dark:text-slate-400/90 whitespace-nowrap select-none shrink-0"
-                  >
-                    v{appVersion}
-                  </span>
-                )
-              )}
+            {showWordmarkInline && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0">
+                  mwai
+                </span>
+                {showVersionInline && appVersion && (
+                  onOpenVersionHistory ? (
+                    <button
+                      type="button"
+                      data-testid="topbar-app-version"
+                      onClick={onOpenVersionHistory}
+                      title={`Версия приложения mwai v${appVersion} — открыть историю версий`}
+                      className="rounded px-1 py-0.5 font-mono text-[0.65625rem] font-medium text-slate-500/90 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-400/90 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      v{appVersion}
+                    </button>
+                  ) : (
+                    <span
+                      data-testid="topbar-app-version"
+                      title={`Версия приложения mwai v${appVersion}`}
+                      className="font-mono text-[0.65625rem] font-medium text-slate-500/90 dark:text-slate-400/90 whitespace-nowrap select-none shrink-0"
+                    >
+                      v{appVersion}
+                    </span>
+                  )
+                )}
+              </div>
+            )}
+
+            <nav
+              aria-label="Режим работы"
+              data-testid="topbar-mode-switcher"
+              className="flex items-center gap-0.5 rounded-lg bg-slate-300/40 p-0.5 backdrop-blur-sm dark:bg-slate-900/65 shrink-0"
+            >
+              <button
+                type="button"
+                onClick={() => onChangeMode('chat')}
+                aria-pressed={mode === 'chat'}
+                className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  mode === 'chat'
+                    ? 'mwai-accent-soft shadow-xs'
+                    : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+                <span>Чат</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeMode('agent')}
+                aria-pressed={mode === 'agent'}
+                className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                  mode === 'agent'
+                    ? 'mwai-accent-soft shadow-xs'
+                    : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                <Bot className="h-3.5 w-3.5 shrink-0" />
+                <span>Агент</span>
+              </button>
+            </nav>
+          </div>
+
+          {(showSyncMetaInline || (showTitleInline && activeScopeTitle)) && (
+            <div className="flex min-w-0 shrink items-center gap-1.5 overflow-hidden">
               {showSyncMetaInline && syncConfigMeta && (() => {
                 const versionLabel = syncConfigMeta.appVersion
                   ? `v${syncConfigMeta.appVersion}`
@@ -949,7 +989,7 @@ export function TopBar({
                     onClick={onOpenSyncHistory}
                     title={fullTooltip}
                     className={`inline-flex min-w-0 items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.65625rem] transition-colors shrink overflow-hidden ${
-                      showSyncMetaFullInline ? 'max-w-[330px]' : 'max-w-[165px]'
+                      showSyncMetaFullInline ? 'max-w-[290px]' : 'max-w-[155px]'
                     } ${
                       syncConfigMeta.isNewerAppVersion
                         ? 'border-amber-400/60 bg-amber-500/15 text-amber-900 hover:bg-amber-500/25 dark:border-amber-500/45 dark:bg-amber-950/50 dark:text-amber-200'
@@ -974,71 +1014,39 @@ export function TopBar({
                   </button>
                 );
               })()}
-            </div>
-          )}
 
-          <nav
-            aria-label="Режим работы"
-            className="flex items-center gap-0.5 rounded-lg bg-slate-300/40 p-0.5 backdrop-blur-sm dark:bg-slate-900/65 shrink-0"
-          >
-            <button
-              type="button"
-              onClick={() => onChangeMode('chat')}
-              aria-pressed={mode === 'chat'}
-              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                mode === 'chat'
-                  ? 'mwai-accent-soft shadow-xs'
-                  : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
-              }`}
-            >
-              <MessageSquare className="h-3.5 w-3.5" />
-              <span>Чат</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => onChangeMode('agent')}
-              aria-pressed={mode === 'agent'}
-              className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                mode === 'agent'
-                  ? 'mwai-accent-soft shadow-xs'
-                  : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
-              }`}
-            >
-              <Bot className="h-3.5 w-3.5" />
-              <span>Агент</span>
-            </button>
-          </nav>
-
-          {showTitleInline && activeScopeTitle && (
-            <div className="flex min-w-0 items-center gap-1.5 overflow-hidden text-xs">
-              <span aria-hidden="true" className="shrink-0 text-slate-400">
-                ·
-              </span>
-              {mode === 'chat' ? (
-                <h1 className="truncate font-semibold text-slate-900 dark:text-slate-100">
-                  {activeScopeTitle}
-                </h1>
-              ) : (
-                <span className="truncate font-semibold text-slate-900 dark:text-slate-100">
-                  {activeScopeTitle}
-                </span>
-              )}
-              {mode === 'chat' && chatInfo && headerWidth >= (showSyncMetaFullInline ? 1240 : 1080) && (
-                <span className="shrink-0 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                  · {chatInfo.messageCount} сообщ.
-                </span>
-              )}
-              {mode === 'agent' &&
-                agentControls &&
-                headerWidth >= (showSyncMetaInline ? 1860 : hasAnyAgentInlineBadge ? 1560 : 1420) && (
-                <>
+              {showTitleInline && activeScopeTitle && (
+                <div className="flex min-w-0 items-center gap-1.5 overflow-hidden text-xs">
                   <span aria-hidden="true" className="shrink-0 text-slate-400">
                     ·
                   </span>
-                  <span className="shrink-0 font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                    {agentControls.project.gitBranch}
-                  </span>
-                </>
+                  {mode === 'chat' ? (
+                    <h1 className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                      {activeScopeTitle}
+                    </h1>
+                  ) : (
+                    <span className="truncate font-semibold text-slate-900 dark:text-slate-100">
+                      {activeScopeTitle}
+                    </span>
+                  )}
+                  {mode === 'chat' && chatInfo && headerWidth >= (showSyncMetaFullInline ? 1240 : 1080) && (
+                    <span className="shrink-0 text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                      · {chatInfo.messageCount} сообщ.
+                    </span>
+                  )}
+                  {mode === 'agent' &&
+                    agentControls &&
+                    headerWidth >= (showSyncMetaInline ? 1860 : hasAnyAgentInlineBadge ? 1560 : 1420) && (
+                    <>
+                      <span aria-hidden="true" className="shrink-0 text-slate-400">
+                        ·
+                      </span>
+                      <span className="shrink-0 font-mono text-[0.6875rem] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {agentControls.project.gitBranch}
+                      </span>
+                    </>
+                  )}
+                </div>
               )}
             </div>
           )}

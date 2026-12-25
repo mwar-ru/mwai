@@ -1,8 +1,14 @@
 import type {
   AgentPolicy,
+  MessageItem,
   PlanComment,
+  PlanQuestionAnswer,
+  PlanQuestionItem,
+  PlanQuestionOption,
+  PlanQuestionnaire,
   PlanStep,
   PlanStepStatus,
+  PlanSubStep,
   ProjectTaskPlan,
 } from '../types/mwai';
 
@@ -15,7 +21,48 @@ export interface PlanProgressSummary {
   skipped: number;
   openCount: number;
   percent: number;
+  substepsTotal: number;
+  substepsDone: number;
 }
+
+export interface ActivePlanStepSummary {
+  stepId: string;
+  stepIndex: number;
+  totalSteps: number;
+  title: string;
+  status: PlanStepStatus;
+  doneSteps: number;
+  activeSubStep?: {
+    id: string;
+    index: number;
+    total: number;
+    title: string;
+    status: PlanStepStatus;
+  };
+  bannerText: string;
+}
+
+export type PlanSubStepInput =
+  | string
+  | {
+      id?: string;
+      title?: string;
+      status?: PlanStepStatus;
+      aiNote?: string;
+      note?: string;
+    };
+
+export type PlanStepInput =
+  | string
+  | {
+      id?: string;
+      title: string;
+      status?: PlanStepStatus;
+      aiNote?: string;
+      note?: string;
+      verificationHint?: string;
+      substeps?: PlanSubStepInput[];
+    };
 
 const VALID_STATUSES = new Set<PlanStepStatus>([
   'pending',
@@ -35,11 +82,97 @@ export function normalizePlanStatus(raw: unknown): PlanStepStatus {
   return 'pending';
 }
 
+function normalizeSubSteps(
+  stepId: string,
+  rawSubsteps: PlanSubStepInput[] | undefined,
+  parentStatus: PlanStepStatus,
+): PlanSubStep[] | undefined {
+  if (!Array.isArray(rawSubsteps) || rawSubsteps.length === 0) return undefined;
+  const parsed: PlanSubStep[] = [];
+  for (let idx = 0; idx < rawSubsteps.length; idx++) {
+    const item = rawSubsteps[idx];
+    if (typeof item === 'string') {
+      const clean = item.trim();
+      if (!clean) continue;
+      parsed.push({
+        id: `${stepId}.${parsed.length + 1}`,
+        title: clean,
+        status: parentStatus === 'done' ? 'done' : 'pending',
+      });
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const clean = String(item.title ?? '').trim();
+    if (!clean) continue;
+    const rawNote = item.aiNote ?? item.note;
+    parsed.push({
+      id: (item.id && String(item.id).trim()) || `${stepId}.${parsed.length + 1}`,
+      title: clean,
+      status: item.status
+        ? normalizePlanStatus(item.status)
+        : parentStatus === 'done'
+          ? 'done'
+          : 'pending',
+      aiNote: rawNote ? String(rawNote).trim() || undefined : undefined,
+    });
+  }
+  if (parsed.length === 0) return undefined;
+  if (
+    parentStatus === 'in_progress' &&
+    parsed.every((sub) => sub.status === 'pending')
+  ) {
+    parsed[0] = { ...parsed[0], status: 'in_progress' };
+  }
+  return parsed;
+}
+
+function deriveParentStatusFromSubsteps(
+  currentStatus: PlanStepStatus,
+  substeps: PlanSubStep[],
+): PlanStepStatus {
+  if (substeps.length === 0) return currentStatus;
+  const allClosed = substeps.every((s) => s.status === 'done' || s.status === 'skipped');
+  if (allClosed) {
+    return substeps.some((s) => s.status === 'done') ? 'done' : 'skipped';
+  }
+  if (substeps.some((s) => s.status === 'blocked')) {
+    return 'blocked';
+  }
+  if (substeps.some((s) => s.status === 'in_progress' || s.status === 'done')) {
+    return 'in_progress';
+  }
+  return 'pending';
+}
+
+export function resolveSubStepIndex(
+  substeps: PlanSubStep[],
+  subStepIdOrIndex: string | number,
+): number {
+  if (typeof subStepIdOrIndex === 'number') {
+    if (subStepIdOrIndex >= 1 && subStepIdOrIndex <= substeps.length) return subStepIdOrIndex - 1;
+    if (subStepIdOrIndex >= 0 && subStepIdOrIndex < substeps.length) return subStepIdOrIndex;
+    return -1;
+  }
+  const key = subStepIdOrIndex.trim();
+  if (!key) return -1;
+  const exact = substeps.findIndex((s) => s.id === key);
+  if (exact !== -1) return exact;
+  const tailMatch = key.match(/(?:^|[.-])(\d+)$/);
+  if (tailMatch) {
+    const numeric = Number(tailMatch[1]);
+    if (Number.isInteger(numeric) && numeric >= 1 && numeric <= substeps.length) {
+      return numeric - 1;
+    }
+  }
+  return -1;
+}
+
 export function createProjectPlan(input: {
   title: string;
   goal?: string;
-  steps: Array<string | { id?: string; title: string; status?: PlanStepStatus; aiNote?: string; verificationHint?: string }>;
+  steps: PlanStepInput[];
   initialFirstStepStatus?: PlanStepStatus;
+  createdAfterMessageId?: string;
   nowIso?: string;
 }): ProjectTaskPlan {
   const now = input.nowIso ?? new Date().toISOString();
@@ -47,28 +180,41 @@ export function createProjectPlan(input: {
   const goal = (input.goal ?? input.title).trim() || title;
   const firstStepStatus: PlanStepStatus = input.initialFirstStepStatus ?? 'in_progress';
 
-  const steps: PlanStep[] = input.steps
-    .map((item, idx) => {
-      if (typeof item === 'string') {
-        const clean = item.trim();
-        if (!clean) return null;
-        return {
-          id: `step-${idx + 1}`,
-          title: clean,
-          status: idx === 0 ? firstStepStatus : ('pending' as const),
-        };
-      }
-      const clean = String(item.title ?? '').trim();
-      if (!clean) return null;
-      return {
-        id: (item.id && String(item.id).trim()) || `step-${idx + 1}`,
+  const steps: PlanStep[] = [];
+  for (let idx = 0; idx < input.steps.length; idx++) {
+    const item = input.steps[idx];
+    const stepId =
+      typeof item === 'object' && item && item.id && String(item.id).trim()
+        ? String(item.id).trim()
+        : `step-${steps.length + 1}`;
+    if (typeof item === 'string') {
+      const clean = item.trim();
+      if (!clean) continue;
+      steps.push({
+        id: stepId,
         title: clean,
-        status: item.status ? normalizePlanStatus(item.status) : idx === 0 ? firstStepStatus : 'pending',
-        aiNote: item.aiNote ? String(item.aiNote).trim() : undefined,
-        verificationHint: item.verificationHint ? String(item.verificationHint).trim() : undefined,
-      };
-    })
-    .filter((s): s is PlanStep => Boolean(s));
+        status: steps.length === 0 ? firstStepStatus : 'pending',
+      });
+      continue;
+    }
+    const clean = String(item?.title ?? '').trim();
+    if (!clean) continue;
+    const status = item.status
+      ? normalizePlanStatus(item.status)
+      : steps.length === 0
+        ? firstStepStatus
+        : 'pending';
+    const rawNote = item.aiNote ?? item.note;
+    const substeps = normalizeSubSteps(stepId, item.substeps, status);
+    steps.push({
+      id: stepId,
+      title: clean,
+      status,
+      aiNote: rawNote ? String(rawNote).trim() || undefined : undefined,
+      verificationHint: item.verificationHint ? String(item.verificationHint).trim() : undefined,
+      ...(substeps ? { substeps } : {}),
+    });
+  }
 
   return {
     id: `plan-${Date.now()}`,
@@ -78,7 +224,167 @@ export function createProjectPlan(input: {
     updatedAt: now,
     steps,
     comments: [],
+    ...(input.createdAfterMessageId ? { createdAfterMessageId: input.createdAfterMessageId } : {}),
   };
+}
+
+export function normalizePlanQuestionsInput(rawQuestions: unknown): PlanQuestionItem[] {
+  if (!Array.isArray(rawQuestions)) return [];
+  const items: PlanQuestionItem[] = [];
+  for (let i = 0; i < rawQuestions.length; i++) {
+    const raw = rawQuestions[i];
+    if (!raw || typeof raw !== 'object') continue;
+    const rec = raw as Record<string, unknown>;
+    const qText = String(rec.question ?? rec.title ?? rec.text ?? '').trim();
+    if (!qText) continue;
+    const qId = String(rec.id ?? '').trim() || `q-${items.length + 1}`;
+    const rawOpts = Array.isArray(rec.options) ? rec.options : [];
+    const options: PlanQuestionOption[] = [];
+    for (let j = 0; j < rawOpts.length; j++) {
+      const opt = rawOpts[j];
+      if (typeof opt === 'string') {
+        const clean = opt.trim();
+        if (!clean) continue;
+        options.push({
+          id: `${qId}-opt-${options.length + 1}`,
+          label: clean,
+        });
+      } else if (opt && typeof opt === 'object') {
+        const o = opt as Record<string, unknown>;
+        const label = String(o.label ?? o.title ?? o.text ?? '').trim();
+        if (!label) continue;
+        options.push({
+          id: String(o.id ?? '').trim() || `${qId}-opt-${options.length + 1}`,
+          label,
+          description: o.description ? String(o.description).trim() || undefined : undefined,
+          recommended: Boolean(o.recommended),
+        });
+      }
+    }
+    items.push({
+      id: qId,
+      question: qText,
+      hint: rec.hint ? String(rec.hint).trim() || undefined : undefined,
+      multiSelect: Boolean(rec.multi_select ?? rec.multiSelect ?? rec.multiple),
+      options,
+    });
+  }
+  return items;
+}
+
+export function formatQuestionnaireResultsMarkdown(questionnaire: PlanQuestionnaire): string {
+  const answerMap = new Map<string, PlanQuestionAnswer>();
+  for (const ans of questionnaire.answers) {
+    answerMap.set(ans.questionId, ans);
+  }
+  const lines: string[] = [`### Ответы на уточнения: ${questionnaire.title}`];
+  questionnaire.questions.forEach((q, idx) => {
+    const ans = answerMap.get(q.id);
+    const chosenLabels = (ans?.selectedOptionIds ?? [])
+      .map((optId) => q.options.find((o) => o.id === optId)?.label)
+      .filter((v): v is string => Boolean(v));
+    const custom = ans?.customText?.trim();
+    const parts: string[] = [];
+    if (chosenLabels.length > 0) parts.push(chosenLabels.join(', '));
+    if (custom) parts.push(custom);
+    const value = parts.length > 0 ? parts.join(' · ') : '*(пропущено)*';
+    lines.push(`${idx + 1}. **${q.question}** — ${value}`);
+  });
+  return lines.join('\n');
+}
+
+export function submitPlanQuestionnaireAnswers(
+  plan: ProjectTaskPlan,
+  answers: PlanQuestionAnswer[],
+  nowIso = new Date().toISOString(),
+): {
+  plan: ProjectTaskPlan;
+  summaryMarkdown: string;
+  promptDirective: string;
+} {
+  const existing = plan.questionnaire;
+  if (!existing) {
+    return {
+      plan,
+      summaryMarkdown: '',
+      promptDirective: '',
+    };
+  }
+  const normalizedAnswers: PlanQuestionAnswer[] = existing.questions.map((q) => {
+    const found = answers.find((a) => a.questionId === q.id);
+    return {
+      questionId: q.id,
+      selectedOptionIds: Array.isArray(found?.selectedOptionIds)
+        ? found.selectedOptionIds.filter((id) => q.options.some((o) => o.id === id))
+        : [],
+      customText: found?.customText?.trim() || undefined,
+    };
+  });
+  const nextQuestionnaire: PlanQuestionnaire = {
+    ...existing,
+    status: 'submitted',
+    submittedAt: nowIso,
+    answers: normalizedAnswers,
+  };
+  const nextPlan: ProjectTaskPlan = {
+    ...plan,
+    updatedAt: nowIso,
+    questionnaire: nextQuestionnaire,
+  };
+  const summaryMarkdown = formatQuestionnaireResultsMarkdown(nextQuestionnaire);
+  const promptDirective = [
+    summaryMarkdown,
+    '',
+    'Пользователь ответил на уточняющие вопросы по плану. Учти все выбранные варианты и комментарии и продолжи работу (обнови план при необходимости).',
+  ].join('\n');
+  return {
+    plan: nextPlan,
+    summaryMarkdown,
+    promptDirective,
+  };
+}
+
+export function shouldShowStartPlanExecutionButton(params: {
+  plan?: ProjectTaskPlan | null;
+  messages: MessageItem[];
+  isStreaming: boolean;
+  policy?: AgentPolicy;
+}): boolean {
+  const { plan, messages, isStreaming, policy } = params;
+  if (isStreaming || !plan || plan.steps.length === 0) return false;
+  if (plan.executionStartedAt) return false;
+  if (plan.questionnaire?.status === 'pending') return false;
+
+  const progress = summarizePlanProgress(plan);
+  if (progress.openCount === 0) return false;
+
+  // Show only right after plan creation before execution work completes, or in Plan policy
+  const isFreshPlan = policy === 'plan' || progress.done === 0;
+  if (!isFreshPlan) return false;
+
+  // Hide immediately if the user has sent any new non-system message after the plan was created
+  if (plan.createdAfterMessageId) {
+    const markerIdx = messages.findIndex((m) => m.id === plan.createdAfterMessageId);
+    if (markerIdx !== -1) {
+      const hasLaterUserMessage = messages
+        .slice(markerIdx + 1)
+        .some((m) => m.role === 'user' && !m.isSystemTrigger);
+      if (hasLaterUserMessage) return false;
+    }
+  } else {
+    const lastUserMsg = [...messages]
+      .reverse()
+      .find((m) => m.role === 'user' && !m.isSystemTrigger);
+    if (lastUserMsg && plan.createdAt) {
+      const userMs = Date.parse(lastUserMsg.createdAt);
+      const planMs = Date.parse(plan.createdAt);
+      if (Number.isFinite(userMs) && Number.isFinite(planMs) && userMs > planMs + 1000) {
+        return false;
+      }
+    }
+  }
+
+  return true;
 }
 
 export function updatePlanStep(
@@ -89,6 +395,7 @@ export function updatePlanStep(
     title?: string;
     aiNote?: string;
     linkedStepNumber?: number;
+    substeps?: PlanSubStepInput[];
   },
   nowIso = new Date().toISOString(),
 ): ProjectTaskPlan {
@@ -101,14 +408,108 @@ export function updatePlanStep(
     if (typeof patch.linkedStepNumber === 'number' && Number.isFinite(patch.linkedStepNumber)) {
       linked.add(patch.linkedStepNumber);
     }
+    const nextStatus =
+      patch.status !== undefined ? normalizePlanStatus(patch.status) : step.status;
+    let nextSubsteps = step.substeps;
+    if (patch.substeps !== undefined) {
+      nextSubsteps = normalizeSubSteps(step.id, patch.substeps, nextStatus);
+    } else if (patch.status !== undefined && nextSubsteps && nextSubsteps.length > 0) {
+      if (nextStatus === 'done') {
+        nextSubsteps = nextSubsteps.map((sub) =>
+          sub.status === 'skipped' ? sub : { ...sub, status: 'done' as const },
+        );
+      } else if (nextStatus === 'pending' && nextSubsteps.every((sub) => sub.status === 'done')) {
+        nextSubsteps = nextSubsteps.map((sub) => ({ ...sub, status: 'pending' as const }));
+      }
+    }
     return {
       ...step,
       ...(patch.title !== undefined && patch.title.trim() ? { title: patch.title.trim() } : {}),
-      ...(patch.status !== undefined ? { status: normalizePlanStatus(patch.status) } : {}),
+      ...(patch.status !== undefined ? { status: nextStatus } : {}),
       ...(patch.aiNote !== undefined ? { aiNote: patch.aiNote.trim() || undefined } : {}),
       ...(linked.size > 0 ? { linkedStepNumbers: Array.from(linked).sort((a, b) => a - b) } : {}),
+      ...(patch.substeps !== undefined || nextSubsteps !== step.substeps
+        ? { substeps: nextSubsteps }
+        : {}),
     };
   });
+
+  return {
+    ...plan,
+    updatedAt: nowIso,
+    steps: nextSteps,
+  };
+}
+
+export function splitPlanStep(
+  plan: ProjectTaskPlan,
+  stepIdOrIndex: string | number,
+  rawSubsteps: PlanSubStepInput[],
+  nowIso = new Date().toISOString(),
+): ProjectTaskPlan {
+  const targetIdx = resolveStepIndex(plan.steps, stepIdOrIndex);
+  if (targetIdx === -1) return plan;
+  const target = plan.steps[targetIdx];
+  const normalized = normalizeSubSteps(target.id, rawSubsteps, target.status);
+  if (!normalized || normalized.length === 0) return plan;
+  const nextSteps = plan.steps.map((step, idx) =>
+    idx === targetIdx ? { ...step, substeps: normalized } : step,
+  );
+  return {
+    ...plan,
+    updatedAt: nowIso,
+    steps: nextSteps,
+  };
+}
+
+export function updatePlanSubStep(
+  plan: ProjectTaskPlan,
+  stepIdOrIndex: string | number,
+  subStepIdOrIndex: string | number,
+  patch: {
+    status?: PlanStepStatus;
+    title?: string;
+    aiNote?: string;
+    linkedStepNumber?: number;
+  },
+  nowIso = new Date().toISOString(),
+): ProjectTaskPlan {
+  const targetIdx = resolveStepIndex(plan.steps, stepIdOrIndex);
+  if (targetIdx === -1) return plan;
+  const targetStep = plan.steps[targetIdx];
+  if (!targetStep.substeps || targetStep.substeps.length === 0) return plan;
+
+  const subIdx = resolveSubStepIndex(targetStep.substeps, subStepIdOrIndex);
+  if (subIdx === -1) return plan;
+
+  const nextSubsteps = targetStep.substeps.map((sub, idx) => {
+    if (idx !== subIdx) return sub;
+    return {
+      ...sub,
+      ...(patch.title !== undefined && patch.title.trim() ? { title: patch.title.trim() } : {}),
+      ...(patch.status !== undefined ? { status: normalizePlanStatus(patch.status) } : {}),
+      ...(patch.aiNote !== undefined ? { aiNote: patch.aiNote.trim() || undefined } : {}),
+    };
+  });
+
+  const derivedStatus = deriveParentStatusFromSubsteps(targetStep.status, nextSubsteps);
+  const linked = new Set(targetStep.linkedStepNumbers ?? []);
+  if (typeof patch.linkedStepNumber === 'number' && Number.isFinite(patch.linkedStepNumber)) {
+    linked.add(patch.linkedStepNumber);
+  }
+
+  const nextSteps = plan.steps.map((step, idx) =>
+    idx === targetIdx
+      ? {
+          ...step,
+          status: derivedStatus,
+          substeps: nextSubsteps,
+          ...(linked.size > 0
+            ? { linkedStepNumbers: Array.from(linked).sort((a, b) => a - b) }
+            : {}),
+        }
+      : step,
+  );
 
   return {
     ...plan,
@@ -193,6 +594,8 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
       skipped: 0,
       openCount: 0,
       percent: 0,
+      substepsTotal: 0,
+      substepsDone: 0,
     };
   }
   let done = 0;
@@ -200,18 +603,95 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
   let blocked = 0;
   let pending = 0;
   let skipped = 0;
+  let substepsTotal = 0;
+  let substepsDone = 0;
   for (const s of plan.steps) {
     if (s.status === 'done') done += 1;
     else if (s.status === 'in_progress') inProgress += 1;
     else if (s.status === 'blocked') blocked += 1;
     else if (s.status === 'skipped') skipped += 1;
     else pending += 1;
+
+    if (s.substeps && s.substeps.length > 0) {
+      substepsTotal += s.substeps.length;
+      for (const sub of s.substeps) {
+        if (sub.status === 'done' || sub.status === 'skipped') substepsDone += 1;
+      }
+    }
   }
   const total = plan.steps.length;
   const openCount = pending + inProgress + blocked;
   const closed = done + skipped;
   const percent = total > 0 ? Math.round((closed / total) * 100) : 0;
-  return { total, done, inProgress, blocked, pending, skipped, openCount, percent };
+  return {
+    total,
+    done,
+    inProgress,
+    blocked,
+    pending,
+    skipped,
+    openCount,
+    percent,
+    substepsTotal,
+    substepsDone,
+  };
+}
+
+export function resolveActivePlanStepSummary(
+  plan?: ProjectTaskPlan | null,
+): ActivePlanStepSummary | null {
+  if (!plan || plan.steps.length === 0) return null;
+
+  let activeIdx = plan.steps.findIndex((s) => s.status === 'in_progress');
+  if (activeIdx === -1) {
+    activeIdx = plan.steps.findIndex((s) => s.status === 'pending');
+  }
+  if (activeIdx === -1) {
+    activeIdx = plan.steps.findIndex((s) => s.status === 'blocked');
+  }
+  if (activeIdx === -1) return null;
+
+  const step = plan.steps[activeIdx];
+  const totalSteps = plan.steps.length;
+  const stepIndex = activeIdx + 1;
+  const doneSteps = plan.steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
+
+  let activeSubStep: ActivePlanStepSummary['activeSubStep'];
+  if (step.substeps && step.substeps.length > 0) {
+    let subIdx = step.substeps.findIndex((sub) => sub.status === 'in_progress');
+    if (subIdx === -1) {
+      subIdx = step.substeps.findIndex((sub) => sub.status === 'pending');
+    }
+    if (subIdx === -1) {
+      subIdx = step.substeps.findIndex((sub) => sub.status === 'blocked');
+    }
+    if (subIdx !== -1) {
+      const sub = step.substeps[subIdx];
+      activeSubStep = {
+        id: sub.id,
+        index: subIdx + 1,
+        total: step.substeps.length,
+        title: sub.title,
+        status: sub.status,
+      };
+    }
+  }
+
+  const baseLabel = `Шаг ${stepIndex}/${totalSteps}: ${step.title}`;
+  const bannerText = activeSubStep
+    ? `${baseLabel} → ${activeSubStep.index}/${activeSubStep.total}: ${activeSubStep.title}`
+    : baseLabel;
+
+  return {
+    stepId: step.id,
+    stepIndex,
+    totalSteps,
+    title: step.title,
+    status: step.status,
+    doneSteps,
+    activeSubStep,
+    bannerText,
+  };
 }
 
 export function formatPlanForPrompt(plan?: ProjectTaskPlan | null, policy?: AgentPolicy): string {
@@ -236,6 +716,12 @@ export function formatPlanForPrompt(plan?: ProjectTaskPlan | null, policy?: Agen
   for (const step of plan.steps) {
     const notePart = step.aiNote ? ` — заметка ИИ: ${step.aiNote}` : '';
     lines.push(`- ${statusIcon[step.status]} (${step.id}) ${step.title}${notePart}`);
+    if (step.substeps && step.substeps.length > 0) {
+      for (const sub of step.substeps) {
+        const subNote = sub.aiNote ? ` — ${sub.aiNote}` : '';
+        lines.push(`  - ${statusIcon[sub.status]} (${sub.id}) ${sub.title}${subNote}`);
+      }
+    }
     const stepComments = plan.comments.filter((c) => c.stepId === step.id).slice(-3);
     for (const c of stepComments) {
       const who = c.author === 'user' ? 'ПОЛЬЗОВАТЕЛЬ' : 'ИИ';
@@ -267,6 +753,15 @@ export function formatPlanForPrompt(plan?: ProjectTaskPlan | null, policy?: Agen
       );
     }
   }
+  if (plan.questionnaire) {
+    if (plan.questionnaire.status === 'pending') {
+      lines.push(
+        `⏳ В панели «План» открыт опросник уточнений «${plan.questionnaire.title}» (${plan.questionnaire.questions.length} вопр.) — ожидаются ответы пользователя.`,
+      );
+    } else {
+      lines.push(formatQuestionnaireResultsMarkdown(plan.questionnaire));
+    }
+  }
   return lines.join('\n');
 }
 
@@ -293,8 +788,6 @@ export function reconcileStaleLeadingInProgressSteps(
   if (openSteps.length === 0) {
     return { plan, reconciledIds: [] };
   }
-  // Only auto-reconcile when EVERY remaining open step is an untouched leading `in_progress`
-  // step positioned before the last completed step (no pending/blocked steps left).
   const lastDoneIdx = plan.steps.reduce(
     (acc, s, idx) => (s.status === 'done' ? idx : acc),
     -1,
@@ -315,6 +808,13 @@ export function reconcileStaleLeadingInProgressSteps(
           ...step,
           status: 'done' as const,
           aiNote: 'Завершено в рамках выполненного плана',
+          ...(step.substeps
+            ? {
+                substeps: step.substeps.map((sub) =>
+                  sub.status === 'skipped' ? sub : { ...sub, status: 'done' as const },
+                ),
+              }
+            : {}),
         }
       : step,
   );
@@ -341,7 +841,7 @@ export function formatUserCommentDirective(
   return [
     'ПРИОРИТЕТНОЕ УКАЗАНИЕ ПОЛЬЗОВАТЕЛЯ ИЗ ПАНЕЛИ «ПЛАН»:',
     ...items,
-    'Учти эти замечания немедленно: при необходимости скорректируй план через plan_update_step / plan_create и продолжай выполнение задачи.',
+    'Учти эти замечания немедленно: при необходимости скорректируй план через plan_update_step / plan_split_step / plan_create и продолжай выполнение задачи.',
   ].join('\n');
 }
 
@@ -351,7 +851,14 @@ export function applyPlanAgentToolCall(
   args: Record<string, unknown>,
   stepNumber?: number,
   policy?: AgentPolicy,
-): { nextPlan: ProjectTaskPlan | null; status: 'ok' | 'error'; summary: string; output: string } {
+  lastUserMessageId?: string,
+): {
+  nextPlan: ProjectTaskPlan | null;
+  status: 'ok' | 'error';
+  summary: string;
+  output: string;
+  pauseForQuestionnaire?: boolean;
+} {
   const normalized = toolName.trim();
 
   if (normalized === 'plan_create') {
@@ -369,14 +876,105 @@ export function applyPlanAgentToolCall(
     const created = createProjectPlan({
       title,
       goal,
-      steps: rawSteps as Array<string | { id?: string; title: string; status?: PlanStepStatus; aiNote?: string }>,
+      steps: rawSteps as PlanStepInput[],
       initialFirstStepStatus: policy === 'plan' ? 'pending' : 'in_progress',
+      createdAfterMessageId: lastUserMessageId,
     });
     return {
       nextPlan: created,
       status: 'ok',
       summary: `Создан план «${created.title}» (${created.steps.length} шагов)`,
       output: formatPlanForPrompt(created, policy),
+    };
+  }
+
+  if (normalized === 'plan_ask_questions') {
+    const questions = normalizePlanQuestionsInput(args.questions ?? args.items);
+    if (questions.length === 0) {
+      return {
+        nextPlan: currentPlan ?? null,
+        status: 'error',
+        summary: 'Опросник не создан: пустой список вопросов',
+        output:
+          'Передайте непустой массив questions: [{"question": "Вопрос?", "options": [{"label": "Вариант A", "recommended": true}, {"label": "Вариант B"}]}].',
+      };
+    }
+    const nowIso = new Date().toISOString();
+    const qTitle = String(args.title ?? 'Уточнения по задаче').trim() || 'Уточнения по задаче';
+    const qIntro = args.intro ? String(args.intro).trim() || undefined : undefined;
+    const questionnaire: PlanQuestionnaire = {
+      id: `pq-${Date.now()}`,
+      title: qTitle,
+      intro: qIntro,
+      status: 'pending',
+      createdAt: nowIso,
+      questions,
+      answers: [],
+    };
+    const basePlan: ProjectTaskPlan =
+      currentPlan ??
+      createProjectPlan({
+        title: qTitle,
+        goal: qIntro || qTitle,
+        steps: [{ title: 'Уточнить требования с пользователем', status: 'in_progress' }],
+        initialFirstStepStatus: 'in_progress',
+        createdAfterMessageId: lastUserMessageId,
+        nowIso,
+      });
+    const nextPlan: ProjectTaskPlan = {
+      ...basePlan,
+      updatedAt: nowIso,
+      questionnaire,
+    };
+    return {
+      nextPlan,
+      status: 'ok',
+      summary: `Открыт опросник «${qTitle}» (${questions.length} вопр.) в панели «План»`,
+      output: `Опросник с ${questions.length} вопросами передан пользователю в панель «План» и в ленту диалога. Останови шаг и дождись ответов пользователя.`,
+      pauseForQuestionnaire: true,
+    };
+  }
+
+  if (normalized === 'plan_split_step') {
+    if (!currentPlan) {
+      return {
+        nextPlan: null,
+        status: 'error',
+        summary: 'Нет активного плана для разбиения шага',
+        output: 'Сначала создайте план через plan_create.',
+      };
+    }
+    const stepKey = (args.step_id ?? args.stepId ?? args.id ?? args.index ?? '') as string | number;
+    const idx = resolveStepIndex(currentPlan.steps, stepKey);
+    if (idx === -1) {
+      return {
+        nextPlan: currentPlan,
+        status: 'error',
+        summary: `Шаг «${String(stepKey)}» не найден в плане`,
+        output: `Доступные шаги: ${currentPlan.steps.map((s) => s.id).join(', ')}`,
+      };
+    }
+    const rawSubsteps = Array.isArray(args.substeps)
+      ? (args.substeps as PlanSubStepInput[])
+      : Array.isArray(args.steps)
+        ? (args.steps as PlanSubStepInput[])
+        : [];
+    const updated = splitPlanStep(currentPlan, stepKey, rawSubsteps);
+    const target = updated.steps[idx];
+    const count = target.substeps?.length ?? 0;
+    if (count === 0) {
+      return {
+        nextPlan: currentPlan,
+        status: 'error',
+        summary: 'Не переданы подшаги для разбиения',
+        output: 'Передайте непустой массив substeps: ["Подшаг 1", "Подшаг 2"].',
+      };
+    }
+    return {
+      nextPlan: updated,
+      status: 'ok',
+      summary: `Шаг ${target.id} разбит на ${count} подшагов`,
+      output: formatPlanForPrompt(updated, policy),
     };
   }
 
@@ -407,11 +1005,52 @@ export function applyPlanAgentToolCall(
           ? String(args.ai_note)
           : undefined;
     const title = args.title !== undefined ? String(args.title) : undefined;
+    const subStepKey = args.substep_id ?? args.substepId ?? args.substep;
+
+    if (subStepKey !== undefined && subStepKey !== null && String(subStepKey).trim() !== '') {
+      const targetBefore = currentPlan.steps[idx];
+      if (!targetBefore.substeps || targetBefore.substeps.length === 0) {
+        return {
+          nextPlan: currentPlan,
+          status: 'error',
+          summary: `У шага ${targetBefore.id} нет подшагов`,
+          output: `Сначала разбейте шаг через plan_split_step(step_id="${targetBefore.id}", substeps=[...]).`,
+        };
+      }
+      const subIdx = resolveSubStepIndex(targetBefore.substeps, subStepKey as string | number);
+      if (subIdx === -1) {
+        return {
+          nextPlan: currentPlan,
+          status: 'error',
+          summary: `Подшаг «${String(subStepKey)}» не найден в ${targetBefore.id}`,
+          output: `Доступные подшаги: ${targetBefore.substeps.map((s) => s.id).join(', ')}`,
+        };
+      }
+      const updated = updatePlanSubStep(currentPlan, stepKey, subStepKey as string | number, {
+        status,
+        aiNote,
+        title,
+        linkedStepNumber: stepNumber,
+      });
+      const updatedSub = updated.steps[idx].substeps?.[subIdx];
+      const progress = summarizePlanProgress(updated);
+      return {
+        nextPlan: updated,
+        status: 'ok',
+        summary: `Подшаг ${updatedSub?.id ?? String(subStepKey)} → ${updatedSub?.status ?? status ?? 'ok'} (${progress.done}/${progress.total})`,
+        output: formatPlanForPrompt(updated, policy),
+      };
+    }
+
+    const rawSubsteps = Array.isArray(args.substeps)
+      ? (args.substeps as PlanSubStepInput[])
+      : undefined;
     const updated = updatePlanStep(currentPlan, stepKey, {
       status,
       aiNote,
       title,
       linkedStepNumber: stepNumber,
+      ...(rawSubsteps ? { substeps: rawSubsteps } : {}),
     });
     const target = updated.steps[idx];
     const progress = summarizePlanProgress(updated);
@@ -419,7 +1058,7 @@ export function applyPlanAgentToolCall(
       nextPlan: updated,
       status: 'ok',
       summary: `Шаг ${target.id} → ${target.status} (${progress.done}/${progress.total})`,
-      output: formatPlanForPrompt(updated),
+      output: formatPlanForPrompt(updated, policy),
     };
   }
 
@@ -451,7 +1090,7 @@ export function applyPlanAgentToolCall(
       nextPlan: updated,
       status: 'ok',
       summary: stepId ? `Добавлена заметка ИИ к шагу ${stepId}` : 'Добавлена заметка ИИ к плану',
-      output: formatPlanForPrompt(updated),
+      output: formatPlanForPrompt(updated, policy),
     };
   }
 
@@ -459,6 +1098,6 @@ export function applyPlanAgentToolCall(
     nextPlan: currentPlan ?? null,
     status: 'error',
     summary: `Неизвестный инструмент плана: ${normalized}`,
-    output: 'Доступны: plan_create, plan_update_step, plan_add_comment.',
+    output: 'Доступны: plan_create, plan_update_step, plan_split_step, plan_add_comment, plan_ask_questions.',
   };
 }

@@ -490,6 +490,19 @@ export const SEED_PROJECTS: ProjectSession[] = [
           title: 'Прогнать локальную проверку сборки и unit-тесты',
           status: 'in_progress',
           aiNote: 'Ожидает финального прогона после правок.',
+          substeps: [
+            {
+              id: 'step-3.1',
+              title: 'Собрать TypeScript и Vite-бандл',
+              status: 'done',
+              aiNote: 'Сборка прошла без ошибок.',
+            },
+            {
+              id: 'step-3.2',
+              title: 'Прогнать unit-тесты ядра',
+              status: 'in_progress',
+            },
+          ],
         },
         {
           id: 'step-4',
@@ -656,7 +669,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.7.5 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.7.6 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

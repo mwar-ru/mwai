@@ -9,8 +9,11 @@ import {
   formatUserCommentDirective,
   getUnreadUserPlanComments,
   reconcileStaleLeadingInProgressSteps,
+  resolveActivePlanStepSummary,
+  splitPlanStep,
   summarizePlanProgress,
   updatePlanStep,
+  updatePlanSubStep,
 } from './agentPlan';
 
 test('createProjectPlan sets first step in_progress and tracks progress', () => {
@@ -124,4 +127,206 @@ test('Plan mode initializes work-plan steps as pending and prompts research-firs
   }
   assert.equal(summarizePlanProgress(current).done, 2);
   assert.equal(current?.comments.length, 1);
+});
+
+test('plan supports sub-steps creation, plan_split_step, substep status sync, and active banner summary', () => {
+  const created = applyPlanAgentToolCall(null, 'plan_create', {
+    title: 'Релиз v0.7.5',
+    steps: [
+      { title: 'Сборка ядра', status: 'done' },
+      {
+        title: 'Интерфейс плана',
+        status: 'in_progress',
+        substeps: [
+          { title: 'Компактные шаги', status: 'done' },
+          { title: 'Баннер активного шага', status: 'in_progress' },
+        ],
+      },
+      { title: 'Финальные тесты' },
+    ],
+  });
+  assert.equal(created.status, 'ok');
+  assert.ok(created.nextPlan);
+
+  const summary1 = resolveActivePlanStepSummary(created.nextPlan);
+  assert.ok(summary1);
+  assert.equal(summary1.stepIndex, 2);
+  assert.equal(summary1.totalSteps, 3);
+  assert.equal(summary1.title, 'Интерфейс плана');
+  assert.equal(summary1.activeSubStep?.index, 2);
+  assert.equal(summary1.activeSubStep?.total, 2);
+  assert.equal(summary1.activeSubStep?.title, 'Баннер активного шага');
+
+  // Completing the last substep automatically marks the parent step done
+  const subDone = applyPlanAgentToolCall(created.nextPlan, 'plan_update_step', {
+    step_id: 'step-2',
+    substep_id: 'step-2.2',
+    status: 'done',
+    note: 'Готово',
+  });
+  assert.equal(subDone.status, 'ok');
+  assert.equal(subDone.nextPlan?.steps[1].status, 'done');
+
+  // Next active summary falls back to pending step-3
+  const summary2 = resolveActivePlanStepSummary(subDone.nextPlan);
+  assert.ok(summary2);
+  assert.equal(summary2.stepId, 'step-3');
+  assert.equal(summary2.stepIndex, 3);
+
+  // Split step-3 into sub-steps via agent tool
+  const splitOut = applyPlanAgentToolCall(subDone.nextPlan, 'plan_split_step', {
+    step_id: 'step-3',
+    substeps: ['Unit-тесты', 'Проверка в браузере'],
+  });
+  assert.equal(splitOut.status, 'ok');
+  assert.equal(splitOut.nextPlan?.steps[2].substeps?.length, 2);
+  assert.match(formatPlanForPrompt(splitOut.nextPlan), /step-3\.1/);
+
+  // Manual splitPlanStep & updatePlanSubStep helpers
+  const manual = splitPlanStep(splitOut.nextPlan!, 'step-3', [
+    'Unit-тесты',
+    'Проверка в браузере',
+    'Добавить проверку консоли',
+  ]);
+  assert.equal(manual.steps[2].substeps?.length, 3);
+  const afterDone = updatePlanSubStep(
+    updatePlanSubStep(
+      updatePlanSubStep(manual, 'step-3', 'step-3.1', { status: 'done' }),
+      'step-3',
+      'step-3.2',
+      { status: 'done' },
+    ),
+    'step-3',
+    'step-3.3',
+    { status: 'done' },
+  );
+  assert.equal(afterDone.steps[2].status, 'done');
+  assert.equal(resolveActivePlanStepSummary(afterDone), null);
+});
+
+test('plan_ask_questions creates multi-step questionnaire, submits answers, and formats results', async () => {
+  const {
+    submitPlanQuestionnaireAnswers,
+    shouldShowStartPlanExecutionButton,
+  } = await import('./agentPlan');
+
+  const basePlan = applyPlanAgentToolCall(
+    null,
+    'plan_create',
+    {
+      title: 'Интеграция платежей',
+      steps: [{ title: 'Настроить провайдера' }, { title: 'Добавить вебхуки' }],
+    },
+    1,
+    'plan',
+    'u-1',
+  );
+  assert.ok(basePlan.nextPlan);
+  assert.equal(basePlan.nextPlan.createdAfterMessageId, 'u-1');
+
+  // Start button is visible right after plan creation with no subsequent user message
+  assert.equal(
+    shouldShowStartPlanExecutionButton({
+      plan: basePlan.nextPlan,
+      messages: [
+        {
+          id: 'u-1',
+          role: 'user',
+          content: 'Сделай план',
+          createdAt: '2026-12-25T00:00:00Z',
+          inContext: true,
+          temporaryContext: false,
+        },
+        {
+          id: 'a-1',
+          role: 'assistant',
+          content: 'План готов',
+          createdAt: '2026-12-25T00:00:05Z',
+          inContext: true,
+          temporaryContext: false,
+        },
+      ],
+      isStreaming: false,
+      policy: 'plan',
+    }),
+    true,
+  );
+
+  // Opening a pending questionnaire hides the start button until answered
+  const asked = applyPlanAgentToolCall(basePlan.nextPlan, 'plan_ask_questions', {
+    title: 'Уточнение параметров',
+    questions: [
+      {
+        question: 'Какую валюту поддержать первой?',
+        options: [
+          { label: 'RUB', recommended: true },
+          { label: 'USD' },
+        ],
+      },
+      {
+        question: 'Нужны ли подписки?',
+        multi_select: true,
+        options: [{ label: 'Разовые платежи' }, { label: 'Подписки' }],
+      },
+    ],
+  });
+  assert.equal(asked.status, 'ok');
+  assert.equal(asked.pauseForQuestionnaire, true);
+  assert.equal(asked.nextPlan?.questionnaire?.status, 'pending');
+  assert.equal(asked.nextPlan?.questionnaire?.questions.length, 2);
+  assert.equal(asked.nextPlan?.questionnaire?.questions[0].options[0].recommended, true);
+
+  assert.equal(
+    shouldShowStartPlanExecutionButton({
+      plan: asked.nextPlan,
+      messages: [],
+      isStreaming: false,
+      policy: 'plan',
+    }),
+    false,
+  );
+
+  const submitted = submitPlanQuestionnaireAnswers(asked.nextPlan!, [
+    {
+      questionId: 'q-1',
+      selectedOptionIds: ['q-1-opt-1'],
+      customText: 'плюс EUR позже',
+    },
+    {
+      questionId: 'q-2',
+      selectedOptionIds: ['q-2-opt-1', 'q-2-opt-2'],
+    },
+  ]);
+  assert.equal(submitted.plan.questionnaire?.status, 'submitted');
+  assert.match(submitted.summaryMarkdown, /RUB · плюс EUR позже/);
+  assert.match(submitted.summaryMarkdown, /Разовые платежи, Подписки/);
+  assert.match(formatPlanForPrompt(submitted.plan), /Ответы на уточнения/);
+
+  // Sending any new user message after u-1 hides the Start Execution button
+  assert.equal(
+    shouldShowStartPlanExecutionButton({
+      plan: submitted.plan,
+      messages: [
+        {
+          id: 'u-1',
+          role: 'user',
+          content: 'Сделай план',
+          createdAt: '2026-12-25T00:00:00Z',
+          inContext: true,
+          temporaryContext: false,
+        },
+        {
+          id: 'u-2',
+          role: 'user',
+          content: 'Подожди, поменяем шаг 2',
+          createdAt: '2026-12-25T00:01:00Z',
+          inContext: true,
+          temporaryContext: false,
+        },
+      ],
+      isStreaming: false,
+      policy: 'plan',
+    }),
+    false,
+  );
 });

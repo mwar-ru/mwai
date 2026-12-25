@@ -3,11 +3,15 @@ import {
   AlertCircle,
   AudioLines,
   Brain,
+  ChevronDown,
+  ChevronRight,
+  Clock,
   FileText,
   Film,
   FolderGit2,
   Globe,
   Loader2,
+  MessageSquareOff,
   Mic,
   Paperclip,
   ScanText,
@@ -74,6 +78,7 @@ interface ComposerProps {
   busyLabel?: string;
   interruptNotice?: string;
   queuedCount: number;
+  queuePosition?: number;
   webSearchEnabled: boolean;
   chatProjectContextEnabled?: boolean;
   chatLinkedProjectId?: string;
@@ -111,6 +116,74 @@ interface ComposerProps {
   insertMention?: { text: string; seq: number } | null;
 }
 
+function CollapsibleNoticeStrip({
+  testId,
+  role,
+  tone,
+  icon,
+  summary,
+  details,
+}: {
+  testId?: string;
+  role?: string;
+  tone: 'amber' | 'sky' | 'teal' | 'violet';
+  icon: React.ReactNode;
+  summary: string;
+  details?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const hasExtraDetails = Boolean(details && details.trim() && details.trim() !== summary.trim());
+  const toneClasses: Record<'amber' | 'sky' | 'teal' | 'violet', string> = {
+    amber:
+      'border-amber-500/35 bg-amber-50/90 text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200',
+    sky: 'border-sky-500/35 bg-sky-500/10 text-sky-900 dark:border-sky-400/35 dark:bg-sky-950/35 dark:text-sky-200',
+    teal: 'border-teal-500/35 bg-teal-500/10 text-teal-900 dark:border-teal-400/35 dark:bg-teal-950/35 dark:text-teal-200',
+    violet:
+      'border-violet-500/35 bg-violet-500/10 text-violet-900 dark:border-violet-400/35 dark:bg-violet-950/35 dark:text-violet-200',
+  };
+
+  if (!hasExtraDetails) {
+    return (
+      <div
+        role={role}
+        data-testid={testId}
+        title={summary}
+        className={`mb-1.5 flex items-center gap-2 rounded-lg border px-2.5 py-1 text-[0.6875rem] ${toneClasses[tone]}`}
+      >
+        <span className="shrink-0">{icon}</span>
+        <span className="min-w-0 flex-1 truncate">{summary}</span>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      role={role}
+      data-testid={testId}
+      className={`mb-1.5 rounded-lg border text-[0.6875rem] ${toneClasses[tone]}`}
+    >
+      <button
+        type="button"
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        title={expanded ? 'Свернуть подробности' : `${summary} — нажмите, чтобы раскрыть подробнее`}
+        className="flex w-full items-center gap-1.5 px-2.5 py-1 text-left transition-opacity hover:opacity-90"
+      >
+        <span className="shrink-0">{icon}</span>
+        <span className="min-w-0 flex-1 truncate font-medium">{summary}</span>
+        <span className="shrink-0 opacity-75">
+          {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+        </span>
+      </button>
+      {expanded && (
+        <div className="border-t border-current/15 px-2.5 py-1.5 text-[0.6875rem] leading-relaxed opacity-90 whitespace-pre-wrap break-words">
+          {details}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function Composer({
   mode = 'chat',
   modeLabel,
@@ -123,6 +196,7 @@ export function Composer({
   busyLabel,
   interruptNotice,
   queuedCount,
+  queuePosition = 0,
   webSearchEnabled,
   chatProjectContextEnabled = false,
   chatLinkedProjectId,
@@ -506,7 +580,6 @@ export function Composer({
     const hasPendingBgVoice = bgVoiceJobsRef.current.some((j) => !j.claimedBySend);
     if (!trimmed && attachments.length === 0 && !hasPendingBgVoice) return;
     if (isTranscribing) return;
-    if (!concurrencyCheck.allowed && !isCurrentScopeStreaming) return;
 
     const needsAudioStt =
       Boolean(onTranscribeAudio) &&
@@ -894,29 +967,36 @@ export function Composer({
 
   return (
     <div className="border-t mwai-chrome px-3 py-2 sm:px-5">
-      <div className="mx-auto max-w-4xl">
-        {/* Provider busy lock banner */}
-        {!concurrencyCheck.allowed && (
-          <div
-            role="alert"
-            className="mb-2.5 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-950/40 dark:text-amber-200 mwai-anim-pop-up-in"
-          >
-            <div className="flex items-center gap-2 min-w-0">
-              <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-              <span className="break-words">{concurrencyCheck.reason}</span>
-            </div>
-          </div>
-        )}
+      <div className="@container mx-auto max-w-4xl">
+        {/* Compact 1-line collapsible status notices */}
+        {queuePosition > 0 ? (
+          <CollapsibleNoticeStrip
+            testId="composer-queue-notice"
+            tone="sky"
+            icon={<Clock className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />}
+            summary={`Очередь провайдера (#${queuePosition}) — запрос стартует автоматически`}
+            details="Провайдер сейчас обрабатывает другой запрос. Ваш запрос находится в общей очереди FIFO и начнёт выполняться сразу после освобождения слота."
+          />
+        ) : !concurrencyCheck.allowed && !isCurrentScopeStreaming ? (
+          <CollapsibleNoticeStrip
+            testId="composer-provider-busy-notice"
+            role="status"
+            tone="amber"
+            icon={<AlertCircle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />}
+            summary={`Провайдер «${activeProvider?.name || 'выбранный'}» занят — сообщение встанет в очередь`}
+            details={concurrencyCheck.reason}
+          />
+        ) : null}
 
-        {/* Active task / CI-wait interrupt hint */}
-        {isCurrentScopeStreaming && interruptNotice && (
-          <div
-            data-testid="composer-interrupt-notice"
-            className="mb-2 flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[0.71875rem] text-amber-800 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200"
-          >
-            <Zap className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-            <span className="min-w-0 break-words">{interruptNotice}</span>
-          </div>
+        {/* Active task / CI-wait interrupt hint (1-line collapsible) */}
+        {isCurrentScopeStreaming && interruptNotice && queuePosition === 0 && (
+          <CollapsibleNoticeStrip
+            testId="composer-interrupt-notice"
+            tone="amber"
+            icon={<Zap className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />}
+            summary="Задача выполняется — новое сообщение вклинится в текущий шаг"
+            details={interruptNotice}
+          />
         )}
 
         {/* Slash command autocomplete popup */}
@@ -967,7 +1047,7 @@ export function Composer({
           </div>
         )}
 
-        {/* Controls row: searchable provider/model picker, capability-aware thinking select, context flags */}
+        {/* Controls row: searchable provider/model picker, capability-aware thinking select, responsive icon-compact context flags */}
         <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[0.71875rem]">
           <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             <ModelProviderPicker
@@ -987,10 +1067,10 @@ export function Composer({
               <div
                 data-testid="thinking-unsupported-indicator"
                 title="Модель не поддерживает режим размышлений (определено автоматически; при появлении размышлений в ответе статус обновится)"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300/60 bg-slate-200/35 px-2.5 py-1 text-xs text-slate-400 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-500 select-none"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-300/60 bg-slate-200/35 px-2 py-1 text-xs text-slate-400 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-500 select-none"
               >
-                <Brain className="h-3.5 w-3.5 opacity-50" />
-                <span>Без размышлений</span>
+                <Brain className="h-3.5 w-3.5 opacity-50 shrink-0" />
+                <span className="hidden @[560px]:inline">Без размышлений</span>
               </div>
             ) : (
               <AnimatedSelect<ReasoningEffort>
@@ -1013,12 +1093,12 @@ export function Composer({
                     }`}
                   />
                 }
-                className="min-w-[116px]"
+                className="min-w-[82px] @[520px]:min-w-[108px]"
               />
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1" data-testid="composer-flags-group">
             {mode === 'chat' && onToggleChatProjectContext && projects.length > 0 && (
               <div className="inline-flex items-center gap-1">
                 <button
@@ -1026,19 +1106,20 @@ export function Composer({
                   data-testid="composer-chat-project-toggle"
                   onClick={onToggleChatProjectContext}
                   aria-pressed={chatProjectContextEnabled}
+                  aria-label="Контекст проекта"
                   title={
                     chatProjectContextEnabled
                       ? 'Чат сейчас работает с контекстом выбранного проекта (нажмите, чтобы отключить)'
                       : 'Подключить контекст проекта как инструмент для этого чата (по умолчанию выключено)'
                   }
-                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 @[620px]:px-2 py-1 text-xs transition-colors whitespace-nowrap ${
                     chatProjectContextEnabled
                       ? 'mwai-accent-soft font-medium'
                       : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
                   }`}
                 >
-                  <FolderGit2 className="h-3.5 w-3.5" />
-                  Контекст проекта
+                  <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden @[620px]:inline">Контекст проекта</span>
                 </button>
                 {chatProjectContextEnabled && onSelectChatLinkedProject && (
                   <AnimatedSelect
@@ -1047,7 +1128,7 @@ export function Composer({
                     placement="top"
                     ariaLabel="Проект для контекста чата"
                     searchPlaceholder="Поиск проекта…"
-                    className="max-w-[165px]"
+                    className="max-w-[140px] @[620px]:max-w-[165px]"
                     value={chatLinkedProjectId || projects[0]?.id || ''}
                     onChange={(val) => onSelectChatLinkedProject(val)}
                     options={projects.map((p) => ({
@@ -1061,46 +1142,65 @@ export function Composer({
             )}
             <button
               type="button"
+              data-testid="composer-web-search-btn"
               onClick={onToggleWebSearch}
               aria-pressed={webSearchEnabled}
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+              aria-label="Веб-поиск"
+              title={webSearchEnabled ? 'Веб-поиск включён' : 'Включить веб-поиск'}
+              className={`inline-flex items-center gap-1 rounded-md border px-1.5 @[620px]:px-2 py-1 text-xs transition-colors whitespace-nowrap ${
                 webSearchEnabled
                   ? 'mwai-accent-soft font-medium'
                   : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
-              <Globe className="h-3.5 w-3.5" />
-              Веб-поиск
+              <Globe className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden @[620px]:inline">Веб-поиск</span>
             </button>
             <button
               type="button"
+              data-testid="composer-no-context-btn"
               onClick={() => {
                 setNoContext((v) => !v);
                 if (!noContext) setTempContext(false);
               }}
               aria-pressed={noContext}
-              className={`rounded-md border px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+              aria-label="Без контекста"
+              title={
+                noContext
+                  ? 'Без контекста (история диалога не передаётся)'
+                  : 'Отправить сообщение без истории диалога'
+              }
+              className={`inline-flex items-center gap-1 rounded-md border px-1.5 @[620px]:px-2 py-1 text-xs transition-colors whitespace-nowrap ${
                 noContext
                   ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300'
                   : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
-              Без контекста
+              <MessageSquareOff className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden @[620px]:inline">Без контекста</span>
             </button>
             <button
               type="button"
+              data-testid="composer-temp-context-btn"
               onClick={() => {
                 setTempContext((v) => !v);
                 if (!tempContext) setNoContext(false);
               }}
               aria-pressed={tempContext}
-              className={`rounded-md border px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+              aria-label="Временный"
+              title={
+                tempContext
+                  ? 'Временный контекст включён'
+                  : 'Временный запрос (не сохранять в постоянный контекст)'
+              }
+              className={`inline-flex items-center gap-1 rounded-md border px-1.5 @[620px]:px-2 py-1 text-xs transition-colors whitespace-nowrap ${
                 tempContext
                   ? 'mwai-accent-soft font-medium'
                   : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
-              Временный
+              <Clock className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden @[620px]:inline">Временный</span>
             </button>
           </div>
         </div>
@@ -1166,88 +1266,74 @@ export function Composer({
           </div>
         )}
 
-        {/* Non-blocking hint when audio will be auto-transcribed via device-local STT */}
+        {/* Non-blocking 1-line collapsible attachment/STT/OCR hints */}
         {hasAudioAttachmentForStt && (
-          <div
-            data-testid="composer-stt-hint"
-            className="mb-2 flex items-center gap-2 rounded-lg border border-teal-500/35 bg-teal-500/10 px-2.5 py-1 text-[0.6875rem] text-teal-900 dark:border-teal-400/35 dark:bg-teal-950/35 dark:text-teal-200"
-          >
-            <AudioLines className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
-            <span>
-              Модель без нативного аудио — файл будет расшифрован перед отправкой (
-              {audioStrategy.label}).
-            </span>
-          </div>
+          <CollapsibleNoticeStrip
+            testId="composer-stt-hint"
+            tone="teal"
+            icon={<AudioLines className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" />}
+            summary={`Аудио будет расшифровано перед отправкой (${audioStrategy.label})`}
+            details={`Модель без нативного аудио — файл будет автоматически расшифрован перед отправкой (${audioStrategy.label}).`}
+          />
         )}
 
         {hasPdfAttachmentForTextExtract && (
-          <div
-            data-testid="composer-pdf-extract-hint"
-            className="mb-2 flex items-center gap-2 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 text-[0.6875rem] text-sky-900 dark:border-sky-400/35 dark:bg-sky-950/35 dark:text-sky-200"
-          >
-            <FileText className="h-3.5 w-3.5 shrink-0 text-sky-600 dark:text-sky-400" />
-            <span>
-              Модель без нативного PDF — текст из документа будет автоматически извлечён перед отправкой.
-            </span>
-          </div>
+          <CollapsibleNoticeStrip
+            testId="composer-pdf-extract-hint"
+            tone="sky"
+            icon={<FileText className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />}
+            summary="Текст из PDF будет извлечён перед отправкой"
+            details="Модель без нативного PDF — текст из документа будет автоматически извлечён перед отправкой."
+          />
         )}
 
         {hasImageAttachmentForOcr && (
-          <div
-            data-testid="composer-ocr-hint"
-            className="mb-2 flex items-center gap-2 rounded-lg border border-violet-500/35 bg-violet-500/10 px-2.5 py-1 text-[0.6875rem] text-violet-900 dark:border-violet-400/35 dark:bg-violet-950/35 dark:text-violet-200"
-          >
-            <ScanText className="h-3.5 w-3.5 shrink-0 text-violet-600 dark:text-violet-400" />
-            <span>
-              Модель без нативного зрения — текст с изображений будет извлечён перед отправкой (
-              {imageStrategy.label}).
-            </span>
-          </div>
+          <CollapsibleNoticeStrip
+            testId="composer-ocr-hint"
+            tone="violet"
+            icon={<ScanText className="h-3.5 w-3.5 text-violet-600 dark:text-violet-400" />}
+            summary={`Текст с изображений будет извлечён через OCR (${imageStrategy.label})`}
+            details={`Модель без нативного зрения — текст с изображений будет извлечён перед отправкой (${imageStrategy.label}).`}
+          />
         )}
 
         {isTranscribing && (
-          <div
-            data-testid="composer-stt-progress"
-            className="mb-2 flex items-center gap-2 rounded-lg border border-teal-500/35 bg-teal-500/10 px-2.5 py-1 text-[0.6875rem] text-teal-800 dark:text-teal-200"
-          >
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-            <span>
-              {hasImageAttachmentForOcr && hasAudioAttachmentForStt
+          <CollapsibleNoticeStrip
+            testId="composer-stt-progress"
+            tone="teal"
+            icon={<Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            summary={
+              hasImageAttachmentForOcr && hasAudioAttachmentForStt
                 ? `Обработка вложений (${audioStrategy.label} · ${imageStrategy.label})…`
                 : hasImageAttachmentForOcr
                   ? `Распознавание текста с изображений (${imageStrategy.label})…`
-                  : `Распознавание речи и отправка (${audioStrategy.label})…`}
-            </span>
-          </div>
+                  : `Распознавание речи и отправка (${audioStrategy.label})…`
+            }
+          />
         )}
 
         {!isTranscribing && bgVoiceCount > 0 && (
-          <div
-            data-testid="composer-bg-stt-status"
-            className="mb-2 flex items-center gap-2 rounded-lg border border-teal-500/30 bg-teal-500/8 px-2.5 py-1 text-[0.6875rem] text-teal-800 dark:border-teal-400/30 dark:bg-teal-950/30 dark:text-teal-200"
-          >
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-            <span>
-              Фоновая расшифровка голоса ({bgVoiceCount}) — текст добавится в поле автоматически.
-              Можно печатать, прикреплять файлы или записать ещё (Ctrl+R).
-            </span>
-          </div>
+          <CollapsibleNoticeStrip
+            testId="composer-bg-stt-status"
+            tone="teal"
+            icon={<Loader2 className="h-3.5 w-3.5 animate-spin" />}
+            summary={`Фоновая расшифровка голоса (${bgVoiceCount})…`}
+            details={`Фоновая расшифровка голоса (${bgVoiceCount}) — текст добавится в поле автоматически. Можно печатать, прикреплять файлы или записать ещё (Ctrl+R).`}
+          />
         )}
 
-        {/* Non-blocking modality hint when attached file isn't enabled for current model */}
         {unsupportedAttachmentModalities.length > 0 && (
-          <div
-            data-testid="composer-modality-warning"
-            className="mb-2 flex items-center gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-2.5 py-1 text-[0.6875rem] text-amber-900 dark:border-amber-500/35 dark:bg-amber-950/35 dark:text-amber-200"
-          >
-            <AlertCircle className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-            <span>
-              Модель может не поддерживать:{' '}
-              {unsupportedAttachmentModalities.map((m) => MODEL_MODALITY_LABELS[m]).join(', ')}. Если
-              локальная модель поддерживает этот формат — включите переключатель в Настройки →
-              Провайдеры.
-            </span>
-          </div>
+          <CollapsibleNoticeStrip
+            testId="composer-modality-warning"
+            tone="amber"
+            icon={<AlertCircle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />}
+            summary={`Формат может не поддерживаться: ${unsupportedAttachmentModalities
+              .map((m) => MODEL_MODALITY_LABELS[m])
+              .join(', ')}`}
+            details={`Модель может не поддерживать: ${unsupportedAttachmentModalities
+              .map((m) => MODEL_MODALITY_LABELS[m])
+              .join(', ')}. Если локальная модель поддерживает этот формат — включите переключатель в Настройки → Провайдеры.`}
+          />
         )}
 
         {voiceError && (
@@ -1279,219 +1365,227 @@ export function Composer({
             setIsDraggingFiles(false);
             void handleFilesSelected(e.dataTransfer.files);
           }}
-          className={`flex items-end gap-1.5 rounded-xl border p-1.5 mwai-focus-ring transition-colors backdrop-blur-sm ${
+          className={`flex flex-col rounded-xl border mwai-focus-ring transition-colors backdrop-blur-sm ${
             isDraggingFiles
               ? 'border-sky-500 bg-sky-50/85 dark:border-sky-400 dark:bg-sky-950/50'
               : 'border-slate-400/40 bg-[#eef3f9]/68 dark:border-slate-700/75 dark:bg-slate-900/62'
           }`}
         >
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            className="hidden"
-            onChange={(e) => {
-              void handleFilesSelected(e.target.files);
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            aria-label="Прикрепить файлы"
-            title="Прикрепить изображения, аудио, видео, PDF, код или документы (Ctrl+V для скриншотов или перетаскивание)"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"
-          >
-            <Paperclip className="h-4 w-4" />
-          </button>
-          {audioStrategy.mode !== 'none' && (
-            <div className="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                data-testid="composer-voice-input-btn"
-                disabled={isTranscribing}
-                onClick={() => void handleToggleVoiceRecording()}
-                aria-pressed={isRecording}
-                aria-label={
-                  isRecording
-                    ? 'Остановить запись и расшифровать в черновик'
-                    : 'Записать голосовое сообщение (Ctrl+R)'
-                }
-                title={
-                  isRecording
-                    ? audioStrategy.mode === 'native'
-                      ? `Остановить и прикрепить к черновику (${formatRecordingDuration(recordingSec)} · Ctrl+R)`
-                      : `Остановить и расшифровать в поле ввода в фоне (${formatRecordingDuration(recordingSec)} · Ctrl+R)`
-                    : audioStrategy.mode === 'native'
-                      ? 'Голосовой ввод (Ctrl+R · запись WAV 16 кГц для аудио-модели)'
-                      : `Голосовой ввод (Ctrl+R · ${audioStrategy.label} — можно в черновик или сразу отправить)`
-                }
-                className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs transition-colors disabled:opacity-50 ${
-                  isRecording
-                    ? 'bg-rose-600 text-white hover:bg-rose-500 animate-pulse'
-                    : audioStrategy.mode !== 'native'
-                      ? 'relative w-8 px-0 text-teal-600 hover:bg-teal-500/15 hover:text-teal-700 dark:text-teal-400 dark:hover:text-teal-300'
-                      : 'w-8 px-0 text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
-                }`}
-              >
-                {isTranscribing ? (
-                  <Loader2 className="h-4 w-4 animate-spin" />
-                ) : isRecording ? (
-                  <>
-                    <Square className="h-3 w-3 fill-current" />
-                    <span className="font-mono text-[0.6875rem] tabular-nums">
-                      {formatRecordingDuration(recordingSec)}
-                    </span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="h-4 w-4" />
-                    {bgVoiceCount > 0 && (
-                      <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-teal-600 px-0.5 text-[0.5625rem] font-bold text-white">
-                        {bgVoiceCount}
-                      </span>
-                    )}
-                  </>
-                )}
-              </button>
-              {isRecording && (
-                <>
-                  <button
-                    type="button"
-                    data-testid="composer-voice-send-btn"
-                    onClick={() => handleStopVoiceRecording('send')}
-                    aria-label="Остановить запись и сразу отправить в чат"
-                    title="Остановить запись и сразу отправить в чат (Enter / Ctrl+Enter)"
-                    className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">Отправить</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="composer-voice-cancel-btn"
-                    onClick={handleCancelVoiceRecording}
-                    aria-label="Отменить запись голоса"
-                    title="Отменить запись голоса (Esc)"
-                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-300/80 bg-white/90 text-slate-600 transition-colors hover:border-rose-400 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-rose-500/60 dark:hover:bg-rose-950/50 dark:hover:text-rose-300"
-                  >
-                    <X className="h-4 w-4" />
-                  </button>
-                </>
-              )}
+          {isCurrentScopeStreaming && busyLabel && (
+            <div
+              data-testid="composer-busy-label"
+              title={busyLabel}
+              className="flex items-center gap-1.5 border-b border-slate-300/45 px-2.5 py-1 text-[0.6875rem] font-medium text-slate-600 dark:border-slate-700/65 dark:text-slate-300"
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500 animate-pulse" />
+              <span className="min-w-0 truncate">{busyLabel}</span>
             </div>
           )}
 
-          <textarea
-            ref={textareaRef}
-            data-testid="composer-textarea"
-            rows={1}
-            value={text}
-            onChange={(e) => {
-              setText(e.target.value);
-              setSlashDismissed(false);
-            }}
-            onPaste={handlePaste}
-            onKeyDown={(e) => {
-              if (matchingSlash.length > 0) {
-                const safeIdx = Math.max(
-                  0,
-                  Math.min(slashActiveIndex, matchingSlash.length - 1),
-                );
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  setSlashActiveIndex((prev) => (prev + 1) % matchingSlash.length);
-                  return;
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  setSlashActiveIndex(
-                    (prev) => (prev - 1 + matchingSlash.length) % matchingSlash.length,
+          <div className="flex items-end gap-1.5 p-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                void handleFilesSelected(e.target.files);
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Прикрепить файлы"
+              title="Прикрепить изображения, аудио, видео, PDF, код или документы (Ctrl+V для скриншотов или перетаскивание)"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"
+            >
+              <Paperclip className="h-4 w-4" />
+            </button>
+            {audioStrategy.mode !== 'none' && (
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  data-testid="composer-voice-input-btn"
+                  disabled={isTranscribing}
+                  onClick={() => void handleToggleVoiceRecording()}
+                  aria-pressed={isRecording}
+                  aria-label={
+                    isRecording
+                      ? 'Остановить запись и расшифровать в черновик'
+                      : 'Записать голосовое сообщение (Ctrl+R)'
+                  }
+                  title={
+                    isRecording
+                      ? audioStrategy.mode === 'native'
+                        ? `Остановить и прикрепить к черновику (${formatRecordingDuration(recordingSec)} · Ctrl+R)`
+                        : `Остановить и расшифровать в поле ввода в фоне (${formatRecordingDuration(recordingSec)} · Ctrl+R)`
+                      : audioStrategy.mode === 'native'
+                        ? 'Голосовой ввод (Ctrl+R · запись WAV 16 кГц для аудио-модели)'
+                        : `Голосовой ввод (Ctrl+R · ${audioStrategy.label} — можно в черновик или сразу отправить)`
+                  }
+                  className={`flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs transition-colors disabled:opacity-50 ${
+                    isRecording
+                      ? 'bg-rose-600 text-white hover:bg-rose-500 animate-pulse'
+                      : audioStrategy.mode !== 'native'
+                        ? 'relative w-8 px-0 text-teal-600 hover:bg-teal-500/15 hover:text-teal-700 dark:text-teal-400 dark:hover:text-teal-300'
+                        : 'w-8 px-0 text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {isTranscribing ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : isRecording ? (
+                    <>
+                      <Square className="h-3 w-3 fill-current" />
+                      <span className="font-mono text-[0.6875rem] tabular-nums">
+                        {formatRecordingDuration(recordingSec)}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="h-4 w-4" />
+                      {bgVoiceCount > 0 && (
+                        <span className="absolute -right-0.5 -top-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-teal-600 px-0.5 text-[0.5625rem] font-bold text-white">
+                          {bgVoiceCount}
+                        </span>
+                      )}
+                    </>
+                  )}
+                </button>
+                {isRecording && (
+                  <>
+                    <button
+                      type="button"
+                      data-testid="composer-voice-send-btn"
+                      onClick={() => handleStopVoiceRecording('send')}
+                      aria-label="Остановить запись и сразу отправить в чат"
+                      title="Остановить запись и сразу отправить в чат (Enter / Ctrl+Enter)"
+                      className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg bg-emerald-600 px-2.5 text-xs font-medium text-white transition-colors hover:bg-emerald-500"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      <span className="hidden @[440px]:inline">Отправить</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="composer-voice-cancel-btn"
+                      onClick={handleCancelVoiceRecording}
+                      aria-label="Отменить запись голоса"
+                      title="Отменить запись голоса (Esc)"
+                      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-300/80 bg-white/90 text-slate-600 transition-colors hover:border-rose-400 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:border-rose-500/60 dark:hover:bg-rose-950/50 dark:hover:text-rose-300"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+
+            <textarea
+              ref={textareaRef}
+              data-testid="composer-textarea"
+              rows={1}
+              value={text}
+              onChange={(e) => {
+                setText(e.target.value);
+                setSlashDismissed(false);
+              }}
+              onPaste={handlePaste}
+              onKeyDown={(e) => {
+                if (matchingSlash.length > 0) {
+                  const safeIdx = Math.max(
+                    0,
+                    Math.min(slashActiveIndex, matchingSlash.length - 1),
                   );
-                  return;
-                }
-                if (e.key === 'Tab') {
-                  e.preventDefault();
-                  applySlashCommand(matchingSlash[safeIdx]);
-                  return;
-                }
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  setSlashDismissed(true);
-                  return;
-                }
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  const chosen = matchingSlash[safeIdx];
-                  if (chosen && text.trim().toLowerCase() !== chosen.command.toLowerCase()) {
+                  if (e.key === 'ArrowDown') {
                     e.preventDefault();
-                    applySlashCommand(chosen);
+                    setSlashActiveIndex((prev) => (prev + 1) % matchingSlash.length);
                     return;
                   }
+                  if (e.key === 'ArrowUp') {
+                    e.preventDefault();
+                    setSlashActiveIndex(
+                      (prev) => (prev - 1 + matchingSlash.length) % matchingSlash.length,
+                    );
+                    return;
+                  }
+                  if (e.key === 'Tab') {
+                    e.preventDefault();
+                    applySlashCommand(matchingSlash[safeIdx]);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setSlashDismissed(true);
+                    return;
+                  }
+                  if (e.key === 'Enter' && !e.shiftKey) {
+                    const chosen = matchingSlash[safeIdx];
+                    if (chosen && text.trim().toLowerCase() !== chosen.command.toLowerCase()) {
+                      e.preventDefault();
+                      applySlashCommand(chosen);
+                      return;
+                    }
+                  }
                 }
-              }
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                handleSubmit(isCurrentScopeStreaming);
-              }
-            }}
-            placeholder={getComposerPlaceholder(
-              modeLabel,
-              platform,
-              textareaWidthPx,
-              isCurrentScopeStreaming,
-            )}
-            aria-label={`Поле ввода для режима ${modeLabel}`}
-            className="min-h-[38px] max-h-[240px] min-w-0 flex-1 resize-none bg-transparent py-1.5 text-[0.84375rem] leading-snug text-slate-900 outline-none placeholder:truncate placeholder:text-slate-400 dark:text-slate-100"
-          />
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSubmit(isCurrentScopeStreaming);
+                }
+              }}
+              placeholder={getComposerPlaceholder(
+                modeLabel,
+                platform,
+                textareaWidthPx,
+                isCurrentScopeStreaming,
+              )}
+              aria-label={`Поле ввода для режима ${modeLabel}`}
+              className="min-h-[38px] max-h-[240px] min-w-[96px] flex-1 resize-none bg-transparent py-1.5 text-[0.84375rem] leading-snug text-slate-900 outline-none placeholder:truncate placeholder:text-slate-400 dark:text-slate-100"
+            />
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {isCurrentScopeStreaming ? (
-              <>
-                {busyLabel && (
-                  <span
-                    data-testid="composer-busy-label"
-                    title={busyLabel}
-                    className="hidden sm:inline-flex max-w-[180px] items-center gap-1.5 rounded-lg bg-slate-200/70 px-2 py-1 text-[0.6875rem] font-medium text-slate-600 dark:bg-slate-800/80 dark:text-slate-300 truncate"
+            <div className="flex items-center gap-1.5 shrink-0">
+              {isCurrentScopeStreaming ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => handleSubmit(true)}
+                    disabled={!text.trim() && attachments.length === 0 && bgVoiceCount === 0}
+                    aria-label="Вклиниться"
+                    title="Прервать текущий шаг или ожидание и вклиниться с новым сообщением"
+                    className="inline-flex h-9 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 @[420px]:px-3 text-xs font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-40 dark:text-amber-300 whitespace-nowrap"
                   >
-                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500 animate-pulse" />
-                    <span className="truncate">{busyLabel}</span>
-                  </span>
-                )}
+                    <Zap className="h-3.5 w-3.5 shrink-0" />
+                    <span className="hidden @[420px]:inline">Вклиниться</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onStopCurrentScope}
+                    aria-label="Остановить генерацию"
+                    title={busyLabel || 'Остановить генерацию, инструменты или ожидание CI'}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-rose-600 px-2.5 @[360px]:px-3 text-xs font-semibold text-white hover:bg-rose-500 whitespace-nowrap"
+                  >
+                    <Square className="h-3.5 w-3.5 fill-current shrink-0" />
+                    <span className="hidden @[360px]:inline">Стоп</span>
+                  </button>
+                </>
+              ) : (
                 <button
                   type="button"
-                  onClick={() => handleSubmit(true)}
+                  onClick={() => handleSubmit(false)}
                   disabled={!text.trim() && attachments.length === 0 && bgVoiceCount === 0}
-                  title="Прервать текущий шаг или ожидание и вклиниться с новым сообщением"
-                  className="inline-flex h-9 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 text-xs font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-40 dark:text-amber-300 whitespace-nowrap"
+                  aria-label={!concurrencyCheck.allowed ? 'Поставить сообщение в очередь' : 'Отправить сообщение'}
+                  title={
+                    !concurrencyCheck.allowed
+                      ? 'Провайдер занят — сообщение встанет в очередь FIFO'
+                      : 'Отправить сообщение'
+                  }
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg mwai-accent-btn px-3 @[360px]:px-4 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
                 >
-                  <Zap className="h-3.5 w-3.5" />
-                  Вклиниться
+                  <Send className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden @[360px]:inline">
+                    {!concurrencyCheck.allowed ? 'В очередь' : 'Отправить'}
+                  </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={onStopCurrentScope}
-                  aria-label="Остановить генерацию"
-                  title={busyLabel || 'Остановить генерацию, инструменты или ожидание CI'}
-                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-500 whitespace-nowrap"
-                >
-                  <Square className="h-3.5 w-3.5 fill-current" />
-                  Стоп
-                </button>
-              </>
-            ) : (
-              <button
-                type="button"
-                onClick={() => handleSubmit(false)}
-                disabled={
-                  !concurrencyCheck.allowed ||
-                  (!text.trim() && attachments.length === 0 && bgVoiceCount === 0)
-                }
-                aria-label="Отправить сообщение"
-                className="inline-flex h-9 items-center gap-1.5 rounded-lg mwai-accent-btn px-4 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
-              >
-                <Send className="h-3.5 w-3.5" />
-                Отправить
-              </button>
-            )}
+              )}
+            </div>
           </div>
         </div>
 

@@ -6,6 +6,8 @@ import {
   Bell,
   BookOpen,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Code2,
   Copy,
   Cpu,
@@ -46,8 +48,13 @@ import {
   Trash2,
   Upload,
   Volume2,
+  Wrench,
   X,
 } from 'lucide-react';
+import {
+  buildBuiltinToolsCatalog,
+  countBuiltinTools,
+} from '../../core/builtinToolsCatalog';
 import {
   getMcpExampleInfo,
   normalizeSlashCommandName,
@@ -856,15 +863,8 @@ export function SettingsDrawer({
     useState<SlashCommandExecutionMode>('background');
   const [editCmdError, setEditCmdError] = useState<string | null>(null);
 
-  // Quick shell command form state in agent_git
-  const [agentCmdAlias, setAgentCmdAlias] = useState('');
-  const [agentCmdShell, setAgentCmdShell] = useState('');
-  const [agentCmdDesc, setAgentCmdDesc] = useState('');
-  const [agentCmdStartup, setAgentCmdStartup] = useState(false);
-  const [agentCmdAgentAvailable, setAgentCmdAgentAvailable] = useState(true);
-  const [agentCmdExecutionMode, setAgentCmdExecutionMode] =
-    useState<SlashCommandExecutionMode>('background');
-  const [agentCmdError, setAgentCmdError] = useState<string | null>(null);
+  // Collapsible built-in tools catalog in search_mcp (collapsed by default)
+  const [builtinToolsOpen, setBuiltinToolsOpen] = useState(false);
 
   const systemLogRef = React.useRef<HTMLDivElement | null>(null);
   const [systemLogHighlight, setSystemLogHighlight] = useState(false);
@@ -974,6 +974,9 @@ export function SettingsDrawer({
   });
   const updateCopy = getUpdateUiCopy(settings.platform);
 
+  const builtinToolsGroups = buildBuiltinToolsCatalog(settings);
+  const builtinToolsSummary = countBuiltinTools(builtinToolsGroups);
+
   const hubItems: Array<{
     id: Exclude<SettingsSection, 'hub'>;
     title: string;
@@ -987,6 +990,12 @@ export function SettingsDrawer({
       icon: <Monitor className="h-4 w-4 text-rose-600 dark:text-rose-400" />,
     },
     {
+      id: 'appearance',
+      title: 'Оформление и масштаб',
+      subtitle: `Тема: ${settings.theme === 'dark' ? 'Тёмная' : settings.theme === 'light' ? 'Светлая' : 'Системная'} · Акцент: ${normalizeHexColor(settings.accentColor)} · Узор: ${settings.wallpaperIntensity}%`,
+      icon: <Palette className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />,
+    },
+    {
       id: 'providers',
       title: 'Провайдеры и модели',
       subtitle: `${providers.length} провайдеров · лимиты параллельных запросов`,
@@ -994,17 +1003,17 @@ export function SettingsDrawer({
     },
     {
       id: 'agent_git',
-      title: 'Агент, Git и генерация',
+      title: 'Агент, генерация и Git',
       subtitle: settings.unlimitedAgentSteps
-        ? 'Без лимита шагов · Git · параметры LLM'
-        : `До ${clampAgentMaxSteps(settings.maxAgentSteps)} шагов · Git · параметры LLM`,
+        ? 'Без лимита шагов · параметры LLM · Git'
+        : `До ${clampAgentMaxSteps(settings.maxAgentSteps)} шагов · параметры LLM · Git`,
       icon: <FolderGit2 className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
     },
     {
       id: 'search_mcp',
-      title: 'Поиск, MCP и /-команды',
-      subtitle: `${mcpServers.length} MCP-серверов · ${slashCommands.length} команд`,
-      icon: <Search className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />,
+      title: 'Инструменты, MCP и команды',
+      subtitle: `${builtinToolsSummary.active}/${builtinToolsSummary.total} встроенных · ${mcpServers.length} MCP · ${slashCommands.length} команд`,
+      icon: <Wrench className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />,
     },
     {
       id: 'prompts_memory',
@@ -1014,11 +1023,17 @@ export function SettingsDrawer({
     },
     {
       id: 'watch_telegram',
-      title: 'Watch, триггеры и Telegram',
+      title: 'Watch и уведомления',
       subtitle: settings.telegramConfig?.enabled
         ? `Наблюдение CI · Telegram активен${settings.telegramConfig.botUsername ? ` (@${settings.telegramConfig.botUsername.replace(/^@/, '')})` : ''}`
         : 'Наблюдение CI · Telegram-бот и HTTP Webhook',
       icon: <Eye className="h-4 w-4 text-teal-600 dark:text-teal-400" />,
+    },
+    {
+      id: 'remote',
+      title: 'Удалённый доступ',
+      subtitle: `Remote Host · порт ${settings.remoteHostPort} · клиент и PWA`,
+      icon: <Globe className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />,
     },
     {
       id: 'data_sync',
@@ -1029,18 +1044,6 @@ export function SettingsDrawer({
       icon: <Database className="h-4 w-4 text-teal-600 dark:text-teal-400" />,
     },
     {
-      id: 'appearance',
-      title: 'Оформление и масштаб',
-      subtitle: `Тема: ${settings.theme === 'dark' ? 'Тёмная' : settings.theme === 'light' ? 'Светлая' : 'Системная'} · Акцент: ${normalizeHexColor(settings.accentColor)} · Узор: ${settings.wallpaperIntensity}%`,
-      icon: <Palette className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />,
-    },
-    {
-      id: 'remote',
-      title: 'Удалённый доступ',
-      subtitle: `Remote Host · порт ${settings.remoteHostPort} · клиент и PWA`,
-      icon: <Globe className="h-4 w-4 text-cyan-600 dark:text-cyan-400" />,
-    },
-    {
       id: 'updates_logs',
       title: 'Обновления и журнал',
       subtitle: updateResult?.has_update
@@ -1049,20 +1052,6 @@ export function SettingsDrawer({
       icon: <History className="h-4 w-4 text-slate-600 dark:text-slate-400" />,
     },
   ];
-
-  const customShellCommands = slashCommands
-    .map((cmd) => {
-      if (cmd.category !== 'custom' || !cmd.script) return null;
-      const resolved = resolveCustomSlashCommand(cmd.command, slashCommands);
-      if (resolved?.kind !== 'shell') return null;
-      return {
-        command: cmd.command,
-        description: cmd.description,
-        runOnStartup: Boolean(cmd.runOnStartup),
-        shellScript: resolved.script,
-      };
-    })
-    .filter((x): x is NonNullable<typeof x> => x !== null);
 
   return (
     <div
@@ -2113,7 +2102,11 @@ export function SettingsDrawer({
                   только модели этого провайдера.
                 </p>
 
-                <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                <div className="@container">
+                  <div
+                    data-testid="providers-cards-grid"
+                    className="grid grid-cols-1 gap-2.5 @[1140px]:grid-cols-2"
+                  >
                   {providers.map((prov) => {
                   const urlValue = urlDrafts[prov.id] ?? prov.baseUrl;
                   const keyValue = keyDrafts[prov.id] ?? '';
@@ -2123,26 +2116,27 @@ export function SettingsDrawer({
                   return (
                     <div
                       key={prov.id}
-                      className="rounded-xl border border-slate-200 p-3.5 dark:border-slate-800 space-y-2.5"
+                      data-testid={`provider-card-${prov.id}`}
+                      className="rounded-xl border border-slate-200 p-2.5 dark:border-slate-800 space-y-2"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0 flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                          <span className="text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
                             {prov.name}
-                          </div>
-                          <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                          </span>
+                          <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
                             {prov.isOnline ? 'Онлайн' : 'Локальный'} · {prov.models.length} мод. · n_ctx{' '}
                             {prov.contextLength.toLocaleString('ru-RU')}
-                          </div>
+                          </span>
                         </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
+                        <div className="flex items-center gap-1 shrink-0">
                           {/llama-?swap/i.test(`${prov.id} ${prov.name}`) && (
                             <button
                               type="button"
                               data-testid={`llama-swap-example-${prov.id}`}
                               onClick={() => setShowLlamaSwapExampleModal(true)}
                               title="Показать рабочий пример конфига llama-swap (qwen4, glimmer, persistent whisper)"
-                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap"
+                              className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-900 whitespace-nowrap"
                             >
                               <Code2 className="h-3 w-3" />
                               YAML
@@ -2183,7 +2177,7 @@ export function SettingsDrawer({
                                 setRefreshingProvId(null);
                               }
                             }}
-                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
                           >
                             <RefreshCw className={`h-3 w-3 ${isRefreshing ? 'animate-spin' : ''}`} />
                             Модели
@@ -2201,7 +2195,7 @@ export function SettingsDrawer({
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 gap-2">
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                         <input
                           type="text"
                           value={urlValue}
@@ -2216,41 +2210,12 @@ export function SettingsDrawer({
                             }
                           }}
                           placeholder="http://127.0.0.1:8080/v1"
-                          className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
+                          className="w-full rounded-lg border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
                         />
 
-                        {(() => {
-                          const quickAlts = findPresetsForProvider(prov.id, urlValue);
-                          if (quickAlts.length < 2) return null;
-                          return (
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
-                                Быстрый адрес:
-                              </span>
-                              {quickAlts.map((alt) => (
-                                <button
-                                  key={alt.id}
-                                  type="button"
-                                  onClick={() => {
-                                    setUrlDrafts((prev) => ({ ...prev, [prov.id]: alt.baseUrl }));
-                                    onUpdateProvider(prov.id, { baseUrl: alt.baseUrl });
-                                  }}
-                                  className={`rounded border px-2 py-0.5 text-[0.65625rem] font-medium transition-colors ${
-                                    urlValue.replace(/\/+$/, '') === alt.baseUrl
-                                      ? 'mwai-accent-soft'
-                                      : 'border-slate-300 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-900'
-                                  }`}
-                                >
-                                  {alt.label}
-                                </button>
-                              ))}
-                            </div>
-                          );
-                        })()}
-
-                        <div className="flex items-center gap-2">
-                          <div className="relative flex-1">
-                            <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                        <div className="flex items-center gap-1.5">
+                          <div className="relative min-w-0 flex-1">
+                            <KeyRound className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
                             <input
                               type="password"
                               value={keyValue}
@@ -2260,10 +2225,10 @@ export function SettingsDrawer({
                               }
                               placeholder={
                                 prov.apiKeyMasked
-                                  ? `Сохранён: ${prov.apiKeyMasked} (введите новый для замены)`
-                                  : 'API-ключ (опционально для локальных)'
+                                  ? `Ключ: ${prov.apiKeyMasked}`
+                                  : 'API-ключ (опционально)'
                               }
-                              className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-2.5 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
+                              className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-7 pr-2 font-mono text-[0.6875rem] dark:border-slate-700 dark:bg-slate-900"
                             />
                           </div>
                           <button
@@ -2284,16 +2249,45 @@ export function SettingsDrawer({
                                 },
                               }));
                             }}
-                            className="rounded-lg border border-slate-300 px-2.5 py-1.5 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
+                            className="rounded-lg border border-slate-300 px-2 py-1 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-900 whitespace-nowrap"
                           >
                             {keyValue.trim() ? 'Сохранить' : prov.apiKeyMasked ? 'Очистить' : 'Сохранить'}
                           </button>
                         </div>
                       </div>
 
+                      {(() => {
+                        const quickAlts = findPresetsForProvider(prov.id, urlValue);
+                        if (quickAlts.length < 2) return null;
+                        return (
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                              Адрес:
+                            </span>
+                            {quickAlts.map((alt) => (
+                              <button
+                                key={alt.id}
+                                type="button"
+                                onClick={() => {
+                                  setUrlDrafts((prev) => ({ ...prev, [prov.id]: alt.baseUrl }));
+                                  onUpdateProvider(prov.id, { baseUrl: alt.baseUrl });
+                                }}
+                                className={`rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors ${
+                                  urlValue.replace(/\/+$/, '') === alt.baseUrl
+                                    ? 'mwai-accent-soft'
+                                    : 'border-slate-300 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-900'
+                                }`}
+                              >
+                                {alt.label}
+                              </button>
+                            ))}
+                          </div>
+                        );
+                      })()}
+
                       {statusNote && (
                         <div
-                          className={`rounded-md px-2.5 py-1.5 text-[0.6875rem] ${
+                          className={`rounded-md px-2 py-1 text-[0.6875rem] ${
                             statusNote.ok
                               ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
                               : 'bg-rose-500/10 text-rose-700 dark:text-rose-300'
@@ -2303,20 +2297,41 @@ export function SettingsDrawer({
                         </div>
                       )}
 
-                      <div className="space-y-2 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-950/40">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-1.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-950/40">
+                        <div className="flex flex-wrap items-center justify-between gap-1.5">
                           <span className="font-medium text-slate-700 dark:text-slate-300">
-                            Окно контекста провайдера (n_ctx):
+                            Контекст (n_ctx)
                             {!prov.isOnline && (
                               <span
-                                className="ml-1.5 font-normal text-[0.625rem] text-slate-500 dark:text-slate-400"
+                                className="ml-1 font-normal text-[0.625rem] text-slate-500 dark:text-slate-400"
                                 title="Окно контекста, лимиты и уровни рассуждения локальных моделей хранятся отдельно на каждом устройстве и не перебиваются при синхронизации"
                               >
-                                (только на этом устройстве)
+                                (лок.)
                               </span>
                             )}
                           </span>
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex flex-wrap items-center gap-1">
+                            {CONTEXT_WINDOW_PRESETS.map((preset) => (
+                              <button
+                                key={preset.value}
+                                type="button"
+                                onClick={() => {
+                                  setProvCtxDrafts((prev) => {
+                                    const next = { ...prev };
+                                    delete next[prov.id];
+                                    return next;
+                                  });
+                                  onUpdateProvider(prov.id, { contextLength: preset.value });
+                                }}
+                                className={`rounded border px-1.5 py-0.5 text-[0.625rem] font-mono font-medium transition-colors ${
+                                  prov.contextLength === preset.value
+                                    ? 'mwai-accent-soft'
+                                    : 'border-slate-300 bg-white/80 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                                }`}
+                              >
+                                {preset.label}
+                              </button>
+                            ))}
                             <input
                               type="number"
                               min={1024}
@@ -2344,36 +2359,12 @@ export function SettingsDrawer({
                                   return next;
                                 });
                               }}
-                              className="w-24 rounded border border-slate-300 bg-white px-2 py-0.5 text-right font-mono text-[0.6875rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                              className="w-20 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-right font-mono text-[0.65625rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
                             />
                             <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
                               tok
                             </span>
                           </div>
-                        </div>
-
-                        <div className="flex flex-wrap gap-1">
-                          {CONTEXT_WINDOW_PRESETS.map((preset) => (
-                            <button
-                              key={preset.value}
-                              type="button"
-                              onClick={() => {
-                                setProvCtxDrafts((prev) => {
-                                  const next = { ...prev };
-                                  delete next[prov.id];
-                                  return next;
-                                });
-                                onUpdateProvider(prov.id, { contextLength: preset.value });
-                              }}
-                              className={`rounded border px-1.5 py-0.5 text-[0.625rem] font-mono font-medium transition-colors ${
-                                prov.contextLength === preset.value
-                                  ? 'mwai-accent-soft'
-                                  : 'border-slate-300 bg-white/80 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
-                              }`}
-                            >
-                              {preset.label}
-                            </button>
-                          ))}
                         </div>
 
                         {prov.models.length > 0 && onUpdateModelContextOverride && (() => {
@@ -2388,85 +2379,83 @@ export function SettingsDrawer({
                             ctxOverrideDraftByKey[overrideKey] ??
                             (typeof savedOverride === 'number' ? String(savedOverride) : '');
                           return (
-                            <div className="space-y-1.5 border-t border-slate-200/70 pt-2 dark:border-slate-800">
-                              <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
-                                Лимит контекста для отдельной модели (если у провайдера выделено меньше):
-                              </div>
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <div className="min-w-[130px] flex-1">
-                                  <AnimatedSelect
-                                    value={selectedModel}
-                                    onChange={(val) =>
-                                      setCtxOverrideModelByProv((prev) => ({
-                                        ...prev,
-                                        [prov.id]: val,
-                                      }))
-                                    }
-                                    options={prov.models.map((m) => ({
-                                      value: m,
-                                      label:
-                                        typeof modelContextOverrides?.[`${prov.id}::${m}`] === 'number'
-                                          ? `${m} (${Math.round(modelContextOverrides[`${prov.id}::${m}`] / 1000)}k)`
-                                          : m,
-                                    }))}
-                                    size="xs"
-                                  />
-                                </div>
-                                <input
-                                  type="number"
-                                  min={1024}
-                                  max={2097152}
-                                  step={1024}
-                                  value={draftVal}
-                                  onChange={(e) =>
-                                    setCtxOverrideDraftByKey((prev) => ({
+                            <div className="flex flex-wrap items-center gap-1.5 border-t border-slate-200/70 pt-1.5 dark:border-slate-800">
+                              <span className="text-[0.625rem] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                Лимит модели:
+                              </span>
+                              <div className="min-w-[120px] flex-1">
+                                <AnimatedSelect
+                                  value={selectedModel}
+                                  onChange={(val) =>
+                                    setCtxOverrideModelByProv((prev) => ({
                                       ...prev,
-                                      [overrideKey]: e.target.value,
+                                      [prov.id]: val,
                                     }))
                                   }
-                                  placeholder={`авто (${prov.contextLength})`}
-                                  aria-label={`Лимит контекста модели ${selectedModel}`}
-                                  className="w-28 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[0.65625rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                                  options={prov.models.map((m) => ({
+                                    value: m,
+                                    label:
+                                      typeof modelContextOverrides?.[`${prov.id}::${m}`] === 'number'
+                                        ? `${m} (${Math.round(modelContextOverrides[`${prov.id}::${m}`] / 1000)}k)`
+                                        : m,
+                                  }))}
+                                  size="xs"
                                 />
+                              </div>
+                              <input
+                                type="number"
+                                min={1024}
+                                max={2097152}
+                                step={1024}
+                                value={draftVal}
+                                onChange={(e) =>
+                                  setCtxOverrideDraftByKey((prev) => ({
+                                    ...prev,
+                                    [overrideKey]: e.target.value,
+                                  }))
+                                }
+                                placeholder={`авто (${prov.contextLength})`}
+                                aria-label={`Лимит контекста модели ${selectedModel}`}
+                                className="w-24 rounded border border-slate-300 bg-white px-1.5 py-0.5 font-mono text-[0.65625rem] tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                              />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const num = Number(draftVal);
+                                  if (Number.isFinite(num) && num >= 1024) {
+                                    onUpdateModelContextOverride(
+                                      prov.id,
+                                      selectedModel,
+                                      Math.max(1024, Math.min(2097152, Math.round(num))),
+                                    );
+                                  }
+                                }}
+                                className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[0.625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                              >
+                                Задать
+                              </button>
+                              {typeof savedOverride === 'number' && (
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    const num = Number(draftVal);
-                                    if (Number.isFinite(num) && num >= 1024) {
-                                      onUpdateModelContextOverride(
-                                        prov.id,
-                                        selectedModel,
-                                        Math.max(1024, Math.min(2097152, Math.round(num))),
-                                      );
-                                    }
+                                    onUpdateModelContextOverride(prov.id, selectedModel, null);
+                                    setCtxOverrideDraftByKey((prev) => {
+                                      const next = { ...prev };
+                                      delete next[overrideKey];
+                                      return next;
+                                    });
                                   }}
-                                  className="rounded border border-slate-300 bg-white px-2 py-1 text-[0.625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                                  className="rounded border border-slate-300 px-1.5 py-0.5 text-[0.625rem] text-slate-500 hover:text-slate-800 dark:border-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
                                 >
-                                  Задать
+                                  Сброс
                                 </button>
-                                {typeof savedOverride === 'number' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      onUpdateModelContextOverride(prov.id, selectedModel, null);
-                                      setCtxOverrideDraftByKey((prev) => {
-                                        const next = { ...prev };
-                                        delete next[overrideKey];
-                                        return next;
-                                      });
-                                    }}
-                                    className="rounded border border-slate-300 px-1.5 py-1 text-[0.625rem] text-slate-500 hover:text-slate-800 dark:border-slate-700 dark:text-slate-400 dark:hover:text-slate-200"
-                                  >
-                                    Сброс
-                                  </button>
-                                )}
-                              </div>
+                              )}
                             </div>
                           );
                         })()}
                       </div>
 
-                      {/* Provider models catalog: search, favorites star, forced reasoning effort */}
+                      {/* Provider models catalog: compact 1-line toolbar + <=2-line rows */}
                       {prov.models.length > 0 && (() => {
                         const query = (provModelSearch[prov.id] ?? '').trim().toLowerCase();
                         const favOnly = Boolean(provModelFavOnly[prov.id]);
@@ -2494,12 +2483,29 @@ export function SettingsDrawer({
                         return (
                           <div
                             data-testid={`provider-models-panel-${prov.id}`}
-                            className="space-y-2 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-950/40"
+                            className="space-y-1.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2 text-[0.6875rem] dark:border-slate-800 dark:bg-slate-950/40"
                           >
-                            <div className="flex flex-wrap items-center justify-between gap-1.5">
-                              <span className="font-medium text-slate-700 dark:text-slate-300">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-slate-700 dark:text-slate-300 whitespace-nowrap">
                                 Модели ({filteredModels.length}/{prov.models.length})
                               </span>
+                              <div className="relative min-w-[140px] flex-1">
+                                <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-slate-400" />
+                                <input
+                                  type="text"
+                                  value={provModelSearch[prov.id] ?? ''}
+                                  onChange={(e) =>
+                                    setProvModelSearch((prev) => ({
+                                      ...prev,
+                                      [prov.id]: e.target.value,
+                                    }))
+                                  }
+                                  data-testid={`provider-model-search-${prov.id}`}
+                                  placeholder="Фильтр моделей…"
+                                  aria-label={`Поиск моделей провайдера ${prov.name}`}
+                                  className="w-full rounded-md border border-slate-300 bg-white py-0.5 pl-6 pr-2 font-mono text-[0.65625rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                                />
+                              </div>
                               <button
                                 type="button"
                                 onClick={() =>
@@ -2508,7 +2514,7 @@ export function SettingsDrawer({
                                     [prov.id]: !prev[prov.id],
                                   }))
                                 }
-                                className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors ${
+                                className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors ${
                                   favOnly
                                     ? 'border-amber-400/70 bg-amber-500/15 text-amber-700 dark:text-amber-300'
                                     : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
@@ -2519,27 +2525,9 @@ export function SettingsDrawer({
                               </button>
                             </div>
 
-                            <div className="relative">
-                              <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                              <input
-                                type="text"
-                                value={provModelSearch[prov.id] ?? ''}
-                                onChange={(e) =>
-                                  setProvModelSearch((prev) => ({
-                                    ...prev,
-                                    [prov.id]: e.target.value,
-                                  }))
-                                }
-                                data-testid={`provider-model-search-${prov.id}`}
-                                placeholder="Поиск модели по названию…"
-                                aria-label={`Поиск моделей провайдера ${prov.name}`}
-                                className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-7 pr-2 font-mono text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                              />
-                            </div>
-
-                            <div className="max-h-64 space-y-1.5 overflow-y-auto pr-0.5">
+                            <div className="max-h-72 space-y-1 overflow-y-auto pr-0.5">
                               {filteredModels.length === 0 ? (
-                                <div className="py-3 text-center text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                                <div className="py-2.5 text-center text-[0.65625rem] text-slate-500 dark:text-slate-400">
                                   Подходящих моделей не найдено.
                                 </div>
                               ) : (
@@ -2561,14 +2549,14 @@ export function SettingsDrawer({
                                     <div
                                       key={modelId}
                                       data-testid={`provider-model-row-${prov.id}-${modelId}`}
-                                      className={`flex flex-col gap-1.5 rounded-lg border px-2.5 py-2 transition-colors ${
+                                      className={`flex flex-col gap-1 rounded-lg border px-2 py-1.5 transition-colors ${
                                         isDef
                                           ? 'border-sky-500/50 bg-sky-500/[0.08] dark:border-sky-400/40 dark:bg-sky-500/15'
                                           : 'border-slate-200/80 bg-white/90 dark:border-slate-800/80 dark:bg-slate-900/75'
                                       }`}
                                     >
-                                      {/* Row 1: Full readable model name + status badges */}
-                                      <div className="flex items-center justify-between gap-2 min-w-0">
+                                      {/* Line 1: Model ID + status badges */}
+                                      <div className="flex items-center justify-between gap-1.5 min-w-0">
                                         <button
                                           type="button"
                                           onClick={() =>
@@ -2578,45 +2566,45 @@ export function SettingsDrawer({
                                             }))
                                           }
                                           title={`${modelId} (нажмите чтобы настроить лимит контекста)`}
-                                          className="min-w-0 flex-1 truncate text-left font-mono text-[0.71875rem] font-medium text-slate-900 hover:underline dark:text-slate-100"
+                                          className="min-w-0 flex-1 truncate text-left font-mono text-[0.6875rem] font-medium leading-tight text-slate-900 hover:underline dark:text-slate-100"
                                         >
                                           {modelId}
                                         </button>
                                         <div className="flex shrink-0 items-center gap-1">
                                           {isDef && (
-                                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-sky-700 dark:text-sky-300">
+                                            <span className="rounded bg-sky-500/15 px-1 py-0.5 text-[0.5625rem] font-semibold leading-none text-sky-700 dark:text-sky-300">
                                               По умолч.
                                             </span>
                                           )}
                                           {isStt ? (
-                                            <span className="rounded bg-teal-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-teal-700 dark:text-teal-300">
+                                            <span className="rounded bg-teal-500/15 px-1 py-0.5 text-[0.5625rem] font-semibold leading-none text-teal-700 dark:text-teal-300">
                                               STT
                                             </span>
                                           ) : sttOnly ? (
-                                            <span className="rounded bg-slate-200/75 px-1.5 py-0.5 text-[0.59375rem] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                            <span className="rounded bg-slate-200/75 px-1 py-0.5 text-[0.5625rem] font-medium leading-none text-slate-600 dark:bg-slate-800 dark:text-slate-400">
                                               STT-only
                                             </span>
                                           ) : null}
                                           {isOcr ? (
-                                            <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-violet-700 dark:text-violet-300">
+                                            <span className="rounded bg-violet-500/15 px-1 py-0.5 text-[0.5625rem] font-semibold leading-none text-violet-700 dark:text-violet-300">
                                               OCR
                                             </span>
                                           ) : ocrOnly ? (
-                                            <span className="rounded bg-slate-200/75 px-1.5 py-0.5 text-[0.59375rem] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                                            <span className="rounded bg-slate-200/75 px-1 py-0.5 text-[0.5625rem] font-medium leading-none text-slate-600 dark:bg-slate-800 dark:text-slate-400">
                                               OCR-only
                                             </span>
                                           ) : null}
                                           {typeof ctxOvr === 'number' && (
-                                            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[0.59375rem] text-sky-700 dark:text-sky-300">
+                                            <span className="rounded bg-sky-500/15 px-1 py-0.5 font-mono text-[0.5625rem] leading-none text-sky-700 dark:text-sky-300">
                                               {Math.round(ctxOvr / 1000)}k
                                             </span>
                                           )}
                                         </div>
                                       </div>
 
-                                      {/* Row 2: Aligned role & modality toggles + reasoning dropdown */}
-                                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                                        <div className="flex items-center gap-0.5">
+                                      {/* Line 2: All role & modality quick actions + reasoning effort on a single compact row */}
+                                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                                        <div className="flex min-w-0 items-center gap-0.5">
                                           <button
                                             type="button"
                                             onClick={() => onToggleFavoriteModel?.(prov.id, modelId)}
@@ -2627,10 +2615,10 @@ export function SettingsDrawer({
                                                 : `Добавить ${modelId} в избранное`
                                             }
                                             title={fav ? 'Убрать из избранного' : 'Добавить в избранное'}
-                                            className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-amber-500 dark:hover:bg-slate-800"
+                                            className="inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded text-slate-400 transition-colors hover:bg-slate-100 hover:text-amber-500 dark:hover:bg-slate-800"
                                           >
                                             <Star
-                                              className={`h-3.5 w-3.5 ${
+                                              className={`h-3 w-3 ${
                                                 fav ? 'fill-amber-400 text-amber-400' : ''
                                               }`}
                                             />
@@ -2650,14 +2638,14 @@ export function SettingsDrawer({
                                                   ? 'Модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
                                                   : 'Сделать моделью по умолчанию на этом устройстве'
                                               }
-                                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                                              className={`inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded transition-colors ${
                                                 isDef
                                                   ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
                                                   : 'text-slate-400 hover:bg-slate-100 hover:text-sky-500 dark:hover:bg-slate-800'
                                               }`}
                                             >
                                               <Pin
-                                                className={`h-3.5 w-3.5 ${
+                                                className={`h-3 w-3 ${
                                                   isDef ? 'fill-sky-500/30 text-sky-600 dark:text-sky-400' : ''
                                                 }`}
                                               />
@@ -2679,13 +2667,13 @@ export function SettingsDrawer({
                                                   ? 'Модель распознавания речи (STT) по умолчанию на этом устройстве (нажмите чтобы сбросить)'
                                                   : 'Сделать моделью распознавания речи (STT / Whisper) по умолчанию на этом устройстве'
                                               }
-                                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                                              className={`inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded transition-colors ${
                                                 isStt
                                                   ? 'bg-teal-500/15 text-teal-600 dark:text-teal-400'
                                                   : 'text-slate-400 hover:bg-slate-100 hover:text-teal-500 dark:hover:bg-slate-800'
                                               }`}
                                             >
-                                              <AudioLines className="h-3.5 w-3.5" />
+                                              <AudioLines className="h-3 w-3" />
                                             </button>
                                           )}
                                           {onToggleDefaultOcrModel && (
@@ -2704,20 +2692,20 @@ export function SettingsDrawer({
                                                   ? 'OCR-модель по умолчанию на этом устройстве (нажмите чтобы сбросить)'
                                                   : 'Сделать OCR-моделью по умолчанию на этом устройстве'
                                               }
-                                              className={`inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition-colors ${
+                                              className={`inline-flex h-[22px] w-[22px] shrink-0 items-center justify-center rounded transition-colors ${
                                                 isOcr
                                                   ? 'bg-violet-500/15 text-violet-600 dark:text-violet-400'
                                                   : 'text-slate-400 hover:bg-slate-100 hover:text-violet-500 dark:hover:bg-slate-800'
                                               }`}
                                             >
-                                              <ScanText className="h-3.5 w-3.5" />
+                                              <ScanText className="h-3 w-3" />
                                             </button>
                                           )}
                                           {onUpdateModelModalityOverride && (
                                             <>
                                               <span
                                                 aria-hidden="true"
-                                                className="mx-1 h-4 w-px shrink-0 bg-slate-200 dark:bg-slate-700/80"
+                                                className="mx-0.5 h-3.5 w-px shrink-0 bg-slate-200 dark:bg-slate-700/80"
                                               />
                                               <div
                                                 role="group"
@@ -2767,7 +2755,7 @@ export function SettingsDrawer({
                                                           nextVal,
                                                         )
                                                       }
-                                                      className={`inline-flex h-6 w-6 items-center justify-center rounded-md border transition-colors ${
+                                                      className={`inline-flex h-[22px] w-[22px] items-center justify-center rounded border transition-colors ${
                                                         manualVal === true
                                                           ? 'border-teal-500/70 bg-teal-500/20 text-teal-800 dark:border-teal-400/60 dark:text-teal-200'
                                                           : manualVal === false
@@ -2795,7 +2783,7 @@ export function SettingsDrawer({
                                             ariaLabel={`Форсированный уровень рассуждения для ${modelId}`}
                                             title="Форсированный уровень рассуждения (reasoning_effort) для этой модели"
                                             searchPlaceholder="Уровень рассуждения…"
-                                            className="shrink-0 w-[132px]"
+                                            className="shrink-0 w-[118px]"
                                             options={[
                                               { value: '', label: 'Рассужд.: авто' },
                                               { value: 'none', label: 'Выкл (none)' },
@@ -2824,8 +2812,8 @@ export function SettingsDrawer({
                         );
                       })()}
 
-                      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-2.5 text-xs dark:border-slate-800/80">
-                        <label className="inline-flex items-center gap-2 text-slate-700 dark:text-slate-300">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2 text-[0.6875rem] dark:border-slate-800/80">
+                        <label className="inline-flex items-center gap-1.5 text-slate-700 dark:text-slate-300">
                           <input
                             type="checkbox"
                             checked={prov.allowParallel}
@@ -2837,13 +2825,13 @@ export function SettingsDrawer({
                                   : 1,
                               })
                             }
-                            className="h-4 w-4 rounded border-slate-300 accent-sky-600"
+                            className="h-3.5 w-3.5 rounded border-slate-300 accent-sky-600"
                           />
-                          Разрешить параллельные запросы
+                          Параллельные запросы
                         </label>
 
                         <div className="flex items-center gap-1.5">
-                          <span className="text-slate-500 dark:text-slate-400">Лимит слотов:</span>
+                          <span className="text-slate-500 dark:text-slate-400">Слоты:</span>
                           <input
                             type="number"
                             min={1}
@@ -2855,14 +2843,15 @@ export function SettingsDrawer({
                                 maxConcurrent: Math.max(1, Math.min(16, Number(e.target.value) || 1)),
                               })
                             }
-                            className="w-14 rounded border border-slate-300 bg-white px-2 py-1 text-center font-mono text-xs tabular-nums disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
+                            className="w-12 rounded border border-slate-300 bg-white px-1.5 py-0.5 text-center font-mono text-[0.6875rem] tabular-nums disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900"
                           />
                         </div>
                       </div>
                     </div>
                   );
                 })}
-              </div>
+                  </div>
+                </div>
 
               <form
                 onSubmit={(e) => {
@@ -3047,17 +3036,169 @@ export function SettingsDrawer({
           )}
 
           {section === 'search_mcp' && (
-            <div className="grid grid-cols-1 gap-5 lg:grid-cols-2 items-start text-xs">
-              {/* MCP Servers */}
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-semibold text-slate-800 dark:text-slate-200">
-                    MCP-серверы (HTTP/SSE и локальный stdio в Rust)
-                  </h3>
-                  <span className="font-mono text-[0.65625rem] text-slate-500">
-                    {mcpServers.filter((m) => m.enabled).length}/{mcpServers.length} вкл.
-                  </span>
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
+              {/* Built-in Tools & Skills + MCP Servers */}
+              <div className="space-y-4">
+                <div
+                  data-testid="builtin-tools-settings-card"
+                  className="space-y-2.5 rounded-xl border border-slate-200 bg-white/75 p-3 dark:border-slate-800 dark:bg-slate-900/60"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="font-semibold text-slate-900 dark:text-slate-100">
+                        Встроенные инструменты и навыки агента
+                      </h3>
+                      <p className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                        Управляют тем, какие встроенные возможности передаются моделям в системный промпт.
+                      </p>
+                    </div>
+                    <span className="shrink-0 rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[0.65625rem] text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                      {builtinToolsSummary.active}/{builtinToolsSummary.total} акт.
+                    </span>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                      <input
+                        type="checkbox"
+                        data-testid="settings-web-search-toggle"
+                        checked={Boolean(settings.webSearchEnabled)}
+                        onChange={(e) => onUpdateSettings({ webSearchEnabled: e.target.checked })}
+                        className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
+                      />
+                      <div>
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          Веб-поиск (web_search)
+                        </div>
+                        <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                          Позволяет чату и агенту искать актуальную документацию и факты в интернете (также переключается в строке ввода).
+                        </div>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                      <input
+                        type="checkbox"
+                        data-testid="office-document-tools-toggle"
+                        checked={settings.officeDocumentToolsEnabled !== false}
+                        onChange={(e) =>
+                          onUpdateSettings({ officeDocumentToolsEnabled: e.target.checked })
+                        }
+                        className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
+                      />
+                      <div>
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          PDF и офисные документы (DOCX, XLSX, PPTX, PDF, ODT/ODS/ODP, RTF, EPUB)
+                        </div>
+                        <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                          Чтение и генерация офисных файлов даже на локальных текстовых моделях. Парсеры подгружаются лениво; выключение убирает инструменты из промпта.
+                        </div>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                      <input
+                        type="checkbox"
+                        data-testid="allow-local-shell-toggle"
+                        checked={Boolean(settings.allowLocalShellTool)}
+                        onChange={(e) => onUpdateSettings({ allowLocalShellTool: e.target.checked })}
+                        className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
+                      />
+                      <div>
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          Локальный shell-инструмент project_run_command (opt-in)
+                        </div>
+                        <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                          По умолчанию выключено в пользу GitHub Actions CI. Ручной PTY-терминал и ваши /-команды доступны всегда.
+                        </div>
+                      </div>
+                    </label>
+                  </div>
+
+                  {/* Collapsible catalog of all built-in tools (collapsed by default) */}
+                  <div className="rounded-lg border border-slate-200/90 bg-slate-50/60 dark:border-slate-800 dark:bg-slate-950/35">
+                    <button
+                      type="button"
+                      data-testid="builtin-tools-catalog-toggle"
+                      aria-expanded={builtinToolsOpen}
+                      onClick={() => setBuiltinToolsOpen((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left transition-colors hover:bg-slate-100/80 dark:hover:bg-slate-800/50 rounded-lg"
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        {builtinToolsOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                        )}
+                        <span className="font-semibold text-slate-800 dark:text-slate-200">
+                          Список встроенных инструментов mwai
+                        </span>
+                      </div>
+                      <span className="shrink-0 text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                        {builtinToolsOpen ? 'Свернуть' : `Показать (${builtinToolsGroups.length} групп)`}
+                      </span>
+                    </button>
+
+                    {builtinToolsOpen && (
+                      <div
+                        data-testid="builtin-tools-catalog-body"
+                        className="space-y-2.5 border-t border-slate-200/80 p-2.5 dark:border-slate-800"
+                      >
+                        {builtinToolsGroups.map((group) => (
+                          <div key={group.id} className="space-y-1">
+                            <div className="flex flex-wrap items-baseline justify-between gap-1">
+                              <span className="text-[0.6875rem] font-semibold text-slate-800 dark:text-slate-200">
+                                {group.title}
+                              </span>
+                              <span className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                                {group.summary}
+                              </span>
+                            </div>
+                            <div className="divide-y divide-slate-200/60 rounded-md border border-slate-200/80 bg-white/80 dark:divide-slate-800/80 dark:border-slate-800 dark:bg-slate-900/70">
+                              {group.tools.map((tool) => (
+                                <div key={tool.name} className="px-2 py-1.5 space-y-0.5">
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <code className="break-all font-mono text-[0.65625rem] font-semibold text-sky-700 dark:text-sky-300">
+                                      {tool.name}
+                                    </code>
+                                    <span
+                                      className={`shrink-0 rounded px-1.5 py-0.5 text-[0.59375rem] font-medium ${
+                                        tool.availability === 'enabled'
+                                          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                          : tool.availability === 'policy'
+                                            ? 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
+                                            : 'bg-slate-200/80 text-slate-500 dark:bg-slate-800 dark:text-slate-400'
+                                      }`}
+                                    >
+                                      {tool.availability === 'enabled'
+                                        ? 'активен'
+                                        : tool.availability === 'policy'
+                                          ? tool.availabilityHint || 'по политике'
+                                          : tool.availabilityHint || 'выкл'}
+                                    </span>
+                                  </div>
+                                  <div className="text-[0.65625rem] leading-snug text-slate-600 dark:text-slate-400">
+                                    {tool.description}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <h3 className="font-semibold text-slate-800 dark:text-slate-200">
+                      MCP-серверы (HTTP/SSE и локальный stdio в Rust)
+                    </h3>
+                    <span className="font-mono text-[0.65625rem] text-slate-500">
+                      {mcpServers.filter((m) => m.enabled).length}/{mcpServers.length} вкл.
+                    </span>
+                  </div>
 
                 {mcpServers.map((mcp) => {
                   const probe = mcpProbes[mcp.id];
@@ -3412,13 +3553,19 @@ export function SettingsDrawer({
                     Добавить MCP
                   </button>
                 </form>
+                </div>
               </div>
 
-              {/* Slash Commands */}
+              {/* Slash Commands & Shell Scripts */}
               <div className="space-y-2.5">
-                <h3 className="font-semibold text-slate-800 dark:text-slate-200">
-                  Слэш-команды ({slashCommands.length})
-                </h3>
+                <div>
+                  <h3 className="font-semibold text-slate-800 dark:text-slate-200">
+                    Слэш-команды и shell-скрипты ({slashCommands.length})
+                  </h3>
+                  <p className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                    Быстрые /команды для ленты, PTY-панели проекта и запуска агентом.
+                  </p>
+                </div>
                 <div className="divide-y divide-slate-200/80 rounded-xl border border-slate-200 bg-white/75 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900/60">
                   {slashCommands.map((cmd) => {
                     const isEditingCmd = editingCmdKey === cmd.command;
@@ -3805,22 +3952,199 @@ export function SettingsDrawer({
 
           {section === 'agent_git' && (
             <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 items-start text-xs">
+              {/* Left column: Agent steps, LLM generation parameters, explorer filter & quick links */}
               <div className="space-y-4">
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white/55 px-3.5 py-2.5 dark:border-slate-800 dark:bg-slate-900/45">
-                  <div className="min-w-0 flex-1 text-[0.6875rem] text-slate-600 dark:text-slate-300">
-                    Основные папки (чаты, контексты проектов, база знаний Watch) вынесены в раздел{' '}
-                    <strong className="text-slate-900 dark:text-slate-100">«Система»</strong>.
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        Лимит шагов автономного агента
+                      </div>
+                      <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                        В режиме «Без лимита» агент доводит сложные задачи и релизы до финала (защищён от циклов).
+                      </div>
+                    </div>
+                    <AnimatedSelect<string>
+                      value={
+                        settings.unlimitedAgentSteps
+                          ? 'unlimited'
+                          : String(clampAgentMaxSteps(settings.maxAgentSteps))
+                      }
+                      onChange={(val) => {
+                        if (val === 'unlimited') {
+                          onUpdateSettings({ unlimitedAgentSteps: true });
+                        } else {
+                          onUpdateSettings({
+                            unlimitedAgentSteps: false,
+                            maxAgentSteps: clampAgentMaxSteps(Number(val)),
+                          });
+                        }
+                      }}
+                      ariaLabel="Лимит шагов агента"
+                      size="sm"
+                      className="w-36 shrink-0"
+                      options={[
+                        { value: 'unlimited', label: 'Без лимита' },
+                        { value: '15', label: '15 шагов' },
+                        { value: '25', label: '25 шагов' },
+                        { value: '40', label: '40 шагов' },
+                        { value: '60', label: '60 шагов' },
+                        { value: '80', label: '80 шагов' },
+                        { value: '120', label: '120 шагов' },
+                      ]}
+                    />
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => setSection('system')}
-                    className="shrink-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                  >
-                    Открыть «Система»
-                  </button>
                 </div>
 
-                {/* Git identity & Forge service settings */}
+                {/* LLM Generation parameters + Auto-compaction */}
+                <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Параметры генерации LLM и авто-компактификация
+                    </div>
+                    <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                      Пустые поля используют стандартные настройки модели/сервера.
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                    <label className="space-y-1">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                        Temperature
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0}
+                        max={2}
+                        placeholder="авто"
+                        value={settings.generationParams?.temperature ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          onUpdateSettings({
+                            generationParams: {
+                              ...settings.generationParams,
+                              temperature: raw === '' ? undefined : Math.max(0, Math.min(2, Number(raw))),
+                            },
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                        Top-P
+                      </span>
+                      <input
+                        type="number"
+                        step="0.05"
+                        min={0.05}
+                        max={1}
+                        placeholder="авто"
+                        value={settings.generationParams?.topP ?? ''}
+                        onChange={(e) => {
+                          const raw = e.target.value.trim();
+                          onUpdateSettings({
+                            generationParams: {
+                              ...settings.generationParams,
+                              topP: raw === '' ? undefined : Math.max(0.05, Math.min(1, Number(raw))),
+                            },
+                          });
+                        }}
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                        Max tokens
+                      </span>
+                      <DeferredNumberInput
+                        step={256}
+                        min={256}
+                        max={131072}
+                        fallback={4096}
+                        allowEmpty
+                        placeholder="авто"
+                        value={settings.generationParams?.maxTokens ?? undefined}
+                        testId="settings-max-tokens-input"
+                        onCommit={(next) =>
+                          onUpdateSettings({
+                            generationParams: {
+                              ...settings.generationParams,
+                              maxTokens: next,
+                            },
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                    <label className="space-y-1">
+                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                        Авто-сжатие %
+                      </span>
+                      <DeferredNumberInput
+                        min={55}
+                        max={95}
+                        fallback={78}
+                        value={settings.autoCompactThresholdPct ?? 78}
+                        testId="settings-auto-compact-input"
+                        onCommit={(next) =>
+                          onUpdateSettings({
+                            autoCompactThresholdPct: next ?? 78,
+                          })
+                        }
+                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                      />
+                    </label>
+                  </div>
+                </div>
+
+                <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50">
+                  <input
+                    type="checkbox"
+                    data-testid="show-gitignored-files-toggle"
+                    checked={Boolean(settings.showGitignoredFiles)}
+                    onChange={(e) => onUpdateSettings({ showGitignoredFiles: e.target.checked })}
+                    className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
+                  />
+                  <div>
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Показывать файлы из .gitignore в дереве проекта
+                    </div>
+                    <div className="mt-0.5 text-slate-500 dark:text-slate-400">
+                      По умолчанию скрыты, чтобы не засорять дерево файлов и контекст агента
+                      временными папками, сборками и кэшами.
+                    </div>
+                  </div>
+                </label>
+
+                <div className="space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 text-[0.6875rem] leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
+                  <div>
+                    Инструменты агента (веб-поиск, PDF/офисные документы, локальный shell, MCP и{' '}
+                    <code className="font-mono">/-команды</code>) собраны в разделе{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">«Инструменты, MCP и команды»</strong>, а пути к папкам — в{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">«Система»</strong>. Индивидуальные параметры проекта открываются кнопкой «Настройки» в его шапке.
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setSection('search_mcp')}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      Инструменты, MCP и команды
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSection('system')}
+                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      Открыть «Система»
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {/* Right column: Git identity & Forge service settings */}
+              <div className="space-y-4">
                 <div
                   data-testid="git-forge-settings-card"
                   className="space-y-3 rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50"
@@ -3978,555 +4302,6 @@ export function SettingsDrawer({
                     </div>
                   )}
                 </div>
-
-                <div className="rounded-xl border border-slate-200 bg-white/60 p-3 dark:border-slate-800 dark:bg-slate-900/50 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <div className="font-semibold text-slate-900 dark:text-slate-100">
-                        Лимит шагов автономного агента
-                      </div>
-                      <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                        В режиме «Без лимита» агент доводит сложные задачи и релизы до финала (защищён от циклов).
-                      </div>
-                    </div>
-                    <AnimatedSelect<string>
-                      value={
-                        settings.unlimitedAgentSteps
-                          ? 'unlimited'
-                          : String(clampAgentMaxSteps(settings.maxAgentSteps))
-                      }
-                      onChange={(val) => {
-                        if (val === 'unlimited') {
-                          onUpdateSettings({ unlimitedAgentSteps: true });
-                        } else {
-                          onUpdateSettings({
-                            unlimitedAgentSteps: false,
-                            maxAgentSteps: clampAgentMaxSteps(Number(val)),
-                          });
-                        }
-                      }}
-                      ariaLabel="Лимит шагов агента"
-                      size="sm"
-                      className="w-36 shrink-0"
-                      options={[
-                        { value: 'unlimited', label: 'Без лимита' },
-                        { value: '15', label: '15 шагов' },
-                        { value: '25', label: '25 шагов' },
-                        { value: '40', label: '40 шагов' },
-                        { value: '60', label: '60 шагов' },
-                        { value: '80', label: '80 шагов' },
-                        { value: '120', label: '120 шагов' },
-                      ]}
-                    />
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5 text-[0.6875rem] leading-relaxed text-slate-600 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-400">
-                  Раздел содержит только общие параметры приложения. Индивидуальные настройки проекта (папка,{' '}
-                  <code className="font-mono">--git-dir</code>, удалённый репозиторий, доверенный авто-релиз Git и Watch) и системный промпт чата открываются кнопкой{' '}
-                  <strong className="text-slate-800 dark:text-slate-200">«Настройки»</strong> в верхней панели самого проекта или чата.
-                </div>
-
-                <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                  <input
-                    type="checkbox"
-                    checked={settings.allowLocalShellTool}
-                    onChange={(e) => onUpdateSettings({ allowLocalShellTool: e.target.checked })}
-                    className="mt-0.5 h-4 w-4 accent-sky-600"
-                  />
-                  <div>
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      Разрешить локальный инструмент project_run_command (opt-in)
-                    </div>
-                    <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                      По умолчанию выключено в пользу GitHub Actions CI. Встроенный PTY-терминал
-                      всегда доступен пользователю вручную.
-                    </div>
-                  </div>
-                </label>
-
-                <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                  <input
-                    type="checkbox"
-                    data-testid="office-document-tools-toggle"
-                    checked={settings.officeDocumentToolsEnabled !== false}
-                    onChange={(e) =>
-                      onUpdateSettings({ officeDocumentToolsEnabled: e.target.checked })
-                    }
-                    className="mt-0.5 h-4 w-4 accent-sky-600"
-                  />
-                  <div>
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      Инструменты PDF и офисных документов (DOCX, XLSX, PPTX, PDF, ODT/ODS/ODP, RTF, EPUB)
-                    </div>
-                    <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                      Позволяет агенту и чату читать и генерировать офисные файлы даже на текстовых
-                      локальных моделях. Парсеры PDF подгружаются лениво только при обращении и не
-                      нагружают старт программы; выключение полностью убирает эти инструменты из промпта.
-                    </div>
-                  </div>
-                </label>
-
-                <label className="flex items-start gap-2.5 rounded-xl border border-slate-200 p-3 dark:border-slate-800">
-                  <input
-                    type="checkbox"
-                    data-testid="show-gitignored-files-toggle"
-                    checked={Boolean(settings.showGitignoredFiles)}
-                    onChange={(e) => onUpdateSettings({ showGitignoredFiles: e.target.checked })}
-                    className="mt-0.5 h-4 w-4 accent-sky-600"
-                  />
-                  <div>
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      Показывать файлы из .gitignore в дереве проекта
-                    </div>
-                    <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                      По умолчанию скрыты, чтобы не засорять дерево файлов и контекст агента
-                      временными папками, сборками и кэшами.
-                    </div>
-                  </div>
-                </label>
-
-                {/* LLM Generation parameters + Auto-compaction */}
-                <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
-                  <div>
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      Параметры генерации LLM и авто-компактификация
-                    </div>
-                    <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                      Пустые поля используют стандартные настройки модели/сервера.
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                    <label className="space-y-1">
-                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                        Temperature
-                      </span>
-                      <input
-                        type="number"
-                        step="0.05"
-                        min={0}
-                        max={2}
-                        placeholder="авто"
-                        value={settings.generationParams?.temperature ?? ''}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          onUpdateSettings({
-                            generationParams: {
-                              ...settings.generationParams,
-                              temperature: raw === '' ? undefined : Math.max(0, Math.min(2, Number(raw))),
-                            },
-                          });
-                        }}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                        Top-P
-                      </span>
-                      <input
-                        type="number"
-                        step="0.05"
-                        min={0.05}
-                        max={1}
-                        placeholder="авто"
-                        value={settings.generationParams?.topP ?? ''}
-                        onChange={(e) => {
-                          const raw = e.target.value.trim();
-                          onUpdateSettings({
-                            generationParams: {
-                              ...settings.generationParams,
-                              topP: raw === '' ? undefined : Math.max(0.05, Math.min(1, Number(raw))),
-                            },
-                          });
-                        }}
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                        Max tokens
-                      </span>
-                      <DeferredNumberInput
-                        step={256}
-                        min={256}
-                        max={131072}
-                        fallback={4096}
-                        allowEmpty
-                        placeholder="авто"
-                        value={settings.generationParams?.maxTokens ?? undefined}
-                        testId="settings-max-tokens-input"
-                        onCommit={(next) =>
-                          onUpdateSettings({
-                            generationParams: {
-                              ...settings.generationParams,
-                              maxTokens: next,
-                            },
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                        Авто-сжатие %
-                      </span>
-                      <DeferredNumberInput
-                        min={55}
-                        max={95}
-                        fallback={78}
-                        value={settings.autoCompactThresholdPct ?? 78}
-                        testId="settings-auto-compact-input"
-                        onCommit={(next) =>
-                          onUpdateSettings({
-                            autoCompactThresholdPct: next ?? 78,
-                          })
-                        }
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                  </div>
-                </div>
-
-              </div>
-
-              {/* User custom shell commands section ("как в Godot версии") */}
-              <div className="space-y-3 rounded-xl border border-slate-200 bg-white/65 p-3.5 dark:border-slate-800 dark:bg-slate-900/55">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-semibold text-slate-900 dark:text-slate-100">
-                      Пользовательские shell-команды ({customShellCommands.length})
-                    </h3>
-                    <p className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                      Доступны для быстрого запуска в панели PTY проекта и через /команду в ленте.
-                    </p>
-                  </div>
-                </div>
-
-                {customShellCommands.length > 0 && (
-                  <div className="divide-y divide-slate-200/80 rounded-lg border border-slate-200 bg-white/80 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-950/60">
-                    {customShellCommands.map((cmd) => {
-                      const fullCmd = slashCommands.find((c) => c.command === cmd.command);
-                      const isEditingAgentCmd = editingCmdKey === `agent:${cmd.command}`;
-                      return (
-                        <div key={cmd.command} className="px-3 py-2">
-                          {isEditingAgentCmd && fullCmd ? (
-                            <form
-                              onSubmit={(e) => {
-                                e.preventDefault();
-                                const cleanShell = editCmdScript
-                                  .trim()
-                                  .replace(/^(?:sh|shell|cmd):/i, '')
-                                  .trim();
-                                const scriptValue = cleanShell ? `sh:${cleanShell}` : '';
-                                const err = validateSlashCommandDraft(
-                                  {
-                                    command: editCmdName,
-                                    description: editCmdDesc.trim() || cleanShell,
-                                    script: scriptValue,
-                                  },
-                                  slashCommands,
-                                  fullCmd.command,
-                                );
-                                if (err) {
-                                  setEditCmdError(err);
-                                  return;
-                                }
-                                onUpdateSlashCommand(fullCmd.command, {
-                                  command: normalizeSlashCommandName(editCmdName),
-                                  description: editCmdDesc.trim() || cleanShell,
-                                  category: 'custom',
-                                  runOnStartup: editCmdStartup,
-                                  agentAvailable: editCmdAgentAvailable,
-                                  executionMode: editCmdExecutionMode,
-                                  script: scriptValue,
-                                });
-                                setEditingCmdKey(null);
-                                setEditCmdError(null);
-                              }}
-                              className="space-y-2"
-                            >
-                              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                                <input
-                                  type="text"
-                                  value={editCmdName}
-                                  onChange={(e) => setEditCmdName(e.target.value)}
-                                  aria-label="Редактировать алиас shell-команды"
-                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                                />
-                                <AutoGrowTextarea
-                                  minRows={1}
-                                  maxHeightPx={120}
-                                  value={editCmdDesc}
-                                  onChange={(e) => setEditCmdDesc(e.target.value)}
-                                  aria-label="Редактировать описание shell-команды"
-                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-900"
-                                />
-                              </div>
-                              <AutoGrowTextarea
-                                minRows={2}
-                                maxHeightPx={240}
-                                value={editCmdScript}
-                                onChange={(e) => setEditCmdScript(e.target.value)}
-                                aria-label="Редактировать текст shell-команды"
-                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                              />
-                              <div className="flex flex-wrap items-center gap-3 text-[0.6875rem] text-slate-700 dark:text-slate-300">
-                                <label className="flex items-center gap-1.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={editCmdStartup}
-                                    onChange={(e) => setEditCmdStartup(e.target.checked)}
-                                    className="h-3.5 w-3.5 mwai-accent-checkbox"
-                                  />
-                                  Автозапуск
-                                </label>
-                                <label className="flex items-center gap-1.5">
-                                  <input
-                                    type="checkbox"
-                                    checked={editCmdAgentAvailable}
-                                    onChange={(e) => setEditCmdAgentAvailable(e.target.checked)}
-                                    className="h-3.5 w-3.5 mwai-accent-checkbox"
-                                  />
-                                  Доступна агенту
-                                </label>
-                                <div className="w-48">
-                                  <AnimatedSelect<SlashCommandExecutionMode>
-                                    value={editCmdExecutionMode}
-                                    onChange={setEditCmdExecutionMode}
-                                    ariaLabel="Режим выполнения shell-команды"
-                                    size="sm"
-                                    options={[
-                                      { value: 'background', label: 'В фоне (PTY + ответ в чате)' },
-                                      { value: 'terminal', label: 'В терминале (отдельное окно + PTY)' },
-                                    ]}
-                                  />
-                                </div>
-                              </div>
-                              {editCmdError && (
-                                <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">
-                                  {editCmdError}
-                                </div>
-                              )}
-                              <div className="flex items-center gap-2">
-                                <button
-                                  type="submit"
-                                  className="rounded-lg mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold"
-                                >
-                                  Сохранить
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setEditingCmdKey(null);
-                                    setEditCmdError(null);
-                                  }}
-                                  className="rounded-lg border border-slate-300 px-2.5 py-1 text-[0.6875rem] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
-                                >
-                                  Отмена
-                                </button>
-                              </div>
-                            </form>
-                          ) : (
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="min-w-0 flex-1">
-                                <div className="flex flex-wrap items-center gap-1.5">
-                                  <span className="font-mono font-semibold text-sky-700 dark:text-sky-400">
-                                    {cmd.command}
-                                  </span>
-                                  {fullCmd?.agentAvailable && (
-                                    <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-sky-700 dark:text-sky-300">
-                                      для агента
-                                    </span>
-                                  )}
-                                  {fullCmd?.executionMode === 'terminal' && (
-                                    <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-violet-700 dark:text-violet-300">
-                                      PTY
-                                    </span>
-                                  )}
-                                  {cmd.runOnStartup && (
-                                    <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-700 dark:text-amber-300">
-                                      автостарт
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="line-clamp-2 whitespace-pre-wrap break-words font-mono text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                                  $ {cmd.shellScript}
-                                </div>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-1">
-                                <button
-                                  type="button"
-                                  onClick={() => onRunSlashCommand(cmd.command)}
-                                  className="inline-flex items-center gap-1 rounded-md border border-slate-300 px-2 py-1 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-                                >
-                                  <Play className="h-3 w-3" />
-                                  Запуск
-                                </button>
-                                {fullCmd && (
-                                  <button
-                                    type="button"
-                                    aria-label={`Редактировать shell-команду ${cmd.command}`}
-                                    title="Редактировать"
-                                    onClick={() => {
-                                      setEditingCmdKey(`agent:${fullCmd.command}`);
-                                      setEditCmdKind('shell');
-                                      setEditCmdName(fullCmd.command);
-                                      setEditCmdDesc(fullCmd.description);
-                                      setEditCmdScript(cmd.shellScript);
-                                      setEditCmdStartup(Boolean(fullCmd.runOnStartup));
-                                      setEditCmdAgentAvailable(Boolean(fullCmd.agentAvailable));
-                                      setEditCmdExecutionMode(
-                                        fullCmd.executionMode === 'terminal' ? 'terminal' : 'background',
-                                      );
-                                      setEditCmdError(null);
-                                    }}
-                                    className="rounded-md p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                                  >
-                                    <Pencil className="h-3.5 w-3.5" />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  aria-label={`Удалить shell-команду ${cmd.command}`}
-                                  onClick={() => onDeleteSlashCommand(cmd.command)}
-                                  className="rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    const cleanShell = agentCmdShell
-                      .trim()
-                      .replace(/^(?:sh|shell|cmd):/i, '')
-                      .trim();
-                    const alias =
-                      agentCmdAlias.trim() ||
-                      `/${cleanShell
-                        .toLowerCase()
-                        .replace(/[^a-z0-9]+/g, '-')
-                        .replace(/^-+|-+$/g, '')
-                        .slice(0, 20)}`;
-                    const scriptValue = cleanShell ? `sh:${cleanShell}` : '';
-                    const err = validateSlashCommandDraft(
-                      {
-                        command: alias,
-                        description: agentCmdDesc.trim() || cleanShell,
-                        script: scriptValue,
-                      },
-                      slashCommands,
-                    );
-                    if (err) {
-                      setAgentCmdError(err);
-                      return;
-                    }
-                    onAddSlashCommand({
-                      command: normalizeSlashCommandName(alias),
-                      description: agentCmdDesc.trim() || cleanShell,
-                      category: 'custom',
-                      runOnStartup: agentCmdStartup,
-                      agentAvailable: agentCmdAgentAvailable,
-                      executionMode: agentCmdExecutionMode,
-                      script: scriptValue,
-                    });
-                    setAgentCmdAlias('');
-                    setAgentCmdShell('');
-                    setAgentCmdDesc('');
-                    setAgentCmdStartup(false);
-                    setAgentCmdAgentAvailable(true);
-                    setAgentCmdExecutionMode('background');
-                    setAgentCmdError(null);
-                  }}
-                  className="space-y-2 rounded-lg border border-dashed border-slate-300 p-2.5 dark:border-slate-700"
-                >
-                  <div className="font-semibold text-slate-800 dark:text-slate-200">
-                    + Добавить shell-команду
-                  </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <input
-                      type="text"
-                      value={agentCmdAlias}
-                      onChange={(e) => setAgentCmdAlias(e.target.value)}
-                      placeholder="/build (алиас)"
-                      aria-label="Алиас shell-команды в разделе Агент"
-                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                    />
-                    <AutoGrowTextarea
-                      minRows={1}
-                      maxHeightPx={120}
-                      value={agentCmdDesc}
-                      onChange={(e) => setAgentCmdDesc(e.target.value)}
-                      placeholder="Краткое описание"
-                      aria-label="Описание shell-команды в разделе Агент"
-                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
-                    />
-                  </div>
-                  <AutoGrowTextarea
-                    minRows={2}
-                    maxHeightPx={240}
-                    value={agentCmdShell}
-                    onChange={(e) => setAgentCmdShell(e.target.value)}
-                    placeholder="cargo check --workspace\nnpm run test"
-                    aria-label="Текст shell-команды"
-                    className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                  />
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-3">
-                      <label className="flex items-center gap-1.5 text-[0.6875rem] text-slate-700 dark:text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={agentCmdStartup}
-                          onChange={(e) => setAgentCmdStartup(e.target.checked)}
-                          className="h-4 w-4 mwai-accent-checkbox"
-                        />
-                        При запуске
-                      </label>
-                      <label className="flex items-center gap-1.5 text-[0.6875rem] text-slate-700 dark:text-slate-300">
-                        <input
-                          type="checkbox"
-                          checked={agentCmdAgentAvailable}
-                          onChange={(e) => setAgentCmdAgentAvailable(e.target.checked)}
-                          className="h-4 w-4 mwai-accent-checkbox"
-                        />
-                        Доступна агенту
-                      </label>
-                      <div className="w-48">
-                        <AnimatedSelect<SlashCommandExecutionMode>
-                          value={agentCmdExecutionMode}
-                          onChange={setAgentCmdExecutionMode}
-                          ariaLabel="Режим выполнения новой shell-команды"
-                          size="sm"
-                          options={[
-                            { value: 'background', label: 'В фоне (PTY + ответ в чате)' },
-                            { value: 'terminal', label: 'В терминале (отдельное окно + PTY)' },
-                          ]}
-                        />
-                      </div>
-                    </div>
-                    <button
-                      type="submit"
-                      className="inline-flex items-center gap-1 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold"
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      Сохранить команду
-                    </button>
-                  </div>
-                  {agentCmdError && (
-                    <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">
-                      {agentCmdError}
-                    </div>
-                  )}
-                </form>
               </div>
             </div>
           )}
@@ -5746,7 +5521,7 @@ export function SettingsDrawer({
                       <div className="mb-2 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                         Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
                       </div>
-                      <div className="grid grid-cols-1 gap-1.5 text-[0.6875rem] sm:grid-cols-2">
+                      <div className="grid grid-cols-1 gap-1.5 text-[0.6875rem]">
                         {[
                           ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
                           ['Ctrl+N / Т', 'Создать новый чат'],
@@ -5757,10 +5532,10 @@ export function SettingsDrawer({
                         ].map(([combo, desc]) => (
                           <div
                             key={combo}
-                            className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
+                            className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
                           >
-                            <span className="text-slate-600 dark:text-slate-400">{desc}</span>
-                            <kbd className="shrink-0 rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                            <span className="min-w-0 text-slate-600 dark:text-slate-400">{desc}</span>
+                            <kbd className="max-w-full shrink-0 whitespace-nowrap rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
                               {combo}
                             </kbd>
                           </div>
@@ -5945,41 +5720,49 @@ export function SettingsDrawer({
                 </div>
 
                 {hostPersistentToken && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50/80 px-2.5 py-2 font-mono text-[0.6875rem] dark:border-slate-800 dark:bg-slate-950/70">
-                    <div className="min-w-0 flex-1 truncate text-slate-800 dark:text-slate-200">
-                      Постоянный токен: <strong data-testid="remote-host-token-value">{hostPersistentToken}</strong>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(hostPersistentToken);
-                          setTokenCopied(true);
-                          setTimeout(() => setTokenCopied(false), 1600);
-                        }}
-                        data-testid="remote-host-copy-token-btn"
-                        className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-sans text-[0.625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-                      >
-                        <Copy className="h-3 w-3" />
-                        {tokenCopied ? 'Скопировано' : 'Копировать'}
-                      </button>
-                      {onRegenerateRemoteHostToken && (
+                  <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/80 px-3 py-2.5 dark:border-slate-800 dark:bg-slate-950/70">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[0.6875rem] font-semibold text-slate-600 dark:text-slate-400">
+                        Постоянный токен
+                      </span>
+                      <div className="flex shrink-0 flex-wrap items-center gap-1.5">
                         <button
                           type="button"
-                          disabled={remoteRegeneratingToken || remoteHostBusy}
-                          onClick={async () => {
-                            setRemoteRegeneratingToken(true);
-                            try {
-                              await onRegenerateRemoteHostToken();
-                            } finally {
-                              setRemoteRegeneratingToken(false);
-                            }
+                          onClick={() => {
+                            void navigator.clipboard?.writeText(hostPersistentToken);
+                            setTokenCopied(true);
+                            setTimeout(() => setTokenCopied(false), 1600);
                           }}
-                          className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-sans text-[0.625rem] font-semibold text-amber-800 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-200"
+                          data-testid="remote-host-copy-token-btn"
+                          className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 font-sans text-[0.625rem] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                         >
-                          {remoteRegeneratingToken ? 'Смена…' : 'Сменить токен'}
+                          <Copy className="h-3 w-3" />
+                          {tokenCopied ? 'Скопировано' : 'Копировать'}
                         </button>
-                      )}
+                        {onRegenerateRemoteHostToken && (
+                          <button
+                            type="button"
+                            disabled={remoteRegeneratingToken || remoteHostBusy}
+                            onClick={async () => {
+                              setRemoteRegeneratingToken(true);
+                              try {
+                                await onRegenerateRemoteHostToken();
+                              } finally {
+                                setRemoteRegeneratingToken(false);
+                              }
+                            }}
+                            className="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-sans text-[0.625rem] font-semibold text-amber-800 hover:bg-amber-500/20 disabled:opacity-50 dark:text-amber-200"
+                          >
+                            {remoteRegeneratingToken ? 'Смена…' : 'Сменить токен'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div
+                      data-testid="remote-host-token-value"
+                      className="select-all break-all rounded-md border border-slate-200/80 bg-white/80 px-2.5 py-1.5 font-mono text-[0.6875rem] font-semibold text-slate-800 dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-100"
+                    >
+                      {hostPersistentToken}
                     </div>
                   </div>
                 )}

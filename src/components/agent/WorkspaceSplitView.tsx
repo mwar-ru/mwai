@@ -518,6 +518,7 @@ export function FeedPaneHeaderBar({
   canClose = false,
   showReset,
   tierLabel,
+  analyticsSlot,
   onSplitHorizontal,
   onSplitVertical,
   onClose,
@@ -530,6 +531,7 @@ export function FeedPaneHeaderBar({
   canClose?: boolean;
   showReset: boolean;
   tierLabel?: string;
+  analyticsSlot?: React.ReactNode;
   onSplitHorizontal: () => void;
   onSplitVertical: () => void;
   onClose?: () => void;
@@ -542,7 +544,7 @@ export function FeedPaneHeaderBar({
   return (
     <div
       data-testid="feed-split-toolbar"
-      className="flex h-8 min-h-8 shrink-0 items-center justify-between gap-2 border-b border-slate-300/70 bg-slate-100/55 px-2 text-[0.71875rem] dark:border-slate-800 dark:bg-slate-950/60"
+      className="@container flex h-8 min-h-8 shrink-0 items-center justify-between gap-2 border-b border-slate-300/70 bg-slate-100/55 px-2 text-[0.71875rem] dark:border-slate-800 dark:bg-slate-950/60"
     >
       <div className="flex min-w-0 items-center gap-1.5 font-semibold text-slate-700 dark:text-slate-200">
         {onChangePanel ? (
@@ -605,7 +607,7 @@ export function FeedPaneHeaderBar({
                 </button>
               ))}
             </PortalPopover>
-            <span className="hidden truncate font-normal text-slate-500 sm:inline dark:text-slate-400">
+            <span className="hidden truncate font-normal text-slate-500 @[560px]:inline dark:text-slate-400">
               · {projectName}
             </span>
           </>
@@ -616,13 +618,18 @@ export function FeedPaneHeaderBar({
           <span
             data-testid="workspace-width-tier-chip"
             title="Активный пресет раскладки для текущей ширины рабочей области"
-            className="hidden shrink-0 rounded border border-slate-300/75 bg-white/70 px-1 py-0 text-[0.59375rem] font-medium text-slate-500 md:inline dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-400"
+            className="hidden shrink-0 rounded border border-slate-300/75 bg-white/70 px-1 py-0 text-[0.59375rem] font-medium text-slate-500 @[700px]:inline dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-400"
           >
             {tierLabel}
           </span>
         )}
       </div>
-      <div className="flex shrink-0 items-center gap-1">
+      <div className="flex shrink-0 items-center gap-1.5">
+        {analyticsSlot && (
+          <div data-testid="feed-header-analytics" className="shrink-0">
+            {analyticsSlot}
+          </div>
+        )}
         <button
           type="button"
           data-testid="split-pane-horizontal-feed"
@@ -636,7 +643,7 @@ export function FeedPaneHeaderBar({
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
         >
           <Columns2 className="h-3 w-3" />
-          <span className="hidden sm:inline">+ Столбец</span>
+          <span className="hidden @[620px]:inline">+ Столбец</span>
         </button>
         <button
           type="button"
@@ -651,7 +658,7 @@ export function FeedPaneHeaderBar({
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
         >
           <Rows2 className="h-3 w-3" />
-          <span className="hidden sm:inline">+ Строка</span>
+          <span className="hidden @[620px]:inline">+ Строка</span>
         </button>
         {showReset && onResetLayout && (
           <button

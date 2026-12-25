@@ -22,6 +22,7 @@ interface ScopeAnalyticsControlProps {
   providerContextLength?: number;
   modelCapabilityContextLength?: number;
   activeModelLabel?: string;
+  compact?: boolean;
   onUpdateContextLimitOverride?: (limit: number | null) => void;
 }
 
@@ -37,6 +38,7 @@ export function ScopeAnalyticsControl({
   providerContextLength,
   modelCapabilityContextLength,
   activeModelLabel,
+  compact = false,
   onUpdateContextLimitOverride,
 }: ScopeAnalyticsControlProps) {
   const [open, setOpen] = useState(false);
@@ -74,7 +76,7 @@ export function ScopeAnalyticsControl({
   };
 
   return (
-    <div className="relative flex items-center min-w-0">
+    <div className="relative flex items-center shrink-0">
       <button
         ref={triggerRef}
         type="button"
@@ -83,10 +85,14 @@ export function ScopeAnalyticsControl({
         aria-label="Статистика контекста и текущей задачи"
         title={`Контекст: ${contextUsage.usedTokens.toLocaleString('ru-RU')} / ${contextUsage.contextLimit.toLocaleString('ru-RU')} (${contextUsage.usedPct}%) · До сжатия: ${contextUsage.tokensUntilCompact.toLocaleString('ru-RU')} ток.`}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex h-8 sm:h-7 shrink-0 items-center gap-1 rounded-lg border px-1.5 sm:px-2 text-[0.71875rem] transition-colors whitespace-nowrap ${
+        className={`inline-flex shrink-0 items-center gap-1 rounded-md border transition-colors whitespace-nowrap tabular-nums ${
+          compact
+            ? 'h-6 px-1.5 text-[0.6875rem]'
+            : 'h-8 sm:h-7 px-1.5 sm:px-2 text-[0.71875rem]'
+        } ${
           open
             ? 'mwai-accent-soft'
-            : 'border-slate-400/35 bg-white/30 text-slate-700 hover:bg-white/55 dark:border-slate-700/75 dark:bg-slate-900/55 dark:text-slate-200 dark:hover:bg-slate-800/75'
+            : 'border-slate-400/35 bg-white/45 text-slate-700 hover:bg-white/75 dark:border-slate-700/75 dark:bg-slate-900/65 dark:text-slate-200 dark:hover:bg-slate-800/80'
         }`}
       >
         <span
@@ -95,22 +101,19 @@ export function ScopeAnalyticsControl({
             isStreaming ? 'mwai-accent-dot animate-pulse' : statusBarClass
           }`}
         />
-        <span className="hidden lg:inline font-mono font-semibold tabular-nums">
+        <span className="hidden @[420px]:inline-block min-w-[9.5ch] text-right font-mono font-semibold tabular-nums">
           {formatTokenCountCompact(contextUsage.usedTokens)}/{formatTokenCountCompact(contextUsage.contextLimit)}
         </span>
         <span
           data-testid="scope-context-pct"
-          className={`font-mono font-semibold tabular-nums ${statusTextClass}`}
+          className={`inline-block min-w-[3.4ch] text-right font-mono font-semibold tabular-nums ${statusTextClass}`}
         >
           {contextUsage.usedPct}%
-        </span>
-        <span className="hidden 2xl:inline text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-          · до сжатия {formatTokenCountCompact(contextUsage.tokensUntilCompact)}
         </span>
         {showElapsed && (
           <span
             data-testid="scope-task-timer"
-            className={`hidden md:inline-flex items-center gap-0.5 font-mono tabular-nums ${
+            className={`inline-flex items-center gap-0.5 font-mono tabular-nums ${
               isStreaming
                 ? 'mwai-accent-text font-semibold'
                 : 'text-slate-500 dark:text-slate-400'
@@ -120,7 +123,9 @@ export function ScopeAnalyticsControl({
               ·
             </span>
             <Clock className="h-3 w-3 shrink-0" />
-            <span>{formatElapsedCompact(taskStats.elapsedMs)}</span>
+            <span className="inline-block min-w-[6.2ch] text-right tabular-nums">
+              {formatElapsedCompact(taskStats.elapsedMs)}
+            </span>
           </span>
         )}
         <ChevronDown

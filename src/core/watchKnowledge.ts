@@ -982,6 +982,20 @@ export function formatPlanMarkdown(projectName: string, plan: ProjectTaskPlan | 
             : '[ ]';
     const note = step.aiNote ? ` — _${step.aiNote}_` : '';
     lines.push(`- ${box} **${step.id}**: ${step.title} (\`${step.status}\`)${note}`);
+    if (step.substeps && step.substeps.length > 0) {
+      for (const sub of step.substeps) {
+        const subBox =
+          sub.status === 'done'
+            ? '[x]'
+            : sub.status === 'in_progress'
+              ? '[-]'
+              : sub.status === 'blocked'
+                ? '[!]'
+                : '[ ]';
+        const subNote = sub.aiNote ? ` — _${sub.aiNote}_` : '';
+        lines.push(`  - ${subBox} **${sub.id}**: ${sub.title} (\`${sub.status}\`)${subNote}`);
+      }
+    }
   }
   if (plan.comments.length > 0) {
     lines.push('', '## Комментарии');

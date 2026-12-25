@@ -9,6 +9,8 @@ import {
   isAgentToolAllowed,
   isProviderLocked,
   normalizeKeepAwakeMode,
+  parseStoredKeepAwakeMode,
+  resolveHydratedKeepAwakeMode,
   shouldKeepAwake,
 } from './concurrency';
 import type { ActiveRequestSlot, ProjectSession, ProviderConfig } from '../types/mwai';
@@ -234,4 +236,53 @@ test('agent Plan policy strictly blocks mutating tools', () => {
   assert.equal(isAgentToolAllowed('plan', 'git_push'), false);
   assert.equal(isAgentToolAllowed('build', 'project_write_file'), true);
   assert.equal(isAgentToolAllowed('auto', 'git_push'), true);
+});
+
+test('keep-awake hydration prefers saved backend and dedicated local mode over stale workspace fallback', () => {
+  assert.equal(parseStoredKeepAwakeMode('model_and_watch'), 'model_and_watch');
+  assert.equal(parseStoredKeepAwakeMode(' always '), 'always');
+  assert.equal(parseStoredKeepAwakeMode('invalid'), null);
+  assert.equal(parseStoredKeepAwakeMode(null), null);
+
+  // Backend saved model_and_watch wins over stale workspace 'model'
+  assert.equal(
+    resolveHydratedKeepAwakeMode({
+      backendSavedMode: 'model_and_watch',
+      dedicatedLocalMode: 'model',
+      workspaceLocalMode: 'model',
+      workspaceLegacyEnabled: true,
+    }),
+    'model_and_watch',
+  );
+
+  // Dedicated local key wins over stale workspace 'model' when backend snapshot has none
+  assert.equal(
+    resolveHydratedKeepAwakeMode({
+      backendSavedMode: null,
+      dedicatedLocalMode: 'model_and_watch',
+      workspaceLocalMode: 'model',
+      workspaceLegacyEnabled: true,
+    }),
+    'model_and_watch',
+  );
+
+  // Falls back cleanly to workspace mode or legacy boolean
+  assert.equal(
+    resolveHydratedKeepAwakeMode({
+      backendSavedMode: null,
+      dedicatedLocalMode: null,
+      workspaceLocalMode: 'always',
+      workspaceLegacyEnabled: false,
+    }),
+    'always',
+  );
+  assert.equal(
+    resolveHydratedKeepAwakeMode({
+      backendSavedMode: null,
+      dedicatedLocalMode: null,
+      workspaceLocalMode: undefined,
+      workspaceLegacyEnabled: false,
+    }),
+    'off',
+  );
 });
