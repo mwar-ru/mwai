@@ -255,10 +255,30 @@ pub fn list_project_files_sandboxed(
     list_project_files_sandboxed_with_options(root_path, max_entries, false)
 }
 
+fn is_mwai_preview_rel_path(rel: &str) -> bool {
+    rel == ".mwai_preview" || rel.starts_with(".mwai_preview/")
+}
+
 pub fn list_project_files_sandboxed_with_options(
     root_path: &str,
     max_entries: usize,
     include_gitignored: bool,
+) -> Result<Vec<ProjectFileEntry>, String> {
+    list_project_files_sandboxed_internal(root_path, max_entries, include_gitignored, false)
+}
+
+pub fn list_project_files_for_agent_sandboxed(
+    root_path: &str,
+    max_entries: usize,
+) -> Result<Vec<ProjectFileEntry>, String> {
+    list_project_files_sandboxed_internal(root_path, max_entries, false, true)
+}
+
+fn list_project_files_sandboxed_internal(
+    root_path: &str,
+    max_entries: usize,
+    include_gitignored: bool,
+    always_include_mwai_preview: bool,
 ) -> Result<Vec<ProjectFileEntry>, String> {
     let root = Path::new(root_path);
     if !root.is_dir() {
@@ -287,7 +307,9 @@ pub fn list_project_files_sandboxed_with_options(
             if !include_gitignored {
                 if let Ok(rel_p) = entry.path().strip_prefix(&canonical_root) {
                     let rel = rel_p.to_string_lossy().replace('\\', "/");
-                    if is_rel_path_gitignored(&rel, entry.file_type().is_dir(), &gitignore_rules) {
+                    if !(always_include_mwai_preview && is_mwai_preview_rel_path(&rel))
+                        && is_rel_path_gitignored(&rel, entry.file_type().is_dir(), &gitignore_rules)
+                    {
                         return false;
                     }
                 }
@@ -690,7 +712,7 @@ pub fn glob_project_files_sandboxed(
         format!("**/{normalized}")
     };
     let re = glob_to_regex(&effective)?;
-    let entries = list_project_files_sandboxed(root_path, 3000)?;
+    let entries = list_project_files_for_agent_sandboxed(root_path, 3000)?;
     let limit = max_results.clamp(1, 300);
     let mut out = Vec::new();
     for entry in entries {
@@ -1272,6 +1294,34 @@ mod tests {
 
         delete_project_file_sandboxed(&root_str, "notes.txt").unwrap();
         assert!(!base.join("notes.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_agent_tools_see_and_write_mwai_preview_even_when_gitignored() {
+        let base = std::env::temp_dir().join(format!("mwai_preview_gi_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let root_str = base.to_string_lossy().to_string();
+
+        write_project_file_sandboxed(&root_str, ".gitignore", ".mwai_preview/\nignored_dir/\n").unwrap();
+        write_project_file_sandboxed(&root_str, ".mwai_preview/index.html", "<h1>demo</h1>").unwrap();
+        write_project_file_sandboxed(&root_str, "ignored_dir/secret.txt", "skip").unwrap();
+
+        let ui_entries = list_project_files_sandboxed(&root_str, 100).unwrap();
+        assert!(!ui_entries.iter().any(|e| e.path.starts_with(".mwai_preview")));
+        assert!(!ui_entries.iter().any(|e| e.path.starts_with("ignored_dir")));
+
+        let agent_entries = list_project_files_for_agent_sandboxed(&root_str, 100).unwrap();
+        assert!(agent_entries.iter().any(|e| e.path == ".mwai_preview/index.html"));
+        assert!(!agent_entries.iter().any(|e| e.path.starts_with("ignored_dir")));
+
+        let glob_hits = glob_project_files_sandboxed(&root_str, ".mwai_preview/*.html", 20).unwrap();
+        assert_eq!(glob_hits, vec![".mwai_preview/index.html".to_string()]);
+        assert_eq!(
+            read_project_file_sandboxed(&root_str, ".mwai_preview/index.html").unwrap(),
+            "<h1>demo</h1>"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 }

@@ -273,8 +273,9 @@ export function buildAgentToolsSpec(params: {
     ...memoryLines,
     ``,
     `Встроенное живое превью (вкладка «HTML-демо» в mwai):`,
-    `- Главная точка входа вкладки «HTML-демо» — файл \`.mwai_preview/index.html\` (локальные ассеты превью также кладутся в \`.mwai_preview/\`, папка автоматически исключается в \`.gitignore\` и обслуживается локальным сервером с live-reload).`,
+    `- Главная точка входа вкладки «HTML-демо» — файл \`.mwai_preview/index.html\` (локальные ассеты превью также кладутся в \`.mwai_preview/\`, папка автоматически исключается в \`.gitignore\` и обслуживается локальным сервером с live-reload). Все файловые инструменты агента (\`project_list_files\`, \`project_glob\`, \`project_read_file\`, \`project_write_file\`, \`project_edit_file\`) имеют полный доступ к \`.mwai_preview/\`, несмотря на \`.gitignore\`.`,
     `- Если пользователь просит сделать, обновить или показать HTML-демо / веб-превью проекта — пиши именно в \`.mwai_preview/index.html\`, НЕ создавай отдельную папку \`demo/\`, НЕ правь \`README.md\` и НЕ делай \`git_commit\` / \`git_push\`, если пользователь явно не просил выложить демо в репозиторий.`,
+    `- Если в проекте уже есть готовое HTML-демо в сторонней папке (например \`demo/index.html\`, \`html-demo/\`, \`preview/\`), НЕ переписывай его с нуля — перенеси готовый HTML и его локальные ассеты в \`.mwai_preview/\` (и при переносе убери ставшую лишней папку \`demo/\` и временные ссылки в \`README.md\`, если они добавлялись только для этого демо).`,
     ...(mcpPromptSection?.trim() ? ['', mcpPromptSection.trim()] : []),
     ...(customCommandsPromptSection?.trim() ? ['', customCommandsPromptSection.trim()] : []),
   ].join('\n');

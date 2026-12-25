@@ -1,5 +1,67 @@
 import type { AgentPolicy, ProjectFileNode } from '../types/mwai';
 
+export interface ExternalHtmlDemoFileTransfer {
+  from: string;
+  to: string;
+  isBinary: boolean;
+}
+
+export interface ExternalHtmlDemoCandidate {
+  entryPath: string;
+  sourceDir: string | null;
+  filesToTransfer: ExternalHtmlDemoFileTransfer[];
+}
+
+export type PreviewDemoActionMode = 'migrate' | 'update' | 'create';
+
+const BINARY_ASSET_EXTENSIONS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'gif',
+  'bmp',
+  'ico',
+  'woff',
+  'woff2',
+  'ttf',
+  'otf',
+  'eot',
+  'wav',
+  'mp3',
+  'ogg',
+  'm4a',
+  'flac',
+  'mp4',
+  'webm',
+  'zip',
+  'wasm',
+]);
+
+const SKIPPED_SCAN_DIRS = new Set([
+  '.git',
+  '.mwai_preview',
+  'node_modules',
+  'dist',
+  'build',
+  'target',
+  '.next',
+  '.nuxt',
+  '.svelte-kit',
+  'out',
+  'coverage',
+  '.github',
+]);
+
+const DEMO_DIR_PRIORITY = [
+  'demo',
+  'html-demo',
+  'html_demo',
+  'live-preview',
+  'docs/demo',
+  'preview',
+];
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -7,6 +69,122 @@ function escapeHtml(raw: string): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+export function isBinaryDemoAssetPath(path: string): boolean {
+  const clean = path.trim().toLowerCase().split('?')[0];
+  const dotIdx = clean.lastIndexOf('.');
+  if (dotIdx === -1) return false;
+  const ext = clean.slice(dotIdx + 1);
+  return BINARY_ASSET_EXTENSIONS.has(ext);
+}
+
+export function buildExternalDemoMigrationTargetPath(
+  fromPath: string,
+  sourceDir: string | null,
+  entryPath: string,
+): string {
+  const normalizedFrom = fromPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const normalizedEntry = entryPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  if (normalizedFrom === normalizedEntry) {
+    return '.mwai_preview/index.html';
+  }
+  if (sourceDir) {
+    const cleanDir = sourceDir.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const prefix = `${cleanDir}/`;
+    if (normalizedFrom.startsWith(prefix)) {
+      const relInsideDir = normalizedFrom.slice(prefix.length).replace(/^\/+/, '');
+      if (relInsideDir) {
+        return `.mwai_preview/${relInsideDir}`;
+      }
+    }
+  }
+  const fileName = normalizedFrom.split('/').pop() || 'index.html';
+  return `.mwai_preview/${fileName}`;
+}
+
+export function findExternalHtmlDemoCandidate(
+  files: ProjectFileNode[],
+): ExternalHtmlDemoCandidate | null {
+  const allFilePaths: string[] = [];
+  const visit = (nodes: ProjectFileNode[]) => {
+    for (const node of nodes) {
+      const normalizedPath = node.path.replace(/\\/g, '/').replace(/^\/+/, '');
+      if (node.kind === 'dir') {
+        const baseName = node.name.toLowerCase();
+        if (
+          SKIPPED_SCAN_DIRS.has(baseName) ||
+          normalizedPath === '.mwai_preview' ||
+          normalizedPath.startsWith('.mwai_preview/')
+        ) {
+          continue;
+        }
+        if (node.children?.length) {
+          visit(node.children);
+        }
+      } else if (normalizedPath && !normalizedPath.startsWith('.mwai_preview/')) {
+        allFilePaths.push(normalizedPath);
+      }
+    }
+  };
+  visit(files);
+
+  if (allFilePaths.length === 0) return null;
+
+  for (const dirName of DEMO_DIR_PRIORITY) {
+    const prefix = `${dirName}/`;
+    const inDir = allFilePaths.filter((p) => p.toLowerCase().startsWith(prefix));
+    if (inDir.length === 0) continue;
+
+    const indexMatch = inDir.find((p) => p.toLowerCase() === `${prefix}index.html`);
+    const anyHtml = indexMatch || inDir.find((p) => /\.html?$/i.test(p));
+    if (!anyHtml) continue;
+
+    const actualDir = anyHtml.slice(0, dirName.length);
+    const dirFiles = allFilePaths.filter((p) =>
+      p.toLowerCase().startsWith(`${actualDir.toLowerCase()}/`),
+    );
+    const filesToTransfer: ExternalHtmlDemoFileTransfer[] = dirFiles
+      .slice()
+      .sort((a, b) => (a === anyHtml ? -1 : b === anyHtml ? 1 : a.localeCompare(b)))
+      .map((from) => ({
+        from,
+        to: buildExternalDemoMigrationTargetPath(from, actualDir, anyHtml),
+        isBinary: isBinaryDemoAssetPath(from),
+      }));
+
+    return {
+      entryPath: anyHtml,
+      sourceDir: actualDir,
+      filesToTransfer,
+    };
+  }
+
+  const rootDemoHtml = allFilePaths.find((p) => /^demo\.html?$/i.test(p));
+  if (rootDemoHtml) {
+    return {
+      entryPath: rootDemoHtml,
+      sourceDir: null,
+      filesToTransfer: [
+        {
+          from: rootDemoHtml,
+          to: '.mwai_preview/index.html',
+          isBinary: false,
+        },
+      ],
+    };
+  }
+
+  return null;
+}
+
+export function resolvePreviewDemoActionMode(params: {
+  isDemoPlaceholder: boolean;
+  externalDemo?: ExternalHtmlDemoCandidate | null;
+}): PreviewDemoActionMode {
+  if (!params.isDemoPlaceholder) return 'update';
+  if (params.externalDemo) return 'migrate';
+  return 'create';
 }
 
 export function isPlaceholderPreviewHtml(html?: string | null): boolean {
@@ -87,8 +265,37 @@ export function buildHtmlDemoGenerationPrompt(params: {
   rootPath?: string;
   hasExistingDemo: boolean;
   samplePaths?: string[];
+  externalDemo?: ExternalHtmlDemoCandidate | null;
+  forceFresh?: boolean;
 }): string {
-  const { projectName, rootPath, hasExistingDemo, samplePaths = [] } = params;
+  const {
+    projectName,
+    rootPath,
+    hasExistingDemo,
+    samplePaths = [],
+    externalDemo = null,
+    forceFresh = false,
+  } = params;
+
+  if (externalDemo && !forceFresh && !hasExistingDemo) {
+    const sourceLabel = externalDemo.sourceDir
+      ? `папки \`${externalDemo.sourceDir}/\``
+      : `файла \`${externalDemo.entryPath}\``;
+    const siblingList = externalDemo.filesToTransfer
+      .slice(0, 10)
+      .map((f) => `\`${f.from}\` → \`${f.to}\``)
+      .join(', ');
+    return [
+      `Перенеси уже готовое HTML-демо проекта «${projectName}» из ${sourceLabel} во встроенную папку превью mwai — \`.mwai_preview/index.html\`${rootPath ? ` (проект: \`${rootPath}\`)` : ''}, НЕ переписывая его с нуля.`,
+      '',
+      'Требования к переносу:',
+      `1. Прочитай существующие файлы демо (${siblingList || `\`${externalDemo.entryPath}\``}) и перенеси их содержимое и локальные ассеты в \`.mwai_preview/\` (\`${externalDemo.entryPath}\` должен стать \`.mwai_preview/index.html\`).`,
+      `2. Сохрани всю текущую логику, оформление и интерактивность без создания нового демо с нуля.`,
+      `3. Удали ставшую лишней исходную папку/файл (${externalDemo.sourceDir ? `\`${externalDemo.sourceDir}/\`` : `\`${externalDemo.entryPath}\``}) и при необходимости аккуратно убери временную ссылку на неё из \`README.md\`, если она добавлялась только для этого демо.`,
+      '4. Убедись, что `.mwai_preview/` остаётся в `.gitignore` (если нет — добавь одной строкой), и НЕ делай git commit или git push без отдельной просьбы.',
+    ].join('\n');
+  }
+
   const actionVerb = hasExistingDemo ? 'Обнови и улучши' : 'Создай';
   const filesHint =
     samplePaths.length > 0
@@ -114,6 +321,7 @@ export function buildSimulatedProjectPreviewHtml(params: {
   policy?: AgentPolicy;
   filePaths: string[];
   updatedAtLabel?: string;
+  migratedFrom?: string;
 }): string {
   const {
     projectName,
@@ -122,12 +330,14 @@ export function buildSimulatedProjectPreviewHtml(params: {
     policy = 'build',
     filePaths,
     updatedAtLabel = 'только что',
+    migratedFrom,
   } = params;
   const safeName = escapeHtml(projectName || 'Project');
   const safeBranch = escapeHtml(branch);
   const safeRoot = escapeHtml(rootPath || 'workspace');
   const safePolicy = escapeHtml(policy);
   const safeUpdated = escapeHtml(updatedAtLabel);
+  const safeMigrated = migratedFrom ? escapeHtml(migratedFrom) : '';
   const visiblePaths = filePaths.filter((p) => !p.startsWith('.mwai_preview/')).slice(0, 14);
   const fileItemsHtml =
     visiblePaths.length > 0
@@ -188,7 +398,11 @@ export function buildSimulatedProjectPreviewHtml(params: {
           <div class="stat"><div class="stat-k">Модулей в индексе</div><div class="stat-v">${visiblePaths.length}</div></div>
           <div class="stat"><div class="stat-k">Точка входа</div><div class="stat-v">.mwai_preview</div></div>
         </div>
-        <p style="margin:0;font-size:13px;line-height:1.55;color:#cbd5e1;">Интерактивный стенд проекта <strong>${safeName}</strong> сгенерирован в <code>.mwai_preview/index.html</code>.</p>
+        <p style="margin:0;font-size:13px;line-height:1.55;color:#cbd5e1;">${
+          safeMigrated
+            ? `Готовое демо перенесено из <code>${safeMigrated}</code> в <code>.mwai_preview/index.html</code>.`
+            : `Интерактивный стенд проекта <strong>${safeName}</strong> сгенерирован в <code>.mwai_preview/index.html</code>.`
+        }</p>
       </div>
       <div id="pane-files" class="hidden">
         <input id="file-filter" class="filter" type="search" placeholder="Фильтр файлов проекта…" />

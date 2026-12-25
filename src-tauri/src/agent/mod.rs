@@ -145,7 +145,7 @@ pub fn execute_project_tool_with_trust(
     }
 
     match normalized {
-        "project_list_files" => match project::list_project_files_sandboxed(root_path, 350) {
+        "project_list_files" => match project::list_project_files_for_agent_sandboxed(root_path, 350) {
             Ok(entries) => {
                 let count = entries.len();
                 let preview = entries

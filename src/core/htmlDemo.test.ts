@@ -4,10 +4,14 @@ import {
   buildHtmlDemoGenerationPrompt,
   buildSimulatedProjectPreviewHtml,
   collectSampleProjectPaths,
+  findExternalHtmlDemoCandidate,
+  isBinaryDemoAssetPath,
   isPlaceholderPreviewHtml,
   resolvePolicyForHtmlDemoGeneration,
+  resolvePreviewDemoActionMode,
 } from './htmlDemo';
 import { SEED_PROJECTS } from '../data/seedData';
+import type { ProjectFileNode } from '../types/mwai';
 
 test('isPlaceholderPreviewHtml distinguishes built-in starter stubs from real demos', () => {
   assert.equal(isPlaceholderPreviewHtml(''), true);
@@ -78,4 +82,84 @@ test('buildHtmlDemoGenerationPrompt strictly targets .mwai_preview/index.html an
     samplePaths,
   });
   assert.match(updatePrompt, /^Обнови и улучши интерактивное HTML-демо/);
+});
+
+test('findExternalHtmlDemoCandidate locates stray demo folder & assets while ignoring src and .mwai_preview', () => {
+  const files: ProjectFileNode[] = [
+    {
+      name: '.mwai_preview',
+      path: '.mwai_preview',
+      kind: 'dir',
+      children: [{ name: 'index.html', path: '.mwai_preview/index.html', kind: 'file' }],
+    },
+    {
+      name: 'src',
+      path: 'src',
+      kind: 'dir',
+      children: [{ name: 'index.html', path: 'src/index.html', kind: 'file' }],
+    },
+    {
+      name: 'demo',
+      path: 'demo',
+      kind: 'dir',
+      children: [
+        { name: 'index.html', path: 'demo/index.html', kind: 'file' },
+        { name: 'style.css', path: 'demo/style.css', kind: 'file' },
+        { name: 'logo.png', path: 'demo/logo.png', kind: 'file' },
+      ],
+    },
+  ];
+
+  const found = findExternalHtmlDemoCandidate(files);
+  assert.ok(found);
+  assert.equal(found.entryPath, 'demo/index.html');
+  assert.equal(found.sourceDir, 'demo');
+  assert.deepEqual(found.filesToTransfer, [
+    { from: 'demo/index.html', to: '.mwai_preview/index.html', isBinary: false },
+    { from: 'demo/logo.png', to: '.mwai_preview/logo.png', isBinary: true },
+    { from: 'demo/style.css', to: '.mwai_preview/style.css', isBinary: false },
+  ]);
+  assert.equal(isBinaryDemoAssetPath('demo/sound.wav'), true);
+  assert.equal(isBinaryDemoAssetPath('demo/app.js'), false);
+
+  assert.equal(
+    resolvePreviewDemoActionMode({ isDemoPlaceholder: true, externalDemo: found }),
+    'migrate',
+  );
+  assert.equal(
+    resolvePreviewDemoActionMode({ isDemoPlaceholder: false, externalDemo: found }),
+    'update',
+  );
+  assert.equal(
+    resolvePreviewDemoActionMode({ isDemoPlaceholder: true, externalDemo: null }),
+    'create',
+  );
+
+  const migratePrompt = buildHtmlDemoGenerationPrompt({
+    projectName: 'mwTestProj',
+    hasExistingDemo: false,
+    externalDemo: found,
+  });
+  assert.match(migratePrompt, /^Перенеси уже готовое HTML-демо/);
+  assert.match(migratePrompt, /demo\/index\.html/);
+  assert.match(migratePrompt, /НЕ переписывая его с нуля/);
+});
+
+test('findExternalHtmlDemoCandidate ignores normal project files when no demo folder or demo.html exists', () => {
+  const onlyAppHtml: ProjectFileNode[] = [
+    { name: 'index.html', path: 'index.html', kind: 'file' },
+    { name: 'README.md', path: 'README.md', kind: 'file' },
+  ];
+  assert.equal(findExternalHtmlDemoCandidate(onlyAppHtml), null);
+
+  const rootDemo: ProjectFileNode[] = [
+    { name: 'demo.html', path: 'demo.html', kind: 'file' },
+  ];
+  const candidate = findExternalHtmlDemoCandidate(rootDemo);
+  assert.ok(candidate);
+  assert.equal(candidate.entryPath, 'demo.html');
+  assert.equal(candidate.sourceDir, null);
+  assert.deepEqual(candidate.filesToTransfer, [
+    { from: 'demo.html', to: '.mwai_preview/index.html', isBinary: false },
+  ]);
 });

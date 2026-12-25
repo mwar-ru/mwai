@@ -64,7 +64,12 @@ import {
   normalizeAssetPreviewFromRaw,
   type ProjectFilePreviewData,
 } from '../../core/assetPreview';
-import { isPlaceholderPreviewHtml } from '../../core/htmlDemo';
+import {
+  findExternalHtmlDemoCandidate,
+  isPlaceholderPreviewHtml,
+  resolvePreviewDemoActionMode,
+  type ExternalHtmlDemoCandidate,
+} from '../../core/htmlDemo';
 import { AgentPlanPanel } from './AgentPlanPanel';
 import { AssetImageViewport } from './AssetImageViewport';
 import { GitHistoryPanel } from './GitHistoryPanel';
@@ -966,7 +971,12 @@ interface AgentSidePanelProps {
   onCreateManualPlan?: (goal: string, steps: string[]) => void;
   onClearPlan?: () => void;
   onTogglePreviewServer?: (start: boolean) => void;
-  onGenerateHtmlDemo?: (options?: { hasExistingDemo?: boolean }) => void;
+  onGenerateHtmlDemo?: (options?: {
+    hasExistingDemo?: boolean;
+    externalDemo?: ExternalHtmlDemoCandidate | null;
+    forceFresh?: boolean;
+  }) => void;
+  onMigrateExternalHtmlDemo?: (candidate: ExternalHtmlDemoCandidate) => void | Promise<void>;
   onOpenExternalUrl?: (url: string) => void;
   fileTreeSearchOpen?: boolean;
   onFileTreeSearchOpenChange?: (open: boolean) => void;
@@ -1279,6 +1289,7 @@ export function AgentSidePanel({
   onClearPlan,
   onTogglePreviewServer,
   onGenerateHtmlDemo,
+  onMigrateExternalHtmlDemo,
   onOpenExternalUrl,
   fileTreeSearchOpen,
   onFileTreeSearchOpenChange,
@@ -1563,6 +1574,7 @@ export function AgentSidePanel({
     };
   }, [tab, isTauri, project.id, previewNonce, isAgentRunning]);
 
+  const [isMigratingDemo, setIsMigratingDemo] = useState(false);
   const effectivePreviewHtml =
     isTauri && diskPreviewHtml !== undefined
       ? diskPreviewHtml || project.previewHtml
@@ -1576,6 +1588,24 @@ export function AgentSidePanel({
     isTauri && diskPreviewHtml !== undefined ? diskPreviewHtml : project.previewHtml,
   );
   const hasExistingDemo = !isDemoPlaceholder;
+  const externalDemo = useMemo(
+    () => findExternalHtmlDemoCandidate(project.files),
+    [project.files],
+  );
+  const demoActionMode = resolvePreviewDemoActionMode({
+    isDemoPlaceholder,
+    externalDemo,
+  });
+  const handleRunDirectDemoMigration = async () => {
+    if (!externalDemo || !onMigrateExternalHtmlDemo || isMigratingDemo) return;
+    setIsMigratingDemo(true);
+    try {
+      await onMigrateExternalHtmlDemo(externalDemo);
+      setPreviewNonce((n) => n + 1);
+    } finally {
+      setIsMigratingDemo(false);
+    }
+  };
 
   useEffect(() => {
     if (tab !== 'preview' || isLiveExternalPreview) return;
@@ -3810,7 +3840,35 @@ export function AgentSidePanel({
                   onSelect: () => setPreviewNonce((n) => n + 1),
                 },
               ];
-              if (onGenerateHtmlDemo) {
+              if (demoActionMode === 'migrate' && externalDemo && onMigrateExternalHtmlDemo) {
+                if (onGenerateHtmlDemo) {
+                  items.unshift({
+                    id: 'preview-generate-fresh-demo',
+                    label: 'Создать новое HTML-демо с нуля (Build)',
+                    icon: <Sparkles className="h-3.5 w-3.5" />,
+                    disabled: isAgentRunning,
+                    onSelect: () =>
+                      onGenerateHtmlDemo({ hasExistingDemo: false, forceFresh: true }),
+                  });
+                  items.unshift({
+                    id: 'preview-migrate-agent-demo',
+                    label: `Перенести и убрать ${externalDemo.sourceDir ? `${externalDemo.sourceDir}/` : externalDemo.entryPath} (Build)`,
+                    icon: <Sparkles className="h-3.5 w-3.5" />,
+                    disabled: isAgentRunning,
+                    onSelect: () =>
+                      onGenerateHtmlDemo({ hasExistingDemo: false, externalDemo }),
+                  });
+                }
+                items.unshift({
+                  id: 'preview-migrate-direct-demo',
+                  label: `Перенести из ${externalDemo.entryPath} в .mwai_preview/`,
+                  icon: <ArrowRight className="h-3.5 w-3.5" />,
+                  disabled: isMigratingDemo,
+                  onSelect: () => {
+                    void handleRunDirectDemoMigration();
+                  },
+                });
+              } else if (onGenerateHtmlDemo) {
                 items.unshift({
                   id: 'preview-generate-demo',
                   label: hasExistingDemo
@@ -3872,18 +3930,30 @@ export function AgentSidePanel({
               </span>
             </div>
             <div className="flex shrink-0 flex-nowrap items-center gap-1">
-              {onGenerateHtmlDemo && (
+              {(onGenerateHtmlDemo || (demoActionMode === 'migrate' && onMigrateExternalHtmlDemo)) && (
                 <button
                   type="button"
                   data-testid="preview-generate-demo-btn"
-                  disabled={isAgentRunning}
-                  onClick={() => onGenerateHtmlDemo({ hasExistingDemo })}
+                  disabled={
+                    demoActionMode === 'migrate' && onMigrateExternalHtmlDemo
+                      ? isMigratingDemo
+                      : isAgentRunning
+                  }
+                  onClick={() => {
+                    if (demoActionMode === 'migrate' && onMigrateExternalHtmlDemo) {
+                      void handleRunDirectDemoMigration();
+                    } else {
+                      onGenerateHtmlDemo?.({ hasExistingDemo });
+                    }
+                  }}
                   title={
-                    isAgentRunning
-                      ? 'Агент сейчас выполняет задачу — дождитесь завершения'
-                      : hasExistingDemo
-                        ? 'Обновить интерактивное HTML-демо проекта в .mwai_preview/index.html (режим Build)'
-                        : 'Создать интерактивное HTML-демо проекта в .mwai_preview/index.html (режим Build)'
+                    demoActionMode === 'migrate' && externalDemo && onMigrateExternalHtmlDemo
+                      ? `Мгновенно перенести готовое демо из ${externalDemo.entryPath} в .mwai_preview/index.html`
+                      : isAgentRunning
+                        ? 'Агент сейчас выполняет задачу — дождитесь завершения'
+                        : hasExistingDemo
+                          ? 'Обновить интерактивное HTML-демо проекта в .mwai_preview/index.html (режим Build)'
+                          : 'Создать интерактивное HTML-демо проекта в .mwai_preview/index.html (режим Build)'
                   }
                   className={`inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded border px-2 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                     hasExistingDemo
@@ -3891,17 +3961,21 @@ export function AgentSidePanel({
                       : 'mwai-accent-btn border-transparent'
                   }`}
                 >
-                  {isAgentRunning ? (
+                  {isAgentRunning || isMigratingDemo ? (
                     <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                  ) : demoActionMode === 'migrate' ? (
+                    <ArrowRight className="h-3 w-3 shrink-0" />
                   ) : (
                     <Sparkles className="h-3 w-3 shrink-0" />
                   )}
                   <span>
                     {panelWidth < 370
                       ? 'Демо'
-                      : hasExistingDemo
-                        ? 'Обновить демо'
-                        : 'Создать демо'}
+                      : demoActionMode === 'migrate'
+                        ? 'Перенести демо'
+                        : hasExistingDemo
+                          ? 'Обновить демо'
+                          : 'Создать демо'}
                   </span>
                 </button>
               )}
@@ -3973,33 +4047,90 @@ export function AgentSidePanel({
               )}
             </div>
           </div>
-          {isDemoPlaceholder && onGenerateHtmlDemo && (
+          {isDemoPlaceholder && (onGenerateHtmlDemo || (externalDemo && onMigrateExternalHtmlDemo)) && (
             <div
               data-testid="preview-empty-guide"
               className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-300/70 bg-slate-100/80 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-900/75"
             >
-              <div className="min-w-0 flex-1">
-                <div className="font-medium text-slate-800 dark:text-slate-100">
-                  HTML-демо ещё не создано
-                </div>
-                <div className="text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                  Агент сгенерирует <code className="font-mono">.mwai_preview/index.html</code> в режиме Build — без лишних папок и коммитов.
-                </div>
-              </div>
-              <button
-                type="button"
-                data-testid="preview-empty-generate-btn"
-                disabled={isAgentRunning}
-                onClick={() => onGenerateHtmlDemo({ hasExistingDemo: false })}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                {isAgentRunning ? (
-                  <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                ) : (
-                  <Sparkles className="h-3 w-3 shrink-0" />
-                )}
-                <span>Создать HTML-демо</span>
-              </button>
+              {externalDemo ? (
+                <>
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-slate-800 dark:text-slate-100">
+                      Найдено готовое демо: <code className="font-mono">{externalDemo.entryPath}</code>
+                    </div>
+                    <div className="text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                      Перенесите его напрямую в <code className="font-mono">.mwai_preview/</code> без пересоздания или поручите агенту перенос с очисткой <code className="font-mono">{externalDemo.sourceDir ? `${externalDemo.sourceDir}/` : externalDemo.entryPath}</code>.
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                    {onMigrateExternalHtmlDemo && (
+                      <button
+                        type="button"
+                        data-testid="preview-migrate-direct-btn"
+                        disabled={isMigratingDemo}
+                        onClick={() => {
+                          void handleRunDirectDemoMigration();
+                        }}
+                        className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        {isMigratingDemo ? (
+                          <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                        ) : (
+                          <ArrowRight className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>Перенести в превью</span>
+                      </button>
+                    )}
+                    {onGenerateHtmlDemo && (
+                      <button
+                        type="button"
+                        data-testid="preview-migrate-agent-btn"
+                        disabled={isAgentRunning}
+                        onClick={() =>
+                          onGenerateHtmlDemo({ hasExistingDemo: false, externalDemo })
+                        }
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-300 px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-200/70 disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        {isAgentRunning ? (
+                          <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                        ) : (
+                          <Sparkles className="h-3 w-3 shrink-0" />
+                        )}
+                        <span>
+                          Убрать {externalDemo.sourceDir ? `${externalDemo.sourceDir}/` : 'исходник'} (Build)
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium text-slate-800 dark:text-slate-100">
+                      HTML-демо ещё не создано
+                    </div>
+                    <div className="text-[0.6875rem] text-slate-600 dark:text-slate-400">
+                      Агент сгенерирует <code className="font-mono">.mwai_preview/index.html</code> в режиме Build — без лишних папок и коммитов.
+                    </div>
+                  </div>
+                  {onGenerateHtmlDemo && (
+                    <button
+                      type="button"
+                      data-testid="preview-empty-generate-btn"
+                      disabled={isAgentRunning}
+                      onClick={() => onGenerateHtmlDemo({ hasExistingDemo: false })}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md mwai-accent-btn px-2.5 py-1 text-[0.6875rem] font-semibold disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {isAgentRunning ? (
+                        <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3 shrink-0" />
+                      )}
+                      <span>Создать HTML-демо</span>
+                    </button>
+                  )}
+                </>
+              )}
             </div>
           )}
           {project.previewRunning && project.previewUrl && isTauri ? (

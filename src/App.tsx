@@ -92,8 +92,10 @@ import {
   buildHtmlDemoGenerationPrompt,
   buildSimulatedProjectPreviewHtml,
   collectSampleProjectPaths,
+  findExternalHtmlDemoCandidate,
   isPlaceholderPreviewHtml,
   resolvePolicyForHtmlDemoGeneration,
+  type ExternalHtmlDemoCandidate,
 } from './core/htmlDemo';
 import { parseMwaiGodotMigration } from './core/migration';
 import {
@@ -2606,7 +2608,93 @@ export default function App() {
     }
   };
 
-  const handleGenerateHtmlDemo = (options?: { hasExistingDemo?: boolean }) => {
+  const handleMigrateExternalHtmlDemo = async (candidate: ExternalHtmlDemoCandidate) => {
+    const projectId = activeProject.id;
+    const curProj = projectsRef.current.find((p) => p.id === projectId) || activeProject;
+    try {
+      let transferredHtml: string | null = null;
+      if (isTauriRuntime()) {
+        for (const item of candidate.filesToTransfer) {
+          if (item.isBinary) {
+            const payload = await invokeBackend<{ data_base64: string }>('read_project_binary_file', {
+              projectId,
+              relativePath: item.from,
+            });
+            if (!payload?.data_base64) {
+              throw new Error(`Не удалось прочитать бинарный ресурс ${item.from}`);
+            }
+            await invokeBackend('write_project_binary_file', {
+              projectId,
+              relativePath: item.to,
+              dataBase64: payload.data_base64,
+            });
+          } else {
+            const content = await invokeBackend<string>('read_project_file', {
+              projectId,
+              relativePath: item.from,
+            });
+            if (typeof content !== 'string') {
+              throw new Error(`Не удалось прочитать файл ${item.from}`);
+            }
+            await invokeBackend('write_project_file', {
+              projectId,
+              relativePath: item.to,
+              content,
+            });
+            if (item.to === '.mwai_preview/index.html') {
+              transferredHtml = content;
+            }
+          }
+        }
+        if (!curProj.previewRunning) {
+          await handleTogglePreviewServer(true);
+        }
+        void hydrateProjectDetails(projectId);
+      } else {
+        transferredHtml = buildSimulatedProjectPreviewHtml({
+          projectName: curProj.name,
+          branch: curProj.gitBranch,
+          rootPath: curProj.rootPath,
+          policy: curProj.policy,
+          filePaths: collectSampleProjectPaths(curProj.files, 20),
+          updatedAtLabel: formatFullTime(),
+          migratedFrom: candidate.entryPath,
+        });
+      }
+
+      if (transferredHtml !== null) {
+        const nextPreviewHtml = transferredHtml;
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId
+              ? {
+                  ...p,
+                  previewHtml: nextPreviewHtml,
+                  previewRunning: true,
+                }
+              : p,
+          ),
+        );
+      }
+
+      appendLog(
+        'info',
+        'project::preview',
+        `HTML-демо перенесено в .mwai_preview/index.html из ${candidate.entryPath} (${candidate.filesToTransfer.length} файл.)`,
+      );
+      showToast(`Демо перенесено в .mwai_preview/ из ${candidate.entryPath}`);
+    } catch (err) {
+      const msg = formatError(err, `Не удалось перенести демо из ${candidate.entryPath}`);
+      appendLog('error', 'project::preview', msg);
+      showToast(msg);
+    }
+  };
+
+  const handleGenerateHtmlDemo = (options?: {
+    hasExistingDemo?: boolean;
+    externalDemo?: ExternalHtmlDemoCandidate | null;
+    forceFresh?: boolean;
+  }) => {
     const projectId = activeProject.id;
     const curProj = projectsRef.current.find((p) => p.id === projectId) || activeProject;
     const alreadyRunning = activeSlotsRef.current.some(
@@ -2649,25 +2737,50 @@ export default function App() {
 
     const hasExistingDemo =
       options?.hasExistingDemo ?? !isPlaceholderPreviewHtml(curProj.previewHtml);
+    const detectedExternalDemo =
+      options?.forceFresh
+        ? null
+        : options?.externalDemo !== undefined
+          ? options.externalDemo
+          : !hasExistingDemo
+            ? findExternalHtmlDemoCandidate(curProj.files)
+            : null;
     const samplePaths = collectSampleProjectPaths(curProj.files, 16);
     const prompt = buildHtmlDemoGenerationPrompt({
       projectName: curProj.name,
       rootPath: curProj.rootPath,
       hasExistingDemo,
       samplePaths,
+      externalDemo: detectedExternalDemo,
+      forceFresh: options?.forceFresh,
     });
 
+    const isMigrationAction = Boolean(detectedExternalDemo && !hasExistingDemo && !options?.forceFresh);
     appendLog(
       'info',
       'project::preview',
-      `${hasExistingDemo ? 'Запущено обновление' : 'Запущена генерация'} HTML-демо (.mwai_preview/index.html) для «${curProj.name}»${switched ? ` (политика → ${nextPolicy})` : ''}`,
+      `${
+        isMigrationAction
+          ? `Запущен перенос HTML-демо из ${detectedExternalDemo?.entryPath} в .mwai_preview/index.html`
+          : hasExistingDemo
+            ? 'Запущено обновление HTML-демо (.mwai_preview/index.html)'
+            : 'Запущена генерация HTML-демо (.mwai_preview/index.html)'
+      } для «${curProj.name}»${switched ? ` (политика → ${nextPolicy})` : ''}`,
     );
     showToast(
       switched
-        ? `Режим Build: ${hasExistingDemo ? 'обновляю' : 'создаю'} .mwai_preview/index.html`
-        : hasExistingDemo
-          ? 'Обновляю .mwai_preview/index.html'
-          : 'Создаю .mwai_preview/index.html',
+        ? `Режим Build: ${
+            isMigrationAction
+              ? `переношу ${detectedExternalDemo?.entryPath} в .mwai_preview/`
+              : hasExistingDemo
+                ? 'обновляю .mwai_preview/index.html'
+                : 'создаю .mwai_preview/index.html'
+          }`
+        : isMigrationAction
+          ? `Переношу ${detectedExternalDemo?.entryPath} в .mwai_preview/`
+          : hasExistingDemo
+            ? 'Обновляю .mwai_preview/index.html'
+            : 'Создаю .mwai_preview/index.html',
     );
 
     handleSendMessage({
@@ -16999,6 +17112,7 @@ export default function App() {
                         void handleTogglePreviewServer(start);
                       }}
                       onGenerateHtmlDemo={handleGenerateHtmlDemo}
+                      onMigrateExternalHtmlDemo={handleMigrateExternalHtmlDemo}
                       onOpenExternalUrl={(url) => {
                         void handleOpenExternalUrl(url);
                       }}
@@ -17279,6 +17393,7 @@ export default function App() {
                       void handleTogglePreviewServer(start);
                     }}
                     onGenerateHtmlDemo={handleGenerateHtmlDemo}
+                    onMigrateExternalHtmlDemo={handleMigrateExternalHtmlDemo}
                     onOpenExternalUrl={(url) => {
                       void handleOpenExternalUrl(url);
                     }}
