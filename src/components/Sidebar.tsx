@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  Bot,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -42,6 +43,7 @@ import { useContextMenuBinder, type ContextMenuItem } from './ui/ContextMenu';
 interface SidebarProps {
   openMobile: boolean;
   mode: AppMode;
+  onChangeMode: (mode: AppMode) => void;
   chatsFolder: string;
   chats: ChatSession[];
   activeChatId: string;
@@ -75,6 +77,7 @@ interface SidebarProps {
 export function Sidebar({
   openMobile,
   mode,
+  onChangeMode,
   chatsFolder,
   chats,
   activeChatId,
@@ -773,6 +776,42 @@ export function Sidebar({
         isDesktopColumn ? 'mwai-sidebar' : 'mwai-sidebar-drawer shadow-2xl'
       } ${isDesktopColumn && widthPx ? '' : 'w-[248px]'}`}
     >
+      {/* Mode switcher: Чат | Агент (hidden automatically when sidebar is collapsed) */}
+      <div className="border-b border-slate-400/25 px-2 pt-2 pb-1.5 dark:border-slate-700/55">
+        <nav
+          aria-label="Режим работы"
+          data-testid={isDesktopColumn ? 'sidebar-mode-switcher' : 'sidebar-mode-switcher-drawer'}
+          className="grid grid-cols-2 gap-1 rounded-lg bg-slate-300/45 p-0.5 backdrop-blur-sm dark:bg-slate-900/75"
+        >
+          <button
+            type="button"
+            onClick={() => onChangeMode('chat')}
+            aria-pressed={mode === 'chat'}
+            className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-md border px-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              mode === 'chat'
+                ? 'mwai-accent-soft shadow-xs'
+                : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
+            }`}
+          >
+            <MessageSquare className="h-3.5 w-3.5 shrink-0" />
+            <span>Чат</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeMode('agent')}
+            aria-pressed={mode === 'agent'}
+            className={`inline-flex h-7 items-center justify-center gap-1.5 rounded-md border px-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+              mode === 'agent'
+                ? 'mwai-accent-soft shadow-xs'
+                : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
+            }`}
+          >
+            <Bot className="h-3.5 w-3.5 shrink-0" />
+            <span>Агент</span>
+          </button>
+        </nav>
+      </div>
+
       {/* Header action */}
       <div className="flex items-center justify-between gap-1.5 border-b border-slate-400/30 px-2 py-1.5 dark:border-slate-700/60">
         {mode === 'chat' ? (

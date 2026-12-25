@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
-  Bot,
   Eye,
   FileJson,
   FileText,
@@ -95,7 +94,7 @@ interface TopBarProps {
   onDrawerOpenChange?: (open: boolean) => void;
   showSidebarToggleOnDesktop?: boolean;
   onTriggerSearch?: () => void;
-  onChangeMode: (mode: AppMode) => void;
+  onChangeMode?: (mode: AppMode) => void;
   onToggleSidebar: () => void;
   onOpenSettings: () => void;
   onOpenUpdates: () => void;
@@ -220,13 +219,13 @@ export function TopBar({
       }
     : { plan: false, files: false, terminal: false, preview: false, git: false };
 
-  // Responsive single-row collapse thresholds — context % ALWAYS stays visible
-  const showWordmarkInline = headerWidth >= 430;
+  // Responsive single-row collapse thresholds — current Agent policy status ALWAYS stays visible
+  const showWordmarkInline = headerWidth >= 340;
   const showVersionInline =
     Boolean(appVersion?.trim()) &&
     showWordmarkInline &&
-    headerWidth >= (mode === 'agent' ? 760 : 560);
-  const showTitleInline = headerWidth >= 520;
+    headerWidth >= (mode === 'agent' ? 660 : 500);
+  const showTitleInline = headerWidth >= 420;
   const showPolicyInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 820;
   const showPanelsInline = mode === 'agent' && Boolean(agentControls) && headerWidth >= 1080;
   const showPinInline = mode === 'agent' && filesActive && headerWidth >= 1260;
@@ -927,39 +926,6 @@ export function TopBar({
                 )}
               </div>
             )}
-
-            <nav
-              aria-label="Режим работы"
-              data-testid="topbar-mode-switcher"
-              className="flex items-center gap-0.5 rounded-lg bg-slate-300/40 p-0.5 backdrop-blur-sm dark:bg-slate-900/65 shrink-0"
-            >
-              <button
-                type="button"
-                onClick={() => onChangeMode('chat')}
-                aria-pressed={mode === 'chat'}
-                className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  mode === 'chat'
-                    ? 'mwai-accent-soft shadow-xs'
-                    : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
-                }`}
-              >
-                <MessageSquare className="h-3.5 w-3.5 shrink-0" />
-                <span>Чат</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeMode('agent')}
-                aria-pressed={mode === 'agent'}
-                className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
-                  mode === 'agent'
-                    ? 'mwai-accent-soft shadow-xs'
-                    : 'border-transparent text-slate-700 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
-                }`}
-              >
-                <Bot className="h-3.5 w-3.5 shrink-0" />
-                <span>Агент</span>
-              </button>
-            </nav>
           </div>
 
           {(showSyncMetaInline || (showTitleInline && activeScopeTitle)) && (
@@ -1234,9 +1200,32 @@ export function TopBar({
           </div>
         )}
 
-        {/* Right: inline agent controls (on wide desktop) + analytics + Search + Updates + Settings */}
+        {/* Right: inline agent controls (on wide desktop) + compact policy status when narrow + Search + Updates + Settings */}
         <div className="flex shrink-0 flex-nowrap items-center gap-1 sm:gap-1.5">
-          {showPolicyInline && renderPolicyControl(true)}
+          {showPolicyInline
+            ? renderPolicyControl(true)
+            : mode === 'agent' && agentControls ? (
+                <button
+                  type="button"
+                  data-testid="topbar-policy-badge"
+                  onClick={() => setDrawerOpenSafe(!isDrawerOpen)}
+                  aria-label={`Текущий режим агента: ${agentControls.project.policy}`}
+                  title={`Текущий режим агента: ${
+                    agentControls.project.policy === 'watch'
+                      ? 'Watch'
+                      : agentControls.project.policy.toUpperCase()
+                  } — нажмите, чтобы переключить`}
+                  className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2 text-[0.6875rem] font-semibold capitalize transition-colors whitespace-nowrap ${
+                    agentControls.project.policy === 'plan'
+                      ? 'border-amber-500/60 bg-amber-500 text-slate-950'
+                      : agentControls.project.policy === 'watch'
+                        ? 'border-teal-500/60 bg-teal-600 text-white'
+                        : 'mwai-accent-soft'
+                  }`}
+                >
+                  {agentControls.project.policy === 'watch' ? 'Watch' : agentControls.project.policy}
+                </button>
+              ) : null}
           {showPanelsInline && renderPanelToggles(false)}
           {showPinInline && agentControls && (
             <button

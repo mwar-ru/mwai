@@ -1520,6 +1520,16 @@ export function MessageFeed({
                         const hasQuestionnaireCard = Boolean(msg.planQuestionnaireCard);
                         const qCard = msg.planQuestionnaireCard;
                         const isLatestMsg = idx === messages.length - 1;
+                        let nearestUserTopic: string | null = null;
+                        if (!isUser && !msg.isSystemTrigger && !displayContent && !hasQuestionnaireCard) {
+                          for (let back = idx - 1; back >= 0; back -= 1) {
+                            const prev = messages[back];
+                            if (prev.role === 'user' && !prev.isSystemTrigger && prev.content.trim()) {
+                              nearestUserTopic = prev.content;
+                              break;
+                            }
+                          }
+                        }
                         const stepActivity =
                           !isUser && !msg.isSystemTrigger && !displayContent && !hasQuestionnaireCard
                             ? describeAgentStepActivity({
@@ -1528,6 +1538,7 @@ export function MessageFeed({
                                 isLatestMessage: isLatestMsg,
                                 activePlan,
                                 busyLabel,
+                                taskTopic: nearestUserTopic,
                               })
                             : null;
 

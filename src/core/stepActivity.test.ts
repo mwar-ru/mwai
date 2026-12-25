@@ -90,17 +90,42 @@ test('describeAgentStepActivity never leaves empty streaming or completed assist
   assert.equal(withPlan.phase, 'running');
   assert.match(withPlan.text, /Зафиксировать ширину цифр/);
 
-  const withThinking = describeAgentStepActivity({
+  const thinkStep1 = describeAgentStepActivity({
     message: {
       ...emptyStreamingMsg,
-      thinking: 'Сначала проверю, почему кнопка Агент обрезается на узком экране.',
+      thinking: 'Wait examine getCapabilities buffer:\nLet me check struct size first.',
     },
     isStreaming: true,
     isLatestMessage: true,
     activePlan: SAMPLE_PLAN,
   });
-  assert.ok(withThinking);
-  assert.match(withThinking.text, /кнопка Агент обрезается/);
+  const thinkStep2 = describeAgentStepActivity({
+    message: {
+      ...emptyStreamingMsg,
+      thinking:
+        'Wait examine getCapabilities buffer:\nLet me check struct size first.\nNow inspect xinput_test.rs line 88.',
+    },
+    isStreaming: true,
+    isLatestMessage: true,
+    activePlan: SAMPLE_PLAN,
+  });
+  assert.ok(thinkStep1 && thinkStep2);
+  assert.equal(thinkStep1.text, 'Модель размышляет: Зафиксировать ширину цифр');
+  assert.equal(thinkStep2.text, thinkStep1.text);
+  assert.doesNotMatch(thinkStep1.text, /getCapabilities/i);
+
+  const thinkWithoutPlan = describeAgentStepActivity({
+    message: {
+      ...emptyStreamingMsg,
+      thinking: 'Wait examine getCapabilities buffer:',
+    },
+    isStreaming: true,
+    isLatestMessage: true,
+    activePlan: null,
+    taskTopic: 'Исправить адаптацию панели ввода',
+  });
+  assert.ok(thinkWithoutPlan);
+  assert.equal(thinkWithoutPlan.text, 'Модель размышляет: Исправить адаптацию панели ввода');
 });
 
 test('describeStreamingBanner shows active plan step + substep, or queue status when waiting', () => {

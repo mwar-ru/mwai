@@ -146,19 +146,17 @@ export function describeSingleToolCall(tc: ToolCallTrace): string {
   return running ? `Модель выполняет инструмент ${name}` : `Модель выполнила инструмент ${name}`;
 }
 
-function extractThinkingExcerpt(thinking?: string): string | null {
-  if (!thinking) return null;
-  const lines = thinking
+function normalizeStableTopic(raw?: string | null, maxLen = 78): string | null {
+  if (!raw) return null;
+  const firstLine = raw
     .replace(/```[\s\S]*?```/g, ' ')
     .split(/\r?\n+/)
     .map((line) => line.replace(/^[-*#>\d.\s]+/, '').trim())
-    .filter((line) => line.length >= 12);
-  if (lines.length === 0) return null;
-  const candidate = lines[lines.length - 1];
-  const sentences = candidate.split(/(?<=[.!?])\s+/).filter((s) => s.trim().length >= 10);
-  const picked = (sentences[sentences.length - 1] || candidate).replace(/\s+/g, ' ').trim();
-  if (!picked) return null;
-  return picked.length > 118 ? `${picked.slice(0, 117)}…` : picked;
+    .find((line) => line.length >= 4);
+  if (!firstLine) return null;
+  const compact = firstLine.replace(/\s+/g, ' ').trim();
+  if (!compact) return null;
+  return compact.length > maxLen ? `${compact.slice(0, maxLen - 1)}…` : compact;
 }
 
 export function describeAgentStepActivity(params: {
@@ -167,8 +165,9 @@ export function describeAgentStepActivity(params: {
   isLatestMessage: boolean;
   activePlan?: ProjectTaskPlan | null;
   busyLabel?: string | null;
+  taskTopic?: string | null;
 }): StepActivityDescription | null {
-  const { message, isStreaming, isLatestMessage, activePlan, busyLabel } = params;
+  const { message, isStreaming, isLatestMessage, activePlan, busyLabel, taskTopic } = params;
   if (message.role !== 'assistant' || message.isSystemTrigger) return null;
 
   const isLiveCard = isStreaming && isLatestMessage;
@@ -204,24 +203,40 @@ export function describeAgentStepActivity(params: {
   }
 
   const activePlanStep = resolveActivePlanStepSummary(activePlan);
-  const thinkExcerpt = extractThinkingExcerpt(message.thinking);
+  const stableSubject =
+    normalizeStableTopic(activePlanStep?.activeSubStep?.title, 82) ??
+    normalizeStableTopic(activePlanStep?.title, 82) ??
+    normalizeStableTopic(activePlan?.title, 82) ??
+    normalizeStableTopic(taskTopic, 82);
+  const hasThinking = Boolean(message.thinking && message.thinking.trim().length > 0);
 
   if (isLiveCard) {
     if (busyLabel && /очеред/i.test(busyLabel)) {
       return { text: busyLabel, phase: 'running' };
     }
-    if (thinkExcerpt) {
-      return { text: `Модель анализирует: ${thinkExcerpt}`, phase: 'running' };
+    if (hasThinking) {
+      return {
+        text: stableSubject
+          ? `Модель размышляет: ${stableSubject}`
+          : 'Модель размышляет над задачей…',
+        phase: 'running',
+      };
     }
     if (activePlanStep?.activeSubStep) {
       return {
-        text: `Модель работает над подшагом: ${activePlanStep.activeSubStep.title}…`,
+        text: `Модель работает над подшагом: ${activePlanStep.activeSubStep.title}`,
         phase: 'running',
       };
     }
     if (activePlanStep) {
       return {
-        text: `Модель работает над шагом «${activePlanStep.title}»…`,
+        text: `Модель работает над шагом: ${activePlanStep.title}`,
+        phase: 'running',
+      };
+    }
+    if (stableSubject) {
+      return {
+        text: `Модель готовит шаг: ${stableSubject}`,
         phase: 'running',
       };
     }
@@ -234,29 +249,35 @@ export function describeAgentStepActivity(params: {
     };
   }
 
-  if (thinkExcerpt) {
-    return {
-      text: `Размышление модели: ${thinkExcerpt}`,
-      phase: 'done',
-    };
-  }
-
   if (activePlanStep?.activeSubStep) {
     return {
-      text: `Служебный шаг по подшагу «${activePlanStep.activeSubStep.title}»`,
+      text: hasThinking
+        ? `Размышление по подшагу: ${activePlanStep.activeSubStep.title}`
+        : `Служебный шаг по подшагу: ${activePlanStep.activeSubStep.title}`,
       phase: 'done',
     };
   }
 
   if (activePlanStep) {
     return {
-      text: `Служебный шаг по этапу «${activePlanStep.title}»`,
+      text: hasThinking
+        ? `Размышление по шагу: ${activePlanStep.title}`
+        : `Служебный шаг по шагу: ${activePlanStep.title}`,
+      phase: 'done',
+    };
+  }
+
+  if (hasThinking) {
+    return {
+      text: stableSubject
+        ? `Размышление модели: ${stableSubject}`
+        : 'Модель завершила размышление (раскройте блок размышлений для подробностей).',
       phase: 'done',
     };
   }
 
   return {
-    text: 'Служебный шаг модели завершён (раскройте детали или блок размышлений при наличии).',
+    text: 'Служебный шаг модели завершён (раскройте детали при наличии).',
     phase: 'done',
   };
 }

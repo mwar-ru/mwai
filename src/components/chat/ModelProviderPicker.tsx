@@ -39,6 +39,7 @@ interface ModelProviderPickerProps {
     providerId: string,
     options?: { hard?: boolean },
   ) => Promise<void> | void;
+  showProviderInline?: boolean;
 }
 
 export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
@@ -52,6 +53,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
   onSelectProviderAndModel,
   onToggleFavoriteModel,
   onRefreshProviderModels,
+  showProviderInline = true,
 }) => {
   const [open, setOpen] = useState(false);
   const [rendered, setRendered] = useState(false);
@@ -318,7 +320,7 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
   };
 
   return (
-    <div ref={containerRef} className="relative">
+    <div ref={containerRef} className="relative min-w-0 max-w-full shrink">
       <button
         ref={triggerRef}
         type="button"
@@ -326,7 +328,9 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
-        className={`inline-flex items-center gap-1.5 max-w-[260px] sm:max-w-[330px] px-2.5 py-1 rounded-lg border text-xs transition-colors ${
+        className={`inline-flex max-w-full items-center gap-1.5 px-2 py-1 rounded-lg border text-xs transition-colors ${
+          showProviderInline ? 'max-w-[290px]' : 'max-w-[210px]'
+        } ${
           open
             ? 'bg-white/95 dark:bg-slate-900/95 border-[var(--mwai-accent)] text-slate-900 dark:text-slate-100 shadow-sm'
             : 'bg-white/80 dark:bg-slate-900/80 border-slate-300/80 dark:border-slate-700/80 text-slate-800 dark:text-slate-100 hover:border-[var(--mwai-accent)]'
@@ -339,11 +343,15 @@ export const ModelProviderPicker: React.FC<ModelProviderPickerProps> = ({
           <Cpu className="w-3.5 h-3.5 shrink-0 mwai-accent-text" />
         )}
         <span className="truncate font-medium font-mono">{selectedModel || 'Выбрать модель'}</span>
-        <span className="hidden sm:inline text-slate-400 dark:text-slate-500">·</span>
-        <span className="hidden sm:inline truncate text-[0.6875rem] text-slate-500 dark:text-slate-400 max-w-[115px]">
-          {selectedProvider?.name}
-        </span>
-        {selectedCap?.supportsThinking === true && (
+        {showProviderInline && selectedProvider?.name && (
+          <>
+            <span className="shrink-0 text-slate-400 dark:text-slate-500">·</span>
+            <span className="truncate text-[0.6875rem] text-slate-500 dark:text-slate-400 max-w-[105px]">
+              {selectedProvider.name}
+            </span>
+          </>
+        )}
+        {selectedCap?.supportsThinking === true && showProviderInline && (
           <Brain className="w-3 h-3 shrink-0 mwai-accent-text" />
         )}
         <ChevronDown

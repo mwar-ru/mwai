@@ -49,10 +49,13 @@ import {
   type LocalOcrConfig,
 } from '../../core/ocr';
 import { getComposerPlaceholder } from '../../core/platformCopy';
+import { resolveComposerToolbarLayout } from '../../core/composerLayout';
+import { partitionRemoteWatchDevices } from '../../core/settingsSync';
 import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect';
 import { ModelProviderPicker } from './ModelProviderPicker';
 import type {
   ActiveRequestSlot,
+  AgentPolicy,
   AppMode,
   AttachmentItem,
   ModelCapabilityRecord,
@@ -63,12 +66,17 @@ import type {
   ProviderConfig,
   ReasoningEffort,
   RecentModelEntry,
+  RemoteWatchDeviceInfo,
   SlashCommandConfig,
 } from '../../types/mwai';
 
 interface ComposerProps {
   mode?: AppMode;
   modeLabel: string;
+  agentPolicy?: AgentPolicy;
+  onChangeAgentPolicy?: (policy: AgentPolicy) => void;
+  remoteWatchDevices?: RemoteWatchDeviceInfo[];
+  watchIntervalSec?: number;
   providers: ProviderConfig[];
   selectedProviderId: string;
   selectedModel: string;
@@ -187,6 +195,10 @@ function CollapsibleNoticeStrip({
 export function Composer({
   mode = 'chat',
   modeLabel,
+  agentPolicy,
+  onChangeAgentPolicy,
+  remoteWatchDevices,
+  watchIntervalSec,
   providers,
   selectedProviderId,
   selectedModel,
@@ -239,7 +251,23 @@ export function Composer({
   noContextRef.current = noContext;
   const tempContextRef = useRef(tempContext);
   tempContextRef.current = tempContext;
+  const composerInnerRef = useRef<HTMLDivElement>(null);
+  const [composerWidth, setComposerWidth] = useState<number>(760);
   const [textareaWidthPx, setTextareaWidthPx] = useState<number>(640);
+
+  useEffect(() => {
+    const el = composerInnerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const next = Math.round(el.getBoundingClientRect().width);
+      if (next > 0) setComposerWidth(next);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -253,6 +281,46 @@ export function Composer({
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  const hasProjectContextToggle = Boolean(
+    mode === 'chat' && onToggleChatProjectContext && projects.length > 0,
+  );
+  const toolbarLayout = useMemo(
+    () =>
+      resolveComposerToolbarLayout({
+        containerWidth: composerWidth,
+        mode,
+        hasAgentPolicy: Boolean(agentPolicy && onChangeAgentPolicy),
+        hasProjectContextToggle,
+        chatProjectContextEnabled,
+      }),
+    [
+      composerWidth,
+      mode,
+      agentPolicy,
+      onChangeAgentPolicy,
+      hasProjectContextToggle,
+      chatProjectContextEnabled,
+    ],
+  );
+
+  const partitionedRemoteWatch = useMemo(
+    () =>
+      partitionRemoteWatchDevices(remoteWatchDevices, {
+        projectIntervalSec: watchIntervalSec,
+      }),
+    [remoteWatchDevices, watchIntervalSec],
+  );
+
+  const policySelectOptions: AnimatedSelectOption<AgentPolicy>[] = useMemo(
+    () => [
+      { value: 'auto', label: 'Auto', hint: 'Автономно с подтверждением опасных действий' },
+      { value: 'plan', label: 'Plan', hint: 'Только чтение, вопросы и составление плана' },
+      { value: 'build', label: 'Build', hint: 'Полный автономный режим правок и команд' },
+      { value: 'watch', label: 'Watch', hint: 'Фоновый мониторинг Git, CI и уведомления' },
+    ],
+    [],
+  );
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -967,7 +1035,7 @@ export function Composer({
 
   return (
     <div className="border-t mwai-chrome px-3 py-2 sm:px-5">
-      <div className="@container mx-auto max-w-4xl">
+      <div ref={composerInnerRef} className="@container mx-auto max-w-4xl">
         {/* Compact 1-line collapsible status notices */}
         {queuePosition > 0 ? (
           <CollapsibleNoticeStrip
@@ -1047,9 +1115,88 @@ export function Composer({
           </div>
         )}
 
-        {/* Controls row: searchable provider/model picker, capability-aware thinking select, responsive icon-compact context flags */}
-        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5 text-[0.71875rem]">
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+        {/* Strictly single-row container-adapted controls bar above the input */}
+        <div
+          data-testid="composer-controls-row"
+          className="mb-1.5 flex flex-nowrap items-center justify-between gap-1.5 text-[0.71875rem]"
+        >
+          <div className="flex min-w-0 flex-1 flex-nowrap items-center gap-1.5">
+            {toolbarLayout.policyVariant === 'tabs' && agentPolicy && onChangeAgentPolicy && (
+              <div
+                role="group"
+                aria-label="Политика режима Агент"
+                data-testid="composer-policy-tabs"
+                className="flex shrink-0 items-center gap-0.5 rounded-md bg-slate-200/80 p-0.5 dark:bg-slate-900"
+              >
+                {(['auto', 'plan', 'build', 'watch'] as AgentPolicy[]).map((pol) => {
+                  const hasLiveRemote = pol === 'watch' && partitionedRemoteWatch.live.length > 0;
+                  const hasStaleRemote =
+                    pol === 'watch' &&
+                    partitionedRemoteWatch.live.length === 0 &&
+                    partitionedRemoteWatch.stale.length > 0;
+                  const titleText =
+                    pol === 'watch'
+                      ? hasLiveRemote
+                        ? `Локальный Watch (уже активен на: ${partitionedRemoteWatch.live.map((d) => d.deviceName).join(', ')})`
+                        : hasStaleRemote
+                          ? `Локальный Watch (ранее на ${partitionedRemoteWatch.stale.map((d) => d.deviceName).join(', ')}, сейчас нет пинга)`
+                          : 'Режим фонового наблюдения Watch'
+                      : `Режим агента: ${pol.toUpperCase()}`;
+                  return (
+                    <button
+                      key={pol}
+                      type="button"
+                      data-testid={`composer-policy-${pol}`}
+                      onClick={() => onChangeAgentPolicy(pol)}
+                      aria-pressed={agentPolicy === pol}
+                      title={titleText}
+                      className={`rounded px-1.5 py-0.5 text-[0.6875rem] font-semibold capitalize transition-colors whitespace-nowrap ${
+                        agentPolicy === pol
+                          ? pol === 'plan'
+                            ? 'bg-amber-500 text-slate-950 shadow-xs'
+                            : pol === 'watch'
+                              ? 'bg-teal-600 text-white shadow-xs'
+                              : 'mwai-accent-soft shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                      }`}
+                    >
+                      {pol === 'watch' ? 'Watch' : pol}
+                      {(hasLiveRemote || hasStaleRemote) && agentPolicy !== 'watch' && (
+                        <span
+                          aria-hidden="true"
+                          className={`ml-1 inline-block h-1.5 w-1.5 rounded-full align-middle ${
+                            hasLiveRemote ? 'bg-sky-500' : 'bg-slate-400 dark:bg-slate-500'
+                          }`}
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {toolbarLayout.policyVariant === 'compact' && agentPolicy && onChangeAgentPolicy && (
+              <AnimatedSelect<AgentPolicy>
+                value={agentPolicy}
+                options={policySelectOptions}
+                onChange={onChangeAgentPolicy}
+                searchable={false}
+                placement="top"
+                size="xs"
+                testId="composer-policy-select"
+                ariaLabel="Политика режима Агент"
+                title={`Текущий режим агента: ${agentPolicy === 'watch' ? 'Watch' : agentPolicy.toUpperCase()}`}
+                className="shrink-0 min-w-[66px]"
+                triggerClassName={
+                  agentPolicy === 'plan'
+                    ? 'border-amber-500/70 bg-amber-500 text-slate-950 font-semibold'
+                    : agentPolicy === 'watch'
+                      ? 'border-teal-500/70 bg-teal-600 text-white font-semibold'
+                      : 'mwai-accent-soft font-semibold'
+                }
+              />
+            )}
+
             <ModelProviderPicker
               providers={providers}
               selectedProviderId={selectedProviderId}
@@ -1058,6 +1205,7 @@ export function Composer({
               capabilityCache={capabilityCache}
               favoriteModelKeys={favoriteModelKeys}
               recentModels={recentModels}
+              showProviderInline={toolbarLayout.showProviderInline}
               onSelectProviderAndModel={onSelectProviderModel}
               onToggleFavoriteModel={(pid, mid) => onToggleFavoriteModel?.(pid, mid)}
               onRefreshProviderModels={onRefreshProviderModels}
@@ -1067,10 +1215,12 @@ export function Composer({
               <div
                 data-testid="thinking-unsupported-indicator"
                 title="Модель не поддерживает режим размышлений (определено автоматически; при появлении размышлений в ответе статус обновится)"
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-300/60 bg-slate-200/35 px-2 py-1 text-xs text-slate-400 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-500 select-none"
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-300/60 bg-slate-200/35 px-1.5 py-1 text-xs text-slate-400 dark:border-slate-800 dark:bg-slate-900/40 dark:text-slate-500 select-none"
               >
                 <Brain className="h-3.5 w-3.5 opacity-50 shrink-0" />
-                <span className="hidden @[560px]:inline">Без размышлений</span>
+                {toolbarLayout.showThinkingUnsupportedLabel && (
+                  <span className="whitespace-nowrap">Без размышлений</span>
+                )}
               </div>
             ) : (
               <AnimatedSelect<ReasoningEffort>
@@ -1079,12 +1229,14 @@ export function Composer({
                 onChange={onSelectEffort}
                 placement="top"
                 size="sm"
+                searchable={false}
+                compactIconOnly={toolbarLayout.compactEffortIconOnly}
                 testId="composer-effort-select"
-                ariaLabel="Уровень размышлений"
+                ariaLabel={`Уровень размышлений: ${REASONING_EFFORT_LABELS[reasoningEffort]}`}
                 title={
                   activeCapability?.supportsThinking === null
-                    ? 'Способность к размышлениям уточнится автоматически после первого ответа модели'
-                    : 'Уровень размышлений модели (reasoning_effort)'
+                    ? `Уровень размышлений: ${REASONING_EFFORT_LABELS[reasoningEffort]} (уточнится автоматически после первого ответа)`
+                    : `Уровень размышлений: ${REASONING_EFFORT_LABELS[reasoningEffort]}`
                 }
                 prefix={
                   <Brain
@@ -1093,14 +1245,21 @@ export function Composer({
                     }`}
                   />
                 }
-                className="min-w-[82px] @[520px]:min-w-[108px]"
+                className={
+                  toolbarLayout.compactEffortIconOnly
+                    ? 'shrink-0 w-[44px]'
+                    : 'shrink-0 min-w-[78px]'
+                }
               />
             )}
           </div>
 
-          <div className="flex flex-wrap items-center gap-1" data-testid="composer-flags-group">
-            {mode === 'chat' && onToggleChatProjectContext && projects.length > 0 && (
-              <div className="inline-flex items-center gap-1">
+          <div
+            className="flex shrink-0 flex-nowrap items-center gap-1"
+            data-testid="composer-flags-group"
+          >
+            {hasProjectContextToggle && (
+              <div className="inline-flex shrink-0 items-center gap-1">
                 <button
                   type="button"
                   data-testid="composer-chat-project-toggle"
@@ -1112,14 +1271,16 @@ export function Composer({
                       ? 'Чат сейчас работает с контекстом выбранного проекта (нажмите, чтобы отключить)'
                       : 'Подключить контекст проекта как инструмент для этого чата (по умолчанию выключено)'
                   }
-                  className={`inline-flex items-center gap-1 rounded-md border px-1.5 @[620px]:px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+                  className={`inline-flex items-center gap-1 rounded-md border py-1 text-xs transition-colors whitespace-nowrap ${
+                    toolbarLayout.showFlagLabels ? 'px-2' : 'px-1.5'
+                  } ${
                     chatProjectContextEnabled
                       ? 'mwai-accent-soft font-medium'
                       : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
                   }`}
                 >
                   <FolderGit2 className="h-3.5 w-3.5 shrink-0" />
-                  <span className="hidden @[620px]:inline">Контекст проекта</span>
+                  {toolbarLayout.showFlagLabels && <span>Контекст проекта</span>}
                 </button>
                 {chatProjectContextEnabled && onSelectChatLinkedProject && (
                   <AnimatedSelect
@@ -1128,7 +1289,7 @@ export function Composer({
                     placement="top"
                     ariaLabel="Проект для контекста чата"
                     searchPlaceholder="Поиск проекта…"
-                    className="max-w-[140px] @[620px]:max-w-[165px]"
+                    className="max-w-[115px] @[640px]:max-w-[145px]"
                     value={chatLinkedProjectId || projects[0]?.id || ''}
                     onChange={(val) => onSelectChatLinkedProject(val)}
                     options={projects.map((p) => ({
@@ -1147,14 +1308,16 @@ export function Composer({
               aria-pressed={webSearchEnabled}
               aria-label="Веб-поиск"
               title={webSearchEnabled ? 'Веб-поиск включён' : 'Включить веб-поиск'}
-              className={`inline-flex items-center gap-1 rounded-md border px-1.5 @[620px]:px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 rounded-md border py-1 text-xs transition-colors whitespace-nowrap ${
+                toolbarLayout.showFlagLabels ? 'px-2' : 'px-1.5'
+              } ${
                 webSearchEnabled
                   ? 'mwai-accent-soft font-medium'
                   : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
               <Globe className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden @[620px]:inline">Веб-поиск</span>
+              {toolbarLayout.showFlagLabels && <span>Веб-поиск</span>}
             </button>
             <button
               type="button"
@@ -1170,14 +1333,16 @@ export function Composer({
                   ? 'Без контекста (история диалога не передаётся)'
                   : 'Отправить сообщение без истории диалога'
               }
-              className={`inline-flex items-center gap-1 rounded-md border px-1.5 @[620px]:px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 rounded-md border py-1 text-xs transition-colors whitespace-nowrap ${
+                toolbarLayout.showFlagLabels ? 'px-2' : 'px-1.5'
+              } ${
                 noContext
                   ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300'
                   : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
               <MessageSquareOff className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden @[620px]:inline">Без контекста</span>
+              {toolbarLayout.showFlagLabels && <span>Без контекста</span>}
             </button>
             <button
               type="button"
@@ -1193,14 +1358,16 @@ export function Composer({
                   ? 'Временный контекст включён'
                   : 'Временный запрос (не сохранять в постоянный контекст)'
               }
-              className={`inline-flex items-center gap-1 rounded-md border px-1.5 @[620px]:px-2 py-1 text-xs transition-colors whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 rounded-md border py-1 text-xs transition-colors whitespace-nowrap ${
+                toolbarLayout.showFlagLabels ? 'px-2' : 'px-1.5'
+              } ${
                 tempContext
                   ? 'mwai-accent-soft font-medium'
                   : 'border-slate-400/35 text-slate-600 hover:bg-slate-300/40 dark:border-slate-800 dark:text-slate-400 dark:hover:bg-slate-900'
               }`}
             >
               <Clock className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden @[620px]:inline">Временный</span>
+              {toolbarLayout.showFlagLabels && <span>Временный</span>}
             </button>
           </div>
         </div>

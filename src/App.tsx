@@ -16069,6 +16069,43 @@ export default function App() {
     );
   };
 
+  const handleChangeActiveProjectPolicy = (pol: AgentPolicy) => {
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== activeProject.id) return p;
+        const nextPortablePolicy =
+          pol === 'watch'
+            ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
+            : pol;
+        if (pol === 'watch') {
+          return {
+            ...p,
+            policy: pol,
+            portablePolicy: nextPortablePolicy,
+            watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
+            watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
+          };
+        }
+        return {
+          ...p,
+          policy: pol,
+          portablePolicy: nextPortablePolicy,
+          ...(p.policy === 'watch'
+            ? {
+                watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
+                watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
+              }
+            : {}),
+        };
+      }),
+    );
+    persistProjectPolicyToDisk(activeProject.id, pol);
+    showToast(`Режим проекта «${activeProject.name}»: ${pol}`);
+    if (pol === 'watch') {
+      void runWatchCheckForProject(activeProject.id, true);
+    }
+  };
+
   const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
   const currentScopeQueuePosition =
     queuePositionByScope[getScopeRunKey(mode, currentScopeId)] ?? 0;
@@ -16139,42 +16176,7 @@ export default function App() {
                   canUseSplitWorkspace && countTreeLeaves(workspaceSplitTree) > 1
                     ? handleResetWorkspaceLayout
                     : undefined,
-                onChangePolicy: (pol) => {
-                  setProjects((prev) =>
-                    prev.map((p) => {
-                      if (p.id !== activeProject.id) return p;
-                      const nextPortablePolicy =
-                        pol === 'watch'
-                          ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
-                          : pol;
-                      if (pol === 'watch') {
-                        return {
-                          ...p,
-                          policy: pol,
-                          portablePolicy: nextPortablePolicy,
-                          watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
-                          watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
-                        };
-                      }
-                      return {
-                        ...p,
-                        policy: pol,
-                        portablePolicy: nextPortablePolicy,
-                        ...(p.policy === 'watch'
-                          ? {
-                              watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
-                              watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
-                            }
-                          : {}),
-                      };
-                    }),
-                  );
-                  persistProjectPolicyToDisk(activeProject.id, pol);
-                  showToast(`Режим проекта «${activeProject.name}»: ${pol}`);
-                  if (pol === 'watch') {
-                    void runWatchCheckForProject(activeProject.id, true);
-                  }
-                },
+                onChangePolicy: handleChangeActiveProjectPolicy,
                 onChangeSideTab: handleChangeAgentSideTab,
                 onToggleDesktopPanel: handleToggleDesktopPanel,
                 onReorderPanel: (fromKey, toKey) => {
@@ -16251,6 +16253,7 @@ export default function App() {
         <Sidebar
           openMobile={sidebarMobileOpen}
           mode={mode}
+          onChangeMode={setMode}
           chatsFolder={settings.chatsFolder}
           chats={chats}
           activeChatId={activeChat.id}
@@ -16523,6 +16526,10 @@ export default function App() {
                         <Composer
                           mode={mode}
                           modeLabel="Агент"
+                          agentPolicy={activeProject.policy}
+                          onChangeAgentPolicy={handleChangeActiveProjectPolicy}
+                          remoteWatchDevices={activeProject.remoteWatchDevices}
+                          watchIntervalSec={activeProject.watchConfig?.intervalSec}
                           platform={settings.platform}
                           providers={providers}
                           selectedProviderId={selectedProviderId}
@@ -16799,6 +16806,16 @@ export default function App() {
                   <Composer
                     mode={mode}
                     modeLabel={mode === 'chat' ? 'Чат' : 'Агент'}
+                    agentPolicy={mode === 'agent' ? activeProject.policy : undefined}
+                    onChangeAgentPolicy={
+                      mode === 'agent' ? handleChangeActiveProjectPolicy : undefined
+                    }
+                    remoteWatchDevices={
+                      mode === 'agent' ? activeProject.remoteWatchDevices : undefined
+                    }
+                    watchIntervalSec={
+                      mode === 'agent' ? activeProject.watchConfig?.intervalSec : undefined
+                    }
                     platform={settings.platform}
                     providers={providers}
                     selectedProviderId={selectedProviderId}

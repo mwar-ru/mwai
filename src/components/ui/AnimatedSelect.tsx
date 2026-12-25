@@ -29,6 +29,8 @@ interface AnimatedSelectProps<T extends string = string> {
   align?: 'left' | 'right';
   size?: 'xs' | 'sm' | 'md';
   prefix?: React.ReactNode;
+  compactIconOnly?: boolean;
+  triggerClassName?: string;
   className?: string;
   menuClassName?: string;
   testId?: string;
@@ -58,6 +60,8 @@ export function AnimatedSelect<T extends string = string>({
   align = 'left',
   size = 'sm',
   prefix,
+  compactIconOnly = false,
+  triggerClassName = '',
   className = '',
   menuClassName = '',
   testId,
@@ -260,26 +264,36 @@ export function AnimatedSelect<T extends string = string>({
         onClick={() => {
           if (!disabled) setOpen((v) => !v);
         }}
-        className={`w-full inline-flex items-center justify-between border transition-colors ${sizeStyles} ${
+        className={`w-full inline-flex items-center justify-between border transition-colors ${
+          compactIconOnly ? 'px-1.5 py-1 text-xs rounded-lg gap-0.5' : sizeStyles
+        } ${
           mono ? 'font-mono' : ''
         } ${
           disabled
             ? 'opacity-50 cursor-not-allowed bg-slate-200/40 dark:bg-slate-900/40 border-slate-300/60 dark:border-slate-800 text-slate-500'
-            : open
-              ? 'bg-white/95 dark:bg-slate-900/95 border-[var(--mwai-accent)] text-slate-900 dark:text-slate-100 shadow-sm'
-              : 'bg-white/85 dark:bg-slate-900/85 border-slate-300/85 dark:border-slate-700/85 text-slate-800 dark:text-slate-100 hover:border-[var(--mwai-accent)]'
+            : triggerClassName
+              ? triggerClassName
+              : open
+                ? 'bg-white/95 dark:bg-slate-900/95 border-[var(--mwai-accent)] text-slate-900 dark:text-slate-100 shadow-sm'
+                : 'bg-white/85 dark:bg-slate-900/85 border-slate-300/85 dark:border-slate-700/85 text-slate-800 dark:text-slate-100 hover:border-[var(--mwai-accent)]'
         }`}
       >
         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
           {prefix}
-          <span className="truncate font-medium">
-            {selectedOption?.label ?? placeholder ?? value}
-          </span>
+          {!compactIconOnly && (
+            <span className="truncate font-medium">
+              {selectedOption?.label ?? placeholder ?? value}
+            </span>
+          )}
         </span>
         <ChevronDown
-          className={`w-3.5 h-3.5 shrink-0 text-slate-400 transition-transform duration-150 ${
-            open ? 'rotate-180 text-[var(--mwai-accent-text)]' : ''
-          }`}
+          className={`w-3.5 h-3.5 shrink-0 transition-transform duration-150 ${
+            triggerClassName
+              ? 'opacity-80'
+              : open
+                ? 'rotate-180 text-[var(--mwai-accent-text)]'
+                : 'text-slate-400'
+          } ${open ? 'rotate-180' : ''}`}
         />
       </button>
 
