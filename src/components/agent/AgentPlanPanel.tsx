@@ -19,6 +19,7 @@ import {
   Layers,
   ListChecks,
   Loader2,
+  LocateFixed,
   MessageSquare,
   MessageSquarePlus,
   MinusCircle,
@@ -232,11 +233,17 @@ export function AgentPlanPanel({
   const [splittingStepId, setSplittingStepId] = useState<string | null>(null);
   const [splitSubstepsDraft, setSplitSubstepsDraft] = useState('');
   const [expandedStepIds, setExpandedStepIds] = useState<Record<string, boolean>>({});
+  const [rootExpanded, setRootExpanded] = useState(false);
+  const [followActiveStep, setFollowActiveStep] = useState(true);
   const bindContextMenu = useContextMenuBinder();
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const stepNodeRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const prevActiveNodeIdRef = useRef<string | null>(null);
+  const followActiveStepRef = useRef(true);
+  const programmaticScrollUntilRef = useRef(0);
+
+  followActiveStepRef.current = followActiveStep;
 
   // Multi-step questionnaire state
   const [qStepIndex, setQStepIndex] = useState(0);
@@ -276,9 +283,94 @@ export function AgentPlanPanel({
   );
   const isTreePlan = useMemo(() => hasNestedPlanTree(plan), [plan]);
 
-  // Automatically expand active branch and smoothly scroll to newly active node when in viewport bounds
+  // Reset root collapse & follow state when switching to a different plan
+  const currentPlanId = plan?.id ?? null;
+  useEffect(() => {
+    setRootExpanded(false);
+    setFollowActiveStep(true);
+    followActiveStepRef.current = true;
+    prevActiveNodeIdRef.current = null;
+  }, [currentPlanId]);
+
+  // Automatically expand active branch and smoothly scroll to newly active node while follow is enabled
   const activeNodeId = activeSummary?.activeNodeId ?? null;
   const activeAncestorKey = activeSummary?.activeAncestorIds.join('|') ?? '';
+
+  const expandAncestorsForActive = () => {
+    if (!activeAncestorKey) return;
+    const ancestorIds = activeAncestorKey.split('|').filter(Boolean);
+    setExpandedStepIds((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const id of ancestorIds) {
+        if (!next[id]) {
+          next[id] = true;
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  };
+
+  const scrollToActiveNode = (targetId: string, behavior: ScrollBehavior = 'smooth') => {
+    const performScroll = () => {
+      const container = scrollContainerRef.current;
+      const targetEl = stepNodeRefs.current.get(targetId);
+      if (!container || !targetEl) return;
+
+      const cRect = container.getBoundingClientRect();
+      const tRect = targetEl.getBoundingClientRect();
+      const deltaTop = tRect.top - cRect.top;
+      const desiredTop = Math.max(
+        0,
+        container.scrollTop +
+          deltaTop -
+          Math.max(16, Math.round((container.clientHeight - tRect.height) * 0.25)),
+      );
+      programmaticScrollUntilRef.current = Date.now() + (behavior === 'smooth' ? 900 : 120);
+      container.scrollTo({ top: desiredTop, behavior });
+    };
+
+    window.requestAnimationFrame(() => {
+      if (stepNodeRefs.current.has(targetId)) {
+        performScroll();
+      } else {
+        window.requestAnimationFrame(performScroll);
+      }
+    });
+  };
+
+  const handleManualScrollToActive = () => {
+    if (!activeNodeId) return;
+    setViewMode('current');
+    setFollowActiveStep(true);
+    followActiveStepRef.current = true;
+    expandAncestorsForActive();
+    scrollToActiveNode(activeNodeId, 'smooth');
+  };
+
+  const handleTreeScroll = () => {
+    if (Date.now() < programmaticScrollUntilRef.current) return;
+    if (!activeNodeId) return;
+    const container = scrollContainerRef.current;
+    const activeEl = stepNodeRefs.current.get(activeNodeId);
+    if (!container || !activeEl) return;
+
+    const cRect = container.getBoundingClientRect();
+    const aRect = activeEl.getBoundingClientRect();
+    const exitMargin = 24;
+    const isVisible = aRect.bottom >= cRect.top - exitMargin && aRect.top <= cRect.bottom + exitMargin;
+    const isComfortablyInView = aRect.top >= cRect.top - 8 && aRect.bottom <= cRect.bottom + 8;
+
+    if (!isVisible && followActiveStepRef.current) {
+      followActiveStepRef.current = false;
+      setFollowActiveStep(false);
+    } else if (isComfortablyInView && !followActiveStepRef.current) {
+      followActiveStepRef.current = true;
+      setFollowActiveStep(true);
+    }
+  };
+
   useEffect(() => {
     if (!activeNodeId || viewMode !== 'current') {
       prevActiveNodeIdRef.current = activeNodeId;
@@ -289,47 +381,13 @@ export function AgentPlanPanel({
     prevActiveNodeIdRef.current = activeNodeId;
 
     // Ensure ancestor branches of the active step are expanded
-    if (activeAncestorKey) {
-      const ancestorIds = activeAncestorKey.split('|').filter(Boolean);
-      setExpandedStepIds((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const id of ancestorIds) {
-          if (!next[id]) {
-            next[id] = true;
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
-    }
+    expandAncestorsForActive();
 
     if (!isAgentRunning || prevId === activeNodeId) return;
+    if (!followActiveStepRef.current) return;
 
-    const container = scrollContainerRef.current;
-    if (!container) return;
-
-    // Check whether the previous active action was within (or near) the visible scroll viewport
-    let shouldFollow = true;
-    if (prevId) {
-      const prevEl = stepNodeRefs.current.get(prevId);
-      if (prevEl) {
-        const cRect = container.getBoundingClientRect();
-        const pRect = prevEl.getBoundingClientRect();
-        const margin = 140;
-        shouldFollow = pRect.bottom >= cRect.top - margin && pRect.top <= cRect.bottom + margin;
-      }
-    }
-
-    if (!shouldFollow) return;
-
-    const rafId = window.requestAnimationFrame(() => {
-      const targetEl = stepNodeRefs.current.get(activeNodeId);
-      if (targetEl && typeof targetEl.scrollIntoView === 'function') {
-        targetEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
-    });
-    return () => window.cancelAnimationFrame(rafId);
+    scrollToActiveNode(activeNodeId, 'smooth');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeNodeId, activeAncestorKey, isAgentRunning, viewMode]);
 
   const toggleStepExpanded = (stepId: string) => {
@@ -452,31 +510,55 @@ export function AgentPlanPanel({
         </button>
       </div>
 
-      {onToggleAutonomousEnabled && (
-        <button
-          type="button"
-          data-testid="plan-autonomous-quick-toggle"
-          onClick={() => onToggleAutonomousEnabled(!autonomousEnabled)}
-          title={
-            autonomousEnabled
-              ? `Автономное выполнение включено (${autonomousDelaySec === 0 ? 'без отсрочки' : `пауза ${formatCountdownDuration(autonomousDelaySec)}`}). Нажмите, чтобы выключить.`
-              : 'Автономное выполнение выключено. Нажмите, чтобы агент сам переходил к следующим этапам плана.'
-          }
-          aria-pressed={autonomousEnabled}
-          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors tabular-nums ${
-            autonomousEnabled
-              ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-300'
-              : 'border-slate-300/80 bg-white/60 text-slate-500 hover:text-slate-800 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:text-slate-200'
-          }`}
-        >
-          <Timer className="h-3 w-3" />
-          {autonomousEnabled
-            ? autonomousDelaySec === 0
-              ? 'Авто: сразу'
-              : `Авто: ${formatCountdownDuration(autonomousDelaySec)}`
-            : 'Авто: выкл'}
-        </button>
-      )}
+      <div className="flex shrink-0 items-center gap-1">
+        {viewMode === 'current' && plan && activeNodeId && (
+          <button
+            type="button"
+            data-testid="plan-scroll-to-active-btn"
+            data-following={followActiveStep ? 'true' : 'false'}
+            aria-pressed={followActiveStep}
+            onClick={handleManualScrollToActive}
+            title={
+              followActiveStep
+                ? 'Автоподскролл к текущему шагу включён — нажмите, чтобы перейти к нему'
+                : 'Перейти к текущему шагу и включить автоподскролл'
+            }
+            aria-label="Перейти к текущему шагу и включить автоподскролл"
+            className={`inline-flex h-5 w-5 items-center justify-center rounded-md border transition-colors ${
+              followActiveStep
+                ? 'border-sky-500/45 bg-sky-500/12 text-sky-700 hover:bg-sky-500/20 dark:border-sky-400/40 dark:text-sky-300'
+                : 'border-slate-300/80 bg-white/60 text-slate-500 hover:text-slate-800 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <LocateFixed className="h-3 w-3" />
+          </button>
+        )}
+        {onToggleAutonomousEnabled && (
+          <button
+            type="button"
+            data-testid="plan-autonomous-quick-toggle"
+            onClick={() => onToggleAutonomousEnabled(!autonomousEnabled)}
+            title={
+              autonomousEnabled
+                ? `Автономное выполнение включено (${autonomousDelaySec === 0 ? 'без отсрочки' : `пауза ${formatCountdownDuration(autonomousDelaySec)}`}). Нажмите, чтобы выключить.`
+                : 'Автономное выполнение выключено. Нажмите, чтобы агент сам переходил к следующим этапам плана.'
+            }
+            aria-pressed={autonomousEnabled}
+            className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.625rem] font-medium whitespace-nowrap transition-colors tabular-nums ${
+              autonomousEnabled
+                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-300'
+                : 'border-slate-300/80 bg-white/60 text-slate-500 hover:text-slate-800 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            <Timer className="h-3 w-3" />
+            {autonomousEnabled
+              ? autonomousDelaySec === 0
+                ? 'Авто: сразу'
+                : `Авто: ${formatCountdownDuration(autonomousDelaySec)}`
+              : 'Авто: выкл'}
+          </button>
+        )}
+      </div>
     </div>
   );
 
@@ -1087,6 +1169,7 @@ export function AgentPlanPanel({
                         key={sub.id}
                         ref={registerStepRef(sub.id)}
                         data-testid={`plan-substep-${sub.id}`}
+                        data-active-node={activeNodeId === sub.id ? 'true' : 'false'}
                         className={`flex items-start gap-1.5 rounded-md px-1.5 py-1 ${
                           activeNodeId === sub.id && isAgentRunning
                             ? 'bg-sky-500/15 ring-1 ring-sky-500/30'
@@ -1274,117 +1357,153 @@ export function AgentPlanPanel({
     <div className="flex flex-1 flex-col min-h-0 text-xs" data-testid="agent-plan-panel-body">
       {renderTopModeBar()}
 
-      {/* Plan header + progress bar */}
-      <div className="shrink-0 space-y-1.5 border-b border-slate-300/70 px-2.5 py-1.5 dark:border-slate-800">
-        <div className="flex items-start justify-between gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[0.78125rem] font-semibold leading-snug text-slate-900 dark:text-slate-100">
+      {/* Unified scrollable multi-level tree: collapsible root branch + report + questionnaire + steps + comments */}
+      <div
+        ref={scrollContainerRef}
+        onScroll={handleTreeScroll}
+        data-testid="plan-tree-scroll"
+        className="flex-1 overflow-y-auto px-2.5 py-2 space-y-1.5"
+      >
+        {/* Collapsible root plan branch */}
+        <div
+          data-testid="plan-root-node"
+          data-expanded={rootExpanded ? 'true' : 'false'}
+          className="rounded-xl border border-slate-300/75 bg-white/65 dark:border-slate-800 dark:bg-slate-900/55"
+        >
+          <div className="flex items-start gap-1 px-2 py-1.5">
+            <button
+              type="button"
+              data-testid="plan-root-toggle"
+              aria-expanded={rootExpanded}
+              onClick={() => setRootExpanded((v) => !v)}
+              aria-label={rootExpanded ? 'Свернуть описание плана' : 'Развернуть описание плана'}
+              className="mt-0.5 shrink-0 rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              {rootExpanded ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              aria-expanded={rootExpanded}
+              onClick={() => setRootExpanded((v) => !v)}
+              className="min-w-0 flex-1 text-left"
+            >
+              <div
+                className={`text-[0.75rem] font-semibold leading-snug text-slate-900 dark:text-slate-100 break-words ${
+                  rootExpanded ? '' : 'line-clamp-2'
+                }`}
+              >
                 {plan.title || plan.goal}
-              </span>
-              {isTreePlan && (
-                <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-sky-700 dark:text-sky-300">
-                  Дерево · {summary.maxDepth} ур.
-                </span>
-              )}
-            </div>
-            {plan.goal && plan.goal !== plan.title && (
-              <div className="mt-0.5 text-[0.6875rem] leading-snug text-slate-600 dark:text-slate-400">
-                {plan.goal}
               </div>
-            )}
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[0.65625rem] text-slate-500 dark:text-slate-400 tabular-nums">
-              <span>
-                {summary.done}/{summary.total} этапов ({summary.percent}%)
-              </span>
-              {summary.nestedTotal > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    подзадач: {summary.nestedDone}/{summary.nestedTotal}
-                  </span>
-                </>
-              )}
-              {summary.substepsTotal > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>
-                    подшаги: {summary.substepsDone}/{summary.substepsTotal}
-                  </span>
-                </>
-              )}
-              {summary.inProgress > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
+              <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[0.625rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                <span>
+                  {summary.done}/{summary.total} ({summary.percent}%)
+                </span>
+                {summary.inProgress > 0 && (
                   <span className="font-medium text-sky-700 dark:text-sky-400">
-                    в работе: {summary.inProgress}
+                    · в работе: {summary.inProgress}
                   </span>
-                </>
-              )}
-              {summary.blocked > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
+                )}
+                {summary.blocked > 0 && (
                   <span className="font-medium text-amber-700 dark:text-amber-400">
-                    блокеров: {summary.blocked}
+                    · блокеров: {summary.blocked}
                   </span>
-                </>
-              )}
-              {unreadUserComments > 0 && (
-                <>
-                  <span aria-hidden="true">·</span>
+                )}
+                {unreadUserComments > 0 && (
                   <span className="font-medium text-emerald-700 dark:text-emerald-400">
-                    правок в очереди: {unreadUserComments}
+                    · правок: {unreadUserComments}
                   </span>
-                </>
-              )}
-            </div>
-          </div>
-          <div className="flex shrink-0 items-center gap-0.5">
-            {expandableStepIds.length > 0 && (
+                )}
+              </div>
+            </button>
+
+            <div className="flex shrink-0 items-center gap-0.5">
               <button
                 type="button"
-                onClick={toggleAllExpanded}
-                data-testid="plan-toggle-expand-all"
-                title={allExpanded ? 'Свернуть подробности всех шагов' : 'Развернуть подробности всех шагов'}
-                aria-label={allExpanded ? 'Свернуть все шаги' : 'Развернуть все шаги'}
-                className="rounded-md px-1.5 py-0.5 text-[0.625rem] font-medium text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                onClick={() => onClearPlan({ archive: true })}
+                data-testid="plan-archive-current"
+                title="Убрать текущий план в историю"
+                aria-label="Убрать текущий план в историю"
+                className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-sky-500/10 hover:text-sky-600 dark:hover:text-sky-400"
               >
-                {allExpanded ? 'Свернуть' : 'Подробнее'}
+                <Archive className="h-3.5 w-3.5" />
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => onClearPlan({ archive: true })}
-              data-testid="plan-archive-current"
-              title="Убрать текущий план в историю"
-              aria-label="Убрать текущий план в историю"
-              className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-sky-500/10 hover:text-sky-600 dark:hover:text-sky-400"
-            >
-              <Archive className="h-3.5 w-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onClearPlan({ archive: false })}
-              data-testid="plan-delete-current"
-              title="Удалить текущий план без сохранения"
-              aria-label="Удалить текущий план"
-              className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </button>
+              <button
+                type="button"
+                onClick={() => onClearPlan({ archive: false })}
+                data-testid="plan-delete-current"
+                title="Удалить текущий план без сохранения"
+                aria-label="Удалить текущий план"
+                className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
-        </div>
 
-        <div className="h-1 w-full overflow-hidden rounded-full bg-slate-200/90 dark:bg-slate-800">
-          <div
-            className="h-full rounded-full bg-emerald-500 transition-all duration-300"
-            style={{ width: `${summary.percent}%` }}
-          />
-        </div>
-      </div>
+          <div className="px-2 pb-1.5">
+            <div className="h-1 w-full overflow-hidden rounded-full bg-slate-200/90 dark:bg-slate-800">
+              <div
+                className="h-full rounded-full bg-emerald-500 transition-all duration-300"
+                style={{ width: `${summary.percent}%` }}
+              />
+            </div>
+          </div>
 
-      {/* Scrollable multi-level tree + global report + questionnaire + general comments */}
-      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-2.5 py-2 space-y-1.5">
+          {rootExpanded && (
+            <div
+              data-testid="plan-root-details"
+              className="border-t border-slate-200/75 px-2.5 py-2 space-y-1.5 dark:border-slate-800/80"
+            >
+              {(isTreePlan || expandableStepIds.length > 0) && (
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {isTreePlan && (
+                      <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-sky-700 dark:text-sky-300">
+                        Дерево · {summary.maxDepth} ур.
+                      </span>
+                    )}
+                    <span className="text-[0.625rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                      {summary.done}/{summary.total} этапов
+                      {summary.nestedTotal > 0
+                        ? ` · подзадач: ${summary.nestedDone}/${summary.nestedTotal}`
+                        : ''}
+                      {summary.substepsTotal > 0
+                        ? ` · подшаги: ${summary.substepsDone}/${summary.substepsTotal}`
+                        : ''}
+                    </span>
+                  </div>
+                  {expandableStepIds.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={toggleAllExpanded}
+                      data-testid="plan-toggle-expand-all"
+                      title={
+                        allExpanded
+                          ? 'Свернуть подробности всех шагов'
+                          : 'Развернуть подробности всех шагов'
+                      }
+                      aria-label={allExpanded ? 'Свернуть все шаги' : 'Развернуть все шаги'}
+                      className="rounded-md border border-slate-300/70 bg-white/70 px-1.5 py-0.5 text-[0.625rem] font-medium text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      {allExpanded ? 'Свернуть все' : 'Развернуть все'}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {plan.goal && plan.goal !== plan.title && (
+                <div className="text-[0.6875rem] leading-relaxed text-slate-600 dark:text-slate-300 whitespace-pre-wrap break-words">
+                  {plan.goal}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
         {plan.report && (
           <div
             data-testid="plan-global-report"

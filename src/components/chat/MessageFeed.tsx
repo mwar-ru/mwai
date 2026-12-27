@@ -1856,50 +1856,53 @@ export function MessageFeed({
             onSwitchPlanModeAndExecute && (
               <div
                 data-testid="plan-mode-switch-banner"
-                className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-2.5 text-xs dark:border-amber-400/40 dark:bg-amber-950/35 mwai-anim-msg-enter"
+                className="flex flex-col gap-2.5 w-full min-w-0 overflow-hidden rounded-xl border border-amber-500/45 bg-amber-500/10 px-3.5 py-2.5 text-xs dark:border-amber-400/40 dark:bg-amber-950/35 mwai-anim-msg-enter"
               >
-                <div className="flex items-start gap-2 min-w-0 flex-1">
-                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                  <div className="min-w-0">
-                    <div className="font-semibold text-amber-950 dark:text-amber-100">
-                      Режим Plan (только чтение) — для выполнения шагов нужен Build или Auto
-                    </div>
-                    <div className="mt-0.5 text-[0.71875rem] text-amber-900/90 dark:text-amber-200/90 break-words">
-                      {planModeSwitchPrompt.reason}
-                      {planModeSwitchPrompt.blockedCount > 0
-                        ? ` (заблокировано шагов: ${planModeSwitchPrompt.blockedCount}; при переключении статусы разблокируются автоматически)`
-                        : ''}
+                <div className="flex items-start justify-between gap-2 min-w-0">
+                  <div className="flex items-start gap-2 min-w-0 flex-1">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <div className="min-w-0 flex-1">
+                      <div className="font-semibold leading-snug text-amber-950 dark:text-amber-100 break-words">
+                        Режим Plan (только чтение) — для выполнения шагов нужен Build или Auto
+                      </div>
+                      <div className="mt-0.5 text-[0.71875rem] leading-snug text-amber-900/90 dark:text-amber-200/90 break-words">
+                        {planModeSwitchPrompt.reason}
+                        {planModeSwitchPrompt.blockedCount > 0
+                          ? ` (заблокировано шагов: ${planModeSwitchPrompt.blockedCount}; при переключении статусы разблокируются автоматически)`
+                          : ''}
+                      </div>
                     </div>
                   </div>
+                  {onDismissPlanModeSwitchPrompt && (
+                    <button
+                      type="button"
+                      data-testid="plan-switch-dismiss-btn"
+                      onClick={onDismissPlanModeSwitchPrompt}
+                      aria-label="Скрыть предложение переключения режима"
+                      className="shrink-0 -mr-1 -mt-0.5 rounded-md p-1 text-amber-800/70 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/70 dark:hover:text-amber-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
-                <div className="flex flex-wrap shrink-0 items-center gap-1.5">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                   <button
                     type="button"
                     data-testid="plan-switch-build-btn"
                     onClick={() => onSwitchPlanModeAndExecute('build')}
-                    className="inline-flex items-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-1.5 font-semibold whitespace-nowrap"
+                    className="inline-flex max-w-full items-center justify-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-1.5 text-center font-semibold leading-tight"
                   >
-                    <Play className="h-3.5 w-3.5" />
-                    Переключить в Build и запустить
+                    <Play className="h-3.5 w-3.5 shrink-0" />
+                    <span className="min-w-0 break-words">Переключить в Build и запустить</span>
                   </button>
                   <button
                     type="button"
                     data-testid="plan-switch-auto-btn"
                     onClick={() => onSwitchPlanModeAndExecute('auto')}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/45 bg-white/85 px-2.5 py-1.5 font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-400/40 dark:bg-slate-900/80 dark:text-amber-100 dark:hover:bg-amber-950/60 whitespace-nowrap"
+                    className="inline-flex max-w-full items-center justify-center gap-1.5 rounded-lg border border-amber-500/45 bg-white/85 px-2.5 py-1.5 text-center font-semibold leading-tight text-amber-900 hover:bg-amber-100 dark:border-amber-400/40 dark:bg-slate-900/80 dark:text-amber-100 dark:hover:bg-amber-950/60"
                   >
-                    В Auto и запустить
+                    <span className="min-w-0 break-words">В Auto и запустить</span>
                   </button>
-                  {onDismissPlanModeSwitchPrompt && (
-                    <button
-                      type="button"
-                      onClick={onDismissPlanModeSwitchPrompt}
-                      aria-label="Скрыть предложение переключения режима"
-                      className="rounded-md p-1 text-amber-800/70 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/70 dark:hover:text-amber-100"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  )}
                 </div>
               </div>
             )}
