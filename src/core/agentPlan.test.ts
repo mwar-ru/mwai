@@ -680,3 +680,42 @@ test('autonomous plan execution helpers pick next open leaf step, pause on block
   assert.equal(findNextAutonomousPlanStep(blockedPlan), null);
 });
 
+test('unblockPlanStepsForExecution and autoAdvancePlanOnWorkActivity clear stuck blocked statuses on Build/Auto transition', async () => {
+  const { unblockPlanStepsForExecution, autoAdvancePlanOnWorkActivity } = await import('./agentPlan');
+
+  let plan = createProjectPlan({
+    title: 'Перенос PyScripts',
+    steps: [
+      { title: 'Анализ зависимостей', status: 'done' },
+      {
+        title: 'Переместить скрипты',
+        status: 'blocked',
+        substeps: [
+          { title: 'Переместить get_chatter_channels.py', status: 'blocked' },
+          { title: 'Переместить log_search.py', status: 'pending' },
+        ],
+      },
+      { title: 'Обновить документацию', status: 'blocked' },
+    ],
+  });
+  assert.equal(summarizePlanProgress(plan).blocked, 2);
+
+  // Switching Plan -> Build unblocks all blocked steps/substeps and activates step-2 & substep 2.1
+  const unblocked = unblockPlanStepsForExecution(plan, { activateFirstPending: true });
+  assert.equal(unblocked.unblockedCount, 3);
+  assert.equal(unblocked.activatedStepId, 'step-2');
+  assert.equal(summarizePlanProgress(unblocked.plan).blocked, 0);
+  assert.equal(unblocked.plan.steps[1].status, 'in_progress');
+  assert.equal(unblocked.plan.steps[1].substeps?.[0].status, 'in_progress');
+  assert.equal(unblocked.plan.steps[2].status, 'pending');
+
+  // Calling autoAdvancePlanOnWorkActivity when agent runs mutating tools while plan has stuck blocked steps also heals it
+  const healed = autoAdvancePlanOnWorkActivity(plan);
+  assert.equal(healed.changed, true);
+  assert.equal(summarizePlanProgress(healed.plan).blocked, 0);
+  assert.equal(healed.plan.steps[1].status, 'in_progress');
+
+  // Calling again when already healthy is a no-op
+  const noop = autoAdvancePlanOnWorkActivity(healed.plan);
+  assert.equal(noop.changed, false);
+});

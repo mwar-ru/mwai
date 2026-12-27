@@ -467,6 +467,55 @@ export interface RemoteWatchDeviceInfo {
   intervalSec?: number;
 }
 
+export type SandboxRuntimeKind = 'auto' | 'docker' | 'podman';
+
+export type SandboxMountMode = 'overlay_ephemeral' | 'isolated_copy';
+
+export interface ProjectSandboxConfig {
+  enabled?: boolean;
+  runtime: SandboxRuntimeKind;
+  image: string;
+  mountMode: SandboxMountMode;
+  ephemeralDirs?: string[];
+  ephemeralVolumeDirs?: string[];
+  setupCommand?: string;
+  networkDisabled?: boolean;
+  autoStartOnRun?: boolean;
+}
+
+export interface SandboxProbeResult {
+  available: boolean;
+  dockerAvailable: boolean;
+  dockerVersion?: string | null;
+  podmanAvailable: boolean;
+  podmanVersion?: string | null;
+  preferredRuntime?: 'docker' | 'podman' | null;
+  message?: string;
+  error?: string;
+}
+
+export interface SandboxSessionStatus {
+  projectId: string;
+  running: boolean;
+  runtime?: 'docker' | 'podman' | string | null;
+  image?: string | null;
+  containerName?: string | null;
+  mountMode?: SandboxMountMode | string | null;
+  networkDisabled?: boolean;
+  startedAt?: string | null;
+  setupOutput?: string | null;
+  lastError?: string | null;
+}
+
+export interface PlanModeSwitchPrompt {
+  projectId: string;
+  planId: string;
+  planTitle: string;
+  openCount: number;
+  blockedCount: number;
+  reason?: string;
+}
+
 export interface PortableProjectSyncEntry {
   id: string;
   name: string;
@@ -476,6 +525,7 @@ export interface PortableProjectSyncEntry {
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
   crossAccess?: CrossProjectAccessConfig;
+  sandboxConfig?: ProjectSandboxConfig;
   watchConfig?: Omit<ProjectWatchConfig, 'enabled'> & { enabled?: boolean };
   platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
   /** Informational presence of which devices currently have Watch active for this project (never forces Watch on other devices). */
@@ -509,6 +559,7 @@ export interface ProjectSession {
   ptyLines: string[];
   plan?: ProjectTaskPlan | null;
   planHistory?: ProjectTaskPlan[];
+  sandboxConfig?: ProjectSandboxConfig;
   ciWatch?: import('../core/ciWatcher').ProjectCiWatch | null;
   watchConfig?: ProjectWatchConfig;
   watchState?: ProjectWatchState;
@@ -707,6 +758,8 @@ export interface SettingsState {
   minimizeToTray: boolean;
   autostartEnabled: boolean;
   allowLocalShellTool: boolean;
+  /** Allow project_delete_directory to recursively delete non-empty folders (default false: empty directories only). */
+  allowRecursiveDirDelete?: boolean;
   officeDocumentToolsEnabled?: boolean;
   showGitignoredFiles?: boolean;
   watchPostToChat?: boolean;

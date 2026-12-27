@@ -328,6 +328,79 @@ test('Plan mode catches Step 1085 closing announcement and stale diagnostic plan
   assert.equal(refinedWorkPlan.shouldContinue, false);
 });
 
+test('Plan mode stops cleanly with requestModeSwitch when remaining steps are blocked (prevents PlanGuard infinite loop)', () => {
+  let plan = createProjectPlan({
+    title: 'Реорганизация PyScripts',
+    steps: [
+      'Зафиксировать решения и проверить зависимости',
+      'Физически переместить существующие скрипты',
+      'Поправить код после перемещения',
+      'Привести документацию к новой структуре',
+      'Проверка и закрытие',
+    ],
+  });
+  plan = updatePlanStep(plan, 'step-1', { status: 'done', aiNote: 'Read-only проверка завершена' });
+  plan = updatePlanStep(plan, 'step-2', { status: 'blocked', aiNote: 'Требуется Build/Auto' });
+  plan = updatePlanStep(plan, 'step-3', { status: 'blocked', aiNote: 'Требуется Build/Auto' });
+  plan = updatePlanStep(plan, 'step-4', { status: 'blocked', aiNote: 'Требуется Build/Auto' });
+  plan = updatePlanStep(plan, 'step-5', { status: 'blocked', aiNote: 'Требуется Build/Auto' });
+
+  const blockedInPlan = evaluateNoToolResponse({
+    visibleText:
+      'Шаги 2–5 остаются не выполненными — это ограничение режима PLAN: правки файлов, Git-запись и shell заблокированы. После переключения в Build/Auto выполню перенос.',
+    policy: 'plan',
+    plan,
+    history: [
+      {
+        stepNumber: 72,
+        toolSignatures: ['plan_update_step:{"step_id":"step-2","status":"blocked"}'],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+    ],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(blockedInPlan.shouldContinue, false);
+  assert.equal(blockedInPlan.requestModeSwitch, true);
+
+  let pendingPlan = createProjectPlan({
+    title: 'Правки кода',
+    steps: ['Анализ', 'Изменить код'],
+  });
+  pendingPlan = updatePlanStep(pendingPlan, 'step-1', { status: 'done' });
+  const explainedLimit = evaluateNoToolResponse({
+    visibleText: 'План готов, шаг 2 требует переключения в режим Build или Auto, так как в режиме PLAN правки файлов запрещены.',
+    policy: 'plan',
+    plan: pendingPlan,
+    history: [
+      {
+        stepNumber: 10,
+        toolSignatures: ['project_read_file:{"path":"a.py"}'],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+    ],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(explainedLimit.shouldContinue, false);
+  assert.equal(explainedLimit.requestModeSwitch, true);
+
+  const buildBlocked = evaluateNoToolResponse({
+    visibleText: 'Не могу продолжить без внешнего токена.',
+    policy: 'build',
+    plan,
+    history: [],
+    allowLocalShellTool: true,
+    nudgesUsed: 1,
+  });
+  assert.equal(buildBlocked.shouldContinue, false);
+  assert.equal(buildBlocked.escalatedStop, true);
+});
+
 
 
 

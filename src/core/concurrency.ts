@@ -299,7 +299,9 @@ export function isAgentToolAllowed(policy: AgentPolicy, toolName: string): boole
   const mutatingTools = new Set([
     'project_write_file',
     'project_edit_file',
+    'project_multi_edit',
     'project_delete_file',
+    'project_delete_directory',
     'project_generate_svg',
     'project_generate_image',
     'project_generate_icon',

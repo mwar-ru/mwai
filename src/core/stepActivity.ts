@@ -95,6 +95,15 @@ export function describeSingleToolCall(tc: ToolCallTrace): string {
         ? 'Модель удаляет файл проекта'
         : 'Модель удалила файл проекта';
   }
+  if (name === 'project_delete_directory') {
+    return filePath
+      ? running
+        ? `Модель удаляет каталог ${filePath}`
+        : `Модель удалила каталог ${filePath}`
+      : running
+        ? 'Модель удаляет каталог проекта'
+        : 'Модель удалила каталог проекта';
+  }
   if (name === 'project_generate_document' || name.startsWith('project_generate_')) {
     return filePath
       ? running

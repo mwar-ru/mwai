@@ -126,11 +126,13 @@ import type {
   MessageItem,
   ModelCapabilityRecord,
   NotificationChannelConfig,
+  PlanModeSwitchPrompt,
   PlanQuestionAnswer,
   PlanStepStatus,
   PlatformKind,
   PortableProjectSyncEntry,
   PreviewServerStatus,
+  ProjectSandboxConfig,
   ProjectSession,
   ProjectTaskPlan,
   ProviderAuthHeader,
@@ -141,6 +143,8 @@ import type {
   ReasoningEffort,
   RecentModelEntry,
   RemoteGitRepoSummary,
+  SandboxProbeResult,
+  SandboxSessionStatus,
   SelfLearningCategory,
   SelfLearningRule,
   TriggerEventKind,
@@ -225,6 +229,7 @@ import {
   addPlanComment,
   applyPlanAgentToolCall,
   archivePlanIntoHistory,
+  autoAdvancePlanOnWorkActivity,
   buildAutonomousPlanStepDirective,
   clampAutonomousPlanDelaySec,
   createProjectPlan,
@@ -238,9 +243,15 @@ import {
   serializeProjectPlanStorage,
   splitPlanStep,
   submitPlanQuestionnaireAnswers,
+  summarizePlanProgress,
+  unblockPlanStepsForExecution,
   updatePlanStep,
   updatePlanSubStep,
 } from './core/agentPlan';
+import {
+  buildSandboxContainerName,
+  normalizeProjectSandboxConfig,
+} from './core/sandbox';
 import {
   buildRepetitionRecoveryPrompt,
   detectStreamingRepetitionLoop,
@@ -1295,7 +1306,22 @@ export default function App() {
   const [pinnedFiles, setPinnedFiles] = useState(true);
   const [editingChat, setEditingChat] = useState<ChatSession | null>(null);
   const [editingProject, setEditingProject] = useState<ProjectSession | null>(null);
-  const [editingProjectSection, setEditingProjectSection] = useState<'general' | 'watch'>('general');
+  const [editingProjectSection, setEditingProjectSection] = useState<
+    'general' | 'watch' | 'sandbox'
+  >('general');
+  const [planModeSwitchByProject, setPlanModeSwitchByProject] = useState<
+    Record<string, PlanModeSwitchPrompt | null>
+  >({});
+  const [dismissedPlanSwitchKeys, setDismissedPlanSwitchKeys] = useState<Record<string, string>>(
+    {},
+  );
+  const [sandboxProbe, setSandboxProbe] = useState<SandboxProbeResult | null>(null);
+  const [sandboxStatusByProject, setSandboxStatusByProject] = useState<
+    Record<string, SandboxSessionStatus>
+  >({});
+  const [sandboxBusyByProject, setSandboxBusyByProject] = useState<Record<string, boolean>>({});
+  const sandboxStatusRef = useRef<Record<string, SandboxSessionStatus>>({});
+  sandboxStatusRef.current = sandboxStatusByProject;
   const [chatProjectContextEnabled, setChatProjectContextEnabled] = useState<boolean>(false);
   const [chatLinkedProjectId, setChatLinkedProjectId] = useState<string>('');
   const chatProjectContextEnabledRef = useRef<boolean>(chatProjectContextEnabled);
@@ -4456,8 +4482,11 @@ export default function App() {
     const projectId = activeProject.id;
     const curProj = projectsRef.current.find((p) => p.id === projectId) || activeProject;
     if (!curProj.plan) return;
+    const unblocked = unblockPlanStepsForExecution(curProj.plan, {
+      activateFirstPending: true,
+    });
     const startedPlan = {
-      ...curProj.plan,
+      ...unblocked.plan,
       executionStartedAt: nowIsoTimestamp(),
       updatedAt: nowIsoTimestamp(),
     };
@@ -4484,13 +4513,14 @@ export default function App() {
           : p,
       ),
     );
+    setPlanModeSwitchByProject((prev) => ({ ...prev, [projectId]: null }));
     if (curProj.policy === 'plan') {
       persistProjectPolicyToDisk(projectId, nextPolicy);
     }
     appendLog(
       'info',
       'agent::plan',
-      `Запущено выполнение утверждённого плана (${startedPlan.steps.length} шаг., policy=${nextPolicy})`,
+      `Запущено выполнение утверждённого плана (${startedPlan.steps.length} шаг., policy=${nextPolicy}${unblocked.unblockedCount > 0 ? `, снято блокеров: ${unblocked.unblockedCount}` : ''})`,
     );
     showToast('Приступаю к выполнению плана');
     handleSendMessage({
@@ -4499,6 +4529,273 @@ export default function App() {
       tempContext: false,
       attachments: [],
     });
+  };
+
+  const handleSwitchPlanModeAndExecute = (targetPolicy: 'build' | 'auto') => {
+    const projectId = activeProject.id;
+    const curProj = projectsRef.current.find((p) => p.id === projectId) || activeProject;
+    const unblocked = curProj.plan
+      ? unblockPlanStepsForExecution(curProj.plan, { activateFirstPending: true })
+      : null;
+    const nextPlan = unblocked
+      ? {
+          ...unblocked.plan,
+          executionStartedAt: curProj.plan?.executionStartedAt ?? nowIsoTimestamp(),
+          updatedAt: nowIsoTimestamp(),
+        }
+      : curProj.plan;
+    projectsRef.current = projectsRef.current.map((p) =>
+      p.id === projectId
+        ? {
+            ...p,
+            policy: targetPolicy,
+            portablePolicy: targetPolicy,
+            plan: nextPlan,
+          }
+        : p,
+    );
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === projectId
+          ? {
+              ...p,
+              policy: targetPolicy,
+              portablePolicy: targetPolicy,
+              plan: nextPlan,
+            }
+          : p,
+      ),
+    );
+    setPlanModeSwitchByProject((prev) => ({ ...prev, [projectId]: null }));
+    setDismissedPlanSwitchKeys((prev) => {
+      if (!(projectId in prev)) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      return next;
+    });
+    persistProjectPolicyToDisk(projectId, targetPolicy);
+    const modeLabel = targetPolicy === 'build' ? 'Build' : 'Auto';
+    appendLog(
+      'info',
+      'agent::plan',
+      `Переход Plan → ${modeLabel} по запросу пользователя${unblocked && unblocked.unblockedCount > 0 ? ` (снято блокеров: ${unblocked.unblockedCount})` : ''}`,
+    );
+    showToast(`Режим переключён на ${modeLabel} — запускаю выполнение плана`);
+    handleSendMessage({
+      text: `Режим переключён на ${modeLabel}. Блокеры режима Plan сняты — приступай к выполнению открытых шагов плана по порядку, обновляя статусы шагов и подшагов.`,
+      noContext: false,
+      tempContext: false,
+      attachments: [],
+    });
+  };
+
+  const handleProbeSandbox = async (): Promise<SandboxProbeResult> => {
+    if (!isTauriRuntime()) {
+      const previewProbe: SandboxProbeResult = {
+        available: true,
+        dockerAvailable: true,
+        dockerVersion: 'Docker 27.x (веб-превью)',
+        podmanAvailable: false,
+        preferredRuntime: 'docker',
+        message:
+          'Веб-превью: эмуляция контейнерной песочницы (в десктопном Tauri используется локальный Docker или Podman).',
+      };
+      setSandboxProbe(previewProbe);
+      return previewProbe;
+    }
+    try {
+      const res = await invokeBackend<SandboxProbeResult>('sandbox_probe');
+      if (res) {
+        setSandboxProbe(res);
+        return res;
+      }
+    } catch (err) {
+      const fallback: SandboxProbeResult = {
+        available: false,
+        dockerAvailable: false,
+        podmanAvailable: false,
+        preferredRuntime: null,
+        message: formatError(err, 'Не удалось проверить Docker/Podman'),
+      };
+      setSandboxProbe(fallback);
+      return fallback;
+    }
+    const emptyRes: SandboxProbeResult = {
+      available: false,
+      dockerAvailable: false,
+      podmanAvailable: false,
+      preferredRuntime: null,
+      message: 'Docker и Podman не обнаружены',
+    };
+    setSandboxProbe(emptyRes);
+    return emptyRes;
+  };
+
+  const handleStartSandbox = async (projectId: string, configOverride?: ProjectSandboxConfig) => {
+    const proj = projectsRef.current.find((p) => p.id === projectId);
+    if (!proj) return;
+    const cfg = normalizeProjectSandboxConfig(
+      configOverride ?? proj.sandboxConfig,
+      flattenProjectFilePaths(proj.files),
+    );
+    if (configOverride) {
+      projectsRef.current = projectsRef.current.map((p) =>
+        p.id === projectId ? { ...p, sandboxConfig: cfg } : p,
+      );
+      setProjects((prev) =>
+        prev.map((p) => (p.id === projectId ? { ...p, sandboxConfig: cfg } : p)),
+      );
+    }
+    setSandboxBusyByProject((prev) => ({ ...prev, [projectId]: true }));
+    try {
+      if (!isTauriRuntime()) {
+        const runtime = cfg.runtime === 'podman' ? 'podman' : 'docker';
+        const status: SandboxSessionStatus = {
+          projectId,
+          running: true,
+          runtime,
+          image: cfg.image,
+          containerName: buildSandboxContainerName(projectId, 'preview'),
+          mountMode: cfg.mountMode,
+          networkDisabled: Boolean(cfg.networkDisabled),
+          startedAt: nowIsoTimestamp(),
+          setupOutput: cfg.setupCommand
+            ? `[sandbox] Превью-инициализация выполнена: ${cfg.setupCommand}`
+            : null,
+        };
+        setSandboxStatusByProject((prev) => ({ ...prev, [projectId]: status }));
+        const stamp = formatFullTime();
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId
+              ? {
+                  ...p,
+                  ptyLines: [
+                    ...p.ptyLines,
+                    stampPtyLine(
+                      `[sandbox] Контейнер ${status.containerName} запущен (${cfg.image}, режим: ${cfg.mountMode === 'isolated_copy' ? 'изолированная копия' : 'проект + временные кэши'}).`,
+                      stamp,
+                    ),
+                  ].slice(-400),
+                }
+              : p,
+          ),
+        );
+        showToast(`Песочница запущена (${cfg.image})`);
+        return;
+      }
+
+      const status = await invokeBackend<SandboxSessionStatus>('sandbox_start', {
+        projectId,
+        runtime: cfg.runtime,
+        image: cfg.image,
+        mountMode: cfg.mountMode,
+        ephemeralDirs: cfg.ephemeralDirs,
+        setupCommand: cfg.setupCommand || null,
+        networkDisabled: Boolean(cfg.networkDisabled),
+      });
+      if (status) {
+        setSandboxStatusByProject((prev) => ({ ...prev, [projectId]: status }));
+        const stamp = formatFullTime();
+        const extraLines = [
+          stampPtyLine(
+            `[sandbox] Контейнер ${status.containerName ?? ''} запущен (${status.image ?? cfg.image}, ${status.runtime ?? 'docker'}).`,
+            stamp,
+          ),
+        ];
+        if (status.setupOutput?.trim()) {
+          extraLines.push(
+            ...stampPtyLines(
+              status.setupOutput
+                .trim()
+                .split('\n')
+                .slice(0, 20)
+                .map((l) => `[sandbox] ${l}`),
+              stamp,
+            ),
+          );
+        }
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId
+              ? { ...p, ptyLines: [...p.ptyLines, ...extraLines].slice(-400) }
+              : p,
+          ),
+        );
+        appendLog(
+          'info',
+          'sandbox',
+          `Песочница запущена для ${proj.name}: ${status.image ?? cfg.image} (${status.containerName ?? ''})`,
+        );
+        showToast(`Песочница запущена (${status.image ?? cfg.image})`);
+      }
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось запустить песочницу');
+      appendLog('error', 'sandbox', msg);
+      showToast(msg);
+      const stamp = formatFullTime();
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                ptyLines: [...p.ptyLines, stampPtyLine(`[sandbox] Ошибка запуска: ${msg}`, stamp)].slice(
+                  -400,
+                ),
+              }
+            : p,
+        ),
+      );
+    } finally {
+      setSandboxBusyByProject((prev) => ({ ...prev, [projectId]: false }));
+    }
+  };
+
+  const handleStopSandbox = async (projectId: string) => {
+    setSandboxBusyByProject((prev) => ({ ...prev, [projectId]: true }));
+    try {
+      if (isTauriRuntime()) {
+        const res = await invokeBackend<SandboxSessionStatus>('sandbox_stop', { projectId });
+        if (res) {
+          setSandboxStatusByProject((prev) => ({ ...prev, [projectId]: res }));
+        } else {
+          setSandboxStatusByProject((prev) => ({
+            ...prev,
+            [projectId]: { projectId, running: false },
+          }));
+        }
+      } else {
+        setSandboxStatusByProject((prev) => ({
+          ...prev,
+          [projectId]: { projectId, running: false },
+        }));
+      }
+      const stamp = formatFullTime();
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                ptyLines: [
+                  ...p.ptyLines,
+                  stampPtyLine(
+                    '[sandbox] Контейнер остановлен и удалён вместе с временными томами.',
+                    stamp,
+                  ),
+                ].slice(-400),
+              }
+            : p,
+        ),
+      );
+      appendLog('info', 'sandbox', `Песочница остановлена и очищена (${projectId})`);
+      showToast('Песочница остановлена и очищена');
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось остановить песочницу');
+      appendLog('error', 'sandbox', msg);
+      showToast(msg);
+    } finally {
+      setSandboxBusyByProject((prev) => ({ ...prev, [projectId]: false }));
+    }
   };
 
   launchAutonomousPlanContinuationRef.current = (projectId: string) => {
@@ -9056,13 +9353,18 @@ export default function App() {
       proj.permissions,
       proj.trustedAutoRelease,
     );
+    const activeSandboxForPrompt = sandboxStatusRef.current[proj.id];
     return buildAgentSystemPrompt({
       projectName: proj.name,
       rootPath: proj.rootPath,
       remoteRepo: proj.remoteRepo,
       policy: proj.policy,
       filesSummary,
-      allowLocalShellTool: curSettings.allowLocalShellTool,
+      allowLocalShellTool:
+        curSettings.allowLocalShellTool || Boolean(activeSandboxForPrompt?.running),
+      allowRecursiveDirDelete: Boolean(curSettings.allowRecursiveDirDelete),
+      sandboxActive: Boolean(activeSandboxForPrompt?.running),
+      sandboxImage: activeSandboxForPrompt?.image ?? undefined,
       officeDocumentToolsEnabled: curSettings.officeDocumentToolsEnabled !== false,
       webSearchEnabled: curSettings.webSearchEnabled,
       mcpPromptSection: buildMcpPromptSection(mcpServersRef.current, toolsByServer),
@@ -9953,7 +10255,9 @@ export default function App() {
           policy: currentProjForGuard.policy,
           plan: currentProjForGuard.plan,
           history: supervisorHistory,
-          allowLocalShellTool: settingsRef.current.allowLocalShellTool,
+          allowLocalShellTool:
+            settingsRef.current.allowLocalShellTool ||
+            Boolean(sandboxStatusRef.current[scopeId]?.running),
           nudgesUsed: consecutiveNoToolNudges,
           maxNudges: 6,
           totalNudgesUsed: totalNoToolNudges,
@@ -10012,6 +10316,33 @@ export default function App() {
           });
           conversation.push({ role: 'user', content: nudge.nudgePrompt });
           continue;
+        }
+
+        if (nudge.requestModeSwitch && currentProjForGuard.plan) {
+          const progress = summarizePlanProgress(currentProjForGuard.plan);
+          const openCount = Math.max(0, progress.total - progress.done - progress.skipped);
+          setPlanModeSwitchByProject((prev) => ({
+            ...prev,
+            [scopeId]: {
+              projectId: scopeId,
+              planId: currentProjForGuard.plan!.id,
+              planTitle: currentProjForGuard.plan!.title,
+              openCount,
+              blockedCount: progress.blocked,
+              reason: nudge.summary,
+            },
+          }));
+          setDismissedPlanSwitchKeys((prev) => {
+            if (!(scopeId in prev)) return prev;
+            const next = { ...prev };
+            delete next[scopeId];
+            return next;
+          });
+          appendLog(
+            'info',
+            'agent::plan',
+            `Планирование остановлено без цикла — предложен переход в Build / Auto (открытых шагов: ${openCount}, блокеров: ${progress.blocked})`,
+          );
         }
 
         if (nudge.escalatedStop) {
@@ -10286,6 +10617,7 @@ export default function App() {
                   toolName: tcItem.name,
                   args: effectiveArgs,
                   allowLocalShell: settingsRef.current.allowLocalShellTool,
+                  allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
                   shellApproved: false,
                   trustedAutoRelease: Boolean(execTargetProj.trustedAutoRelease),
                   crossProjectReadOnly: crossReadOnlyEnforced,
@@ -10537,7 +10869,9 @@ export default function App() {
               );
               const assessment = assessShellCommand(rawCmd, {
                 policy: curProj.policy,
-                allowLocalShellTool: settingsRef.current.allowLocalShellTool,
+                allowLocalShellTool:
+                  settingsRef.current.allowLocalShellTool ||
+                  Boolean(sandboxStatusRef.current[shellTargetProj.id]?.running),
                 source: 'agent',
                 permissions: targetPerms,
               });
@@ -10608,6 +10942,7 @@ export default function App() {
                     toolName: tc.name,
                     args: tc.args,
                     allowLocalShell: true,
+                    allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
                     shellApproved: true,
                     trustedAutoRelease:
                       Boolean(shellTargetProj.trustedAutoRelease) ||
@@ -11150,6 +11485,7 @@ export default function App() {
                         toolName: tc.name,
                         args: invocationArgs,
                         allowLocalShell: settingsRef.current.allowLocalShellTool,
+                        allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
                         shellApproved: true,
                         trustedAutoRelease:
                           Boolean(execTargetProj.trustedAutoRelease) ||
@@ -11211,6 +11547,23 @@ export default function App() {
           stepHadError = true;
           stepErrorSig = `${tc.name}:${execResult.summary.slice(0, 80)}`;
           runErrorsAndGuardrails.push(`${tc.name}(${execResult.status}): ${execResult.summary.slice(0, 120)}`);
+        } else if (
+          (curProj.policy === 'build' || curProj.policy === 'auto') &&
+          (hasMutatingFileTool([{ toolName: tc.name, status: execResult.status }]) ||
+            tc.name === 'project_run_command')
+        ) {
+          const latestProjForPlan = projectsRef.current.find((p) => p.id === curProj.id);
+          if (latestProjForPlan?.plan) {
+            const advanced = autoAdvancePlanOnWorkActivity(latestProjForPlan.plan);
+            if (advanced.changed) {
+              projectsRef.current = projectsRef.current.map((p) =>
+                p.id === curProj.id ? { ...p, plan: advanced.plan } : p,
+              );
+              setProjects((prev) =>
+                prev.map((p) => (p.id === curProj.id ? { ...p, plan: advanced.plan } : p)),
+              );
+            }
+          }
         }
 
         const tcElapsedMs = Math.max(
@@ -16668,6 +17021,105 @@ export default function App() {
       return;
     }
 
+    const activeSandbox = hasProjectBinding ? sandboxStatusRef.current[projectId] : undefined;
+    if (hasProjectBinding && activeSandbox?.running) {
+      const sbxStamp = formatFullTime();
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                ptyLines: [...p.ptyLines, stampPtyLine(`sbx$ ${trimmed}`, sbxStamp)].slice(-400),
+              }
+            : p,
+        ),
+      );
+      if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
+        void (async () => {
+          try {
+            const out = await invokeBackend<RustShellCommandOutput>('sandbox_exec', {
+              projectId,
+              command: trimmed,
+              timeoutSecs: 120,
+            });
+            const rawOutput = filterPsReadLineNoise(
+              (out?.combined || [out?.stdout || '', out?.stderr || ''].filter(Boolean).join('\n')).trim(),
+            );
+            const exitCode = typeof out?.exit_code === 'number' ? out.exit_code : 0;
+            const outStamp = formatFullTime();
+            const lines = stampPtyLines(
+              rawOutput
+                ? rawOutput
+                    .split('\n')
+                    .slice(0, 140)
+                    .map((l) => `[sandbox] ${l}`)
+                : [`[sandbox] ✓ Команда завершена (код ${exitCode})`],
+              outStamp,
+            );
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === projectId
+                  ? { ...p, ptyLines: [...p.ptyLines, ...lines].slice(-400) }
+                  : p,
+              ),
+            );
+            options?.onComplete?.({
+              output: rawOutput,
+              status: exitCode === 0 ? 'ok' : 'error',
+              exitCode,
+            });
+          } catch (err) {
+            const msg = formatError(err, 'Ошибка выполнения команды в песочнице');
+            const errStamp = formatFullTime();
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === projectId
+                  ? {
+                      ...p,
+                      ptyLines: [...p.ptyLines, stampPtyLine(`[sandbox] Ошибка: ${msg}`, errStamp)].slice(
+                        -400,
+                      ),
+                    }
+                  : p,
+              ),
+            );
+            options?.onComplete?.({ output: msg, status: 'error' });
+          }
+        })();
+        return;
+      }
+
+      // Web preview sandbox simulation
+      const lowerCmd = trimmed.toLowerCase();
+      const simSandboxLines =
+        lowerCmd === 'pwd'
+          ? ['[sandbox] /workspace']
+          : lowerCmd.startsWith('pytest') || lowerCmd.includes('unittest')
+            ? ['[sandbox] collected 6 items', '[sandbox] ...... [100%] — 6 passed in 0.14s']
+            : lowerCmd.startsWith('npm test') || lowerCmd.startsWith('pnpm test')
+              ? ['[sandbox] ✓ Все тесты пройдены в изолированном /workspace']
+              : [
+                  `[sandbox] Выполнено в контейнере ${activeSandbox.image ?? 'linux'} (/workspace): ${trimmed}`,
+                ];
+      const outStamp = formatFullTime();
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projectId
+            ? {
+                ...p,
+                ptyLines: [...p.ptyLines, ...stampPtyLines(simSandboxLines, outStamp)].slice(-400),
+              }
+            : p,
+        ),
+      );
+      options?.onComplete?.({
+        output: simSandboxLines.join('\n'),
+        status: 'ok',
+        exitCode: 0,
+      });
+      return;
+    }
+
     if (isTauriRuntime() && isDesktopPlatform(settings.platform)) {
       const ptyLive = hasProjectBinding && Boolean(ptySessions[projectId]?.running);
       if (ptyLive && !options?.onComplete) {
@@ -17007,6 +17459,7 @@ export default function App() {
             toolName: approvedTool.name,
             args: approvedTool.args,
             allowLocalShell: true,
+            allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
             shellApproved: true,
             trustedAutoRelease: true,
             crossProjectReadOnly: crossReadOnly,
@@ -17170,7 +17623,8 @@ export default function App() {
   const handleRunPtyCommand = (command: string) => {
     const assessment = assessShellCommand(command, {
       policy: activeProject.policy,
-      allowLocalShellTool: settings.allowLocalShellTool,
+      allowLocalShellTool:
+        settings.allowLocalShellTool || Boolean(sandboxStatusRef.current[activeProject.id]?.running),
       source: 'pty',
     });
 
@@ -17686,13 +18140,20 @@ export default function App() {
   };
 
   const handleChangeActiveProjectPolicy = (pol: AgentPolicy) => {
-    setProjects((prev) =>
-      prev.map((p) => {
-        if (p.id !== activeProject.id) return p;
+    const projectId = activeProject.id;
+    const applyPolicyUpdate = (list: ProjectSession[]) =>
+      list.map((p) => {
+        if (p.id !== projectId) return p;
         const nextPortablePolicy =
           pol === 'watch'
             ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
             : pol;
+        const leavingPlanForExecution =
+          p.policy === 'plan' && (pol === 'build' || pol === 'auto');
+        const nextPlan =
+          leavingPlanForExecution && p.plan
+            ? unblockPlanStepsForExecution(p.plan, { activateFirstPending: true }).plan
+            : p.plan;
         if (pol === 'watch') {
           return {
             ...p,
@@ -17706,6 +18167,7 @@ export default function App() {
           ...p,
           policy: pol,
           portablePolicy: nextPortablePolicy,
+          plan: nextPlan,
           ...(p.policy === 'watch'
             ? {
                 watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
@@ -17713,13 +18175,58 @@ export default function App() {
               }
             : {}),
         };
-      }),
-    );
-    persistProjectPolicyToDisk(activeProject.id, pol);
+      });
+    projectsRef.current = applyPolicyUpdate(projectsRef.current);
+    setProjects((prev) => applyPolicyUpdate(prev));
+    if (pol === 'build' || pol === 'auto') {
+      setPlanModeSwitchByProject((prev) => ({ ...prev, [projectId]: null }));
+    }
+    persistProjectPolicyToDisk(projectId, pol);
     showToast(`Режим проекта «${activeProject.name}»: ${pol}`);
     if (pol === 'watch') {
-      void runWatchCheckForProject(activeProject.id, true);
+      void runWatchCheckForProject(projectId, true);
     }
+  };
+
+  const effectivePlanModeSwitchPrompt = useMemo<PlanModeSwitchPrompt | null>(() => {
+    if (mode !== 'agent' || activeProject.policy !== 'plan' || !activeProject.plan) return null;
+    if (isCurrentScopeBusy) return null;
+    const explicit = planModeSwitchByProject[activeProject.id];
+    const progress = summarizePlanProgress(activeProject.plan);
+    const openCount = Math.max(0, progress.total - progress.done - progress.skipped);
+    if (openCount === 0) return null;
+    const candidate: PlanModeSwitchPrompt | null =
+      explicit ??
+      (progress.blocked > 0
+        ? {
+            projectId: activeProject.id,
+            planId: activeProject.plan.id,
+            planTitle: activeProject.plan.title,
+            openCount,
+            blockedCount: progress.blocked,
+            reason:
+              'В плане есть шаги, требующие правок файлов или запуска команд (доступно в Build или Auto).',
+          }
+        : null);
+    if (!candidate) return null;
+    const dismissKey = `${candidate.planId}:${candidate.blockedCount}:${candidate.openCount}`;
+    if (dismissedPlanSwitchKeys[activeProject.id] === dismissKey) return null;
+    return candidate;
+  }, [
+    mode,
+    activeProject.id,
+    activeProject.policy,
+    activeProject.plan,
+    isCurrentScopeBusy,
+    planModeSwitchByProject,
+    dismissedPlanSwitchKeys,
+  ]);
+
+  const handleDismissPlanModeSwitchPrompt = () => {
+    if (!effectivePlanModeSwitchPrompt) return;
+    const dismissKey = `${effectivePlanModeSwitchPrompt.planId}:${effectivePlanModeSwitchPrompt.blockedCount}:${effectivePlanModeSwitchPrompt.openCount}`;
+    setDismissedPlanSwitchKeys((prev) => ({ ...prev, [activeProject.id]: dismissKey }));
+    setPlanModeSwitchByProject((prev) => ({ ...prev, [activeProject.id]: null }));
   };
 
   const currentMessages = mode === 'chat' ? activeChat.messages : activeProject.messages;
@@ -17965,42 +18472,7 @@ export default function App() {
                   ? handleResetWorkspaceLayout
                   : undefined
               }
-              onChangePolicy={(pol) => {
-                setProjects((prev) =>
-                  prev.map((p) => {
-                    if (p.id !== activeProject.id) return p;
-                    const nextPortablePolicy =
-                      pol === 'watch'
-                        ? (p.portablePolicy ?? (p.policy !== 'watch' ? p.policy : 'auto'))
-                        : pol;
-                    if (pol === 'watch') {
-                      return {
-                        ...p,
-                        policy: pol,
-                        portablePolicy: nextPortablePolicy,
-                        watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: true },
-                        watchState: { ...(p.watchState ?? createDefaultWatchState()), running: true },
-                      };
-                    }
-                    return {
-                      ...p,
-                      policy: pol,
-                      portablePolicy: nextPortablePolicy,
-                      ...(p.policy === 'watch'
-                        ? {
-                            watchConfig: { ...(p.watchConfig ?? createDefaultWatchConfig()), enabled: false },
-                            watchState: { ...(p.watchState ?? createDefaultWatchState()), running: false },
-                          }
-                        : {}),
-                    };
-                  }),
-                );
-                persistProjectPolicyToDisk(activeProject.id, pol);
-                showToast(`Режим проекта «${activeProject.name}»: ${pol}`);
-                if (pol === 'watch') {
-                  void runWatchCheckForProject(activeProject.id, true);
-                }
-              }}
+              onChangePolicy={handleChangeActiveProjectPolicy}
               onChangeSideTab={handleChangeAgentSideTab}
               onToggleDesktopPanel={handleToggleDesktopPanel}
               onReorderPanel={(fromKey, toKey) => {
@@ -18103,6 +18575,9 @@ export default function App() {
                           onContinueAutonomousNow={() =>
                             launchAutonomousPlanContinuationRef.current(activeProject.id)
                           }
+                          planModeSwitchPrompt={effectivePlanModeSwitchPrompt}
+                          onSwitchPlanModeAndExecute={handleSwitchPlanModeAndExecute}
+                          onDismissPlanModeSwitchPrompt={handleDismissPlanModeSwitchPrompt}
                           emptyTitle={`Проект «${activeProject.name}» готов к задачам`}
                           emptyDescription="Выберите политику Auto / Plan / Build / Watch и поставьте задачу. Вы можете переключаться в чаты или другие проекты прямо во время работы агента."
                           onToggleContext={handleToggleContext}
@@ -18335,6 +18810,20 @@ export default function App() {
                       onOpenExternalUrl={(url) => {
                         void handleOpenExternalUrl(url);
                       }}
+                      sandboxStatus={sandboxStatusByProject[activeProject.id] ?? null}
+                      sandboxProbe={sandboxProbe}
+                      sandboxBusy={Boolean(sandboxBusyByProject[activeProject.id])}
+                      onStartSandbox={() => {
+                        void handleStartSandbox(activeProject.id);
+                      }}
+                      onStopSandbox={() => {
+                        void handleStopSandbox(activeProject.id);
+                      }}
+                      onOpenSandboxSettings={() => {
+                        setEditingProjectSection('sandbox');
+                        setEditingProject(activeProject);
+                        void handleProbeSandbox();
+                      }}
                     />
                   );
                 }}
@@ -18396,6 +18885,13 @@ export default function App() {
                       mode === 'agent'
                         ? () => launchAutonomousPlanContinuationRef.current(activeProject.id)
                         : undefined
+                    }
+                    planModeSwitchPrompt={effectivePlanModeSwitchPrompt}
+                    onSwitchPlanModeAndExecute={
+                      mode === 'agent' ? handleSwitchPlanModeAndExecute : undefined
+                    }
+                    onDismissPlanModeSwitchPrompt={
+                      mode === 'agent' ? handleDismissPlanModeSwitchPrompt : undefined
                     }
                     emptyTitle={
                       mode === 'chat'
@@ -18639,6 +19135,20 @@ export default function App() {
                     onOpenExternalUrl={(url) => {
                       void handleOpenExternalUrl(url);
                     }}
+                    sandboxStatus={sandboxStatusByProject[activeProject.id] ?? null}
+                    sandboxProbe={sandboxProbe}
+                    sandboxBusy={Boolean(sandboxBusyByProject[activeProject.id])}
+                    onStartSandbox={() => {
+                      void handleStartSandbox(activeProject.id);
+                    }}
+                    onStopSandbox={() => {
+                      void handleStopSandbox(activeProject.id);
+                    }}
+                    onOpenSandboxSettings={() => {
+                      setEditingProjectSection('sandbox');
+                      setEditingProject(activeProject);
+                      void handleProbeSandbox();
+                    }}
                   />
                 )}
               </>
@@ -18676,6 +19186,14 @@ export default function App() {
         project={editingProject}
         initialSection={editingProjectSection}
         allProjects={projects}
+        sandboxProbe={sandboxProbe}
+        sandboxStatus={editingProject ? (sandboxStatusByProject[editingProject.id] ?? null) : null}
+        sandboxBusy={editingProject ? Boolean(sandboxBusyByProject[editingProject.id]) : false}
+        onProbeSandbox={() => {
+          void handleProbeSandbox();
+        }}
+        onStartSandbox={handleStartSandbox}
+        onStopSandbox={handleStopSandbox}
         onListRemoteUserRepos={handleListRemoteUserRepos}
         onClose={() => {
           setEditingProject(null);
@@ -18855,6 +19373,12 @@ export default function App() {
                   : p.watchState
                     ? { ...p.watchState, running: false }
                     : p.watchState;
+              const leavingPlanForExecution =
+                p.policy === 'plan' && (patch.policy === 'build' || patch.policy === 'auto');
+              const nextPlan =
+                leavingPlanForExecution && p.plan
+                  ? unblockPlanStepsForExecution(p.plan, { activateFirstPending: true }).plan
+                  : p.plan;
               return {
                 ...p,
                 name: patch.name,
@@ -18864,15 +19388,20 @@ export default function App() {
                 remoteRepo: patch.remoteRepo,
                 policy: patch.policy,
                 portablePolicy: nextPortablePolicy,
+                plan: nextPlan,
                 trustedAutoRelease: patch.trustedAutoRelease,
                 permissions: patch.permissions,
                 crossAccess: patch.crossAccess,
                 watchConfig: nextWatchConfig,
                 watchState: nextWatchState,
+                sandboxConfig: patch.sandboxConfig,
                 platformPaths: nextPlatformPaths,
               };
             }),
           );
+          if (patch.policy === 'build' || patch.policy === 'auto') {
+            setPlanModeSwitchByProject((prev) => ({ ...prev, [projectId]: null }));
+          }
 
           if (isTauriRuntime() && !isRemoteClientConnected()) {
             try {

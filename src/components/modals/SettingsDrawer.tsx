@@ -410,6 +410,7 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   unlimitedAgentSteps: 'Лимит шагов агента',
   maxAgentSteps: 'Лимит шагов агента',
   allowLocalShellTool: 'Локальная команда агента',
+  allowRecursiveDirDelete: 'Рекурсивное удаление папок',
   officeDocumentToolsEnabled: 'Инструменты PDF и офисных документов',
   showGitignoredFiles: 'Файлы .gitignore в дереве',
   watchPostToChat: 'Уведомления Watch в чат',
@@ -3379,6 +3380,24 @@ export function SettingsDrawer({
                         </div>
                         <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
                           По умолчанию выключено в пользу GitHub Actions CI. Ручной PTY-терминал и ваши /-команды доступны всегда.
+                        </div>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                      <input
+                        type="checkbox"
+                        data-testid="allow-recursive-dir-delete-toggle"
+                        checked={Boolean(settings.allowRecursiveDirDelete)}
+                        onChange={(e) => onUpdateSettings({ allowRecursiveDirDelete: e.target.checked })}
+                        className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
+                      />
+                      <div>
+                        <div className="font-semibold text-slate-900 dark:text-slate-100">
+                          Рекурсивное удаление непустых папок (project_delete_directory)
+                        </div>
+                        <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                          По умолчанию агент может удалять только пустые каталоги внутри проекта. Включите, если нужно разрешить удаление непустых папок (корень проекта и .git всегда защищены).
                         </div>
                       </div>
                     </label>

@@ -6,6 +6,7 @@ import {
   ArrowRight,
   ArrowUp,
   AtSign,
+  Box,
   Check,
   CheckSquare,
   ChevronDown,
@@ -53,6 +54,8 @@ import type {
   PlanStepStatus,
   ProjectFileNode,
   ProjectSession,
+  SandboxProbeResult,
+  SandboxSessionStatus,
   SettingsState,
   SlashCommandConfig,
 } from '../../types/mwai';
@@ -1010,6 +1013,12 @@ interface AgentSidePanelProps {
   activePreviewCommitHash?: string | null;
   onActivePreviewChange?: (filePath: string | null, commitHash: string | null) => void;
   onOpenDiffInFilesPreview?: (relPath: string, commitHash: string | null) => void;
+  sandboxStatus?: SandboxSessionStatus | null;
+  sandboxProbe?: SandboxProbeResult | null;
+  sandboxBusy?: boolean;
+  onStartSandbox?: () => void;
+  onStopSandbox?: () => void;
+  onOpenSandboxSettings?: () => void;
 }
 
 function FileTreeItem({
@@ -1334,6 +1343,12 @@ export function AgentSidePanel({
   activePreviewCommitHash = null,
   onActivePreviewChange,
   onOpenDiffInFilesPreview,
+  sandboxStatus = null,
+  sandboxProbe = null,
+  sandboxBusy = false,
+  onStartSandbox,
+  onStopSandbox,
+  onOpenSandboxSettings,
 }: AgentSidePanelProps) {
   const bindContextMenu = useContextMenuBinder();
   const [renderedTab, setRenderedTab] = useState<AgentSidePanelTab>(tab);
@@ -3731,6 +3746,72 @@ export function AgentSidePanel({
             </div>
           ) : (
             <>
+              {(onStartSandbox || onStopSandbox || onOpenSandboxSettings) && (
+                <div
+                  data-testid="terminal-sandbox-bar"
+                  className={`flex flex-wrap items-center justify-between gap-2 border-b px-2.5 py-1.5 font-sans text-[0.6875rem] ${
+                    sandboxStatus?.running
+                      ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-950/35 dark:text-emerald-200'
+                      : 'border-slate-200/80 bg-slate-100/70 text-slate-700 dark:border-slate-800 dark:bg-slate-900/70 dark:text-slate-300'
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <Box
+                      className={`h-3.5 w-3.5 shrink-0 ${
+                        sandboxStatus?.running
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    />
+                    <span className="truncate font-medium">
+                      {sandboxStatus?.running
+                        ? `Песочница: ${sandboxStatus.image ?? 'контейнер'} · активна`
+                        : sandboxProbe && !sandboxProbe.available
+                          ? 'Песочница: Docker/Podman не запущен'
+                          : 'Песочница: выкл (хост)'}
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1">
+                    {sandboxStatus?.running ? (
+                      onStopSandbox && (
+                        <button
+                          type="button"
+                          data-testid="terminal-sandbox-stop-btn"
+                          disabled={sandboxBusy}
+                          onClick={onStopSandbox}
+                          className="inline-flex items-center gap-1 rounded border border-rose-500/45 bg-rose-500/10 px-2 py-0.5 text-[0.65625rem] font-semibold text-rose-700 hover:bg-rose-500/20 disabled:opacity-50 dark:border-rose-400/40 dark:text-rose-200"
+                        >
+                          <Square className="h-2.5 w-2.5" />
+                          {sandboxBusy ? 'Очистка…' : 'Остановить и очистить'}
+                        </button>
+                      )
+                    ) : (
+                      onStartSandbox && (
+                        <button
+                          type="button"
+                          data-testid="terminal-sandbox-start-btn"
+                          disabled={sandboxBusy}
+                          onClick={onStartSandbox}
+                          className="inline-flex items-center gap-1 rounded mwai-accent-btn px-2 py-0.5 text-[0.65625rem] font-semibold disabled:opacity-50"
+                        >
+                          <Play className="h-2.5 w-2.5" />
+                          {sandboxBusy ? 'Запуск…' : 'Запустить песочницу'}
+                        </button>
+                      )
+                    )}
+                    {onOpenSandboxSettings && (
+                      <button
+                        type="button"
+                        data-testid="terminal-sandbox-settings-btn"
+                        onClick={onOpenSandboxSettings}
+                        className="rounded border border-slate-300/80 bg-white/80 px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-200/70 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        Образ…
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
               <div
                 data-testid="pty-output-area"
                 {...bindContextMenu(() => {
@@ -3823,15 +3904,17 @@ export function AgentSidePanel({
                       isPtySearchOpen &&
                       ptySearchQuery.trim().length > 0 &&
                       lineStartOrdinal !== undefined;
-                    const toneClass = body.startsWith('$')
+                    const toneClass = body.startsWith('$') || body.startsWith('sbx$')
                       ? 'mwai-accent-text font-semibold'
-                      : body.startsWith('✓') || body.includes('Finished')
-                        ? 'text-emerald-700 dark:text-emerald-400'
-                        : body.startsWith('⚠') || body.startsWith('[PTY]')
-                          ? 'text-amber-700 dark:text-amber-300'
-                          : body.startsWith('Ошибка') || body.startsWith('✗')
-                            ? 'text-rose-700 dark:text-rose-400'
-                            : 'text-slate-800 dark:text-slate-200';
+                      : body.startsWith('[sandbox]')
+                        ? 'text-sky-700 dark:text-sky-300'
+                        : body.startsWith('✓') || body.includes('Finished')
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : body.startsWith('⚠') || body.startsWith('[PTY]')
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : body.startsWith('Ошибка') || body.startsWith('✗')
+                              ? 'text-rose-700 dark:text-rose-400'
+                              : 'text-slate-800 dark:text-slate-200';
                     return (
                       <div key={i} className={`whitespace-pre-wrap break-words ${toneClass}`}>
                         {parsed.timestamp && (
@@ -3892,7 +3975,9 @@ export function AgentSidePanel({
                 }}
                 className="flex items-center gap-2 border-t mwai-terminal-bar px-3 py-2"
               >
-                <span className="mwai-accent-text font-semibold">$</span>
+                <span className="mwai-accent-text font-semibold">
+                  {sandboxStatus?.running ? 'sbx$' : '$'}
+                </span>
                 <input
                   ref={ptyInputRef}
                   type="text"
@@ -3900,7 +3985,11 @@ export function AgentSidePanel({
                   value={ptyInput}
                   onChange={(e) => setPtyInput(e.target.value)}
                   onKeyDown={handlePtyKeyDown}
-                  placeholder="git status, cargo check, ls, help, clear…"
+                  placeholder={
+                    sandboxStatus?.running
+                      ? 'Команда внутри контейнера /workspace (pytest, npm test, cargo check)…'
+                      : 'git status, cargo check, ls, help, clear…'
+                  }
                   aria-label="Команда PTY терминала"
                   className="flex-1 bg-transparent text-slate-900 outline-none placeholder:text-slate-500 dark:text-slate-100 dark:placeholder:text-slate-400"
                 />

@@ -648,10 +648,45 @@ jobs:
           VER: ${{ needs.prepare.outputs.version }}
           TAG: ${{ needs.prepare.outputs.tag }}
 
+      - name: Extract release notes for current version
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const ver = (process.env.VER || "").trim().replace(/^v/i, "");
+            const escaped = ver.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+            let out = "";
+            if (ver && fs.existsSync("CHANGELOG.md")) {
+              const lines = fs.readFileSync("CHANGELOG.md", "utf8").replace(/\r\n/g, "\n").split("\n");
+              const startRe = new RegExp("^##\\s+\\[" + escaped + "\\](?:\\s|$)");
+              const startIdx = lines.findIndex((l) => startRe.test(l.trim()));
+              if (startIdx >= 0) {
+                let endIdx = lines.length;
+                for (let i = startIdx + 1; i < lines.length; i++) {
+                  if (/^##\s+\[/.test(lines[i].trim())) {
+                    endIdx = i;
+                    break;
+                  }
+                }
+                const body = lines.slice(startIdx + 1, endIdx).join("\n").trim();
+                out = body ? `# mwai v${ver}\n\n${body}\n` : `# mwai v${ver}\n`;
+              }
+            }
+            if (!out && fs.existsSync("RELEASE_NOTES.md")) {
+              out = fs.readFileSync("RELEASE_NOTES.md", "utf8");
+            }
+            if (!out) {
+              out = `# mwai v${ver || "release"}\n`;
+            }
+            fs.writeFileSync("release-notes-current.md", out, "utf8");
+          '
+        env:
+          VER: ${{ needs.prepare.outputs.version }}
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: mwai ${{ needs.prepare.outputs.tag }}
-          body_path: RELEASE_NOTES.md
+          body_path: release-notes-current.md
           files: release-assets/*

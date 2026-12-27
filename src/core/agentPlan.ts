@@ -2638,3 +2638,157 @@ export function formatGlobalPlanReportMarkdown(plan: ProjectTaskPlan): string {
   return lines.join('\n');
 }
 
+/**
+ * Clears `blocked` statuses across the entire plan tree (steps, nested children, legacy substeps)
+ * when transitioning out of read-only Plan mode into Build/Auto execution.
+ * Optionally promotes the first open step/leaf to `in_progress` if nothing is currently in progress.
+ */
+export interface UnblockPlanResult {
+  plan: ProjectTaskPlan;
+  changed: boolean;
+  unblockedCount: number;
+  activatedStepId: string | null;
+}
+
+export function unblockPlanStepsForExecution(
+  plan: ProjectTaskPlan,
+  options?: { activateFirstPending?: boolean; nowIso?: string },
+): UnblockPlanResult {
+  const now = options?.nowIso ?? new Date().toISOString();
+  let changed = false;
+  let unblockedCount = 0;
+  let activatedStepId: string | null = null;
+
+  const clearBlockedNodes = (nodes: PlanStep[]): PlanStep[] =>
+    nodes.map((node) => {
+      let nextNode = node;
+      let nodeChanged = false;
+
+      if (node.children && node.children.length > 0) {
+        const nextChildren = clearBlockedNodes(node.children);
+        if (nextChildren !== node.children) {
+          nextNode = { ...nextNode, children: nextChildren };
+          nodeChanged = true;
+        }
+      }
+
+      if (node.substeps && node.substeps.length > 0) {
+        let subChanged = false;
+        const nextSubsteps = node.substeps.map((sub) => {
+          if (sub.status === 'blocked') {
+            subChanged = true;
+            unblockedCount += 1;
+            return { ...sub, status: 'pending' as PlanStepStatus };
+          }
+          return sub;
+        });
+        if (subChanged) {
+          nextNode = { ...nextNode, substeps: nextSubsteps };
+          nodeChanged = true;
+        }
+      }
+
+      if (nextNode.status === 'blocked') {
+        nextNode = { ...nextNode, status: 'pending' };
+        unblockedCount += 1;
+        nodeChanged = true;
+      }
+
+      if (nextNode.children && nextNode.children.length > 0) {
+        const derived = deriveParentStatusFromChildren(nextNode.status, nextNode.children);
+        if (derived !== nextNode.status) {
+          nextNode = { ...nextNode, status: derived };
+          nodeChanged = true;
+        }
+      }
+
+      if (nodeChanged) {
+        changed = true;
+        return nextNode;
+      }
+      return node;
+    });
+
+  let nextSteps = clearBlockedNodes(plan.steps);
+
+  const hasAnyInProgress = (nodes: PlanStep[]): boolean =>
+    nodes.some(
+      (n) =>
+        n.status === 'in_progress' ||
+        Boolean(n.children && hasAnyInProgress(n.children)) ||
+        Boolean(n.substeps?.some((s) => s.status === 'in_progress')),
+    );
+
+  if (options?.activateFirstPending && !hasAnyInProgress(nextSteps)) {
+    let activated = false;
+    const promoteFirstPending = (nodes: PlanStep[]): PlanStep[] =>
+      nodes.map((node) => {
+        if (activated) return node;
+        if (node.status === 'done' || node.status === 'skipped') return node;
+        if (node.children && node.children.length > 0) {
+          const updatedChildren = promoteFirstPending(node.children);
+          if (activated) {
+            changed = true;
+            return {
+              ...node,
+              children: updatedChildren,
+              status: deriveParentStatusFromChildren('in_progress', updatedChildren),
+            };
+          }
+          return node;
+        }
+        activated = true;
+        activatedStepId = node.id;
+        changed = true;
+        let nextSubsteps = node.substeps;
+        if (nextSubsteps && nextSubsteps.length > 0) {
+          let subPromoted = false;
+          nextSubsteps = nextSubsteps.map((sub) => {
+            if (!subPromoted && sub.status === 'pending') {
+              subPromoted = true;
+              return { ...sub, status: 'in_progress' as PlanStepStatus };
+            }
+            return sub;
+          });
+        }
+        return {
+          ...node,
+          status: 'in_progress',
+          ...(nextSubsteps ? { substeps: nextSubsteps } : {}),
+        };
+      });
+    nextSteps = promoteFirstPending(nextSteps);
+  }
+
+  if (!changed) {
+    return {
+      plan,
+      changed: false,
+      unblockedCount: 0,
+      activatedStepId: null,
+    };
+  }
+  return {
+    plan: {
+      ...plan,
+      steps: nextSteps,
+      updatedAt: now,
+    },
+    changed: true,
+    unblockedCount,
+    activatedStepId,
+  };
+}
+
+/**
+ * Called during active Build/Auto execution when the agent runs mutating tools
+ * while the plan still shows stale `blocked` flags or has no step marked `in_progress`.
+ */
+export function autoAdvancePlanOnWorkActivity(
+  plan: ProjectTaskPlan,
+  nowIso?: string,
+): UnblockPlanResult {
+  return unblockPlanStepsForExecution(plan, { activateFirstPending: true, nowIso });
+}
+
+

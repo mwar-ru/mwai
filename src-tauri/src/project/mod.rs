@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod preview;
 pub mod pty;
+pub mod sandbox;
 
 use base64::Engine as _;
 use regex::Regex;
@@ -460,9 +461,88 @@ pub fn delete_project_file_sandboxed(root_path: &str, relative_path: &str) -> Re
     let target = resolve_sandboxed_path(Path::new(root_path), relative_path)?;
     let meta = fs::metadata(&target).map_err(|e| format!("Файл не найден: {e}"))?;
     if !meta.is_file() {
-        return Err("Удаление каталогов запрещено".to_string());
+        return Err(
+            "Указанный путь является каталогом. Для удаления папок используйте инструмент project_delete_directory."
+                .to_string(),
+        );
     }
     fs::remove_file(&target).map_err(|e| format!("Ошибка удаления файла: {e}"))
+}
+
+/// Safely removes a directory inside the project root.
+/// By default (`allow_recursive == false`) only empty directories can be deleted.
+/// Always rejects project root, `.git`, symlinks, and any path escaping the project root.
+pub fn delete_project_directory_sandboxed(
+    root_path: &str,
+    relative_path: &str,
+    allow_recursive: bool,
+) -> Result<String, String> {
+    let trimmed = relative_path.trim().trim_start_matches(['/', '\\']).trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "." {
+        return Err("Удаление корневой папки проекта запрещено".to_string());
+    }
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                return Err(format!("Путь выходит за пределы проекта: {relative_path}"));
+            }
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err("Удаление служебного каталога .git запрещено".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let canonical_root = Path::new(root_path)
+        .canonicalize()
+        .map_err(|e| format!("Не удалось открыть папку проекта: {e}"))?;
+    let raw_candidate = canonical_root.join(trimmed);
+
+    // Check symlink_metadata BEFORE canonicalization so symlinks are never followed or deleted recursively
+    let sym_meta = fs::symlink_metadata(&raw_candidate)
+        .map_err(|e| format!("Каталог не найден: {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("Удаление символических ссылок через project_delete_directory запрещено".to_string());
+    }
+    if !sym_meta.is_dir() {
+        return Err("Указанный путь не является каталогом (для удаления файлов используйте project_delete_file)".to_string());
+    }
+
+    let target = resolve_sandboxed_path(Path::new(root_path), trimmed)?;
+    if target == canonical_root {
+        return Err("Удаление корневой папки проекта запрещено".to_string());
+    }
+    if let Ok(rel_after) = target.strip_prefix(&canonical_root) {
+        for comp in rel_after.components() {
+            if let std::path::Component::Normal(seg) = comp {
+                if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err("Удаление служебного каталога .git запрещено".to_string());
+                }
+            }
+        }
+    } else {
+        return Err(format!("Путь выходит за пределы проекта: {relative_path}"));
+    }
+
+    let mut entries = fs::read_dir(&target)
+        .map_err(|e| format!("Не удалось прочитать каталог {trimmed}: {e}"))?;
+    let is_empty = entries.next().is_none();
+
+    if is_empty {
+        fs::remove_dir(&target).map_err(|e| format!("Ошибка удаления пустого каталога: {e}"))?;
+        return Ok(format!("Удалён пустой каталог {trimmed}"));
+    }
+
+    if !allow_recursive {
+        return Err(format!(
+            "Каталог «{trimmed}» не пустой. По умолчанию project_delete_directory удаляет только пустые каталоги. Удалите файлы внутри или включите опцию «Рекурсивное удаление непустых папок» в Настройках → Инструменты."
+        ));
+    }
+
+    fs::remove_dir_all(&target).map_err(|e| format!("Ошибка рекурсивного удаления каталога: {e}"))?;
+    Ok(format!("Рекурсивно удалён каталог {trimmed}"))
 }
 
 pub fn search_project_text_sandboxed(

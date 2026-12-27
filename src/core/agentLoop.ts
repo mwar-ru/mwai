@@ -64,6 +64,7 @@ const MUTATING_FILE_TOOLS = new Set([
   'project_edit_file',
   'project_multi_edit',
   'project_delete_file',
+  'project_delete_directory',
   'project_generate_document',
   'git_init',
   'git_remote',
@@ -114,6 +115,9 @@ export function hasMutatingFileTool(calls: Array<{ toolName: string; status: str
 export function buildAgentToolsSpec(params: {
   policy: AgentPolicy;
   allowLocalShellTool?: boolean;
+  allowRecursiveDirDelete?: boolean;
+  sandboxActive?: boolean;
+  sandboxImage?: string;
   officeDocumentToolsEnabled?: boolean;
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
@@ -127,6 +131,9 @@ export function buildAgentToolsSpec(params: {
   const {
     policy,
     allowLocalShellTool,
+    allowRecursiveDirDelete = false,
+    sandboxActive = false,
+    sandboxImage,
     officeDocumentToolsEnabled = true,
     webSearchEnabled,
     trustedAutoRelease,
@@ -142,14 +149,21 @@ export function buildAgentToolsSpec(params: {
   const isReadOnly = policy === 'plan' || policy === 'watch';
   const shellCanBeUsed =
     !isReadOnly &&
-    (Boolean(allowLocalShellTool) ||
+    (sandboxActive ||
+      Boolean(allowLocalShellTool) ||
       permissions?.shellCommands !== 'deny' ||
       permissions?.localBuildAndTest !== 'deny' ||
       permissions?.installDependencies !== 'deny');
 
   const shellLine = shellCanBeUsed
-    ? `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду в корне проекта (сборка, тесты, скрипты, установка зависимостей — в соответствии с правами проекта; при режиме «Запрос» пользователь подтвердит команду)`
-    : `- project_run_command: отключён (активен режим Plan/Watch или полный запрет в правах проекта — при запрете подготовь готовый скрипт/инструкцию для ручного запуска)`;
+    ? sandboxActive
+      ? `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду ВНУТРИ изолированной эфемерной песочницы (${sandboxImage || 'container'}, /workspace) без засорения основной ОС`
+      : `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду в корне проекта (сборка, тесты, скрипты, установка зависимостей — в соответствии с правами проекта; при режиме «Запрос» пользователь подтвердит команду)`
+    : policy === 'plan'
+      ? `- project_run_command: отключён в режиме PLAN (только планирование — НЕ вызывай shell и НЕ предлагай пользователю выполнять команды вручную; после утверждения плана пользователь переключит режим в Build/Auto)`
+      : policy === 'watch'
+        ? `- project_run_command: отключён в режиме Watch (только чтение и наблюдение)`
+        : `- project_run_command: отключён правами проекта/настройками (если нужна проверка сборкой/тестами — просто укажи это в отчёте без попыток вызова shell)`;
 
   const searchLine = webSearchEnabled
     ? `- web_search: {"query": "поисковый запрос", "max_results": 5} — выполнить живой поиск в интернете`
@@ -217,6 +231,7 @@ export function buildAgentToolsSpec(params: {
           `- project_edit_file: {"path": "относительный/путь", "old_text": "точный фрагмент", "new_text": "новый фрагмент"${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — точечная замена (1 совпадение)`,
           `- project_multi_edit: {"path": "относительный/путь", "edits": [{"old_text": "...", "new_text": "..."}]${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — атомарная серия замен в файле`,
           `- project_delete_file: {"path": "относительный/путь"${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — удалить файл`,
+          `- project_delete_directory: {"path": "относительный/путь/к/папке"${allowRecursiveDirDelete ? ', "recursive": false' : ''}${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — удалить папку (${allowRecursiveDirDelete ? 'пустую по умолчанию, или с файлами при "recursive": true' : 'только пустую папку; рекурсивное удаление непустых папок отключено в настройках'})`,
           ...(officeDocumentToolsEnabled
             ? [
                 `- project_generate_document: {"path": "docs/report.docx|xlsx|pptx|pdf|csv", "title": "Заголовок", "markdown": "опц. Markdown", "sections": [{"heading": "...", "paragraphs": [...], "bullets": [...], "table": {"headers": [...], "rows": [...]}}], "sheets": [{"name": "Лист1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]} — создать Word, Excel, PowerPoint, PDF или CSV файл`,
@@ -304,6 +319,9 @@ export function buildAgentSystemPrompt(params: {
   policy: AgentPolicy;
   filesSummary: string[];
   allowLocalShellTool?: boolean;
+  allowRecursiveDirDelete?: boolean;
+  sandboxActive?: boolean;
+  sandboxImage?: string;
   officeDocumentToolsEnabled?: boolean;
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
@@ -332,6 +350,9 @@ export function buildAgentSystemPrompt(params: {
     policy,
     filesSummary,
     allowLocalShellTool,
+    allowRecursiveDirDelete = false,
+    sandboxActive = false,
+    sandboxImage,
     officeDocumentToolsEnabled = true,
     webSearchEnabled,
     trustedAutoRelease,
@@ -361,6 +382,9 @@ export function buildAgentSystemPrompt(params: {
   const toolsSpec = buildAgentToolsSpec({
     policy,
     allowLocalShellTool,
+    allowRecursiveDirDelete,
+    sandboxActive,
+    sandboxImage,
     officeDocumentToolsEnabled,
     webSearchEnabled,
     trustedAutoRelease,

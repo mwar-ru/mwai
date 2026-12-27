@@ -29,6 +29,7 @@ export interface SupervisorNudgeDecision {
   summary?: string;
   nudgePrompt?: string;
   escalatedStop?: boolean;
+  requestModeSwitch?: boolean;
 }
 
 const INTENT_PROMISE_RE =
@@ -302,9 +303,11 @@ export function evaluateNoToolResponse(params: {
   }
 
   // Guardrail #2b: Unfinished Plan Guard — active task plan still has open steps.
-  // In Plan mode, enforce when the agent either already started closing steps (done > 0)
-  // OR executed investigation/work tools after creating/refining the plan, while still allowing
-  // freshly proposed or freshly refined plans (empty history or last step was solely plan editing).
+  // In Plan mode, NEVER fire the Build/Auto execution loop on blocked/mutation steps:
+  // - If all remaining open steps are `blocked` (e.g. awaiting Build/Auto switch), stop cleanly and request switching mode.
+  // - If the last step created or refined the plan, stop cleanly and request switching mode.
+  // - Only nudge in Plan mode if the agent has open non-blocked steps after research or left an earlier step stuck in_progress
+  //   while closing later steps, and ALWAYS use a Plan-specific prompt (never telling it to execute mutations or suggest manual commands).
   const lastHistoryEntry = history.length > 0 ? history[history.length - 1] : null;
   const lastStepOnlyEditedPlan = Boolean(
     lastHistoryEntry &&
@@ -318,30 +321,86 @@ export function evaluateNoToolResponse(params: {
           sig.startsWith('plan_remove_step:'),
       ),
   );
-  const hasPostPlanWorkInRun = history.length > 0 && !lastStepOnlyEditedPlan;
-  if (
+  const openTopSteps = plan
+    ? plan.steps.filter(
+        (s) => s.status === 'pending' || s.status === 'in_progress' || s.status === 'blocked',
+      )
+    : [];
+  const allOpenStepsBlocked =
+    openTopSteps.length > 0 && openTopSteps.every((s) => s.status === 'blocked');
+  const hasLaterDoneWithEarlierOpen = Boolean(
     plan &&
-    planSummary.openCount > 0 &&
-    (policy !== 'plan' || planSummary.done > 0 || hasPostPlanWorkInRun)
-  ) {
-    const openTitles = plan.steps
-      .filter((s) => s.status === 'pending' || s.status === 'in_progress' || s.status === 'blocked')
+      (() => {
+        let seenOpen = false;
+        for (const s of plan.steps) {
+          if (s.status === 'pending' || s.status === 'in_progress') {
+            seenOpen = true;
+          } else if (seenOpen && (s.status === 'done' || s.status === 'skipped')) {
+            return true;
+          }
+        }
+        return false;
+      })(),
+  );
+  const planModeExplainsModeLimit =
+    policy === 'plan' &&
+    /(?:режим[аеу]?\s+plan|переключ\w*\s+(?:режим\w*\s+)?(?:в|на)\s+(?:build|auto)|требу(?:ет|ют)\s+режим\w*\s+(?:build|auto)|заблокирован[аыо]?\s+в\s+режиме\s+plan)/i.test(
+      trimmed,
+    );
+  const hasPostPlanWorkInRun = history.length > 0 && !lastStepOnlyEditedPlan;
+
+  if (plan && planSummary.openCount > 0) {
+    if (policy === 'plan') {
+      if (allOpenStepsBlocked || lastStepOnlyEditedPlan || planModeExplainsModeLimit) {
+        return {
+          shouldContinue: false,
+          requestModeSwitch: true,
+        };
+      }
+      if (hasLaterDoneWithEarlierOpen || (planSummary.done === 0 && hasPostPlanWorkInRun)) {
+        const openTitles = openTopSteps
+          .slice(0, 4)
+          .map((s) => `${s.id} («${s.title}»)`)
+          .join(', ');
+        return {
+          shouldContinue: true,
+          guardrail: 'unfinished_plan_guard',
+          issueLabel: `финализация плана (${planSummary.done}/${planSummary.total})`,
+          summary: `⚙️ Система: В режиме Plan требуется финализировать план (${planSummary.openCount} откр.)`,
+          nudgePrompt: `Системный супервизор (PlanGuard · режим PLAN): в плане остались незакрытые шаги: ${openTitles}. В режиме PLAN НЕ пытайся выполнять правки файлов/Git/shell и НЕ предлагай пользователю запускать команды вручную. Если ты завершил исследование — оформи итоговый план будущей работы через plan_create (с "replace": true, если это замена старого/диагностического плана) или обнови текущий план через plan_update_step / plan_add_step / plan_split_step / plan_remove_step, после чего остановись и предложи пользователю переключиться в Build или Auto.`,
+        };
+      }
+      return {
+        shouldContinue: false,
+        requestModeSwitch: true,
+      };
+    }
+
+    if (policy === 'watch') {
+      return { shouldContinue: false };
+    }
+
+    // Build / Auto mode: if all remaining open steps are blocked, allow stopping once the model already explained the blocker
+    if (allOpenStepsBlocked && nudgesUsed >= 1) {
+      return {
+        shouldContinue: false,
+        escalatedStop: true,
+      };
+    }
+
+    const openTitles = openTopSteps
       .slice(0, 4)
       .map((s) => `${s.id} («${s.title}»)`)
       .join(', ');
-    const nudgePrompt =
-      policy === 'plan' && planSummary.done === 0
-        ? `Системный супервизор (PlanGuard): в режиме PLAN в плане остались незакрытые шаги: ${openTitles}. Если ты дополняешь уже готовый план по правкам пользователя — примени изменения через plan_update_step / plan_add_step / plan_split_step / plan_remove_step (не перезаписывая существующий план целиком). Если же это был временный план исследования — замени его через plan_create (с "replace": true) на итоговый план работы, либо отметь выполненные шаги через plan_update_step (done/skipped).`
-        : renderPromptTemplate(
-            resolvePromptTemplate(promptTemplates, 'planGuardPrompt'),
-            { open_steps: openTitles },
-          );
     return {
       shouldContinue: true,
       guardrail: 'unfinished_plan_guard',
       issueLabel: `незакрытый план (${planSummary.done}/${planSummary.total})`,
       summary: `⚙️ Система: В плане остались незавершённые шаги (${planSummary.openCount}) — продолжение работы`,
-      nudgePrompt,
+      nudgePrompt: renderPromptTemplate(
+        resolvePromptTemplate(promptTemplates, 'planGuardPrompt'),
+        { open_steps: openTitles },
+      ),
     };
   }
 

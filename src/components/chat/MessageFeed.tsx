@@ -31,6 +31,7 @@ import type {
   AutonomousPlanCountdown,
   MessageItem,
   MessageUsageDetails,
+  PlanModeSwitchPrompt,
   PlatformKind,
   ProjectTaskPlan,
 } from '../../types/mwai';
@@ -102,6 +103,9 @@ interface MessageFeedProps {
   autonomousCountdown?: AutonomousPlanCountdown | null;
   onCancelAutonomousCountdown?: () => void;
   onContinueAutonomousNow?: () => void;
+  planModeSwitchPrompt?: PlanModeSwitchPrompt | null;
+  onSwitchPlanModeAndExecute?: (targetPolicy: 'build' | 'auto') => void;
+  onDismissPlanModeSwitchPrompt?: () => void;
 }
 
 function formatDurationMs(ms?: number): string {
@@ -194,6 +198,9 @@ export function MessageFeed({
   autonomousCountdown = null,
   onCancelAutonomousCountdown,
   onContinueAutonomousNow,
+  planModeSwitchPrompt = null,
+  onSwitchPlanModeAndExecute,
+  onDismissPlanModeSwitchPrompt,
 }: MessageFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -1843,7 +1850,63 @@ export function MessageFeed({
           )}
 
           {!isChatMode &&
+            !isStreaming &&
+            projectPolicy === 'plan' &&
+            planModeSwitchPrompt &&
+            onSwitchPlanModeAndExecute && (
+              <div
+                data-testid="plan-mode-switch-banner"
+                className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-500/45 bg-amber-500/10 px-4 py-2.5 text-xs dark:border-amber-400/40 dark:bg-amber-950/35 mwai-anim-msg-enter"
+              >
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <div className="min-w-0">
+                    <div className="font-semibold text-amber-950 dark:text-amber-100">
+                      Режим Plan (только чтение) — для выполнения шагов нужен Build или Auto
+                    </div>
+                    <div className="mt-0.5 text-[0.71875rem] text-amber-900/90 dark:text-amber-200/90 break-words">
+                      {planModeSwitchPrompt.reason}
+                      {planModeSwitchPrompt.blockedCount > 0
+                        ? ` (заблокировано шагов: ${planModeSwitchPrompt.blockedCount}; при переключении статусы разблокируются автоматически)`
+                        : ''}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex flex-wrap shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    data-testid="plan-switch-build-btn"
+                    onClick={() => onSwitchPlanModeAndExecute('build')}
+                    className="inline-flex items-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-1.5 font-semibold whitespace-nowrap"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Переключить в Build и запустить
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="plan-switch-auto-btn"
+                    onClick={() => onSwitchPlanModeAndExecute('auto')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/45 bg-white/85 px-2.5 py-1.5 font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-400/40 dark:bg-slate-900/80 dark:text-amber-100 dark:hover:bg-amber-950/60 whitespace-nowrap"
+                  >
+                    В Auto и запустить
+                  </button>
+                  {onDismissPlanModeSwitchPrompt && (
+                    <button
+                      type="button"
+                      onClick={onDismissPlanModeSwitchPrompt}
+                      aria-label="Скрыть предложение переключения режима"
+                      className="rounded-md p-1 text-amber-800/70 hover:bg-amber-500/15 hover:text-amber-950 dark:text-amber-200/70 dark:hover:text-amber-100"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+          {!isChatMode &&
             onStartPlanExecution &&
+            !(projectPolicy === 'plan' && planModeSwitchPrompt) &&
             shouldShowStartPlanExecutionButton({
               plan: activePlan,
               messages,

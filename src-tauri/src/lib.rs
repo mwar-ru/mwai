@@ -23,6 +23,7 @@ use mcp::{McpCallResult, McpProbeResult, McpServerConfig};
 use migration::{GodotImportReport, GodotMigrationCandidate};
 use project::preview::{PreviewServerManager, PreviewServerStatus};
 use project::pty::{PtyRegistry, PtySessionSnapshot, ShellCommandOutput};
+use project::sandbox::{SandboxProbeResult, SandboxRegistry, SandboxSessionStatus};
 use project::{GitStatusSummary, ProjectFileEntry, ProjectSearchHit};
 use remote::{RemoteHostManager, RemoteHostStatus, RemoteProbeResult};
 use serde::Serialize;
@@ -43,6 +44,7 @@ pub type SharedStreams = Arc<StreamRegistry>;
 pub type SharedPty = Arc<PtyRegistry>;
 pub type SharedRemoteHost = Arc<RemoteHostManager>;
 pub type SharedPreview = Arc<PreviewServerManager>;
+pub type SharedSandbox = Arc<SandboxRegistry>;
 pub type SharedMinimizeToTray = Arc<AtomicBool>;
 
 #[cfg(not(target_os = "android"))]
@@ -934,7 +936,8 @@ async fn set_autostart_enabled(
 }
 
 #[tauri::command]
-fn quit_app(app: AppHandle) {
+fn quit_app(app: AppHandle, sandbox: State<'_, SharedSandbox>) {
+    sandbox.stop_all_sandboxes_blocking();
     app.exit(0);
 }
 
@@ -1358,6 +1361,7 @@ async fn search_project_text(
 #[allow(clippy::too_many_arguments)]
 async fn execute_agent_tool(
     state: State<'_, SharedState>,
+    sandbox: State<'_, SharedSandbox>,
     project_id: String,
     policy: AgentPolicy,
     tool_name: String,
@@ -1366,6 +1370,7 @@ async fn execute_agent_tool(
     shell_approved: Option<bool>,
     trusted_auto_release: Option<bool>,
     cross_project_read_only: Option<bool>,
+    allow_recursive_dir_delete: Option<bool>,
     git_service: Option<String>,
     git_service_url: Option<String>,
     git_service_token: Option<String>,
@@ -1379,7 +1384,7 @@ async fn execute_agent_tool(
             .map(|p| (p.root_path.clone(), p.git_dir_override.clone()))
             .ok_or_else(|| format!("Project not found: {project_id}"))?
     };
-    Ok(agent::execute_project_tool_async_guarded(
+    Ok(agent::execute_project_tool_async_full(
         &root_path,
         git_dir_override.as_deref(),
         policy,
@@ -1389,11 +1394,83 @@ async fn execute_agent_tool(
         shell_approved.unwrap_or(false),
         trusted_auto_release.unwrap_or(false),
         cross_project_read_only.unwrap_or(false),
+        allow_recursive_dir_delete.unwrap_or(false),
+        Some(sandbox.inner().as_ref()),
+        Some(project_id.as_str()),
         git_service.as_deref(),
         git_service_url.as_deref(),
         git_service_token.as_deref(),
     )
     .await)
+}
+
+#[tauri::command]
+async fn sandbox_probe() -> Result<SandboxProbeResult, String> {
+    Ok(SandboxRegistry::probe_runtimes().await)
+}
+
+#[tauri::command]
+async fn sandbox_status(
+    sandbox: State<'_, SharedSandbox>,
+    project_id: String,
+) -> Result<SandboxSessionStatus, String> {
+    Ok(sandbox.get_status(&project_id).await)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn sandbox_start(
+    state: State<'_, SharedState>,
+    sandbox: State<'_, SharedSandbox>,
+    project_id: String,
+    runtime: Option<String>,
+    image: String,
+    mount_mode: Option<String>,
+    ephemeral_dirs: Option<Vec<String>>,
+    setup_command: Option<String>,
+    network_disabled: Option<bool>,
+) -> Result<SandboxSessionStatus, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    sandbox
+        .start_sandbox(
+            &project_id,
+            &root_path,
+            runtime.as_deref(),
+            &image,
+            mount_mode.as_deref(),
+            ephemeral_dirs,
+            setup_command.as_deref(),
+            network_disabled.unwrap_or(false),
+        )
+        .await
+}
+
+#[tauri::command]
+async fn sandbox_exec(
+    sandbox: State<'_, SharedSandbox>,
+    project_id: String,
+    command: String,
+    timeout_secs: Option<u64>,
+) -> Result<ShellCommandOutput, String> {
+    sandbox
+        .exec_in_sandbox(&project_id, &command, timeout_secs.unwrap_or(120))
+        .await
+}
+
+#[tauri::command]
+async fn sandbox_stop(
+    sandbox: State<'_, SharedSandbox>,
+    project_id: String,
+) -> Result<String, String> {
+    sandbox.stop_sandbox(&project_id).await
 }
 
 #[tauri::command]
@@ -3599,6 +3676,8 @@ pub fn run() {
     let pty_state: SharedPty = Arc::new(PtyRegistry::new());
     let remote_state: SharedRemoteHost = Arc::new(RemoteHostManager::new());
     let preview_state: SharedPreview = Arc::new(PreviewServerManager::new());
+    let sandbox_state: SharedSandbox = Arc::new(SandboxRegistry::new());
+    let sandbox_state_for_exit = sandbox_state.clone();
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -3609,6 +3688,7 @@ pub fn run() {
         .manage(pty_state)
         .manage(remote_state)
         .manage(preview_state)
+        .manage(sandbox_state)
         .setup(|app| {
             use tauri::Manager;
 
@@ -3735,6 +3815,11 @@ pub fn run() {
             pty_poll_output,
             pty_stop_session,
             run_project_shell_command,
+            sandbox_probe,
+            sandbox_status,
+            sandbox_start,
+            sandbox_exec,
+            sandbox_stop,
             open_external_terminal,
             get_project_git_status,
             git_history_list,
@@ -3854,6 +3939,11 @@ pub fn run() {
     });
 
     builder
-        .run(tauri::generate_context!())
-        .expect("error while running mwai tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building mwai tauri application")
+        .run(move |_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                sandbox_state_for_exit.stop_all_sandboxes_blocking();
+            }
+        });
 }

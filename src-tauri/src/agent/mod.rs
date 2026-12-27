@@ -43,6 +43,7 @@ pub fn is_tool_allowed(policy: AgentPolicy, tool_name: &str) -> bool {
             | "project_edit_file"
             | "project_multi_edit"
             | "project_delete_file"
+            | "project_delete_directory"
             | "project_generate_svg"
             | "project_generate_image"
             | "project_generate_icon"
@@ -128,6 +129,26 @@ pub fn execute_project_tool_with_trust(
     tool_name: &str,
     args: &Value,
     trusted_auto_release: bool,
+) -> AgentToolExecutionResult {
+    execute_project_tool_with_options(
+        root_path,
+        git_dir_override,
+        policy,
+        tool_name,
+        args,
+        trusted_auto_release,
+        false,
+    )
+}
+
+pub fn execute_project_tool_with_options(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    policy: AgentPolicy,
+    tool_name: &str,
+    args: &Value,
+    trusted_auto_release: bool,
+    allow_recursive_dir_delete: bool,
 ) -> AgentToolExecutionResult {
     let normalized = tool_name.trim();
     if !is_tool_allowed(policy, normalized) {
@@ -446,6 +467,43 @@ pub fn execute_project_tool_with_trust(
                     status: "error".to_string(),
                     tool_name: normalized.to_string(),
                     summary: format!("Ошибка удаления {path}"),
+                    output: err,
+                },
+            }
+        }
+        "project_delete_directory" => {
+            let Some(path) = arg_str(args, &["path", "relative_path", "dir", "directory"]) else {
+                return AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Не указан параметр path".to_string(),
+                    output: "Ожидается {\"path\": \"relative/dir\"}".to_string(),
+                };
+            };
+            let requested_recursive = args
+                .get("recursive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let effective_recursive = allow_recursive_dir_delete && requested_recursive;
+            if requested_recursive && !allow_recursive_dir_delete {
+                return AgentToolExecutionResult {
+                    status: "blocked".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Рекурсивное удаление каталога {path} отключено в настройках"),
+                    output: "Рекурсивное удаление непустых папок отключено по умолчанию. Сначала удалите файлы внутри через project_delete_file (тогда пустой каталог удалится безопасно) или попросите пользователя включить опцию «Рекурсивное удаление непустых папок» в Настройках → Инструменты.".to_string(),
+                };
+            }
+            match project::delete_project_directory_sandboxed(root_path, path, effective_recursive) {
+                Ok(msg) => AgentToolExecutionResult {
+                    status: "ok".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: msg.clone(),
+                    output: msg,
+                },
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: format!("Ошибка удаления каталога {path}"),
                     output: err,
                 },
             }
@@ -1271,7 +1329,7 @@ pub fn execute_project_tool_with_trust(
             status: "error".to_string(),
             tool_name: other.to_string(),
             summary: format!("Неизвестный инструмент: {other}"),
-            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, project_generate_svg, project_generate_image, project_generate_icon, project_generate_audio, git_status, git_diff, git_log, git_repo_stats, git_init, git_remote, git_branch, git_pull, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, git_ci_wait, github_repo_find, github_repo_create, github_repo_manage, project_run_command, web_search".to_string(),
+            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, project_delete_directory, project_generate_svg, project_generate_image, project_generate_icon, project_generate_audio, git_status, git_diff, git_log, git_repo_stats, git_init, git_remote, git_branch, git_pull, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, git_ci_wait, github_repo_find, github_repo_create, github_repo_manage, project_run_command, web_search".to_string(),
         },
     }
 }
@@ -1600,6 +1658,44 @@ pub async fn execute_project_tool_async_guarded(
     shell_approved: bool,
     trusted_auto_release: bool,
     cross_project_read_only: bool,
+    git_service: Option<&str>,
+    git_service_url: Option<&str>,
+    git_service_token: Option<&str>,
+) -> AgentToolExecutionResult {
+    execute_project_tool_async_full(
+        root_path,
+        git_dir_override,
+        policy,
+        tool_name,
+        args,
+        allow_local_shell,
+        shell_approved,
+        trusted_auto_release,
+        cross_project_read_only,
+        false,
+        None,
+        None,
+        git_service,
+        git_service_url,
+        git_service_token,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_project_tool_async_full(
+    root_path: &str,
+    git_dir_override: Option<&str>,
+    policy: AgentPolicy,
+    tool_name: &str,
+    args: &Value,
+    allow_local_shell: bool,
+    shell_approved: bool,
+    trusted_auto_release: bool,
+    cross_project_read_only: bool,
+    allow_recursive_dir_delete: bool,
+    sandbox: Option<&project::sandbox::SandboxRegistry>,
+    project_id: Option<&str>,
     git_service: Option<&str>,
     git_service_url: Option<&str>,
     git_service_token: Option<&str>,
@@ -2751,13 +2847,14 @@ pub async fn execute_project_tool_async_guarded(
         .await;
     }
     if normalized != "project_run_command" {
-        return execute_project_tool_with_trust(
+        return execute_project_tool_with_options(
             root_path,
             git_dir_override,
             policy,
             normalized,
             args,
             trusted_auto_release || shell_approved,
+            allow_recursive_dir_delete,
         );
     }
 
@@ -2775,12 +2872,17 @@ pub async fn execute_project_tool_async_guarded(
         };
     }
 
-    if !allow_local_shell {
+    let sandbox_active = match (sandbox, project_id) {
+        (Some(sbx), Some(pid)) => sbx.has_active(pid).await,
+        _ => false,
+    };
+
+    if !allow_local_shell && !sandbox_active {
         return AgentToolExecutionResult {
             status: "blocked".to_string(),
             tool_name: normalized.to_string(),
             summary: "Локальный shell для агента отключён (opt-in)".to_string(),
-            output: "Включите «Локальный shell (opt-in)» в Настройках → Агент и Git.".to_string(),
+            output: "Включите «Локальный shell (opt-in)» в Настройках → Инструменты или запустите контейнерную песочницу проекта.".to_string(),
         };
     }
 
@@ -2802,7 +2904,11 @@ pub async fn execute_project_tool_async_guarded(
         };
     }
 
-    if project::requires_boundary_approval(command) && !shell_approved && !trusted_auto_release {
+    if !sandbox_active
+        && project::requires_boundary_approval(command)
+        && !shell_approved
+        && !trusted_auto_release
+    {
         return AgentToolExecutionResult {
             status: "blocked".to_string(),
             tool_name: normalized.to_string(),
@@ -2816,20 +2922,29 @@ pub async fn execute_project_tool_async_guarded(
         .and_then(|v| v.as_u64())
         .unwrap_or(90);
 
-    match project::pty::run_oneshot_shell_command(root_path, command, timeout_secs).await {
+    let run_result = if sandbox_active {
+        let sbx = sandbox.unwrap();
+        let pid = project_id.unwrap();
+        sbx.exec_in_sandbox(pid, command, timeout_secs).await
+    } else {
+        project::pty::run_oneshot_shell_command(root_path, command, timeout_secs).await
+    };
+
+    match run_result {
         Ok(out) => {
             let status = if out.timed_out || out.exit_code != 0 {
                 "error"
             } else {
                 "ok"
             };
+            let prefix = if sandbox_active { "[sandbox] " } else { "" };
             let summary = if out.timed_out {
-                format!("Таймаут команды `{command}`")
+                format!("{prefix}Таймаут команды `{command}`")
             } else {
-                format!("`{command}` → exit {}", out.exit_code)
+                format!("{prefix}`{command}` → exit {}", out.exit_code)
             };
             let body = if out.combined.trim().is_empty() {
-                format!("Команда завершилась с кодом {}", out.exit_code)
+                format!("{prefix}Команда завершилась с кодом {}", out.exit_code)
             } else {
                 truncate_output(out.combined, 8000)
             };
@@ -2843,7 +2958,10 @@ pub async fn execute_project_tool_async_guarded(
         Err(err) => AgentToolExecutionResult {
             status: "error".to_string(),
             tool_name: normalized.to_string(),
-            summary: format!("Ошибка выполнения `{command}`"),
+            summary: format!(
+                "{}Ошибка выполнения `{command}`",
+                if sandbox_active { "[sandbox] " } else { "" }
+            ),
             output: err,
         },
     }

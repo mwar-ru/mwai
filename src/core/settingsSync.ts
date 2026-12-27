@@ -595,6 +595,7 @@ export function buildPortableProjectsList(
       permissions: proj.permissions ? { ...proj.permissions } : undefined,
       crossAccess: proj.crossAccess ? { ...proj.crossAccess } : undefined,
       watchConfig: stripPortableWatchConfig(proj.watchConfig),
+      ...(proj.sandboxConfig ? { sandboxConfig: { ...proj.sandboxConfig } } : {}),
       platformPaths: Object.keys(platformPaths).length > 0 ? platformPaths : undefined,
       ...(mergedDevices.length > 0 ? { watchDevices: mergedDevices } : {}),
     };
@@ -757,6 +758,9 @@ export function mergePortableProjects(
       planHistory: existing?.planHistory ?? [],
       ciWatch: existing?.ciWatch ?? null,
       watchConfig: mergedWatchConfig,
+      ...(entry.sandboxConfig ?? existing?.sandboxConfig
+        ? { sandboxConfig: { ...(entry.sandboxConfig ?? existing?.sandboxConfig)! } }
+        : {}),
       watchState: existing?.watchState ?? { running: false, checkCount: 0 },
       ...(remoteWatchDevices.length > 0 ? { remoteWatchDevices } : {}),
     };
@@ -880,6 +884,7 @@ export function computePortableSettingsDiff(
   }
   if (
     ps.allowLocalShellTool !== ns.allowLocalShellTool ||
+    Boolean(ps.allowRecursiveDirDelete) !== Boolean(ns.allowRecursiveDirDelete) ||
     (ps.officeDocumentToolsEnabled !== false) !== (ns.officeDocumentToolsEnabled !== false) ||
     (ps.showReleaseNotesInFeed !== false) !== (ns.showReleaseNotesInFeed !== false) ||
     ps.maxAgentSteps !== ns.maxAgentSteps ||

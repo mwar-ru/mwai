@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
+  Box,
   Copy,
   ExternalLink,
   Eye,
@@ -11,11 +12,13 @@ import {
   Globe,
   Layers,
   Lock,
+  Play,
   PlusCircle,
   RefreshCw,
   Save,
   Search,
   ShieldCheck,
+  Square,
   Unlock,
   X,
 } from 'lucide-react';
@@ -25,6 +28,7 @@ import {
   normalizeRemoteRepoKey,
   normalizeRemoteRepoSlug,
 } from '../../core/crossAccess';
+import { flattenProjectFilePaths } from '../../core/gitignore';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type { RustGitSyncStatus } from '../../core/persistence';
 import {
@@ -36,6 +40,11 @@ import {
   type ProjectPermissionCapability,
 } from '../../core/projectPermissions';
 import { partitionRemoteWatchDevices } from '../../core/settingsSync';
+import {
+  normalizeProjectSandboxConfig,
+  SANDBOX_IMAGE_PRESETS,
+  validateSandboxImageName,
+} from '../../core/sandbox';
 import { normalizeRemoteRepoInput } from '../../core/watchKnowledge';
 import type {
   AgentPolicy,
@@ -45,9 +54,14 @@ import type {
   PermissionDecisionLevel,
   ProjectAccessPermissions,
   ProjectPermissionPreset,
+  ProjectSandboxConfig,
   ProjectSession,
   ProjectWatchConfig,
   RemoteGitRepoSummary,
+  SandboxMountMode,
+  SandboxProbeResult,
+  SandboxRuntimeKind,
+  SandboxSessionStatus,
 } from '../../types/mwai';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { PathPickerInput } from '../ui/PathPickerInput';
@@ -69,8 +83,14 @@ export interface GitHubRepoSummaryResult {
 
 interface ProjectSettingsModalProps {
   project: ProjectSession | null;
-  initialSection?: 'general' | 'watch';
+  initialSection?: 'general' | 'watch' | 'sandbox';
   allProjects?: ProjectSession[];
+  sandboxProbe?: SandboxProbeResult | null;
+  sandboxStatus?: SandboxSessionStatus | null;
+  sandboxBusy?: boolean;
+  onProbeSandbox?: () => void;
+  onStartSandbox?: (projectId: string, config: ProjectSandboxConfig) => Promise<void> | void;
+  onStopSandbox?: (projectId: string) => Promise<void> | void;
   onClose: () => void;
   onSave: (
     projectId: string,
@@ -85,6 +105,7 @@ interface ProjectSettingsModalProps {
       permissions: ProjectAccessPermissions;
       crossAccess: CrossProjectAccessConfig;
       watchConfig: ProjectWatchConfig;
+      sandboxConfig: ProjectSandboxConfig;
     },
   ) => Promise<void> | void;
   onListRemoteUserRepos?: (opts?: {
@@ -189,6 +210,12 @@ export function ProjectSettingsModal({
   project,
   initialSection = 'general',
   allProjects = [],
+  sandboxProbe = null,
+  sandboxStatus = null,
+  sandboxBusy = false,
+  onProbeSandbox,
+  onStartSandbox,
+  onStopSandbox,
   onClose,
   onSave,
   onListRemoteUserRepos,
@@ -227,6 +254,12 @@ export function ProjectSettingsModal({
   const [mergeReleaseWithCi, setMergeReleaseWithCi] = useState(true);
   const [watchAutoDigest, setWatchAutoDigest] = useState(true);
   const [watchCustomFocus, setWatchCustomFocus] = useState('');
+  const [sandboxRuntime, setSandboxRuntime] = useState<SandboxRuntimeKind>('auto');
+  const [sandboxImage, setSandboxImage] = useState('node:22-bookworm-slim');
+  const [sandboxMountMode, setSandboxMountMode] = useState<SandboxMountMode>('overlay_ephemeral');
+  const [sandboxSetupCmd, setSandboxSetupCmd] = useState('');
+  const [sandboxNetworkDisabled, setSandboxNetworkDisabled] = useState(false);
+  const [sandboxError, setSandboxError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [gitSyncStatus, setGitSyncStatus] = useState<RustGitSyncStatus | null>(null);
@@ -242,7 +275,9 @@ export function ProjectSettingsModal({
   const inspectGitSyncRef = useRef(onInspectGitSync);
   inspectGitSyncRef.current = onInspectGitSync;
   const watchSectionRef = useRef<HTMLDivElement | null>(null);
+  const sandboxSectionRef = useRef<HTMLDivElement | null>(null);
   const [highlightWatchSection, setHighlightWatchSection] = useState(false);
+  const [highlightSandboxSection, setHighlightSandboxSection] = useState(false);
 
   useEffect(() => {
     if (!project) return;
@@ -274,6 +309,16 @@ export function ProjectSettingsModal({
     setMergeReleaseWithCi(project.watchConfig?.mergeReleaseWithCi ?? true);
     setWatchAutoDigest(project.watchConfig?.autoUpdateDigest ?? true);
     setWatchCustomFocus(project.watchConfig?.customFocus ?? '');
+    const normSandbox = normalizeProjectSandboxConfig(
+      project.sandboxConfig,
+      flattenProjectFilePaths(project.files),
+    );
+    setSandboxRuntime(normSandbox.runtime);
+    setSandboxImage(normSandbox.image);
+    setSandboxMountMode(normSandbox.mountMode);
+    setSandboxSetupCmd(normSandbox.setupCommand ?? '');
+    setSandboxNetworkDisabled(Boolean(normSandbox.networkDisabled));
+    setSandboxError(null);
     setCopiedKey(null);
     setGitSyncStatus(null);
     setGitSyncError(null);
@@ -300,21 +345,36 @@ export function ProjectSettingsModal({
   }, [project?.id]);
 
   useEffect(() => {
-    if (!project || initialSection !== 'watch') {
+    if (!project) {
       setHighlightWatchSection(false);
+      setHighlightSandboxSection(false);
       return undefined;
     }
-    const scrollTimer = window.setTimeout(() => {
-      watchSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setHighlightWatchSection(true);
-    }, 60);
-    const clearTimer = window.setTimeout(() => {
-      setHighlightWatchSection(false);
-    }, 1800);
-    return () => {
-      window.clearTimeout(scrollTimer);
-      window.clearTimeout(clearTimer);
-    };
+    if (initialSection === 'watch') {
+      const scrollTimer = window.setTimeout(() => {
+        watchSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setHighlightWatchSection(true);
+      }, 60);
+      const clearTimer = window.setTimeout(() => setHighlightWatchSection(false), 1800);
+      return () => {
+        window.clearTimeout(scrollTimer);
+        window.clearTimeout(clearTimer);
+      };
+    }
+    if (initialSection === 'sandbox') {
+      const scrollTimer = window.setTimeout(() => {
+        sandboxSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        setHighlightSandboxSection(true);
+      }, 60);
+      const clearTimer = window.setTimeout(() => setHighlightSandboxSection(false), 1800);
+      return () => {
+        window.clearTimeout(scrollTimer);
+        window.clearTimeout(clearTimer);
+      };
+    }
+    setHighlightWatchSection(false);
+    setHighlightSandboxSection(false);
+    return undefined;
   }, [project?.id, initialSection]);
 
   if (!project) return null;
@@ -592,6 +652,17 @@ export function ProjectSettingsModal({
           autoUpdateDigest: watchAutoDigest,
           customFocus: watchCustomFocus.trim() || undefined,
         },
+        sandboxConfig: normalizeProjectSandboxConfig(
+          {
+            runtime: sandboxRuntime,
+            image: sandboxImage,
+            mountMode: sandboxMountMode,
+            ephemeralDirs: project.sandboxConfig?.ephemeralDirs,
+            setupCommand: sandboxSetupCmd.trim(),
+            networkDisabled: sandboxNetworkDisabled,
+          },
+          project.files.map((f) => f.path),
+        ),
       });
       onClose();
     } finally {
@@ -1679,6 +1750,231 @@ export function ProjectSettingsModal({
                 </button>
               )}
             </div>
+          </div>
+
+          {/* Ephemeral Docker / Podman Sandbox */}
+          <div
+            ref={sandboxSectionRef}
+            data-testid="project-sandbox-section"
+            className={`space-y-3 rounded-xl border p-3 transition-shadow ${
+              highlightSandboxSection
+                ? 'border-sky-500 bg-sky-50/75 ring-2 ring-sky-400/50 dark:border-sky-400 dark:bg-sky-950/35'
+                : 'border-slate-200 bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900/50'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold text-slate-800 dark:text-slate-200">
+                <Box className="h-3.5 w-3.5 mwai-accent-text" />
+                Песочница проекта (Docker / Podman)
+              </div>
+              <div className="flex items-center gap-1.5">
+                {sandboxStatus?.running ? (
+                  <span className="rounded-md bg-emerald-500/15 px-2 py-0.5 text-[0.65625rem] font-semibold text-emerald-700 dark:text-emerald-300">
+                    Активна · {sandboxStatus.image}
+                  </span>
+                ) : (
+                  <span className="rounded-md bg-slate-200/80 px-2 py-0.5 text-[0.65625rem] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    Выключена
+                  </span>
+                )}
+                {onProbeSandbox && (
+                  <button
+                    type="button"
+                    data-testid="project-sandbox-probe-btn"
+                    onClick={onProbeSandbox}
+                    className="inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-0.5 text-[0.65625rem] text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    Проверить
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <p className="text-[0.6875rem] leading-relaxed text-slate-600 dark:text-slate-400">
+              Запускает одноразовый контейнер для Linux и Windows: и агент, и ваш ручной терминал выполняют сборку, установку зависимостей и тесты внутри <code className="font-mono">/workspace</code>. При остановке или закрытии mwai контейнер и временные кэши полностью удаляются.
+            </p>
+
+            {sandboxProbe && (
+              <div
+                className={`rounded-lg border px-2.5 py-1.5 text-[0.6875rem] ${
+                  sandboxProbe.available
+                    ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                    : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                }`}
+              >
+                {sandboxProbe.message}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <div className="text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
+                Быстрый выбор образа
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                {SANDBOX_IMAGE_PRESETS.map((preset) => {
+                  const selected = sandboxImage.trim() === preset.image;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      data-testid={`sandbox-preset-${preset.id}`}
+                      onClick={() => {
+                        setSandboxImage(preset.image);
+                        if (!sandboxSetupCmd.trim() && preset.defaultSetupCommand) {
+                          setSandboxSetupCmd(preset.defaultSetupCommand);
+                        }
+                        setSandboxError(null);
+                      }}
+                      className={`rounded-lg border px-2 py-1.5 text-left text-[0.6875rem] transition-colors ${
+                        selected
+                          ? 'border-sky-500 bg-sky-500/10 font-semibold text-sky-800 dark:border-sky-400 dark:text-sky-200'
+                          : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <div className="truncate">{preset.label.split(' ')[0]}</div>
+                      <div className="truncate font-mono text-[0.625rem] opacity-75">{preset.image}</div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              <div>
+                <label
+                  htmlFor="proj-sandbox-image"
+                  className="mb-1 block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300"
+                >
+                  Образ контейнера
+                </label>
+                <input
+                  id="proj-sandbox-image"
+                  data-testid="project-sandbox-image-input"
+                  type="text"
+                  value={sandboxImage}
+                  onChange={(e) => {
+                    setSandboxImage(e.target.value);
+                    setSandboxError(null);
+                  }}
+                  placeholder="node:22-bookworm-slim"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
+                  Движок и режим монтирования
+                </label>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <AnimatedSelect
+                    value={sandboxRuntime}
+                    onChange={(v) => setSandboxRuntime(v as SandboxRuntimeKind)}
+                    ariaLabel="Движок песочницы"
+                    options={[
+                      { value: 'auto', label: 'Авто (Docker/Podman)' },
+                      { value: 'docker', label: 'Docker' },
+                      { value: 'podman', label: 'Podman' },
+                    ]}
+                  />
+                  <AnimatedSelect
+                    value={sandboxMountMode}
+                    onChange={(v) => setSandboxMountMode(v as SandboxMountMode)}
+                    ariaLabel="Режим файлов песочницы"
+                    options={[
+                      { value: 'overlay_ephemeral', label: 'Изолир. кэши' },
+                      { value: 'isolated_copy', label: 'Полная копия' },
+                    ]}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label
+                htmlFor="proj-sandbox-setup"
+                className="mb-1 block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300"
+              >
+                Команда подготовки при старте (необязательно)
+              </label>
+              <input
+                id="proj-sandbox-setup"
+                data-testid="project-sandbox-setup-input"
+                type="text"
+                value={sandboxSetupCmd}
+                onChange={(e) => setSandboxSetupCmd(e.target.value)}
+                placeholder="Например: npm ci || pip install -r requirements.txt"
+                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+              <label className="inline-flex items-center gap-2 text-[0.6875rem] text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  data-testid="project-sandbox-network-off-toggle"
+                  checked={sandboxNetworkDisabled}
+                  onChange={(e) => setSandboxNetworkDisabled(e.target.checked)}
+                  className="h-3.5 w-3.5 mwai-accent-checkbox"
+                />
+                Отключить сеть внутри контейнера (--network none)
+              </label>
+
+              <div className="flex items-center gap-1.5">
+                {sandboxStatus?.running ? (
+                  onStopSandbox && (
+                    <button
+                      type="button"
+                      data-testid="project-sandbox-stop-btn"
+                      disabled={sandboxBusy}
+                      onClick={() => void onStopSandbox(project.id)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-500/20 disabled:opacity-50 dark:border-rose-400/40 dark:text-rose-200"
+                    >
+                      <Square className="h-3 w-3" />
+                      {sandboxBusy ? 'Остановка…' : 'Остановить и очистить'}
+                    </button>
+                  )
+                ) : (
+                  onStartSandbox && (
+                    <button
+                      type="button"
+                      data-testid="project-sandbox-start-btn"
+                      disabled={sandboxBusy}
+                      onClick={() => {
+                        const check = validateSandboxImageName(sandboxImage);
+                        if (!check.valid) {
+                          setSandboxError(check.error ?? 'Укажите корректный образ контейнера.');
+                          return;
+                        }
+                        setSandboxError(null);
+                        const cfg = normalizeProjectSandboxConfig(
+                          {
+                            runtime: sandboxRuntime,
+                            image: check.value,
+                            mountMode: sandboxMountMode,
+                            ephemeralDirs: project.sandboxConfig?.ephemeralDirs,
+                            setupCommand: sandboxSetupCmd.trim(),
+                            networkDisabled: sandboxNetworkDisabled,
+                          },
+                          project.files.map((f) => f.path),
+                        );
+                        void onStartSandbox(project.id, cfg);
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-1.5 text-xs font-semibold disabled:opacity-50"
+                    >
+                      <Play className="h-3.5 w-3.5" />
+                      {sandboxBusy ? 'Запуск…' : 'Запустить песочницу'}
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
+            {sandboxError && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[0.6875rem] text-rose-700 dark:text-rose-200">
+                {sandboxError}
+              </div>
+            )}
           </div>
         </div>
 

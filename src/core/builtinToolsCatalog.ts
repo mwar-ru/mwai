@@ -19,13 +19,18 @@ export interface BuiltinToolGroup {
 export function buildBuiltinToolsCatalog(
   settings: Pick<
     SettingsState,
-    'webSearchEnabled' | 'allowLocalShellTool' | 'officeDocumentToolsEnabled' | 'autoSelfLearn'
+    | 'webSearchEnabled'
+    | 'allowLocalShellTool'
+    | 'officeDocumentToolsEnabled'
+    | 'autoSelfLearn'
+    | 'allowRecursiveDirDelete'
   >,
 ): BuiltinToolGroup[] {
   const officeEnabled = settings.officeDocumentToolsEnabled !== false;
   const shellEnabled = Boolean(settings.allowLocalShellTool);
   const webEnabled = Boolean(settings.webSearchEnabled);
   const memoryEnabled = settings.autoSelfLearn !== false;
+  const recursiveDirDelete = Boolean(settings.allowRecursiveDirDelete);
 
   return [
     {
@@ -100,6 +105,14 @@ export function buildBuiltinToolsCatalog(
           description: 'Создание, точечное редактирование и удаление файлов проекта.',
           availability: 'policy',
           availabilityHint: 'Auto / Build',
+        },
+        {
+          name: 'project_delete_directory',
+          description: recursiveDirDelete
+            ? 'Удаление пустых и непустых каталогов внутри проекта (рекурсивное удаление разрешено).'
+            : 'Безопасное удаление пустых каталогов внутри проекта (непустые защищены).',
+          availability: 'policy',
+          availabilityHint: recursiveDirDelete ? 'Auto / Build · рекурсивно' : 'Auto / Build · только пустые',
         },
         {
           name: 'project_generate_svg / project_generate_icon / project_generate_audio',
