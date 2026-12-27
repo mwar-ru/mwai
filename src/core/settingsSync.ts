@@ -852,6 +852,11 @@ export function computePortableSettingsDiff(
   ) {
     changes.push('Оформление / масштаб');
   }
+  if ((ps.sendShortcut ?? 'enter') !== (ns.sendShortcut ?? 'enter')) {
+    changes.push(
+      `Отправка сообщений: ${(ns.sendShortcut ?? 'enter') === 'ctrl_enter' ? 'Ctrl+Enter' : 'Enter'}`,
+    );
+  }
   if (
     ps.gitAuthorName !== ns.gitAuthorName ||
     ps.gitAuthorEmail !== ns.gitAuthorEmail ||

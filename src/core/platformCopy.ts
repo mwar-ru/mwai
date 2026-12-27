@@ -1,4 +1,5 @@
-import type { PlatformKind } from '../types/mwai';
+import type { ComposerSendShortcut, PlatformKind } from '../types/mwai';
+import { getSendShortcutLabel } from './hotkeys';
 
 export function isDesktopPlatform(platform: PlatformKind): boolean {
   return platform !== 'android';
@@ -147,16 +148,18 @@ export function getComposerPlaceholder(
   platform: PlatformKind,
   availableWidthPx?: number,
   isInterruptMode = false,
+  sendShortcut: ComposerSendShortcut = 'enter',
 ): string {
   const width = typeof availableWidthPx === 'number' && Number.isFinite(availableWidthPx)
     ? availableWidthPx
     : 640;
+  const sendKeyLabel = getSendShortcutLabel(sendShortcut, platform);
 
   if (isInterruptMode) {
     if (width < 220) return 'Вклиниться…';
     if (width < 380) return 'Вклиниться в задачу…';
-    if (width < 540) return 'Новое сообщение вклинится в задачу…';
-    return 'Новое сообщение вклинится в текущую задачу (Enter — вклиниться)…';
+    if (width < 540 || platform === 'android') return 'Новое сообщение вклинится в задачу…';
+    return `Новое сообщение вклинится в текущую задачу (${sendKeyLabel} — вклиниться)…`;
   }
 
   if (width < 200) {
@@ -168,7 +171,7 @@ export function getComposerPlaceholder(
   if (width < 480 || platform === 'android') {
     return `Сообщение · ${modeLabel} (/ — команды)…`;
   }
-  return `Сообщение для режима «${modeLabel}» (Enter — отправить, / — команды)…`;
+  return `Сообщение для режима «${modeLabel}» (${sendKeyLabel} — отправить, / — команды)…`;
 }
 
 export function getFeedSearchAriaLabel(platform: PlatformKind): string {

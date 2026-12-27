@@ -49,6 +49,11 @@ import {
   type LocalOcrConfig,
 } from '../../core/ocr';
 import { getComposerPlaceholder } from '../../core/platformCopy';
+import {
+  getSendShortcutLabel,
+  normalizeComposerSendShortcut,
+  shouldSubmitComposerKey,
+} from '../../core/hotkeys';
 import { resolveComposerToolbarLayout } from '../../core/composerLayout';
 import { partitionRemoteWatchDevices } from '../../core/settingsSync';
 import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect';
@@ -58,6 +63,7 @@ import type {
   AgentPolicy,
   AppMode,
   AttachmentItem,
+  ComposerSendShortcut,
   ModelCapabilityRecord,
   ModelModality,
   ModelModalityOverrides,
@@ -121,6 +127,7 @@ interface ComposerProps {
   }) => void;
   onStopCurrentScope: () => void;
   platform?: PlatformKind;
+  sendShortcut?: ComposerSendShortcut;
   insertMention?: { text: string; seq: number } | null;
 }
 
@@ -234,8 +241,13 @@ export function Composer({
   onSend,
   onStopCurrentScope,
   platform = 'windows',
+  sendShortcut = 'enter',
   insertMention = null,
 }: ComposerProps) {
+  const effectiveSendShortcut = normalizeComposerSendShortcut(sendShortcut);
+  const sendShortcutLabel = getSendShortcutLabel(effectiveSendShortcut, platform);
+  const sendShortcutRef = useRef<ComposerSendShortcut>(effectiveSendShortcut);
+  sendShortcutRef.current = effectiveSendShortcut;
   const [text, setText] = useState('');
   const [noContext, setNoContext] = useState(false);
   const [tempContext, setTempContext] = useState(false);
@@ -942,11 +954,11 @@ export function Composer({
       }
 
       if (
-        e.key === 'Enter' &&
-        !e.shiftKey &&
-        (e.ctrlKey ||
-          document.activeElement !== textareaRef.current ||
-          !textRef.current.trim())
+        shouldSubmitComposerKey(e, sendShortcutRef.current) ||
+        (e.key === 'Enter' &&
+          !e.shiftKey &&
+          !e.altKey &&
+          document.activeElement !== textareaRef.current)
       ) {
         e.preventDefault();
         voiceHotkeysRef.current.stop('send');
@@ -1684,7 +1696,7 @@ export function Composer({
                     setSlashDismissed(true);
                     return;
                   }
-                  if (e.key === 'Enter' && !e.shiftKey) {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
                     const chosen = matchingSlash[safeIdx];
                     if (chosen && text.trim().toLowerCase() !== chosen.command.toLowerCase()) {
                       e.preventDefault();
@@ -1693,7 +1705,21 @@ export function Composer({
                     }
                   }
                 }
-                if (e.key === 'Enter' && !e.shiftKey) {
+                if (
+                  shouldSubmitComposerKey(
+                    {
+                      key: e.key,
+                      code: e.code,
+                      ctrlKey: e.ctrlKey,
+                      metaKey: e.metaKey,
+                      altKey: e.altKey,
+                      shiftKey: e.shiftKey,
+                      isComposing: e.nativeEvent?.isComposing,
+                      keyCode: e.keyCode,
+                    },
+                    effectiveSendShortcut,
+                  )
+                ) {
                   e.preventDefault();
                   handleSubmit(isCurrentScopeStreaming);
                 }
@@ -1703,6 +1729,7 @@ export function Composer({
                 platform,
                 textareaWidthPx,
                 isCurrentScopeStreaming,
+                effectiveSendShortcut,
               )}
               aria-label={`Поле ввода для режима ${modeLabel}`}
               className="min-h-[38px] max-h-[240px] min-w-[96px] flex-1 resize-none bg-transparent py-1.5 text-[0.84375rem] leading-snug text-slate-900 outline-none placeholder:truncate placeholder:text-slate-400 dark:text-slate-100"
@@ -1716,7 +1743,14 @@ export function Composer({
                     onClick={() => handleSubmit(true)}
                     disabled={!text.trim() && attachments.length === 0 && bgVoiceCount === 0}
                     aria-label="Вклиниться"
-                    title="Прервать текущий шаг или ожидание и вклиниться с новым сообщением"
+                    aria-keyshortcuts={
+                      effectiveSendShortcut === 'ctrl_enter' ? 'Control+Enter Meta+Enter' : 'Enter'
+                    }
+                    title={
+                      platform === 'android'
+                        ? 'Прервать текущий шаг или ожидание и вклиниться с новым сообщением'
+                        : `Прервать текущий шаг или ожидание и вклиниться (${sendShortcutLabel})`
+                    }
                     className="inline-flex h-9 items-center gap-1 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 @[420px]:px-3 text-xs font-medium text-amber-700 hover:bg-amber-500/20 disabled:opacity-40 dark:text-amber-300 whitespace-nowrap"
                   >
                     <Zap className="h-3.5 w-3.5 shrink-0" />
@@ -1739,10 +1773,15 @@ export function Composer({
                   onClick={() => handleSubmit(false)}
                   disabled={!text.trim() && attachments.length === 0 && bgVoiceCount === 0}
                   aria-label={!concurrencyCheck.allowed ? 'Поставить сообщение в очередь' : 'Отправить сообщение'}
+                  aria-keyshortcuts={
+                    effectiveSendShortcut === 'ctrl_enter' ? 'Control+Enter Meta+Enter' : 'Enter'
+                  }
                   title={
                     !concurrencyCheck.allowed
-                      ? 'Провайдер занят — сообщение встанет в очередь FIFO'
-                      : 'Отправить сообщение'
+                      ? `Провайдер занят — сообщение встанет в очередь FIFO${platform === 'android' ? '' : ` (${sendShortcutLabel})`}`
+                      : platform === 'android'
+                        ? 'Отправить сообщение'
+                        : `Отправить сообщение (${sendShortcutLabel})`
                   }
                   className="inline-flex h-9 items-center gap-1.5 rounded-lg mwai-accent-btn px-3 @[360px]:px-4 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-45 whitespace-nowrap"
                 >

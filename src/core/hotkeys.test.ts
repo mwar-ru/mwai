@@ -1,6 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { matchGlobalHotkey } from './hotkeys';
+import {
+  getNewlineShortcutLabel,
+  getSendShortcutLabel,
+  matchGlobalHotkey,
+  normalizeComposerSendShortcut,
+  shouldSubmitComposerKey,
+} from './hotkeys';
 
 test('matchGlobalHotkey matches physical Key codes under Russian layout', () => {
   assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'KeyQ', key: 'й' }), 'quit_app');
@@ -42,4 +48,41 @@ test('matchGlobalHotkey matches Ctrl++ / Ctrl+- / Ctrl+0 UI scaling combos', () 
   assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'Digit0', key: '0' }), 'ui_scale_reset');
   assert.equal(matchGlobalHotkey({ ctrlKey: true, code: 'Numpad0', key: '0' }), 'ui_scale_reset');
   assert.equal(matchGlobalHotkey({ ctrlKey: true, altKey: true, code: 'Equal', key: '=' }), null);
+});
+
+test('shouldSubmitComposerKey handles Enter mode (default) and Ctrl+Enter mode', () => {
+  // Default 'enter' mode
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter' }, 'enter'), true);
+  assert.equal(shouldSubmitComposerKey({ code: 'NumpadEnter' }, 'enter'), true);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', ctrlKey: true }, 'enter'), true);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', metaKey: true }, 'enter'), true);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', shiftKey: true }, 'enter'), false);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', altKey: true }, 'enter'), false);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', isComposing: true }, 'enter'), false);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', keyCode: 229 }, 'enter'), false);
+
+  // 'ctrl_enter' mode
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter' }, 'ctrl_enter'), false);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', shiftKey: true }, 'ctrl_enter'), false);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', ctrlKey: true }, 'ctrl_enter'), true);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', metaKey: true }, 'ctrl_enter'), true);
+  assert.equal(shouldSubmitComposerKey({ code: 'NumpadEnter', ctrlKey: true }, 'ctrl_enter'), true);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', ctrlKey: true, shiftKey: true }, 'ctrl_enter'), false);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', ctrlKey: true, altKey: true }, 'ctrl_enter'), false);
+  assert.equal(shouldSubmitComposerKey({ key: 'Enter', ctrlKey: true, isComposing: true }, 'ctrl_enter'), false);
+  assert.equal(shouldSubmitComposerKey({ key: 'a', ctrlKey: true }, 'ctrl_enter'), false);
+});
+
+test('normalizeComposerSendShortcut and shortcut labels resolve cleanly per platform', () => {
+  assert.equal(normalizeComposerSendShortcut(undefined), 'enter');
+  assert.equal(normalizeComposerSendShortcut('invalid'), 'enter');
+  assert.equal(normalizeComposerSendShortcut('ctrl_enter'), 'ctrl_enter');
+
+  assert.equal(getSendShortcutLabel('enter', 'windows'), 'Enter');
+  assert.equal(getSendShortcutLabel('ctrl_enter', 'windows'), 'Ctrl+Enter');
+  assert.equal(getSendShortcutLabel('ctrl_enter', 'linux'), 'Ctrl+Enter');
+  assert.equal(getSendShortcutLabel('ctrl_enter', 'macos'), 'Cmd+Enter');
+
+  assert.equal(getNewlineShortcutLabel('enter'), 'Shift+Enter');
+  assert.equal(getNewlineShortcutLabel('ctrl_enter'), 'Enter');
 });

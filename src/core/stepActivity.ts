@@ -123,10 +123,16 @@ export function describeSingleToolCall(tc: ToolCallTrace): string {
     return running ? `Модель работает с Git/GitHub (${name})` : `Модель выполнила ${name}`;
   }
   if (name === 'plan_create') {
-    return running ? 'Модель составляет пошаговый план задачи' : 'Модель составила пошаговый план задачи';
+    return running ? 'Модель составляет пошаговый план задачи' : 'Модель обновила пошаговый план задачи';
   }
-  if (name === 'plan_update_step' || name === 'plan_split_step' || name === 'plan_add_comment') {
-    return running ? 'Модель обновляет прогресс по плану' : 'Модель обновила план задачи';
+  if (
+    name === 'plan_add_step' ||
+    name === 'plan_remove_step' ||
+    name === 'plan_update_step' ||
+    name === 'plan_split_step' ||
+    name === 'plan_add_comment'
+  ) {
+    return running ? 'Модель корректирует план задачи' : 'Модель обновила план задачи';
   }
   if (name === 'plan_ask_questions') {
     return running

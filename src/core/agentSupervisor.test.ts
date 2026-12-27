@@ -303,6 +303,29 @@ test('Plan mode catches Step 1085 closing announcement and stale diagnostic plan
     nudgesUsed: 0,
   });
   assert.equal(finishedWorkPlan.shouldContinue, false);
+
+  // Refining an existing ready plan in PLAN mode via plan_add_step / plan_update_step / plan_remove_step
+  // must ALSO allow clean completion without forcing a destructive plan_create replacement
+  const refinedWorkPlan = evaluateNoToolResponse({
+    visibleText: 'Дополнил существующий план шагом проверки миграций и уточнил шаг 2.',
+    policy: 'plan',
+    plan: workPlan,
+    history: [
+      {
+        stepNumber: 1086,
+        toolSignatures: [
+          'plan_add_step:{"title":"Проверить миграции"}',
+          'plan_update_step:{"step_id":"step-2","title":"Обновить gamepad_test.dart и unit-тесты"}',
+        ],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+    ],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(refinedWorkPlan.shouldContinue, false);
 });
 
 

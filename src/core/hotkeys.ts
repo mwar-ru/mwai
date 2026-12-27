@@ -1,3 +1,5 @@
+import type { ComposerSendShortcut, PlatformKind } from '../types/mwai';
+
 export type GlobalHotkeyAction =
   | 'quit_app'
   | 'new_chat'
@@ -18,6 +20,47 @@ export interface HotkeyEventLike {
   metaKey?: boolean;
   altKey?: boolean;
   shiftKey?: boolean;
+  isComposing?: boolean;
+  keyCode?: number;
+}
+
+export function normalizeComposerSendShortcut(value?: string | null): ComposerSendShortcut {
+  return value === 'ctrl_enter' ? 'ctrl_enter' : 'enter';
+}
+
+export function getSendShortcutLabel(
+  shortcut: ComposerSendShortcut,
+  platform: PlatformKind = 'windows',
+): string {
+  if (shortcut === 'ctrl_enter') {
+    return platform === 'macos' ? 'Cmd+Enter' : 'Ctrl+Enter';
+  }
+  return 'Enter';
+}
+
+export function getNewlineShortcutLabel(shortcut: ComposerSendShortcut): string {
+  return shortcut === 'ctrl_enter' ? 'Enter' : 'Shift+Enter';
+}
+
+/**
+ * Decides whether a keyboard event inside the chat/agent composer textarea should
+ * submit the message according to the user's configured send shortcut.
+ * - `'enter'` (default): `Enter` (and `Ctrl+Enter`/`Cmd+Enter`) submits; `Shift+Enter` inserts newline.
+ * - `'ctrl_enter'`: `Ctrl+Enter` / `Cmd+Enter` submits; plain `Enter` and `Shift+Enter` insert newline.
+ */
+export function shouldSubmitComposerKey(
+  e: HotkeyEventLike,
+  shortcut: ComposerSendShortcut = 'enter',
+): boolean {
+  if (e.isComposing || e.keyCode === 229) return false;
+  const isEnter = e.key === 'Enter' || e.code === 'Enter' || e.code === 'NumpadEnter';
+  if (!isEnter || e.altKey) return false;
+
+  const mode = normalizeComposerSendShortcut(shortcut);
+  if (mode === 'ctrl_enter') {
+    return Boolean((e.ctrlKey || e.metaKey) && !e.shiftKey);
+  }
+  return !e.shiftKey;
 }
 
 /**

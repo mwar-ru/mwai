@@ -25,6 +25,7 @@ import {
   Globe,
   History,
   Image as ImageIcon,
+  Keyboard,
   KeyRound,
   Loader2,
   Maximize2,
@@ -71,6 +72,11 @@ import {
   getActiveWatchProjectIds,
   normalizeKeepAwakeMode,
 } from '../../core/concurrency';
+import {
+  getNewlineShortcutLabel,
+  getSendShortcutLabel,
+  normalizeComposerSendShortcut,
+} from '../../core/hotkeys';
 import { formatError, invokeBackend, isTauriRuntime } from '../../api/transport';
 import { pickSystemFile, pickSystemSaveFile, type SyncBackupMeta } from '../../api/dialogs';
 import type { ReleaseHistoryItem } from '../../core/patchNotes';
@@ -427,6 +433,7 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   uiScalePortrait: 'Масштаб интерфейса (моб.)',
   keepAwakeDesktop: 'Блокировка сна ОС',
   keepAwakeMode: 'Режим блокировки сна экрана',
+  sendShortcut: 'Отправка сообщений',
   soundsEnabled: 'Звуковые сигналы',
   notificationsEnabled: 'Уведомления ОС',
   autostartEnabled: 'Автозапуск при старте ОС',
@@ -5769,36 +5776,105 @@ export function SettingsDrawer({
                 )}
 
                 <div className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3">
-                  {isDesktop && (
-                    <div>
-                      <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
-                        Горячие клавиши
-                      </div>
-                      <div className="mb-2 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                        Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
-                      </div>
-                      <div className="grid grid-cols-1 gap-1.5 text-[0.6875rem]">
-                        {[
-                          ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
-                          ['Ctrl+N / Т', 'Создать новый чат'],
-                          ['Ctrl+, / Б', 'Открыть / закрыть настройки'],
-                          ['Ctrl+Shift+M / Ь', 'Переключить Чат / Агент'],
-                          ['Ctrl+F / А', 'Поиск по текущей ленте'],
-                          ['Esc', 'Назад на уровень выше'],
-                        ].map(([combo, desc]) => (
-                          <div
-                            key={combo}
-                            className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
-                          >
-                            <span className="min-w-0 text-slate-600 dark:text-slate-400">{desc}</span>
-                            <kbd className="max-w-full shrink-0 whitespace-nowrap rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
-                              {combo}
-                            </kbd>
+                  {(() => {
+                    const currentSendShortcut = normalizeComposerSendShortcut(settings.sendShortcut);
+                    const ctrlEnterLabel = settings.platform === 'macos' ? 'Cmd+Enter' : 'Ctrl+Enter';
+                    const activeSendLabel = getSendShortcutLabel(
+                      currentSendShortcut,
+                      settings.platform,
+                    );
+                    const activeNewlineLabel = getNewlineShortcutLabel(currentSendShortcut);
+                    return (
+                      <>
+                        <div data-testid="setting-send-shortcut-section" className="space-y-2">
+                          <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                            <Keyboard className="h-4 w-4 text-sky-600 dark:text-sky-400" />
+                            Отправка сообщений
                           </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                          <div className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                            Выберите сочетание клавиш для отправки в чате и агенте.
+                          </div>
+                          <div
+                            role="radiogroup"
+                            aria-label="Клавиша отправки сообщения"
+                            className="grid grid-cols-2 gap-2"
+                          >
+                            {(
+                              [
+                                {
+                                  value: 'enter' as const,
+                                  title: 'Enter',
+                                  hint: 'Shift+Enter — перенос строки',
+                                },
+                                {
+                                  value: 'ctrl_enter' as const,
+                                  title: ctrlEnterLabel,
+                                  hint: 'Enter — перенос строки',
+                                },
+                              ] as const
+                            ).map((opt) => {
+                              const selected = currentSendShortcut === opt.value;
+                              return (
+                                <button
+                                  key={opt.value}
+                                  type="button"
+                                  role="radio"
+                                  aria-checked={selected}
+                                  data-testid={`setting-send-shortcut-${opt.value}`}
+                                  onClick={() => onUpdateSettings({ sendShortcut: opt.value })}
+                                  className={`flex flex-col items-start rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                                    selected
+                                      ? 'mwai-accent-soft font-semibold'
+                                      : 'border-slate-300/80 bg-white/75 text-slate-700 hover:bg-white dark:border-slate-700/80 dark:bg-slate-950/60 dark:text-slate-300 dark:hover:bg-slate-900'
+                                  }`}
+                                >
+                                  <span className="font-mono text-xs font-semibold">
+                                    {opt.title}
+                                  </span>
+                                  <span className="mt-0.5 text-[0.65625rem] font-normal opacity-80">
+                                    {opt.hint}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {isDesktop && (
+                          <div className="border-t border-slate-200/80 pt-3 dark:border-slate-800">
+                            <div className="mb-1 font-semibold text-slate-900 dark:text-slate-100">
+                              Горячие клавиши
+                            </div>
+                            <div className="mb-2 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                              Работают в любой раскладке (например, <code className="font-mono">Ctrl+Й</code> = <code className="font-mono">Ctrl+Q</code>).
+                            </div>
+                            <div className="grid grid-cols-1 gap-1.5 text-[0.6875rem]">
+                              {[
+                                [activeSendLabel, 'Отправить сообщение'],
+                                [activeNewlineLabel, 'Перенос строки в сообщении'],
+                                ['Ctrl+Q / Й', 'Полностью закрыть приложение'],
+                                ['Ctrl+N / Т', 'Создать новый чат'],
+                                ['Ctrl+, / Б', 'Открыть / закрыть настройки'],
+                                ['Ctrl+Shift+M / Ь', 'Переключить Чат / Агент'],
+                                ['Ctrl+F / А', 'Поиск по текущей ленте'],
+                                ['Esc', 'Назад на уровень выше'],
+                              ].map(([combo, desc]) => (
+                                <div
+                                  key={`${combo}-${desc}`}
+                                  className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 dark:border-slate-800 dark:bg-slate-950"
+                                >
+                                  <span className="min-w-0 text-slate-600 dark:text-slate-400">{desc}</span>
+                                  <kbd className="max-w-full shrink-0 whitespace-nowrap rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[0.625rem] font-semibold text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                                    {combo}
+                                  </kbd>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
 
                   <div className="space-y-2 border-t border-slate-200/80 pt-2.5 first:border-t-0 first:pt-0 dark:border-slate-800">
                     <div className="flex items-center justify-between">

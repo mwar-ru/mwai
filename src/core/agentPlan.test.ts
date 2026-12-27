@@ -330,3 +330,156 @@ test('plan_ask_questions creates multi-step questionnaire, submits answers, and 
     false,
   );
 });
+
+test('refining a ready plan preserves existing steps via plan_add_step, plan_remove_step, and safe plan_create merge/append', async () => {
+  const { shouldShowStartPlanExecutionButton } = await import('./agentPlan');
+
+  // Turn 1: agent creates initial ready plan in PLAN mode
+  const initial = applyPlanAgentToolCall(
+    null,
+    'plan_create',
+    {
+      title: 'Документирование Get-ChatterChannels.ps1',
+      goal: 'Описать скрипт и обновить реестры документации',
+      steps: [
+        { title: 'Создать индивидуальный отчёт Get-ChatterChannels.md' },
+        { title: 'Обновить SCRIPT_CATALOG и PROGRESS' },
+        { title: 'Проверить ссылки и инвентаризацию' },
+      ],
+    },
+    1,
+    'plan',
+    'u-1',
+  );
+  assert.equal(initial.status, 'ok');
+  assert.ok(initial.nextPlan);
+  const originalId = initial.nextPlan.id;
+
+  // Add a user comment on the existing plan
+  const withComment = addPlanComment(initial.nextPlan, {
+    author: 'user',
+    stepId: 'step-1',
+    text: 'Не включай секреты в отчёт',
+  });
+
+  // Prompt reminder tells model to amend/extend rather than overwrite
+  assert.match(formatPlanForPrompt(withComment, 'plan'), /дополняй ЭТОТ план/);
+
+  // Turn 2: user asks for an extra step — model uses plan_add_step
+  const added = applyPlanAgentToolCall(
+    withComment,
+    'plan_add_step',
+    {
+      title: 'Подготовить таблицу рисков безопасности',
+      after_step_id: 'step-2',
+      substeps: ['Проверить переменные окружения', 'Проверить историю запросов'],
+    },
+    2,
+    'plan',
+    'u-2',
+  );
+  assert.equal(added.status, 'ok');
+  assert.equal(added.nextPlan?.id, originalId);
+  assert.equal(added.nextPlan?.steps.length, 4);
+  assert.equal(added.nextPlan?.steps[2].title, 'Подготовить таблицу рисков безопасности');
+  assert.equal(added.nextPlan?.steps[2].substeps?.length, 2);
+  assert.equal(added.nextPlan?.comments.length, 1);
+  // Start execution button becomes visible again after plan refinement for u-2
+  assert.equal(
+    shouldShowStartPlanExecutionButton({
+      plan: added.nextPlan,
+      messages: [
+        { id: 'u-1', role: 'user', content: 'Сделай план', createdAt: '2026-12-27T00:00:00Z', inContext: true, temporaryContext: false },
+        { id: 'u-2', role: 'user', content: 'Добавь шаг по безопасности', createdAt: '2026-12-27T00:01:00Z', inContext: true, temporaryContext: false },
+      ],
+      isStreaming: false,
+      policy: 'plan',
+    }),
+    true,
+  );
+
+  // Turn 3: model mistakenly calls plan_create with ONLY 1 new requested step (without replace: true) -> must APPEND, never wipe prior 4 steps!
+  const appendedViaCreate = applyPlanAgentToolCall(
+    added.nextPlan,
+    'plan_create',
+    {
+      title: 'Миграция на Python',
+      steps: [{ title: 'Спроектировать Python-клиент и unit-тесты' }],
+    },
+    3,
+    'plan',
+    'u-3',
+  );
+  assert.equal(appendedViaCreate.status, 'ok');
+  assert.equal(appendedViaCreate.nextPlan?.id, originalId);
+  assert.equal(appendedViaCreate.nextPlan?.title, 'Документирование Get-ChatterChannels.ps1');
+  assert.equal(appendedViaCreate.nextPlan?.steps.length, 5);
+  assert.equal(appendedViaCreate.nextPlan?.steps[0].title, 'Создать индивидуальный отчёт Get-ChatterChannels.md');
+  assert.equal(appendedViaCreate.nextPlan?.steps[4].title, 'Спроектировать Python-клиент и unit-тесты');
+  assert.equal(appendedViaCreate.nextPlan?.comments.length, 1);
+
+  // Turn 4: model calls plan_create with a full refined revision overlapping existing steps -> merges cleanly preserving id & comments
+  const mergedRevision = applyPlanAgentToolCall(
+    appendedViaCreate.nextPlan,
+    'plan_create',
+    {
+      title: 'Документирование и миграция Get-ChatterChannels.ps1',
+      steps: [
+        { title: 'Создать индивидуальный отчёт Get-ChatterChannels.md (без секретов)' },
+        { title: 'Обновить SCRIPT_CATALOG и PROGRESS' },
+        { title: 'Подготовить таблицу рисков безопасности' },
+        { title: 'Проверить ссылки и инвентаризацию' },
+        { title: 'Спроектировать Python-клиент и unit-тесты' },
+      ],
+    },
+    4,
+    'plan',
+    'u-4',
+  );
+  assert.equal(mergedRevision.status, 'ok');
+  assert.equal(mergedRevision.nextPlan?.id, originalId);
+  assert.equal(mergedRevision.nextPlan?.steps.length, 5);
+  assert.equal(mergedRevision.nextPlan?.steps[2].substeps?.length, 2); // existing substeps preserved!
+  assert.equal(mergedRevision.nextPlan?.comments.length, 1);
+
+  // Remove a single substep and then a step via plan_remove_step
+  const removedSub = applyPlanAgentToolCall(
+    mergedRevision.nextPlan,
+    'plan_remove_step',
+    { step_id: mergedRevision.nextPlan!.steps[2].id, substep_id: 2 },
+    5,
+    'plan',
+    'u-5',
+  );
+  assert.equal(removedSub.status, 'ok');
+  assert.equal(removedSub.nextPlan?.steps[2].substeps?.length, 1);
+
+  const removedStep = applyPlanAgentToolCall(
+    removedSub.nextPlan,
+    'plan_remove_step',
+    { step_id: 5 },
+    5,
+    'plan',
+    'u-5',
+  );
+  assert.equal(removedStep.status, 'ok');
+  assert.equal(removedStep.nextPlan?.steps.length, 4);
+
+  // Explicit replace: true (user cancelled previous plan and asked for a brand new one) replaces cleanly
+  const replaced = applyPlanAgentToolCall(
+    removedStep.nextPlan,
+    'plan_create',
+    {
+      title: 'Совершенно новая задача',
+      replace: true,
+      steps: [{ title: 'Шаг А' }, { title: 'Шаг Б' }],
+    },
+    6,
+    'plan',
+    'u-6',
+  );
+  assert.equal(replaced.status, 'ok');
+  assert.equal(replaced.nextPlan?.title, 'Совершенно новая задача');
+  assert.equal(replaced.nextPlan?.steps.length, 2);
+  assert.equal(replaced.nextPlan?.comments.length, 0);
+});

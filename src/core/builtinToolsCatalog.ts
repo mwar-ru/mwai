@@ -35,17 +35,27 @@ export function buildBuiltinToolsCatalog(
       tools: [
         {
           name: 'plan_create',
-          description: 'Создать пошаговый план задачи (с опциональными подшагами).',
+          description: 'Создать новый или дополнить существующий пошаговый план задачи (с опциональными подшагами).',
+          availability: 'enabled',
+        },
+        {
+          name: 'plan_add_step',
+          description: 'Добавить один или несколько шагов в существующий план без потери прежних шагов.',
           availability: 'enabled',
         },
         {
           name: 'plan_update_step',
-          description: 'Обновить статус и краткий отчёт шага или конкретного подшага.',
+          description: 'Обновить название, подшаги, статус и краткий отчёт шага или конкретного подшага.',
           availability: 'enabled',
         },
         {
           name: 'plan_split_step',
           description: 'Раздробить крупный шаг плана на более мелкие подшаги.',
+          availability: 'enabled',
+        },
+        {
+          name: 'plan_remove_step',
+          description: 'Удалить неактуальный шаг или подшаг из существующего плана.',
           availability: 'enabled',
         },
         {

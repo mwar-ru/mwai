@@ -67,7 +67,12 @@ test('Settings power copy hides tray, autostart, and hotkeys on Android and uses
 
 test('Composer, search label, quit toast, and OS normalization match platform', () => {
   assert.equal(/Enter/.test(getComposerPlaceholder('Чат', 'android')), false);
-  assert.match(getComposerPlaceholder('Чат', 'windows'), /Enter/);
+  assert.equal(/Enter/.test(getComposerPlaceholder('Чат', 'android', 640, false, 'ctrl_enter')), false);
+  assert.equal(/Enter/.test(getComposerPlaceholder('Чат', 'android', 640, true, 'ctrl_enter')), false);
+  assert.match(getComposerPlaceholder('Чат', 'windows'), /Enter — отправить/);
+  assert.match(getComposerPlaceholder('Чат', 'windows', 640, false, 'ctrl_enter'), /Ctrl\+Enter — отправить/);
+  assert.match(getComposerPlaceholder('Агент', 'windows', 640, true, 'ctrl_enter'), /Ctrl\+Enter — вклиниться/);
+  assert.match(getComposerPlaceholder('Чат', 'macos', 640, false, 'ctrl_enter'), /Cmd\+Enter — отправить/);
   assert.equal(getFeedSearchAriaLabel('android'), 'Поиск по ленте');
   assert.equal(getFeedSearchAriaLabel('linux'), 'Поиск по ленте (Ctrl+F)');
   assert.equal(/Ctrl\+Q/.test(getQuitToastMessage('android')), false);

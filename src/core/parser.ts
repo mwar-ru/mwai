@@ -524,8 +524,16 @@ function parseToolArgumentsField(rawArgs: unknown): Record<string, unknown> | nu
   return null;
 }
 
-const ALLOWED_IMPLICIT_PLAN_CREATE_KEYS = new Set(['title', 'goal', 'description', 'steps']);
+const ALLOWED_IMPLICIT_PLAN_CREATE_KEYS = new Set([
+  'title',
+  'goal',
+  'description',
+  'steps',
+  'replace',
+  'mode',
+]);
 const ALLOWED_IMPLICIT_PLAN_STEP_KEYS = new Set([
+  'id',
   'title',
   'substeps',
   'status',
@@ -536,10 +544,12 @@ const ALLOWED_IMPLICIT_PLAN_STEP_KEYS = new Set([
 const ALLOWED_IMPLICIT_PLAN_QUESTIONS_KEYS = new Set(['title', 'intro', 'questions']);
 const ALLOWED_IMPLICIT_PLAN_UPDATE_KEYS = new Set([
   'step_id',
+  'title',
   'status',
   'note',
   'substep_id',
   'substep_status',
+  'substeps',
 ]);
 const ALLOWED_IMPLICIT_PLAN_SPLIT_KEYS = new Set(['step_id', 'substeps', 'note']);
 const VALID_PLAN_STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'blocked']);

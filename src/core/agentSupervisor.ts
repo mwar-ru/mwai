@@ -303,15 +303,22 @@ export function evaluateNoToolResponse(params: {
 
   // Guardrail #2b: Unfinished Plan Guard — active task plan still has open steps.
   // In Plan mode, enforce when the agent either already started closing steps (done > 0)
-  // OR executed investigation/work tools after creating the plan, while still allowing
-  // freshly proposed plans (empty history or last step was solely plan_create).
+  // OR executed investigation/work tools after creating/refining the plan, while still allowing
+  // freshly proposed or freshly refined plans (empty history or last step was solely plan editing).
   const lastHistoryEntry = history.length > 0 ? history[history.length - 1] : null;
-  const lastStepOnlyCreatedPlan = Boolean(
+  const lastStepOnlyEditedPlan = Boolean(
     lastHistoryEntry &&
       lastHistoryEntry.toolSignatures.length > 0 &&
-      lastHistoryEntry.toolSignatures.every((sig) => sig.startsWith('plan_create:')),
+      lastHistoryEntry.toolSignatures.every(
+        (sig) =>
+          sig.startsWith('plan_create:') ||
+          sig.startsWith('plan_add_step:') ||
+          sig.startsWith('plan_update_step:') ||
+          sig.startsWith('plan_split_step:') ||
+          sig.startsWith('plan_remove_step:'),
+      ),
   );
-  const hasPostPlanWorkInRun = history.length > 0 && !lastStepOnlyCreatedPlan;
+  const hasPostPlanWorkInRun = history.length > 0 && !lastStepOnlyEditedPlan;
   if (
     plan &&
     planSummary.openCount > 0 &&
@@ -324,7 +331,7 @@ export function evaluateNoToolResponse(params: {
       .join(', ');
     const nudgePrompt =
       policy === 'plan' && planSummary.done === 0
-        ? `Системный супервизор (PlanGuard): в режиме PLAN в плане остались незакрытые шаги: ${openTitles}. Если это был временный план исследования — замени его через plan_create на итоговый план работы (конкретные шаги будущих правок и проверок для Build/Auto), либо отметь выполненные шаги через plan_update_step (done/skipped) перед финальным ответом.`
+        ? `Системный супервизор (PlanGuard): в режиме PLAN в плане остались незакрытые шаги: ${openTitles}. Если ты дополняешь уже готовый план по правкам пользователя — примени изменения через plan_update_step / plan_add_step / plan_split_step / plan_remove_step (не перезаписывая существующий план целиком). Если же это был временный план исследования — замени его через plan_create (с "replace": true) на итоговый план работы, либо отметь выполненные шаги через plan_update_step (done/skipped).`
         : renderPromptTemplate(
             resolvePromptTemplate(promptTemplates, 'planGuardPrompt'),
             { open_steps: openTitles },

@@ -36,6 +36,7 @@ export type WallpaperStyle =
 export type PlatformKind = 'windows' | 'linux' | 'macos' | 'android' | 'web';
 export type BubbleSurfaceMode = 'translucent' | 'blur';
 export type KeepAwakeMode = 'off' | 'model' | 'model_and_watch' | 'always';
+export type ComposerSendShortcut = 'enter' | 'ctrl_enter';
 
 export type ModelModality = 'vision' | 'audio' | 'video' | 'pdf';
 
@@ -688,6 +689,7 @@ export interface SettingsState {
   generationParams?: GenerationParams;
   promptTemplates?: PromptTemplatesConfig;
   webSearchEnabled: boolean;
+  sendShortcut?: ComposerSendShortcut;
   soundsEnabled: boolean;
   notificationsEnabled: boolean;
   remoteHostEnabled: boolean;

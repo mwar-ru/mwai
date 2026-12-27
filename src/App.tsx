@@ -281,6 +281,18 @@ import {
   clearInterruptedFlags,
   findLastResumableInterrupt,
 } from './core/interruptedResume';
+import {
+  appendOrMergeSteeringUserTurn,
+  beginScopeRunEntry,
+  buildAgentSteeringPrompt,
+  cancelScopeRunEntry,
+  finishScopeRunEntry,
+  isScopeRunStaleOrCancelled,
+  shouldDiscardEmptyInterruptedStep,
+  updateScopeRunLabel,
+  type PendingAgentUserMessage,
+  type ScopeRunMap,
+} from './core/scopeRunControl';
 import { stampPtyLine, stampPtyLines } from './core/ptyFormat';
 import {
   buildWorkspaceBackupJson,
@@ -1051,28 +1063,37 @@ export default function App() {
   const [activeSlots, setActiveSlots] = useState<ActiveRequestSlot[]>([]);
   const activeSlotsRef = useRef<ActiveRequestSlot[]>(activeSlots);
   activeSlotsRef.current = activeSlots;
-  const [activeScopeRuns, setActiveScopeRuns] = useState<
-    Record<string, { cancelled: boolean; label: string }>
-  >({});
-  const activeScopeRunsRef = useRef<Record<string, { cancelled: boolean; label: string }>>({});
+  const [activeScopeRuns, setActiveScopeRuns] = useState<ScopeRunMap>({});
+  const activeScopeRunsRef = useRef<ScopeRunMap>({});
+  const nextScopeRunIdRef = useRef<number>(1);
+  const activeAgentLoopRunIdRef = useRef<Map<string, number>>(new Map());
+  const pendingAgentInjectionsRef = useRef<Map<string, PendingAgentUserMessage[]>>(new Map());
+  const steeringStreamRequestIdsRef = useRef<Set<string>>(new Set());
   const getScopeRunKey = (st: AppMode, sid: string) => `${st}:${sid}`;
-  const markScopeRun = (st: AppMode, sid: string, label: string) => {
+  const beginScopeRun = (st: AppMode, sid: string, label: string): number => {
     const key = getScopeRunKey(st, sid);
-    const existing = activeScopeRunsRef.current[key];
-    const next = { cancelled: existing?.cancelled ?? false, label };
-    activeScopeRunsRef.current = { ...activeScopeRunsRef.current, [key]: next };
-    setActiveScopeRuns(activeScopeRunsRef.current);
+    const runId = nextScopeRunIdRef.current++;
+    const next = beginScopeRunEntry(activeScopeRunsRef.current, key, runId, label);
+    activeScopeRunsRef.current = next;
+    setActiveScopeRuns(next);
+    return runId;
   };
-  const clearScopeRun = (st: AppMode, sid: string) => {
+  const markScopeRun = (st: AppMode, sid: string, label: string, runId?: number) => {
     const key = getScopeRunKey(st, sid);
-    if (!activeScopeRunsRef.current[key]) return;
-    const copy = { ...activeScopeRunsRef.current };
-    delete copy[key];
-    activeScopeRunsRef.current = copy;
-    setActiveScopeRuns(copy);
+    const next = updateScopeRunLabel(activeScopeRunsRef.current, key, runId, label);
+    if (next === activeScopeRunsRef.current) return;
+    activeScopeRunsRef.current = next;
+    setActiveScopeRuns(next);
+  };
+  const clearScopeRun = (st: AppMode, sid: string, runId?: number) => {
+    const key = getScopeRunKey(st, sid);
+    const next = finishScopeRunEntry(activeScopeRunsRef.current, key, runId);
+    if (next === activeScopeRunsRef.current) return;
+    activeScopeRunsRef.current = next;
+    setActiveScopeRuns(next);
   };
   const [queuePositionByScope, setQueuePositionByScope] = useState<Record<string, number>>({});
-  const scopeQueueAbortRef = useRef<Map<string, AbortController>>(new Map());
+  const scopeQueueAbortRef = useRef<Map<string, { runId?: number; ac: AbortController }>>(new Map());
   const [focusPlanQuestionnaireNonce, setFocusPlanQuestionnaireNonce] = useState(0);
 
   const setScopeQueuePosition = (st: AppMode, sid: string, pos: number) => {
@@ -1095,15 +1116,16 @@ export default function App() {
     scopeType: AppMode;
     scopeId: string;
     label: string;
+    runId?: number;
   }): Promise<() => void> => {
     const key = getScopeRunKey(params.scopeType, params.scopeId);
-    const prevAc = scopeQueueAbortRef.current.get(key);
-    if (prevAc) {
-      prevAc.abort();
+    const prevEntry = scopeQueueAbortRef.current.get(key);
+    if (prevEntry) {
+      prevEntry.ac.abort();
       scopeQueueAbortRef.current.delete(key);
     }
     const ac = new AbortController();
-    scopeQueueAbortRef.current.set(key, ac);
+    scopeQueueAbortRef.current.set(key, { runId: params.runId, ac });
     try {
       const liveProvider =
         providersRef.current.find((p) => p.id === params.provider.id) ?? params.provider;
@@ -1120,18 +1142,19 @@ export default function App() {
               params.scopeType,
               params.scopeId,
               `Очередь провайдера (#${position})…`,
+              params.runId,
             );
           }
         },
       });
       setScopeQueuePosition(params.scopeType, params.scopeId, 0);
-      if (scopeQueueAbortRef.current.get(key) === ac) {
+      if (scopeQueueAbortRef.current.get(key)?.ac === ac) {
         scopeQueueAbortRef.current.delete(key);
       }
       return release;
     } catch (err) {
       setScopeQueuePosition(params.scopeType, params.scopeId, 0);
-      if (scopeQueueAbortRef.current.get(key) === ac) {
+      if (scopeQueueAbortRef.current.get(key)?.ac === ac) {
         scopeQueueAbortRef.current.delete(key);
       }
       throw err;
@@ -1140,20 +1163,19 @@ export default function App() {
 
   const cancelScopeRun = (st: AppMode, sid: string) => {
     const key = getScopeRunKey(st, sid);
-    const queuedAc = scopeQueueAbortRef.current.get(key);
-    if (queuedAc) {
-      queuedAc.abort();
+    const queuedEntry = scopeQueueAbortRef.current.get(key);
+    if (queuedEntry) {
+      queuedEntry.ac.abort();
       scopeQueueAbortRef.current.delete(key);
     }
     setScopeQueuePosition(st, sid, 0);
-    const existing = activeScopeRunsRef.current[key];
-    if (!existing) return;
-    const next = { ...existing, cancelled: true, label: 'Остановка…' };
-    activeScopeRunsRef.current = { ...activeScopeRunsRef.current, [key]: next };
-    setActiveScopeRuns(activeScopeRunsRef.current);
+    const next = cancelScopeRunEntry(activeScopeRunsRef.current, key);
+    if (next === activeScopeRunsRef.current) return;
+    activeScopeRunsRef.current = next;
+    setActiveScopeRuns(next);
   };
-  const isScopeRunCancelled = (st: AppMode, sid: string) =>
-    Boolean(activeScopeRunsRef.current[getScopeRunKey(st, sid)]?.cancelled);
+  const isScopeRunCancelled = (st: AppMode, sid: string, runId?: number) =>
+    isScopeRunStaleOrCancelled(activeScopeRunsRef.current, getScopeRunKey(st, sid), runId);
   const taskStartedAtRef = useRef<Record<string, number>>({});
   const [taskLiveNowMs, setTaskLiveNowMs] = useState<number>(() => Date.now());
   const providersRef = useRef<ProviderConfig[]>(providers);
@@ -5458,7 +5480,45 @@ export default function App() {
     }
   };
 
+  const interruptStreamForSteering = (requestId: string) => {
+    steeringStreamRequestIdsRef.current.add(requestId);
+    const timer = streamTimersRef.current.get(requestId);
+    if (timer) {
+      clearInterval(timer);
+      streamTimersRef.current.delete(requestId);
+    }
+    const unlisten = streamUnlistenRef.current.get(requestId);
+    if (unlisten) {
+      unlisten();
+      streamUnlistenRef.current.delete(requestId);
+    }
+    const lastSnap = streamLatestSnapRef.current.get(requestId);
+    streamLatestSnapRef.current.delete(requestId);
+    const pendingResolve = streamResolversRef.current.get(requestId);
+    if (pendingResolve) {
+      streamResolversRef.current.delete(requestId);
+      pendingResolve({
+        request_id: requestId,
+        status: 'stopped',
+        content: lastSnap?.content ?? '',
+        reasoning: lastSnap?.reasoning ?? '',
+        error: null,
+        tokens_used: lastSnap?.tokens_used ?? 0,
+        tok_per_sec: lastSnap?.tok_per_sec ?? 0,
+        usage: lastSnap?.usage ?? { finish_reason: 'stopped' },
+      });
+    }
+    if (isTauriRuntime()) {
+      void invokeBackend('stop_llm_request', { requestId }).catch(() => {});
+    }
+    activeSlotsRef.current = activeSlotsRef.current.filter((s) => s.requestId !== requestId);
+    setActiveSlots(activeSlotsRef.current);
+  };
+
   const stopScopeExecution = (scopeType: AppMode, scopeId: string) => {
+    if (scopeType === 'agent') {
+      pendingAgentInjectionsRef.current.delete(scopeId);
+    }
     cancelScopeRun(scopeType, scopeId);
     const matching = activeSlotsRef.current.filter(
       (s) => s.scopeType === scopeType && s.scopeId === scopeId,
@@ -8781,17 +8841,17 @@ export default function App() {
       targetProject,
       baseStep,
       conversation,
-      provider,
-      modelId,
       noContext,
       tempContext,
     } = opts;
+    let provider = opts.provider;
+    let modelId = opts.modelId;
     let effort = opts.effort;
     const scopeType: AppMode = 'agent';
     const scopeId = targetProject.id;
     const scopeTitle = targetProject.name;
     const isUnlimited = Boolean(settingsRef.current.unlimitedAgentSteps);
-    const maxSteps = resolveAgentStepBudget(settingsRef.current.maxAgentSteps, isUnlimited);
+    let maxSteps = resolveAgentStepBudget(settingsRef.current.maxAgentSteps, isUnlimited);
 
     setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: false }));
 
@@ -8912,16 +8972,68 @@ export default function App() {
     if (!taskStartedAtRef.current[runKey]) {
       taskStartedAtRef.current[runKey] = Date.now();
     }
-    markScopeRun(scopeType, scopeId, 'Подготовка шага агента…');
+    const runId = beginScopeRun(scopeType, scopeId, 'Подготовка шага агента…');
+    activeAgentLoopRunIdRef.current.set(scopeId, runId);
+    const ownedRequestIds = new Set<string>();
+    const hasPendingSteering = () =>
+      (pendingAgentInjectionsRef.current.get(scopeId)?.length ?? 0) > 0;
+    const consumePendingSteering = (
+      currentStepIdx: number,
+      injectOpts?: { partialAssistantContent?: string; skippedToolNames?: string[] },
+    ): boolean => {
+      const queued = pendingAgentInjectionsRef.current.get(scopeId);
+      if (!queued || queued.length === 0) return false;
+      pendingAgentInjectionsRef.current.delete(scopeId);
+      const lastQueued = queued[queued.length - 1];
+      if (lastQueued.providerId) {
+        const nextProv = providersRef.current.find((p) => p.id === lastQueued.providerId);
+        if (nextProv && nextProv.status !== 'unavailable') {
+          provider = nextProv;
+        }
+      }
+      if (lastQueued.modelId) {
+        modelId = lastQueued.modelId;
+      }
+      if (lastQueued.effort) {
+        effort = lastQueued.effort;
+      }
+      const steeringPrompt = buildAgentSteeringPrompt({
+        messages: queued,
+        partialAssistantContent: injectOpts?.partialAssistantContent,
+        skippedToolNames: injectOpts?.skippedToolNames,
+      });
+      const allAttachments = queued.flatMap((q) => q.attachments);
+      const builtTurns = buildOpenAiMessages([], steeringPrompt, undefined, {
+        noContext: true,
+        tempContext: false,
+        attachments: allAttachments,
+      });
+      if (builtTurns.length > 0) {
+        appendOrMergeSteeringUserTurn(conversation, builtTurns[builtTurns.length - 1]);
+      } else {
+        appendOrMergeSteeringUserTurn(conversation, { role: 'user', content: steeringPrompt });
+      }
+      if (!isUnlimited && maxSteps - currentStepIdx <= 4) {
+        maxSteps = Math.max(maxSteps, currentStepIdx + Math.max(8, Math.min(maxSteps, 15)));
+      }
+      consecutiveNoToolNudges = 0;
+      streamContinuationRetries = 0;
+      appendLog(
+        'info',
+        'agent::steer',
+        `Вклинено сообщение пользователя в активный цикл агента (${queued.length})`,
+      );
+      return true;
+    };
     try {
     for (let stepIdx = 0; stepIdx < maxSteps; stepIdx++) {
-      if (stoppedByUser || isScopeRunCancelled(scopeType, scopeId)) {
+      if (stoppedByUser || isScopeRunCancelled(scopeType, scopeId, runId)) {
         stoppedByUser = true;
         break;
       }
       const stepMsgId = `a-${Date.now()}-${stepIdx}`;
       const stepNumber = baseStep + stepIdx + 1;
-      markScopeRun(scopeType, scopeId, `Шаг ${stepNumber}: ожидание ответа…`);
+      markScopeRun(scopeType, scopeId, `Шаг ${stepNumber}: ожидание ответа…`, runId);
 
       // Sync latest project state (plan, unread user comments, AGENTS.md, trustedAutoRelease)
       const latestProj =
@@ -8965,6 +9077,14 @@ export default function App() {
         'Продолжай выполнение активного плана после автоматической компактификации контекста.',
       );
 
+      // Incorporate any mid-run user messages queued before starting this LLM step
+      if (consumePendingSteering(stepIdx)) {
+        const latestAfterSteer = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
+        if (conversation.length > 0 && conversation[0].role === 'system') {
+          conversation[0] = { role: 'system', content: buildFreshAgentSystemPrompt(latestAfterSteer) };
+        }
+      }
+
       const stepMsg: MessageItem = {
         id: stepMsgId,
         role: 'assistant',
@@ -8982,6 +9102,7 @@ export default function App() {
       let streamAttempt = 0;
       let retriedReasoningEffort = false;
       let repetitionDetected: RepetitionDetectionResult | null = null;
+      let steeredDuringStream = false;
       const maxStreamRetries = 3;
 
       while (streamAttempt <= maxStreamRetries) {
@@ -8993,10 +9114,21 @@ export default function App() {
             scopeType,
             scopeId,
             label: `Агент: ${scopeTitle} (шаг ${stepNumber})`,
+            runId,
           });
-          if (isScopeRunCancelled(scopeType, scopeId)) {
+          if (isScopeRunCancelled(scopeType, scopeId, runId)) {
             stoppedByUser = true;
             break;
+          }
+          // If a user message arrived while waiting in the provider queue, include it right before calling the LLM
+          if (consumePendingSteering(stepIdx)) {
+            const latestAfterQueueSteer = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
+            if (conversation.length > 0 && conversation[0].role === 'system') {
+              conversation[0] = {
+                role: 'system',
+                content: buildFreshAgentSystemPrompt(latestAfterQueueSteer),
+              };
+            }
           }
           const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
             providerId: provider.id,
@@ -9009,6 +9141,7 @@ export default function App() {
           if (!started) throw new Error('Не удалось запустить поток LLM для агента');
 
           nativeReqId = started.request_id;
+          ownedRequestIds.add(nativeReqId);
           activeSlotsRef.current = [
             ...activeSlotsRef.current,
             {
@@ -9205,7 +9338,7 @@ export default function App() {
               }
             };
 
-            if (isScopeRunCancelled(scopeType, scopeId)) {
+            if (isScopeRunCancelled(scopeType, scopeId, runId)) {
               void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
               settleResolve({
                 request_id: nativeReqId,
@@ -9242,8 +9375,12 @@ export default function App() {
             }, 400);
             streamTimersRef.current.set(nativeReqId, pollTimer);
           });
+          if (nativeReqId && steeringStreamRequestIdsRef.current.has(nativeReqId)) {
+            steeringStreamRequestIdsRef.current.delete(nativeReqId);
+            steeredDuringStream = true;
+          }
         } catch (err) {
-          if ((err as Error)?.name === 'AbortError' || isScopeRunCancelled(scopeType, scopeId)) {
+          if ((err as Error)?.name === 'AbortError' || isScopeRunCancelled(scopeType, scopeId, runId)) {
             stoppedByUser = true;
             break;
           }
@@ -9254,9 +9391,9 @@ export default function App() {
           }
           // Transient Rust provider busy lock while previous stream finishes unwinding — wait & retry cleanly
           if (isProviderBusyErrorText(msg)) {
-            markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…');
+            markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…', runId);
             await new Promise((r) => setTimeout(r, 480));
-            if (isScopeRunCancelled(scopeType, scopeId)) {
+            if (isScopeRunCancelled(scopeType, scopeId, runId)) {
               stoppedByUser = true;
               break;
             }
@@ -9267,17 +9404,17 @@ export default function App() {
             if (learned) {
               retriedReasoningEffort = true;
               effort = learned.fallbackEffort;
-              markScopeRun(scopeType, scopeId, `Уровень «${learned.fallbackEffort}» — повтор…`);
+              markScopeRun(scopeType, scopeId, `Уровень «${learned.fallbackEffort}» — повтор…`, runId);
               continue;
             }
           }
           if (streamAttempt < maxStreamRetries && isRetryableStreamError(msg)) {
             streamAttempt += 1;
             const delayMs = computeRetryDelayMs(streamAttempt);
-            markScopeRun(scopeType, scopeId, `Повтор #${streamAttempt} через ${Math.ceil(delayMs / 1000)}с…`);
+            markScopeRun(scopeType, scopeId, `Повтор #${streamAttempt} через ${Math.ceil(delayMs / 1000)}с…`, runId);
             appendLog('warn', 'agent::retry', `Временный сбой потока (${msg}) — повтор #${streamAttempt} через ${delayMs} мс`);
             await new Promise((r) => setTimeout(r, delayMs));
-            if (isScopeRunCancelled(scopeType, scopeId)) {
+            if (isScopeRunCancelled(scopeType, scopeId, runId)) {
               stoppedByUser = true;
               break;
             }
@@ -9308,9 +9445,9 @@ export default function App() {
         }
 
         if (snap?.status === 'error' && snap.error && isProviderBusyErrorText(snap.error)) {
-          markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…');
+          markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…', runId);
           await new Promise((r) => setTimeout(r, 480));
-          if (isScopeRunCancelled(scopeType, scopeId)) {
+          if (isScopeRunCancelled(scopeType, scopeId, runId)) {
             stoppedByUser = true;
             break;
           }
@@ -9321,7 +9458,7 @@ export default function App() {
           if (learned) {
             retriedReasoningEffort = true;
             effort = learned.fallbackEffort;
-            markScopeRun(scopeType, scopeId, `Уровень «${learned.fallbackEffort}» — повтор…`);
+            markScopeRun(scopeType, scopeId, `Уровень «${learned.fallbackEffort}» — повтор…`, runId);
             continue;
           }
         }
@@ -9332,14 +9469,14 @@ export default function App() {
         ) {
           streamAttempt += 1;
           const delayMs = computeRetryDelayMs(streamAttempt);
-          markScopeRun(scopeType, scopeId, `Повтор #${streamAttempt} через ${Math.ceil(delayMs / 1000)}с…`);
+          markScopeRun(scopeType, scopeId, `Повтор #${streamAttempt} через ${Math.ceil(delayMs / 1000)}с…`, runId);
           appendLog(
             'warn',
             'agent::retry',
             `Сетевая ошибка LLM (${snap.error}) — автоповтор #${streamAttempt} через ${delayMs} мс`,
           );
           await new Promise((r) => setTimeout(r, delayMs));
-          if (isScopeRunCancelled(scopeType, scopeId)) {
+          if (isScopeRunCancelled(scopeType, scopeId, runId)) {
             stoppedByUser = true;
             break;
           }
@@ -9349,7 +9486,48 @@ export default function App() {
       }
 
       if (hadFatalError) break;
-      if (!snap || snap.status === 'stopped' || isScopeRunCancelled(scopeType, scopeId)) {
+      if (isScopeRunCancelled(scopeType, scopeId, runId)) {
+        stoppedByUser = true;
+        break;
+      }
+      if ((!snap || snap.status === 'stopped') && (steeredDuringStream || hasPendingSteering())) {
+        const partialVisible = stripToolCallMarkup(snap?.content || '').trim();
+        const partialThinking = (snap?.reasoning || '').trim();
+        if (
+          shouldDiscardEmptyInterruptedStep({
+            content: partialVisible,
+            thinking: partialThinking,
+            toolCalls: undefined,
+          })
+        ) {
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            prev.filter((m) => m.id !== stepMsgId),
+          );
+        } else {
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            prev.map((m) =>
+              m.id === stepMsgId
+                ? {
+                    ...m,
+                    content: partialVisible,
+                    thinking: partialThinking || m.thinking,
+                    interrupted: false,
+                    stepIssueLabel: 'вклинено уточнение пользователя',
+                  }
+                : m,
+            ),
+          );
+          if (partialVisible) {
+            conversation.push({ role: 'assistant', content: partialVisible });
+          }
+        }
+        consumePendingSteering(stepIdx, {
+          partialAssistantContent: partialVisible || undefined,
+        });
+        markScopeRun(scopeType, scopeId, 'Учтено новое сообщение — продолжаю…', runId);
+        continue;
+      }
+      if (!snap || snap.status === 'stopped') {
         stoppedByUser = true;
         break;
       }
@@ -9573,6 +9751,14 @@ export default function App() {
         }
 
         if (nudge.escalatedStop) {
+          if (!isScopeRunCancelled(scopeType, scopeId, runId) && hasPendingSteering()) {
+            if (snap.content.trim()) {
+              conversation.push({ role: 'assistant', content: snap.content });
+            }
+            consumePendingSteering(stepIdx);
+            markScopeRun(scopeType, scopeId, 'Учтено новое сообщение — продолжаю…', runId);
+            continue;
+          }
           setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: true }));
           appendLog(
             'warn',
@@ -9581,6 +9767,15 @@ export default function App() {
           );
           showToast('Агент остановлен супервизором — нажмите «Продолжить выполнение» или отправьте уточнение');
           break;
+        }
+
+        if (!isScopeRunCancelled(scopeType, scopeId, runId) && hasPendingSteering()) {
+          if (snap.content.trim()) {
+            conversation.push({ role: 'assistant', content: snap.content });
+          }
+          consumePendingSteering(stepIdx);
+          markScopeRun(scopeType, scopeId, 'Учтено новое сообщение — продолжаю…', runId);
+          continue;
         }
 
         completedCleanly = true;
@@ -9846,13 +10041,40 @@ export default function App() {
         }
       }
 
+      const skippedToolNamesForSteering: string[] = [];
       for (let tIdx = 0; tIdx < parsed.toolCalls.length; tIdx++) {
-        if (isScopeRunCancelled(scopeType, scopeId)) {
+        if (isScopeRunCancelled(scopeType, scopeId, runId)) {
           stoppedByUser = true;
           break;
         }
+        if (hasPendingSteering()) {
+          const deferredIds = new Set<string>();
+          for (let remIdx = tIdx; remIdx < parsed.toolCalls.length; remIdx++) {
+            skippedToolNamesForSteering.push(parsed.toolCalls[remIdx].name);
+            if (toolCards[remIdx]?.id) deferredIds.add(toolCards[remIdx].id);
+          }
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            prev.map((m) =>
+              m.id === stepMsgId
+                ? {
+                    ...m,
+                    toolCalls: (m.toolCalls || []).map((c) =>
+                      deferredIds.has(c.id)
+                        ? {
+                            ...c,
+                            status: 'blocked' as const,
+                            summary: 'Отложено: вклинено новое сообщение пользователя',
+                          }
+                        : c,
+                    ),
+                  }
+                : m,
+            ),
+          );
+          break;
+        }
         const tc = parsed.toolCalls[tIdx];
-        markScopeRun(scopeType, scopeId, `Выполняется ${tc.name}…`);
+        markScopeRun(scopeType, scopeId, `Выполняется ${tc.name}…`, runId);
         const cardId = toolCards[tIdx].id;
         const tcStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
         stepToolSignatures.push(buildToolCallSignature(tc.name, tc.args));
@@ -9863,12 +10085,14 @@ export default function App() {
         let execResult: AgentToolExecutionResult;
         const curProj = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
 
-        // 1. Local Plan tools (plan_create, plan_update_step, plan_split_step, plan_add_comment, plan_ask_questions)
+        // 1. Local Plan tools (plan_create, plan_add_step, plan_update_step, plan_split_step, plan_remove_step, plan_add_comment, plan_ask_questions)
         let pauseRunForQuestionnaire = false;
         if (
           tc.name === 'plan_create' ||
+          tc.name === 'plan_add_step' ||
           tc.name === 'plan_update_step' ||
           tc.name === 'plan_split_step' ||
+          tc.name === 'plan_remove_step' ||
           tc.name === 'plan_add_comment' ||
           tc.name === 'plan_ask_questions'
         ) {
@@ -10531,9 +10755,10 @@ export default function App() {
                       })
                     : 0;
                   let cancelledDuringCiGrace = false;
+                  let steeredDuringCiGrace = false;
                   if (ciPreDelayMs > 0) {
                     const secLabel = Math.max(1, Math.round(ciPreDelayMs / 1000));
-                    markScopeRun(scopeType, scopeId, `Пауза ${secLabel}с перед проверкой CI…`);
+                    markScopeRun(scopeType, scopeId, `Пауза ${secLabel}с перед проверкой CI…`, runId);
                     updateMessagesForScope(scopeType, scopeId, (prev) =>
                       prev.map((m) =>
                         m.id === stepMsgId
@@ -10553,8 +10778,12 @@ export default function App() {
                     );
                     const waitUntil = Date.now() + ciPreDelayMs;
                     while (Date.now() < waitUntil) {
-                      if (isScopeRunCancelled(scopeType, scopeId)) {
+                      if (isScopeRunCancelled(scopeType, scopeId, runId)) {
                         cancelledDuringCiGrace = true;
+                        break;
+                      }
+                      if (hasPendingSteering()) {
+                        steeredDuringCiGrace = true;
                         break;
                       }
                       await new Promise((resolve) =>
@@ -10585,6 +10814,13 @@ export default function App() {
                       tool_name: tc.name,
                       summary: 'Ожидание CI остановлено пользователем',
                       output: 'Пауза перед проверкой CI прервана пользователем.',
+                    };
+                  } else if (steeredDuringCiGrace) {
+                    execResult = {
+                      status: 'blocked',
+                      tool_name: tc.name,
+                      summary: 'Ожидание CI прервано новым сообщением пользователя',
+                      output: 'Пауза перед проверкой CI прервана, чтобы сразу учесть новое сообщение пользователя.',
                     };
                   } else if (!isTauriRuntime()) {
                     if (isRemoteOnlyTool) {
@@ -10976,9 +11212,15 @@ export default function App() {
         }
       }
 
-      if (completedCleanly || stoppedByUser || isScopeRunCancelled(scopeType, scopeId)) {
-        if (isScopeRunCancelled(scopeType, scopeId)) stoppedByUser = true;
+      if (stoppedByUser || isScopeRunCancelled(scopeType, scopeId, runId)) {
+        stoppedByUser = true;
         break;
+      }
+      if (completedCleanly && !hasPendingSteering()) {
+        break;
+      }
+      if (completedCleanly && hasPendingSteering()) {
+        completedCleanly = false;
       }
 
       const stepMutated = hasMutatingFileTool(completedCards);
@@ -11014,31 +11256,82 @@ export default function App() {
         content: formatCanonicalAssistantToolTurn(cleanVisible, snap.content, parsed.toolCalls),
       });
 
-      if (loopCheck.isLoop && loopBreaksUsed < 3) {
-        loopBreaksUsed += 1;
-        runErrorsAndGuardrails.push(`LoopBreaker: ${loopCheck.reason}`);
-        const loopDirective = `${observations.join('\n\n')}\n\n[СИСТЕМНЫЙ СУПЕРВИЗОР — СТОП-ЦИКЛ #${loopBreaksUsed}]: ${loopCheck.reason}. Немедленно смени подход: НЕ повторяй тот же вызов с теми же аргументами. Обнови план (plan_update_step / plan_add_comment), проверь первопричину другим инструментом или попроси уточнение у пользователя, если упёрся в внешний блокер.`;
-        appendLog('warn', 'agent::supervisor', `Разорван цикл инструментов: ${loopCheck.reason}`);
-        conversation.push({ role: 'user', content: loopDirective });
-      } else {
-        conversation.push({ role: 'user', content: observations.join('\n\n') });
+      if (observations.length > 0) {
+        if (loopCheck.isLoop && loopBreaksUsed < 3 && skippedToolNamesForSteering.length === 0) {
+          loopBreaksUsed += 1;
+          runErrorsAndGuardrails.push(`LoopBreaker: ${loopCheck.reason}`);
+          const loopDirective = `${observations.join('\n\n')}\n\n[СИСТЕМНЫЙ СУПЕРВИЗОР — СТОП-ЦИКЛ #${loopBreaksUsed}]: ${loopCheck.reason}. Немедленно смени подход: НЕ повторяй тот же вызов с теми же аргументами. Обнови план (plan_update_step / plan_add_comment), проверь первопричину другим инструментом или попроси уточнение у пользователя, если упёрся в внешний блокер.`;
+          appendLog('warn', 'agent::supervisor', `Разорван цикл инструментов: ${loopCheck.reason}`);
+          conversation.push({ role: 'user', content: loopDirective });
+        } else {
+          conversation.push({ role: 'user', content: observations.join('\n\n') });
+        }
+      }
+
+      if (hasPendingSteering()) {
+        consumePendingSteering(stepIdx, {
+          skippedToolNames:
+            skippedToolNamesForSteering.length > 0 ? skippedToolNamesForSteering : undefined,
+        });
+        markScopeRun(scopeType, scopeId, 'Учтено новое сообщение — продолжаю…', runId);
       }
     }
     } finally {
-      const orphanedSlots = activeSlotsRef.current.filter(
-        (s) => s.scopeType === scopeType && s.scopeId === scopeId,
-      );
-      if (orphanedSlots.length > 0) {
-        for (const s of orphanedSlots) {
-          streamResolversRef.current.delete(s.requestId);
-          streamLatestSnapRef.current.delete(s.requestId);
+      if (ownedRequestIds.size > 0) {
+        for (const reqId of ownedRequestIds) {
+          streamResolversRef.current.delete(reqId);
+          streamLatestSnapRef.current.delete(reqId);
+          steeringStreamRequestIdsRef.current.delete(reqId);
         }
         activeSlotsRef.current = activeSlotsRef.current.filter(
-          (s) => !(s.scopeType === scopeType && s.scopeId === scopeId),
+          (s) => !ownedRequestIds.has(s.requestId),
         );
         setActiveSlots(activeSlotsRef.current);
       }
-      clearScopeRun(scopeType, scopeId);
+      if (activeAgentLoopRunIdRef.current.get(scopeId) === runId) {
+        activeAgentLoopRunIdRef.current.delete(scopeId);
+      }
+      clearScopeRun(scopeType, scopeId, runId);
+    }
+
+    // Zero-race safety net: if a steering message arrived right as this loop exited, immediately resume!
+    if (!stoppedByUser && !activeAgentLoopRunIdRef.current.has(scopeId)) {
+      const leftover = pendingAgentInjectionsRef.current.get(scopeId);
+      if (leftover && leftover.length > 0) {
+        pendingAgentInjectionsRef.current.delete(scopeId);
+        const latestProjForResume =
+          projectsRef.current.find((p) => p.id === scopeId) || targetProject;
+        const lastQueued = leftover[leftover.length - 1];
+        const resumeProvider =
+          (lastQueued.providerId
+            ? providersRef.current.find((p) => p.id === lastQueued.providerId)
+            : undefined) || provider;
+        const resumeModel = lastQueued.modelId || modelId;
+        const resumeEffort = lastQueued.effort || effort;
+        const resumePrompt = buildAgentSteeringPrompt({ messages: leftover });
+        const resumeSysPrompt = buildFreshAgentSystemPrompt(latestProjForResume);
+        const resumeConversation = buildOpenAiMessages(
+          clearInterruptedFlags(latestProjForResume.messages),
+          resumePrompt,
+          resumeSysPrompt,
+          {
+            noContext: lastQueued.noContext,
+            tempContext: lastQueued.tempContext,
+            attachments: leftover.flatMap((q) => q.attachments),
+          },
+        );
+        void runNativeAgentLoop({
+          targetProject: latestProjForResume,
+          baseStep: latestProjForResume.messages.length,
+          conversation: resumeConversation,
+          provider: resumeProvider,
+          modelId: resumeModel,
+          effort: resumeEffort,
+          noContext: lastQueued.noContext,
+          tempContext: lastQueued.tempContext,
+        });
+        return;
+      }
     }
 
     if (
@@ -14444,7 +14737,7 @@ export default function App() {
         ...clearInterruptedFlags(prev),
         remoteUserMsg,
       ]);
-      markScopeRun(scopeType, scopeId, `Отправлено на хост (${deviceLabel})…`);
+      const remoteRunId = beginScopeRun(scopeType, scopeId, `Отправлено на хост (${deviceLabel})…`);
 
       void (async () => {
         try {
@@ -14475,9 +14768,84 @@ export default function App() {
           appendLog('error', 'remote::client', msg);
           showToast(msg);
         } finally {
-          clearScopeRun(scopeType, scopeId);
+          clearScopeRun(scopeType, scopeId, remoteRunId);
         }
       })();
+      return;
+    }
+
+    // Seamless mid-run steering for an active native agent loop:
+    // keep the running agent loop alive, inject the user's message into context at the earliest
+    // safe checkpoint (interrupting only an active LLM stream so the next step immediately sees it).
+    const activeAgentRunId =
+      isTauriRuntime() && scopeType === 'agent'
+        ? activeAgentLoopRunIdRef.current.get(scopeId)
+        : undefined;
+    if (
+      activeAgentRunId !== undefined &&
+      !isScopeRunCancelled(scopeType, scopeId, activeAgentRunId)
+    ) {
+      if (provider.status === 'unavailable') {
+        showToast(`Провайдер «${provider.name}» недоступен.`);
+        return;
+      }
+      if (targetProject.ciWatch) {
+        setProjects((prev) =>
+          prev.map((p) => (p.id === targetProject.id ? { ...p, ciWatch: null } : p)),
+        );
+      }
+      const steerMsgId = `u-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+      const steerUserMsg: MessageItem = {
+        id: steerMsgId,
+        role: 'user',
+        content: effectiveText,
+        createdAt: nowIsoTimestamp(),
+        inContext: !payload.noContext && !payload.tempContext,
+        temporaryContext: payload.tempContext,
+        attachments: preparedAttachments.length > 0 ? preparedAttachments : undefined,
+        ...(payload.sourceDevice ? { sourceDevice: payload.sourceDevice } : {}),
+      };
+      persistPreparedMedia();
+      projectsRef.current = projectsRef.current.map((p) =>
+        p.id === scopeId
+          ? { ...p, messages: [...clearInterruptedFlags(p.messages), steerUserMsg] }
+          : p,
+      );
+      updateMessagesForScope(scopeType, scopeId, (prev) => [
+        ...clearInterruptedFlags(prev),
+        steerUserMsg,
+      ]);
+
+      const queue = pendingAgentInjectionsRef.current.get(scopeId) ?? [];
+      queue.push({
+        id: steerMsgId,
+        text: effectiveText,
+        attachments: preparedAttachments,
+        noContext: payload.noContext,
+        tempContext: payload.tempContext,
+        providerId: provider.id,
+        modelId: effectiveModel,
+        effort: effectiveEffort,
+      });
+      pendingAgentInjectionsRef.current.set(scopeId, queue);
+      markScopeRun(
+        scopeType,
+        scopeId,
+        'Вклинено сообщение — учитываю в следующем шаге…',
+        activeAgentRunId,
+      );
+
+      const matchingSlot = activeSlotsRef.current.find(
+        (s) => s.scopeType === scopeType && s.scopeId === scopeId,
+      );
+      if (matchingSlot) {
+        interruptStreamForSteering(matchingSlot.requestId);
+      }
+      appendLog(
+        'info',
+        'agent::steer',
+        `Сообщение пользователя поставлено на немедленное вклинивание в проект «${targetProject.name}»`,
+      );
       return;
     }
 
@@ -14687,6 +15055,7 @@ export default function App() {
 
     // Real OpenAI-compatible SSE streaming in native Tauri runtime (Chat mode with MCP + web_search tool loop)
     if (isTauriRuntime() && scopeType === 'chat') {
+      const chatRunId = beginScopeRun(scopeType, scopeId, 'Подготовка ответа…');
       void (async () => {
         const MAX_CHAT_TOOL_STEPS = 6;
         try {
@@ -14876,7 +15245,7 @@ export default function App() {
             const dynamicKeepRecent = Math.max(2, Math.min(6, activeCount - 2));
             const { older } = extractCompactionCandidates(workingChatMessages, dynamicKeepRecent);
             if (older.length > 0) {
-              markScopeRun(scopeType, scopeId, 'Сжатие контекста чата…');
+              markScopeRun(scopeType, scopeId, 'Сжатие контекста чата…', chatRunId);
               const llmSummary = await runQuickLlmTextCompletion(
                 buildCompactionSummaryPrompt(older, undefined),
                 provider,
@@ -14925,15 +15294,16 @@ export default function App() {
 
           const stripCompleteToolCallTags = (text: string) => stripToolCallMarkup(text);
 
-          markScopeRun(scopeType, scopeId, 'Генерация ответа…');
+          markScopeRun(scopeType, scopeId, 'Генерация ответа…', chatRunId);
           let retriedChatReasoningEffort = false;
           try {
           for (let step = 0; step < MAX_CHAT_TOOL_STEPS; step++) {
-            if (isScopeRunCancelled(scopeType, scopeId)) break;
+            if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) break;
             markScopeRun(
               scopeType,
               scopeId,
               step === 0 ? 'Генерация ответа…' : `Обработка результата (шаг ${step + 1})…`,
+              chatRunId,
             );
             let finalSnap!: StreamSnapshot;
             let chatBusyRetries = 0;
@@ -14944,8 +15314,9 @@ export default function App() {
                 scopeType,
                 scopeId,
                 label: `Чат: ${scopeTitle}`,
+                runId: chatRunId,
               });
-              if (isScopeRunCancelled(scopeType, scopeId)) break;
+              if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) break;
 
               let started: StartStreamResponse | null = null;
               while (true) {
@@ -14963,9 +15334,9 @@ export default function App() {
                   const errText = formatError(startErr, '');
                   if (isProviderBusyErrorText(errText) && chatBusyRetries < 12) {
                     chatBusyRetries += 1;
-                    markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…');
+                    markScopeRun(scopeType, scopeId, 'Ожидание освобождения слота провайдера…', chatRunId);
                     await new Promise((r) => setTimeout(r, 480));
-                    if (isScopeRunCancelled(scopeType, scopeId)) {
+                    if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) {
                       started = null;
                       break;
                     }
@@ -14974,7 +15345,7 @@ export default function App() {
                   throw startErr;
                 }
               }
-              if (isScopeRunCancelled(scopeType, scopeId)) break;
+              if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) break;
               if (!started) throw new Error('Не удалось запустить поток LLM');
 
               const nativeReqId = started.request_id;
@@ -15111,7 +15482,7 @@ export default function App() {
                   }
                 };
 
-                if (isScopeRunCancelled(scopeType, scopeId)) {
+                if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) {
                   void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
                   settleResolve({
                     request_id: nativeReqId,
@@ -15192,6 +15563,7 @@ export default function App() {
                       scopeType,
                       scopeId,
                       `Уровень «${learned.fallbackEffort}» — повтор…`,
+                      chatRunId,
                     );
                     continue;
                   }
@@ -15255,8 +15627,8 @@ export default function App() {
             // Execute requested MCP / web_search tool calls and feed results back to the model
             const resultBlocks: string[] = [];
             for (const tc of parsedStep.toolCalls) {
-              if (isScopeRunCancelled(scopeType, scopeId)) break;
-              markScopeRun(scopeType, scopeId, `Выполняется ${tc.name}…`);
+              if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) break;
+              markScopeRun(scopeType, scopeId, `Выполняется ${tc.name}…`, chatRunId);
               const callId = `chat-tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
               const argsText = JSON.stringify(tc.args ?? {}, null, 2);
               const pendingEntry = {
@@ -15414,10 +15786,11 @@ export default function App() {
             });
           }
           } finally {
-            clearScopeRun(scopeType, scopeId);
+            clearScopeRun(scopeType, scopeId, chatRunId);
           }
         } catch (err) {
-          if ((err as Error)?.name === 'AbortError' || isScopeRunCancelled(scopeType, scopeId)) {
+          clearScopeRun(scopeType, scopeId, chatRunId);
+          if ((err as Error)?.name === 'AbortError' || isScopeRunCancelled(scopeType, scopeId, chatRunId)) {
             updateMessagesForScope(scopeType, scopeId, (prev) =>
               prev.map((m) =>
                 m.id === assistantMsgId ? { ...m, interrupted: true } : m,
@@ -15452,7 +15825,8 @@ export default function App() {
       scopeTitle,
       startedAt: Date.now(),
     };
-    setActiveSlots((prev) => [...prev, slot]);
+    activeSlotsRef.current = [...activeSlotsRef.current, slot];
+    setActiveSlots(activeSlotsRef.current);
     appendLog(
       'info',
       'llm::stream',
@@ -15536,7 +15910,8 @@ export default function App() {
       if (done) {
         clearInterval(timer);
         streamTimersRef.current.delete(requestId);
-        setActiveSlots((prev) => prev.filter((s) => s.requestId !== requestId));
+        activeSlotsRef.current = activeSlotsRef.current.filter((s) => s.requestId !== requestId);
+        setActiveSlots(activeSlotsRef.current);
         if (isHtmlDemoTask && toolAllowed && scopeType === 'agent') {
           const generatedHtml = buildSimulatedProjectPreviewHtml({
             projectName: targetProject.name,
@@ -15703,7 +16078,7 @@ export default function App() {
       });
 
       void (async () => {
-        markScopeRun(scopeType, scopeId, 'Продолжение ответа с места обрыва…');
+        const resumeRunId = beginScopeRun(scopeType, scopeId, 'Продолжение ответа с места обрыва…');
         let nativeReqId = '';
         let releaseContSlot: (() => void) | null = null;
         try {
@@ -15712,8 +16087,9 @@ export default function App() {
             scopeType,
             scopeId,
             label: `Продолжение: ${scopeTitle}`,
+            runId: resumeRunId,
           });
-          if (isScopeRunCancelled(scopeType, scopeId)) return;
+          if (isScopeRunCancelled(scopeType, scopeId, resumeRunId)) return;
           const started = await invokeBackend<StartStreamResponse>('start_llm_stream', {
             providerId: provider.id,
             model: selectedModel,
@@ -15800,7 +16176,7 @@ export default function App() {
                 settleResolve();
               }
             };
-            if (isScopeRunCancelled(scopeType, scopeId)) {
+            if (isScopeRunCancelled(scopeType, scopeId, resumeRunId)) {
               void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(() => {});
               settleResolve();
               return;
@@ -15848,7 +16224,7 @@ export default function App() {
           }
         } finally {
           releaseContSlot?.();
-          clearScopeRun(scopeType, scopeId);
+          clearScopeRun(scopeType, scopeId, resumeRunId);
         }
       })();
       return;
@@ -17427,6 +17803,7 @@ export default function App() {
                           remoteWatchDevices={activeProject.remoteWatchDevices}
                           watchIntervalSec={activeProject.watchConfig?.intervalSec}
                           platform={settings.platform}
+                          sendShortcut={settings.sendShortcut ?? 'enter'}
                           providers={providers}
                           selectedProviderId={selectedProviderId}
                           selectedModel={selectedModel}
@@ -17715,6 +18092,7 @@ export default function App() {
                       mode === 'agent' ? activeProject.watchConfig?.intervalSec : undefined
                     }
                     platform={settings.platform}
+                    sendShortcut={settings.sendShortcut ?? 'enter'}
                     providers={providers}
                     selectedProviderId={selectedProviderId}
                     selectedModel={selectedModel}

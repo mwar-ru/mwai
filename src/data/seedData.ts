@@ -644,6 +644,7 @@ export const SEED_SETTINGS: SettingsState = {
     maxTokens: null,
   },
   webSearchEnabled: true,
+  sendShortcut: 'enter',
   soundsEnabled: true,
   notificationsEnabled: true,
   remoteHostEnabled: false,
@@ -670,7 +671,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.8.0 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.8.1 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',
