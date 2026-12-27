@@ -176,3 +176,179 @@ test('appendOrMergeSteeringUserTurn merges consecutive user turns to preserve ro
   assert.equal(conv[3].content, 'Ещё один пункт');
 });
 
+test('settleRunningToolCallsOnMessage settles only running cards and preserves completed ones', async () => {
+  const { settleRunningToolCallsOnMessage } = await import('./scopeRunControl');
+  const msg = {
+    id: 'step-48',
+    role: 'assistant' as const,
+    content: 'Повторяю чтения',
+    createdAt: '2026-12-27T17:12:56.000Z',
+    inContext: true,
+    temporaryContext: false,
+    toolCalls: [
+      {
+        id: 'tc-1',
+        toolName: 'project_read_file',
+        timestamp: '17:12:56',
+        status: 'ok' as const,
+        summary: 'Прочитан README.md',
+        argsPreview: '{}',
+        outputText: 'ok content',
+      },
+      {
+        id: 'tc-2',
+        toolName: 'project_read_file',
+        timestamp: '17:12:56',
+        status: 'running' as const,
+        summary: 'Выполняется project_read_file…',
+        argsPreview: '{}',
+      },
+      {
+        id: 'tc-3',
+        toolName: 'project_read_file',
+        timestamp: '17:12:56',
+        status: 'running' as const,
+        summary: 'Выполняется project_read_file…',
+        argsPreview: '{}',
+        outputText: 'partial output',
+      },
+    ],
+  };
+
+  const settled = settleRunningToolCallsOnMessage(msg, {
+    reason: 'Остановлено пользователем',
+  });
+  assert.notEqual(settled, msg);
+  assert.equal(settled.toolCalls?.[0].status, 'ok');
+  assert.equal(settled.toolCalls?.[0].outputText, 'ok content');
+  assert.equal(settled.toolCalls?.[1].status, 'blocked');
+  assert.equal(settled.toolCalls?.[1].summary, 'Остановлено пользователем');
+  assert.equal(settled.toolCalls?.[1].outputText, 'Остановлено пользователем');
+  assert.equal(settled.toolCalls?.[2].status, 'blocked');
+  assert.equal(settled.toolCalls?.[2].outputText, 'partial output');
+
+  // Calling again when nothing is running returns the exact same reference
+  assert.equal(
+    settleRunningToolCallsOnMessage(settled, { reason: 'Остановлено пользователем' }),
+    settled,
+  );
+});
+
+test('reconcileOrphanedRunningToolCalls heals stuck step 48 while preserving active step and ok step 49', async () => {
+  const { reconcileOrphanedRunningToolCalls, computeToolCallsStatusSignature } = await import(
+    './scopeRunControl'
+  );
+  const messages = [
+    {
+      id: 'step-48',
+      role: 'assistant' as const,
+      content: 'Повторяю чтения в корректном формате',
+      createdAt: '2026-12-27T17:12:56.000Z',
+      inContext: true,
+      temporaryContext: false,
+      toolCalls: [
+        {
+          id: 'tc-48-1',
+          toolName: 'project_read_file',
+          timestamp: '17:12:56',
+          status: 'running' as const,
+          summary: 'Выполняется project_read_file…',
+          argsPreview: '{"path":"Tests/test_get_chatter_channels.py"}',
+        },
+        {
+          id: 'tc-48-2',
+          toolName: 'project_read_file',
+          timestamp: '17:12:56',
+          status: 'running' as const,
+          summary: 'Выполняется project_read_file…',
+          argsPreview: '{}',
+        },
+      ],
+    },
+    {
+      id: 'step-49',
+      role: 'assistant' as const,
+      content: '',
+      createdAt: '2026-12-27T17:13:10.000Z',
+      inContext: true,
+      temporaryContext: false,
+      toolCalls: [
+        {
+          id: 'tc-49-1',
+          toolName: 'plan_update_step',
+          timestamp: '17:13:10',
+          status: 'ok' as const,
+          summary: 'Шаг step-1 -> done',
+          argsPreview: '{}',
+        },
+        {
+          id: 'tc-49-2',
+          toolName: 'project_read_file',
+          timestamp: '17:13:10',
+          status: 'running' as const,
+          summary: 'Выполняется project_read_file…',
+          argsPreview: '{}',
+        },
+      ],
+    },
+  ];
+
+  const sigBefore = computeToolCallsStatusSignature(messages);
+  const reconciled = reconcileOrphanedRunningToolCalls(messages, {
+    activeMessageId: 'step-49',
+    reason: 'Не завершено: шаг прерван или заменён новым',
+  });
+  const sigAfter = computeToolCallsStatusSignature(reconciled);
+
+  assert.notEqual(sigBefore, sigAfter);
+  assert.equal(sigBefore, 'r3b0e0o1');
+  assert.equal(sigAfter, 'r1b2e0o1');
+  assert.equal(reconciled[0].toolCalls?.[0].status, 'blocked');
+  assert.equal(reconciled[0].toolCalls?.[1].status, 'blocked');
+  assert.equal(reconciled[1].toolCalls?.[0].status, 'ok');
+  assert.equal(reconciled[1].toolCalls?.[1].status, 'running');
+
+  // When no activeMessageId is given (startup/stop), step 49 running call settles too
+  const fullySettled = reconcileOrphanedRunningToolCalls(reconciled, {
+    reason: 'Не завершено (прошлая сессия)',
+  });
+  assert.equal(fullySettled[1].toolCalls?.[1].status, 'blocked');
+  assert.equal(computeToolCallsStatusSignature(fullySettled), 'r0b3e0o1');
+  assert.equal(reconcileOrphanedRunningToolCalls(fullySettled), fullySettled);
+});
+
+test('resolveToolCallStatusDisplay avoids showing spinning label for stale non-live steps', async () => {
+  const { resolveToolCallStatusDisplay } = await import('./scopeRunControl');
+  assert.deepEqual(
+    resolveToolCallStatusDisplay('running', 'Выполняется project_read_file…', true),
+    { label: 'Выполняется…', tone: 'running' },
+  );
+  assert.deepEqual(
+    resolveToolCallStatusDisplay('running', 'Выполняется project_read_file…', false),
+    { label: 'Не завершено', tone: 'interrupted' },
+  );
+  assert.deepEqual(
+    resolveToolCallStatusDisplay('blocked', 'Остановлено пользователем', false),
+    { label: 'Прервано', tone: 'interrupted' },
+  );
+  assert.deepEqual(
+    resolveToolCallStatusDisplay('blocked', 'Отложено: вклинено новое сообщение пользователя', false),
+    { label: 'Отложено', tone: 'interrupted' },
+  );
+  assert.deepEqual(
+    resolveToolCallStatusDisplay('blocked', 'Не завершено (прошлая сессия)', false),
+    { label: 'Не завершено', tone: 'interrupted' },
+  );
+  assert.deepEqual(
+    resolveToolCallStatusDisplay('blocked', 'Заблокировано политикой Plan', false),
+    { label: 'Заблокировано (Plan)', tone: 'blocked' },
+  );
+  assert.deepEqual(
+    resolveToolCallStatusDisplay('ok', 'Прочитан файл', false),
+    { label: 'Выполнено', tone: 'ok' },
+  );
+  assert.deepEqual(
+    resolveToolCallStatusDisplay('error', 'Ошибка чтения', false),
+    { label: 'Ошибка', tone: 'error' },
+  );
+});

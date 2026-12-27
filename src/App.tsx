@@ -286,8 +286,11 @@ import {
   beginScopeRunEntry,
   buildAgentSteeringPrompt,
   cancelScopeRunEntry,
+  computeToolCallsStatusSignature,
   finishScopeRunEntry,
   isScopeRunStaleOrCancelled,
+  reconcileOrphanedRunningToolCalls,
+  settleRunningToolCallsOnMessage,
   shouldDiscardEmptyInterruptedStep,
   updateScopeRunLabel,
   type PendingAgentUserMessage,
@@ -775,11 +778,22 @@ function loadWorkspace(): PersistedWorkspace {
         effectiveChats.length > 0 &&
         Array.isArray(effectiveProviders)
       ) {
-        const chatsList = effectiveChats;
-        const projectsList =
+        const chatsList = effectiveChats.map((c) => {
+          const healed = reconcileOrphanedRunningToolCalls(c.messages, {
+            reason: 'Не завершено (прошлая сессия)',
+          });
+          return healed === c.messages ? c : { ...c, messages: healed };
+        });
+        const projectsList = (
           Array.isArray(effectiveProjects) && effectiveProjects.length > 0
             ? effectiveProjects
-            : SEED_PROJECTS;
+            : SEED_PROJECTS
+        ).map((p) => {
+          const healed = reconcileOrphanedRunningToolCalls(p.messages, {
+            reason: 'Не завершено (прошлая сессия)',
+          });
+          return healed === p.messages ? p : { ...p, messages: healed };
+        });
         const resolvedChatId =
           remoteBackup?.activeChatId && chatsList.some((c) => c.id === remoteBackup.activeChatId)
             ? remoteBackup.activeChatId
@@ -5399,7 +5413,7 @@ export default function App() {
     const timer = setTimeout(() => {
       for (const proj of projects) {
         const last = proj.messages[proj.messages.length - 1];
-        const sig = `${proj.messages.length}:${last?.id || ''}:${last?.content.length || 0}:${last?.toolCalls?.map((t) => `${t.id}:${t.status}`).join(',') || ''}`;
+        const sig = `${proj.messages.length}:${last?.id || ''}:${last?.content.length || 0}:${computeToolCallsStatusSignature(proj.messages)}`;
         if (lastSavedProjectMessagesSigRef.current.get(proj.id) !== sig) {
           lastSavedProjectMessagesSigRef.current.set(proj.id, sig);
           persistProjectMessagesToDisk(proj.id, proj.messages);
@@ -5469,13 +5483,16 @@ export default function App() {
     activeSlotsRef.current = activeSlotsRef.current.filter((s) => s.requestId !== requestId);
     setActiveSlots(activeSlotsRef.current);
     if (slot) {
-      updateMessagesForScope(slot.scopeType, slot.scopeId, (msgs) =>
-        msgs.map((m, idx) =>
-          idx === msgs.length - 1 && m.role === 'assistant'
+      updateMessagesForScope(slot.scopeType, slot.scopeId, (msgs) => {
+        const healed = reconcileOrphanedRunningToolCalls(msgs, {
+          reason: 'Остановлено пользователем',
+        });
+        return healed.map((m, idx) =>
+          idx === healed.length - 1 && m.role === 'assistant'
             ? { ...m, interrupted: true }
             : m,
-        ),
-      );
+        );
+      });
       appendLog('warn', 'llm::stream', `Генерация остановлена вручную (${slot.scopeTitle})`);
     }
   };
@@ -5526,6 +5543,11 @@ export default function App() {
     for (const slot of matching) {
       stopRequest(slot.requestId);
     }
+    updateMessagesForScope(scopeType, scopeId, (msgs) =>
+      reconcileOrphanedRunningToolCalls(msgs, {
+        reason: 'Остановлено пользователем',
+      }),
+    );
     if (scopeType === 'agent') {
       const targetProj = projectsRef.current.find((p) => p.id === scopeId);
       if (targetProj?.ciWatch) {
@@ -9096,7 +9118,12 @@ export default function App() {
         stepNumber,
         content: '',
       };
-      updateMessagesForScope(scopeType, scopeId, (prev) => [...prev, stepMsg]);
+      updateMessagesForScope(scopeType, scopeId, (prev) => [
+        ...reconcileOrphanedRunningToolCalls(prev, {
+          reason: 'Не завершено: шаг прерван или заменён новым',
+        }),
+        stepMsg,
+      ]);
 
       let snap: StreamSnapshot | null = null;
       let streamAttempt = 0;
@@ -10042,9 +10069,19 @@ export default function App() {
       }
 
       const skippedToolNamesForSteering: string[] = [];
+      try {
       for (let tIdx = 0; tIdx < parsed.toolCalls.length; tIdx++) {
         if (isScopeRunCancelled(scopeType, scopeId, runId)) {
           stoppedByUser = true;
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            prev.map((m) =>
+              m.id === stepMsgId
+                ? settleRunningToolCallsOnMessage(m, {
+                    reason: 'Остановлено пользователем',
+                  })
+                : m,
+            ),
+          );
           break;
         }
         if (hasPendingSteering()) {
@@ -11211,6 +11248,21 @@ export default function App() {
           break;
         }
       }
+      } finally {
+        const leftoverReason =
+          stoppedByUser || isScopeRunCancelled(scopeType, scopeId, runId)
+            ? 'Остановлено пользователем'
+            : hasPendingSteering()
+              ? 'Отложено: вклинено новое сообщение пользователя'
+              : 'Не завершено: шаг прерван до результата';
+        updateMessagesForScope(scopeType, scopeId, (prev) =>
+          prev.map((m) =>
+            m.id === stepMsgId
+              ? settleRunningToolCallsOnMessage(m, { reason: leftoverReason })
+              : m,
+          ),
+        );
+      }
 
       if (stoppedByUser || isScopeRunCancelled(scopeType, scopeId, runId)) {
         stoppedByUser = true;
@@ -11291,6 +11343,13 @@ export default function App() {
       if (activeAgentLoopRunIdRef.current.get(scopeId) === runId) {
         activeAgentLoopRunIdRef.current.delete(scopeId);
       }
+      updateMessagesForScope(scopeType, scopeId, (prev) =>
+        reconcileOrphanedRunningToolCalls(prev, {
+          reason: stoppedByUser
+            ? 'Остановлено пользователем'
+            : 'Не завершено: выполнение шага завершилось без результата',
+        }),
+      );
       clearScopeRun(scopeType, scopeId, runId);
     }
 
@@ -15786,6 +15845,28 @@ export default function App() {
             });
           }
           } finally {
+            const settleReason = isScopeRunCancelled(scopeType, scopeId, chatRunId)
+              ? 'Остановлено пользователем'
+              : 'Не завершено: вызов прерван';
+            for (let rcIdx = 0; rcIdx < recordedToolCalls.length; rcIdx += 1) {
+              if (recordedToolCalls[rcIdx].status === 'running') {
+                recordedToolCalls[rcIdx] = {
+                  ...recordedToolCalls[rcIdx],
+                  status: 'blocked',
+                  summary: settleReason,
+                  outputText: recordedToolCalls[rcIdx].outputText?.trim()
+                    ? recordedToolCalls[rcIdx].outputText
+                    : settleReason,
+                };
+              }
+            }
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? settleRunningToolCallsOnMessage(m, { reason: settleReason })
+                  : m,
+              ),
+            );
             clearScopeRun(scopeType, scopeId, chatRunId);
           }
         } catch (err) {

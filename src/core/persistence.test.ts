@@ -267,3 +267,69 @@ test('formatMessageTimestampLabel and formatMessageTimestampFull render chronolo
   assert.equal(formatMessageTimestampFull(prevYear), '07.01.2025 04:08:09');
   assert.equal(formatMessageTimestampFull('12:34'), '12:34');
 });
+
+test('mapRustProjectToUi self-heals stuck running tool calls loaded from disk', () => {
+  const proj = mapRustProjectToUi({
+    id: 'p-heal',
+    name: 'chatter',
+    root_path: '/work/chatter',
+    git_dir_override: null,
+    policy: 'plan',
+    has_agents_md: true,
+    preview_running: false,
+    messages: [
+      {
+        id: 'step-48',
+        role: 'assistant',
+        content: 'Повторяю чтения в корректном формате',
+        thinking: null,
+        in_context: true,
+        temporary_context: false,
+        is_system_trigger: false,
+        step_number: 48,
+        step_issue_label: null,
+        created_at: '2026-12-27T17:12:56.000Z',
+        tool_calls: [
+          {
+            id: 'tc-48-1',
+            tool_name: 'project_read_file',
+            timestamp: '17:12:56',
+            status: 'running',
+            summary: 'Выполняется project_read_file…',
+            args_preview: '{"path":"Tests/test_get_chatter_channels.py"}',
+          },
+        ],
+      },
+      {
+        id: 'step-49',
+        role: 'assistant',
+        content: '',
+        thinking: null,
+        in_context: true,
+        temporary_context: false,
+        is_system_trigger: false,
+        step_number: 49,
+        step_issue_label: null,
+        created_at: '2026-12-27T17:13:10.000Z',
+        tool_calls: [
+          {
+            id: 'tc-49-1',
+            tool_name: 'project_read_file',
+            timestamp: '17:13:10',
+            status: 'ok',
+            summary: 'Прочитан файл',
+            args_preview: '{}',
+            output_text: 'ok',
+            duration_ms: 1,
+          },
+        ],
+      },
+    ],
+  });
+
+  assert.equal(proj.messages[0].toolCalls?.[0].status, 'blocked');
+  assert.equal(proj.messages[0].toolCalls?.[0].summary, 'Не завершено (прошлая сессия)');
+  assert.equal(proj.messages[0].toolCalls?.[0].outputText, 'Не завершено (прошлая сессия)');
+  assert.equal(proj.messages[1].toolCalls?.[0].status, 'ok');
+  assert.equal(proj.messages[1].toolCalls?.[0].outputText, 'ok');
+});

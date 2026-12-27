@@ -6,6 +6,7 @@ import type {
   ProjectSession,
   ToolCallTrace,
 } from '../types/mwai';
+import { reconcileOrphanedRunningToolCalls } from './scopeRunControl';
 
 export interface RustToolCallTrace {
   id: string;
@@ -220,7 +221,7 @@ function normalizeAttachmentKind(
 }
 
 export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): MessageItem[] {
-  return (messages ?? []).map((m) => ({
+  const mapped: MessageItem[] = (messages ?? []).map((m) => ({
     id: m.id,
     role: m.role === 'user' ? 'user' : 'assistant',
     content: m.content,
@@ -267,6 +268,10 @@ export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): Messag
           }))
         : undefined,
   }));
+  // Persisted messages loaded from disk can never still have an actively executing tool call.
+  return reconcileOrphanedRunningToolCalls(mapped, {
+    reason: 'Не завершено (прошлая сессия)',
+  });
 }
 
 export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] {

@@ -227,3 +227,129 @@ export function appendOrMergeSteeringUserTurn<T extends SteeringConversationMess
   conversation.push(nextTurn);
 }
 
+export interface SettleToolCallsOptions {
+  reason: string;
+  status?: 'blocked' | 'error';
+  targetCardIds?: ReadonlySet<string>;
+}
+
+/**
+ * Transitions any `status === 'running'` tool calls on a single message into a
+ * terminal status (`'blocked'` by default) with a clear summary/output so no
+ * tool card can stay stuck spinning after cancel, error, or steering.
+ * Returns the original `msg` reference when nothing changed.
+ */
+export function settleRunningToolCallsOnMessage(
+  msg: MessageItem,
+  options: SettleToolCallsOptions,
+): MessageItem {
+  if (!msg.toolCalls || msg.toolCalls.length === 0) return msg;
+  const terminalStatus = options.status ?? 'blocked';
+  let changed = false;
+  const nextToolCalls = msg.toolCalls.map((tc) => {
+    if (tc.status !== 'running') return tc;
+    if (options.targetCardIds && !options.targetCardIds.has(tc.id)) return tc;
+    changed = true;
+    const existingOutput = tc.outputText?.trim();
+    return {
+      ...tc,
+      status: terminalStatus,
+      summary: options.reason,
+      outputText: existingOutput ? tc.outputText : options.reason,
+    };
+  });
+  return changed ? { ...msg, toolCalls: nextToolCalls } : msg;
+}
+
+export interface ReconcileOrphanedToolCallsOptions {
+  activeMessageId?: string;
+  reason?: string;
+  status?: 'blocked' | 'error';
+}
+
+/**
+ * Settles any orphaned `status === 'running'` tool calls on every message
+ * except `activeMessageId` (when provided). Returns the original array
+ * reference when no messages were modified.
+ */
+export function reconcileOrphanedRunningToolCalls(
+  messages: MessageItem[],
+  options?: ReconcileOrphanedToolCallsOptions,
+): MessageItem[] {
+  if (messages.length === 0) return messages;
+  const reason = options?.reason ?? 'Не завершено: шаг прерван или заменён новым';
+  const status = options?.status ?? 'blocked';
+  const activeId = options?.activeMessageId;
+  let changed = false;
+  const next = messages.map((msg) => {
+    if (activeId && msg.id === activeId) return msg;
+    const settled = settleRunningToolCallsOnMessage(msg, { reason, status });
+    if (settled !== msg) changed = true;
+    return settled;
+  });
+  return changed ? next : messages;
+}
+
+/**
+ * Builds a compact signature covering tool-call statuses across all messages
+ * so persistence effects detect reconciliation updates on earlier steps (not
+ * just the trailing message).
+ */
+export function computeToolCallsStatusSignature(messages: MessageItem[]): string {
+  let runningCount = 0;
+  let blockedCount = 0;
+  let errorCount = 0;
+  let okCount = 0;
+  for (const m of messages) {
+    if (!m.toolCalls || m.toolCalls.length === 0) continue;
+    for (const tc of m.toolCalls) {
+      if (tc.status === 'running') runningCount += 1;
+      else if (tc.status === 'blocked') blockedCount += 1;
+      else if (tc.status === 'error') errorCount += 1;
+      else okCount += 1;
+    }
+  }
+  return `r${runningCount}b${blockedCount}e${errorCount}o${okCount}`;
+}
+
+export interface ToolCallStatusDisplay {
+  label: string;
+  tone: 'ok' | 'blocked' | 'error' | 'running' | 'interrupted';
+}
+
+/**
+ * Resolves the human-readable badge label and tone for a tool call card.
+ * Prevents historical/non-live cards stuck with `status: 'running'` from
+ * misleadingly claiming they are still executing.
+ */
+export function resolveToolCallStatusDisplay(
+  status: 'ok' | 'blocked' | 'error' | 'running',
+  summary: string | undefined,
+  isLiveStep: boolean,
+): ToolCallStatusDisplay {
+  if (status === 'ok') {
+    return { label: 'Выполнено', tone: 'ok' };
+  }
+  if (status === 'error') {
+    return { label: 'Ошибка', tone: 'error' };
+  }
+  if (status === 'blocked') {
+    const text = summary || '';
+    if (/отложено/i.test(text)) {
+      return { label: 'Отложено', tone: 'interrupted' };
+    }
+    if (/прерван|остановлен/i.test(text)) {
+      return { label: 'Прервано', tone: 'interrupted' };
+    }
+    if (/не заверш/i.test(text)) {
+      return { label: 'Не завершено', tone: 'interrupted' };
+    }
+    if (/plan|watch/i.test(text)) {
+      return { label: 'Заблокировано (Plan)', tone: 'blocked' };
+    }
+    return { label: 'Заблокировано', tone: 'blocked' };
+  }
+  return isLiveStep
+    ? { label: 'Выполняется…', tone: 'running' }
+    : { label: 'Не завершено', tone: 'interrupted' };
+}

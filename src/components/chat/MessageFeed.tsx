@@ -36,6 +36,7 @@ import {
   describeAgentStepActivity,
   describeStreamingBanner,
 } from '../../core/stepActivity';
+import { resolveToolCallStatusDisplay } from '../../core/scopeRunControl';
 import { base64ToBytes } from '../../core/officeDocuments';
 import {
   computeFeedNavState,
@@ -1304,8 +1305,18 @@ export function MessageFeed({
                         <div className="mb-3 space-y-1.5">
                           {msg.toolCalls.map((tc) => {
                             const isToolOpen = Boolean(expandedTools[tc.id]);
+                            const isLiveStep = isStreaming && idx === messages.length - 1;
+                            const statusDisplay = resolveToolCallStatusDisplay(
+                              tc.status,
+                              tc.summary,
+                              isLiveStep,
+                            );
+                            const displaySummary =
+                              tc.status === 'running' && !isLiveStep
+                                ? 'Не завершено: шаг прерван'
+                                : tc.summary;
                             const argsDisplay = tc.argsText?.trim() || tc.argsPreview || '{}';
-                            const outputDisplay = tc.outputText?.trim() || tc.summary;
+                            const outputDisplay = tc.outputText?.trim() || displaySummary;
                             return (
                               <div
                                 key={tc.id}
@@ -1333,7 +1344,7 @@ export function MessageFeed({
                                       {tc.toolName}
                                     </span>
                                     <span className="text-slate-500 dark:text-slate-400 truncate">
-                                      {tc.summary}
+                                      {displaySummary}
                                     </span>
                                   </div>
                                   <div className="ml-auto flex items-center gap-2 shrink-0">
@@ -1344,24 +1355,17 @@ export function MessageFeed({
                                     )}
                                     <span
                                       className={`text-[0.6875rem] font-medium ${
-                                        tc.status === 'ok'
+                                        statusDisplay.tone === 'ok'
                                           ? 'text-emerald-600 dark:text-emerald-400'
-                                          : tc.status === 'blocked'
+                                          : statusDisplay.tone === 'blocked' ||
+                                              statusDisplay.tone === 'interrupted'
                                             ? 'text-amber-600 dark:text-amber-400'
-                                            : tc.status === 'error'
+                                            : statusDisplay.tone === 'error'
                                               ? 'text-rose-600 dark:text-rose-400'
                                               : 'text-sky-600 dark:text-sky-400'
                                       }`}
                                     >
-                                      {tc.status === 'ok'
-                                        ? 'Выполнено'
-                                        : tc.status === 'blocked'
-                                          ? /plan|watch/i.test(tc.summary || '')
-                                            ? 'Заблокировано (Plan)'
-                                            : 'Заблокировано'
-                                          : tc.status === 'error'
-                                            ? 'Ошибка'
-                                            : 'Выполняется…'}
+                                      {statusDisplay.label}
                                     </span>
                                     <ChevronRight
                                       className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 ${
