@@ -966,10 +966,17 @@ interface AgentSidePanelProps {
   onUpdatePlanStepStatus?: (stepId: string, status: PlanStepStatus) => void;
   onUpdatePlanSubStepStatus?: (stepId: string, subStepId: string, status: PlanStepStatus) => void;
   onSplitPlanStep?: (stepId: string, substeps: string[]) => void;
+  onRemovePlanStep?: (stepId: string, subStepId?: string) => void;
   onSubmitPlanQuestionnaire?: (answers: PlanQuestionAnswer[]) => void;
   focusPlanQuestionnaireNonce?: number;
   onCreateManualPlan?: (goal: string, steps: string[]) => void;
-  onClearPlan?: () => void;
+  onClearPlan?: (options?: { archive?: boolean }) => void;
+  onRestoreHistoryPlan?: (planId: string) => void;
+  onDeleteHistoryPlan?: (planId: string) => void;
+  onClearPlanHistory?: () => void;
+  autonomousPlanExecution?: boolean;
+  autonomousPlanDelaySec?: number;
+  onToggleAutonomousPlanExecution?: (enabled: boolean) => void;
   onTogglePreviewServer?: (start: boolean) => void;
   onGenerateHtmlDemo?: (options?: {
     hasExistingDemo?: boolean;
@@ -1287,10 +1294,17 @@ export function AgentSidePanel({
   onUpdatePlanStepStatus,
   onUpdatePlanSubStepStatus,
   onSplitPlanStep,
+  onRemovePlanStep,
   onSubmitPlanQuestionnaire,
   focusPlanQuestionnaireNonce = 0,
   onCreateManualPlan,
   onClearPlan,
+  onRestoreHistoryPlan,
+  onDeleteHistoryPlan,
+  onClearPlanHistory,
+  autonomousPlanExecution = false,
+  autonomousPlanDelaySec = 60,
+  onToggleAutonomousPlanExecution,
   onTogglePreviewServer,
   onGenerateHtmlDemo,
   onMigrateExternalHtmlDemo,
@@ -3093,7 +3107,11 @@ export function AgentSidePanel({
       {activeTab === 'plan' && (
         <AgentPlanPanel
           plan={project.plan ?? undefined}
+          planHistory={project.planHistory ?? []}
           isAgentRunning={isAgentRunning}
+          autonomousEnabled={autonomousPlanExecution}
+          autonomousDelaySec={autonomousPlanDelaySec}
+          onToggleAutonomousEnabled={onToggleAutonomousPlanExecution}
           onAddUserComment={(text, stepId) => onAddPlanComment?.(text, stepId)}
           onUpdateStepStatus={(stepId, status) => onUpdatePlanStepStatus?.(stepId, status)}
           onUpdateSubStepStatus={
@@ -3106,10 +3124,18 @@ export function AgentSidePanel({
               ? (stepId, substeps) => onSplitPlanStep(stepId, substeps)
               : undefined
           }
+          onRemoveStep={
+            onRemovePlanStep
+              ? (stepId, subStepId) => onRemovePlanStep(stepId, subStepId)
+              : undefined
+          }
           onSubmitQuestionnaire={onSubmitPlanQuestionnaire}
           focusQuestionnaireNonce={focusPlanQuestionnaireNonce}
           onCreateManualPlan={(goal, steps) => onCreateManualPlan?.(goal, steps)}
-          onClearPlan={() => onClearPlan?.()}
+          onClearPlan={(options) => onClearPlan?.(options)}
+          onRestoreHistoryPlan={onRestoreHistoryPlan}
+          onDeleteHistoryPlan={onDeleteHistoryPlan}
+          onClearPlanHistory={onClearPlanHistory}
         />
       )}
 

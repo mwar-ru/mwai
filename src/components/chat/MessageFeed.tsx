@@ -19,6 +19,8 @@ import {
   Play,
   Search,
   Sparkles,
+  Square,
+  Timer,
   Trash2,
   Wrench,
   X,
@@ -26,12 +28,16 @@ import {
 import type {
   AgentPolicy,
   AttachmentItem,
+  AutonomousPlanCountdown,
   MessageItem,
   MessageUsageDetails,
   PlatformKind,
   ProjectTaskPlan,
 } from '../../types/mwai';
-import { shouldShowStartPlanExecutionButton } from '../../core/agentPlan';
+import {
+  formatCountdownDuration,
+  shouldShowStartPlanExecutionButton,
+} from '../../core/agentPlan';
 import {
   describeAgentStepActivity,
   describeStreamingBanner,
@@ -93,6 +99,9 @@ interface MessageFeedProps {
   projectPolicy?: AgentPolicy;
   onOpenPlanQuestionnaire?: () => void;
   onStartPlanExecution?: () => void;
+  autonomousCountdown?: AutonomousPlanCountdown | null;
+  onCancelAutonomousCountdown?: () => void;
+  onContinueAutonomousNow?: () => void;
 }
 
 function formatDurationMs(ms?: number): string {
@@ -182,6 +191,9 @@ export function MessageFeed({
   projectPolicy,
   onOpenPlanQuestionnaire,
   onStartPlanExecution,
+  autonomousCountdown = null,
+  onCancelAutonomousCountdown,
+  onContinueAutonomousNow,
 }: MessageFeedProps) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -1866,6 +1878,60 @@ export function MessageFeed({
                 </button>
               </div>
             )}
+
+          {!isChatMode && !isStreaming && autonomousCountdown && (
+            <div
+              data-testid="autonomous-plan-countdown-banner"
+              className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-sky-500/45 bg-sky-500/10 px-4 py-2.5 text-xs dark:border-sky-400/40 dark:bg-sky-950/40 mwai-anim-msg-enter"
+            >
+              <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                <Timer className="mt-0.5 h-4 w-4 shrink-0 animate-pulse text-sky-600 dark:text-sky-400" />
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 font-semibold text-sky-950 dark:text-sky-100">
+                    <span>Автономное продолжение плана</span>
+                    <span
+                      data-testid="autonomous-countdown-timer"
+                      className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[0.6875rem] text-sky-800 dark:text-sky-200 tabular-nums"
+                    >
+                      через {formatCountdownDuration(autonomousCountdown.remainingSec)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 text-[0.71875rem] text-sky-900/90 dark:text-sky-200/90 break-words">
+                    Следующий этап {autonomousCountdown.nextStepPath}: {autonomousCountdown.nextStepTitle}
+                  </div>
+                  {autonomousCountdown.completedStageTitle && (
+                    <div className="mt-0.5 text-[0.65625rem] text-sky-800/75 dark:text-sky-300/75 truncate">
+                      Завершён: {autonomousCountdown.completedStageTitle}
+                    </div>
+                  )}
+                </div>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                {onCancelAutonomousCountdown && (
+                  <button
+                    type="button"
+                    data-testid="autonomous-countdown-stop"
+                    onClick={onCancelAutonomousCountdown}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/45 bg-rose-500/10 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-500/20 dark:border-rose-400/40 dark:text-rose-300 whitespace-nowrap"
+                  >
+                    <Square className="h-3 w-3" />
+                    Остановить
+                  </button>
+                )}
+                {onContinueAutonomousNow && (
+                  <button
+                    type="button"
+                    data-testid="autonomous-countdown-continue"
+                    onClick={onContinueAutonomousNow}
+                    className="inline-flex items-center gap-1.5 rounded-lg mwai-accent-btn px-3 py-1.5 font-semibold whitespace-nowrap"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Продолжить
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
 
           {isStreaming && (() => {
             let latestUserTopic: string | null = null;

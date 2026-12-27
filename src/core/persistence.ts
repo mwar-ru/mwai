@@ -450,6 +450,10 @@ export function mergeProjectsOnHydration(
       approvals: localMatch.approvals.length > 0 ? localMatch.approvals : remote.approvals,
       ptyLines: localMatch.ptyLines.length > 2 ? localMatch.ptyLines : remote.ptyLines,
       plan: remote.plan ?? localMatch.plan ?? null,
+      planHistory:
+        remote.planHistory && remote.planHistory.length > 0
+          ? remote.planHistory
+          : localMatch.planHistory ?? [],
       trustedAutoRelease: remote.trustedAutoRelease ?? localMatch.trustedAutoRelease ?? false,
       permissions: remote.permissions ?? localMatch.permissions,
       crossAccess: remote.crossAccess ?? localMatch.crossAccess,

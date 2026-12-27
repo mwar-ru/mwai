@@ -967,40 +967,64 @@ export function formatPlanMarkdown(projectName: string, plan: ProjectTaskPlan | 
   if (!plan) {
     return `# План проекта ${projectName}\n\n_Активный план пока не создан._\n`;
   }
+  const statusBox = (status: string) =>
+    status === 'done'
+      ? '[x]'
+      : status === 'in_progress'
+        ? '[-]'
+        : status === 'blocked'
+          ? '[!]'
+          : '[ ]';
+
   const lines: string[] = [
     `# ${plan.title || `План: ${projectName}`}`,
     '',
     `- **Цель:** ${plan.goal || '—'}`,
     `- **Обновлён:** ${plan.updatedAt}`,
+    ...(plan.isGlobal ? ['- **Тип:** Глобальное дерево планов'] : []),
     '',
     '## Шаги',
   ];
-  for (const step of plan.steps) {
-    const box =
-      step.status === 'done'
-        ? '[x]'
-        : step.status === 'in_progress'
-          ? '[-]'
-          : step.status === 'blocked'
-            ? '[!]'
-            : '[ ]';
-    const note = step.aiNote ? ` — _${step.aiNote}_` : '';
-    lines.push(`- ${box} **${step.id}**: ${step.title} (\`${step.status}\`)${note}`);
-    if (step.substeps && step.substeps.length > 0) {
-      for (const sub of step.substeps) {
-        const subBox =
-          sub.status === 'done'
-            ? '[x]'
-            : sub.status === 'in_progress'
-              ? '[-]'
-              : sub.status === 'blocked'
-                ? '[!]'
-                : '[ ]';
-        const subNote = sub.aiNote ? ` — _${sub.aiNote}_` : '';
-        lines.push(`  - ${subBox} **${sub.id}**: ${sub.title} (\`${sub.status}\`)${subNote}`);
+
+  const renderSteps = (steps: ProjectTaskPlan['steps'], depth: number) => {
+    const indent = '  '.repeat(depth);
+    for (const step of steps) {
+      const note = step.aiNote ? ` — _${step.aiNote}_` : '';
+      lines.push(
+        `${indent}- ${statusBox(step.status)} **${step.id}**: ${step.title} (\`${step.status}\`)${note}`,
+      );
+      if (step.goal && step.goal !== step.title) {
+        lines.push(`${indent}  - _Цель:_ ${step.goal}`);
+      }
+      if (step.report?.summary) {
+        lines.push(`${indent}  - **Отчёт по этапу:** ${step.report.summary}`);
+      }
+      if (step.children && step.children.length > 0) {
+        renderSteps(step.children, depth + 1);
+      }
+      if (step.substeps && step.substeps.length > 0) {
+        for (const sub of step.substeps) {
+          const subNote = sub.aiNote ? ` — _${sub.aiNote}_` : '';
+          lines.push(
+            `${indent}  - ${statusBox(sub.status)} **${sub.id}**: ${sub.title} (\`${sub.status}\`)${subNote}`,
+          );
+        }
+      }
+    }
+  };
+
+  renderSteps(plan.steps, 0);
+
+  if (plan.report) {
+    lines.push('', '## Итоговый отчёт', '', `**Суть:** ${plan.report.summary}`);
+    if (plan.report.completedItems.length > 0) {
+      lines.push('', '**Что сделано:**');
+      for (const item of plan.report.completedItems) {
+        lines.push(`- ${item}`);
       }
     }
   }
+
   if (plan.comments.length > 0) {
     lines.push('', '## Комментарии');
     for (const c of plan.comments) {

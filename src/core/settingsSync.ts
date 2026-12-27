@@ -109,6 +109,7 @@ const LOCAL_ONLY_PROJECT_KEYS = new Set<string>([
   'approvals',
   'ptyLines',
   'plan',
+  'planHistory',
   'ciWatch',
 ]);
 
@@ -753,6 +754,7 @@ export function mergePortableProjects(
       approvals: existing?.approvals ?? [],
       ptyLines: existing?.ptyLines ?? [],
       plan: existing?.plan ?? null,
+      planHistory: existing?.planHistory ?? [],
       ciWatch: existing?.ciWatch ?? null,
       watchConfig: mergedWatchConfig,
       watchState: existing?.watchState ?? { running: false, checkCount: 0 },
@@ -2107,6 +2109,8 @@ function extractSectionValue(
       return {
         maxAgentSteps: s.maxAgentSteps,
         unlimitedAgentSteps: s.unlimitedAgentSteps,
+        autonomousPlanExecution: Boolean(s.autonomousPlanExecution),
+        autonomousPlanDelaySec: s.autonomousPlanDelaySec ?? 60,
         allowLocalShellTool: s.allowLocalShellTool,
         officeDocumentToolsEnabled: s.officeDocumentToolsEnabled !== false,
         autoSelfLearn: s.autoSelfLearn,
@@ -2370,6 +2374,8 @@ export function buildConflictSectionDiffs(input: {
       const fields: Array<[keyof SettingsState, string]> = [
         ['maxAgentSteps', 'Макс. шагов агента'],
         ['unlimitedAgentSteps', 'Без лимита шагов'],
+        ['autonomousPlanExecution', 'Автономное выполнение плана'],
+        ['autonomousPlanDelaySec', 'Пауза между этапами плана (сек)'],
         ['allowLocalShellTool', 'Локальный shell'],
         ['autoSelfLearn', 'Авто-самообучение'],
         ['autoCompactThresholdPct', 'Порог сжатия (%)'],
@@ -2952,6 +2958,8 @@ export function resolveSyncConflictSelections(input: {
     Object.assign(mergedSettings, {
       maxAgentSteps: ls.maxAgentSteps,
       unlimitedAgentSteps: ls.unlimitedAgentSteps,
+      autonomousPlanExecution: ls.autonomousPlanExecution,
+      autonomousPlanDelaySec: ls.autonomousPlanDelaySec,
       allowLocalShellTool: ls.allowLocalShellTool,
       officeDocumentToolsEnabled: ls.officeDocumentToolsEnabled,
       autoSelfLearn: ls.autoSelfLearn,

@@ -237,6 +237,12 @@ export interface PlanComment {
   acknowledged?: boolean;
 }
 
+export interface PlanReportSummary {
+  summary: string;
+  completedItems: string[];
+  generatedAt: string;
+}
+
 export interface PlanSubStep {
   id: string;
   title: string;
@@ -247,11 +253,16 @@ export interface PlanSubStep {
 export interface PlanStep {
   id: string;
   title: string;
+  goal?: string;
   status: PlanStepStatus;
   aiNote?: string;
   verificationHint?: string;
   linkedStepNumbers?: number[];
   substeps?: PlanSubStep[];
+  /** Recursive nested child steps / sub-plans (arbitrary depth). */
+  children?: PlanStep[];
+  /** Auto-generated or AI-supplied report when a nested sub-plan completes. */
+  report?: PlanReportSummary;
 }
 
 export interface PlanQuestionOption {
@@ -297,6 +308,26 @@ export interface ProjectTaskPlan {
   questionnaire?: PlanQuestionnaire;
   createdAfterMessageId?: string;
   executionStartedAt?: string;
+  /** Marks a multi-level global/master plan tree. */
+  isGlobal?: boolean;
+  /** Summary report generated for the plan (essence + completed items). */
+  report?: PlanReportSummary;
+  /** Set when this plan is archived into project planHistory. */
+  archivedAt?: string;
+  archiveReason?: 'completed' | 'replaced' | 'manual';
+}
+
+export interface AutonomousPlanCountdown {
+  projectId: string;
+  planId: string;
+  planTitle: string;
+  nextStepId: string;
+  nextStepTitle: string;
+  nextStepPath: string;
+  completedStageTitle?: string;
+  remainingSec: number;
+  totalSec: number;
+  startedAt: number;
 }
 
 export type SelfLearningScope = 'global' | 'project';
@@ -477,6 +508,7 @@ export interface ProjectSession {
   approvals: ApprovalRequest[];
   ptyLines: string[];
   plan?: ProjectTaskPlan | null;
+  planHistory?: ProjectTaskPlan[];
   ciWatch?: import('../core/ciWatcher').ProjectCiWatch | null;
   watchConfig?: ProjectWatchConfig;
   watchState?: ProjectWatchState;
@@ -681,6 +713,10 @@ export interface SettingsState {
   showReleaseNotesInFeed?: boolean;
   maxAgentSteps: number;
   unlimitedAgentSteps?: boolean;
+  /** Automatically proceed through nested/global plan stages after each completed stage (default false). */
+  autonomousPlanExecution?: boolean;
+  /** Delay in seconds before automatically starting the next plan stage (0 = no delay, 0..3600, default 60). */
+  autonomousPlanDelaySec?: number;
   autoSelfLearn?: boolean;
   autoCompactThresholdPct?: number;
   modelContextOverrides?: Record<string, number>;

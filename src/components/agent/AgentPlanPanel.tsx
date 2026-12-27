@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  Archive,
   Bot,
   Check,
   CheckCircle2,
@@ -10,38 +11,58 @@ import {
   Circle,
   Copy,
   CornerDownLeft,
+  FileCheck2,
   FileText,
   GitBranchPlus,
   HelpCircle,
+  History,
+  Layers,
   ListChecks,
   Loader2,
   MessageSquare,
   MessageSquarePlus,
   MinusCircle,
+  RotateCcw,
   Send,
   Sparkles,
+  Timer,
   Trash2,
   User,
 } from 'lucide-react';
 import type {
   PlanQuestionAnswer,
+  PlanStep,
   PlanStepStatus,
   ProjectTaskPlan,
 } from '../../types/mwai';
-import { getUnreadUserPlanComments, summarizePlanProgress } from '../../core/agentPlan';
+import {
+  formatCountdownDuration,
+  getUnreadUserPlanComments,
+  hasNestedPlanTree,
+  resolveActivePlanStepSummary,
+  summarizePlanProgress,
+} from '../../core/agentPlan';
 import { useContextMenuBinder } from '../ui/ContextMenu';
 
 interface AgentPlanPanelProps {
   plan?: ProjectTaskPlan;
+  planHistory?: ProjectTaskPlan[];
   isAgentRunning?: boolean;
+  autonomousEnabled?: boolean;
+  autonomousDelaySec?: number;
+  onToggleAutonomousEnabled?: (enabled: boolean) => void;
   onAddUserComment: (text: string, stepId?: string) => void;
   onUpdateStepStatus: (stepId: string, status: PlanStepStatus) => void;
   onUpdateSubStepStatus?: (stepId: string, subStepId: string, status: PlanStepStatus) => void;
   onSplitStep?: (stepId: string, substeps: string[]) => void;
+  onRemoveStep?: (stepId: string, subStepId?: string) => void;
   onSubmitQuestionnaire?: (answers: PlanQuestionAnswer[]) => void;
   focusQuestionnaireNonce?: number;
   onCreateManualPlan: (goal: string, steps: string[]) => void;
-  onClearPlan: () => void;
+  onClearPlan: (options?: { archive?: boolean }) => void;
+  onRestoreHistoryPlan?: (planId: string) => void;
+  onDeleteHistoryPlan?: (planId: string) => void;
+  onClearPlanHistory?: () => void;
 }
 
 const NEXT_STATUS_CYCLE: Record<PlanStepStatus, PlanStepStatus> = {
@@ -84,18 +105,127 @@ const STATUS_LABEL: Record<PlanStepStatus, string> = {
   skipped: 'Пропущен',
 };
 
+const ARCHIVE_REASON_LABEL: Record<'completed' | 'replaced' | 'manual', string> = {
+  completed: 'Завершён',
+  replaced: 'Заменён',
+  manual: 'В архиве',
+};
+
+function formatShortDate(iso?: string): string {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  try {
+    return new Date(ts).toLocaleString('ru-RU', {
+      day: '2-digit',
+      month: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso.slice(0, 16).replace('T', ' ');
+  }
+}
+
+function collectExpandableIds(plan: ProjectTaskPlan): string[] {
+  const ids: string[] = [];
+  const walk = (nodes: PlanStep[]) => {
+    for (const step of nodes) {
+      const hasNote = Boolean(step.aiNote?.trim());
+      const hasGoal = Boolean(step.goal?.trim() && step.goal.trim() !== step.title.trim());
+      const hasReport = Boolean(step.report);
+      const hasChildren = Boolean(step.children && step.children.length > 0);
+      const hasSubsteps = Boolean(step.substeps && step.substeps.length > 0);
+      const hasComments = plan.comments.some((c) => c.stepId === step.id);
+      if (hasNote || hasGoal || hasReport || hasChildren || hasSubsteps || hasComments) {
+        ids.push(step.id);
+      }
+      if (step.children && step.children.length > 0) {
+        walk(step.children);
+      }
+    }
+  };
+  walk(plan.steps);
+  return ids;
+}
+
+function HistoryTreePreview({ steps, depth = 0 }: { steps: PlanStep[]; depth?: number }) {
+  return (
+    <div className={depth > 0 ? 'ml-3 mt-1 space-y-1 border-l border-slate-300/60 pl-2 dark:border-slate-700/70' : 'space-y-1'}>
+      {steps.map((step, idx) => (
+        <div key={step.id} className="space-y-0.5">
+          <div className="flex items-start gap-1.5 text-[0.6875rem] leading-snug">
+            <StepStatusIcon status={step.status} compact />
+            <div className="min-w-0 flex-1">
+              <span
+                className={
+                  step.status === 'done'
+                    ? 'text-slate-500 line-through dark:text-slate-400'
+                    : 'text-slate-800 dark:text-slate-200'
+                }
+              >
+                <span className="mr-1 font-mono text-[0.625rem] text-slate-400 tabular-nums">
+                  {idx + 1}.
+                </span>
+                {step.title}
+              </span>
+              {step.aiNote && (
+                <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                  {step.aiNote}
+                </div>
+              )}
+              {step.report?.summary && (
+                <div className="mt-0.5 rounded bg-emerald-500/8 px-1.5 py-0.5 text-[0.625rem] text-emerald-800 dark:text-emerald-300">
+                  Итог этапа: {step.report.summary}
+                </div>
+              )}
+            </div>
+          </div>
+          {step.children && step.children.length > 0 && (
+            <HistoryTreePreview steps={step.children} depth={depth + 1} />
+          )}
+          {step.substeps && step.substeps.length > 0 && (
+            <div className="ml-4 space-y-0.5 border-l border-slate-300/50 pl-2 dark:border-slate-700/60">
+              {step.substeps.map((sub, subIdx) => (
+                <div key={sub.id} className="flex items-start gap-1 text-[0.65625rem] text-slate-600 dark:text-slate-400">
+                  <StepStatusIcon status={sub.status} compact />
+                  <span>
+                    {idx + 1}.{subIdx + 1} {sub.title}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function AgentPlanPanel({
   plan,
+  planHistory = [],
   isAgentRunning = false,
+  autonomousEnabled = false,
+  autonomousDelaySec = 60,
+  onToggleAutonomousEnabled,
   onAddUserComment,
   onUpdateStepStatus,
   onUpdateSubStepStatus,
   onSplitStep,
+  onRemoveStep,
   onSubmitQuestionnaire,
   focusQuestionnaireNonce = 0,
   onCreateManualPlan,
   onClearPlan,
+  onRestoreHistoryPlan,
+  onDeleteHistoryPlan,
+  onClearPlanHistory,
 }: AgentPlanPanelProps) {
+  const [viewMode, setViewMode] = useState<'current' | 'history'>('current');
+  const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
+  const [globalReportOpen, setGlobalReportOpen] = useState(true);
+
   const [generalComment, setGeneralComment] = useState('');
   const [replyingStepId, setReplyingStepId] = useState<string | null>(null);
   const [stepCommentDraft, setStepCommentDraft] = useState('');
@@ -103,6 +233,10 @@ export function AgentPlanPanel({
   const [splitSubstepsDraft, setSplitSubstepsDraft] = useState('');
   const [expandedStepIds, setExpandedStepIds] = useState<Record<string, boolean>>({});
   const bindContextMenu = useContextMenuBinder();
+
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const stepNodeRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const prevActiveNodeIdRef = useRef<string | null>(null);
 
   // Multi-step questionnaire state
   const [qStepIndex, setQStepIndex] = useState(0);
@@ -120,8 +254,11 @@ export function AgentPlanPanel({
   }, [questionnaireId]);
 
   useEffect(() => {
-    if (focusQuestionnaireNonce > 0 && questionnaireRef.current) {
-      questionnaireRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (focusQuestionnaireNonce > 0) {
+      setViewMode('current');
+      if (questionnaireRef.current) {
+        questionnaireRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
     }
   }, [focusQuestionnaireNonce]);
 
@@ -131,11 +268,69 @@ export function AgentPlanPanel({
   const [manualStepsText, setManualStepsText] = useState('');
 
   const summary = useMemo(() => summarizePlanProgress(plan), [plan]);
+  const activeSummary = useMemo(() => resolveActivePlanStepSummary(plan), [plan]);
   const unreadUserComments = useMemo(() => getUnreadUserPlanComments(plan).length, [plan]);
   const generalComments = useMemo(
     () => (plan ? plan.comments.filter((c) => !c.stepId) : []),
     [plan],
   );
+  const isTreePlan = useMemo(() => hasNestedPlanTree(plan), [plan]);
+
+  // Automatically expand active branch and smoothly scroll to newly active node when in viewport bounds
+  const activeNodeId = activeSummary?.activeNodeId ?? null;
+  const activeAncestorKey = activeSummary?.activeAncestorIds.join('|') ?? '';
+  useEffect(() => {
+    if (!activeNodeId || viewMode !== 'current') {
+      prevActiveNodeIdRef.current = activeNodeId;
+      return;
+    }
+
+    const prevId = prevActiveNodeIdRef.current;
+    prevActiveNodeIdRef.current = activeNodeId;
+
+    // Ensure ancestor branches of the active step are expanded
+    if (activeAncestorKey) {
+      const ancestorIds = activeAncestorKey.split('|').filter(Boolean);
+      setExpandedStepIds((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of ancestorIds) {
+          if (!next[id]) {
+            next[id] = true;
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+
+    if (!isAgentRunning || prevId === activeNodeId) return;
+
+    const container = scrollContainerRef.current;
+    if (!container) return;
+
+    // Check whether the previous active action was within (or near) the visible scroll viewport
+    let shouldFollow = true;
+    if (prevId) {
+      const prevEl = stepNodeRefs.current.get(prevId);
+      if (prevEl) {
+        const cRect = container.getBoundingClientRect();
+        const pRect = prevEl.getBoundingClientRect();
+        const margin = 140;
+        shouldFollow = pRect.bottom >= cRect.top - margin && pRect.top <= cRect.bottom + margin;
+      }
+    }
+
+    if (!shouldFollow) return;
+
+    const rafId = window.requestAnimationFrame(() => {
+      const targetEl = stepNodeRefs.current.get(activeNodeId);
+      if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+        targetEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [activeNodeId, activeAncestorKey, isAgentRunning, viewMode]);
 
   const toggleStepExpanded = (stepId: string) => {
     setExpandedStepIds((prev) => ({ ...prev, [stepId]: !prev[stepId] }));
@@ -143,14 +338,7 @@ export function AgentPlanPanel({
 
   const expandableStepIds = useMemo(() => {
     if (!plan) return [];
-    return plan.steps
-      .filter((step) => {
-        const hasNote = Boolean(step.aiNote?.trim());
-        const hasSubsteps = Boolean(step.substeps && step.substeps.length > 0);
-        const hasComments = plan.comments.some((c) => c.stepId === step.id);
-        return hasNote || hasSubsteps || hasComments;
-      })
-      .map((s) => s.id);
+    return collectExpandableIds(plan);
   }, [plan]);
 
   const allExpanded =
@@ -175,10 +363,12 @@ export function AgentPlanPanel({
     setExpandedStepIds((prev) => ({ ...prev, [stepId]: true }));
   };
 
-  const openStepSplit = (stepId: string, existingSubsteps?: string[]) => {
+  const openStepSplit = (stepId: string, existingTitles?: string[]) => {
     setReplyingStepId(null);
     setSplittingStepId((prev) => (prev === stepId ? null : stepId));
-    setSplitSubstepsDraft(existingSubsteps && existingSubsteps.length > 0 ? existingSubsteps.join('\n') : '');
+    setSplitSubstepsDraft(
+      existingTitles && existingTitles.length > 0 ? existingTitles.join('\n') : '',
+    );
     setExpandedStepIds((prev) => ({ ...prev, [stepId]: true }));
   };
 
@@ -214,100 +404,907 @@ export function AgentPlanPanel({
     setExpandedStepIds((prev) => ({ ...prev, [stepId]: true }));
   };
 
-  if (!plan) {
-    return (
-      <div className="flex flex-1 flex-col min-h-0 overflow-y-auto p-4 text-xs">
-        <div className="my-auto space-y-3 text-center">
-          <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl border border-slate-300/80 bg-white/60 text-slate-600 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-300">
-            <ListChecks className="h-5 w-5" />
-          </div>
-          <div className="space-y-1">
-            <div className="text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
-              План задачи ещё не создан
-            </div>
-            <p className="mx-auto max-w-[280px] text-[0.71875rem] leading-relaxed text-slate-500 dark:text-slate-400">
-              При запуске новой задачи агент автоматически составит пошаговый план первым шагом и
-              сразу начнёт выполнение без паузы.
-            </p>
-          </div>
+  const registerStepRef = (id: string) => (el: HTMLDivElement | null) => {
+    if (el) {
+      stepNodeRefs.current.set(id, el);
+    } else {
+      stepNodeRefs.current.delete(id);
+    }
+  };
 
-          {!showManualBuilder ? (
+  const renderTopModeBar = () => (
+    <div className="flex shrink-0 items-center justify-between gap-1.5 border-b border-slate-300/70 bg-white/40 px-2.5 py-1 dark:border-slate-800 dark:bg-slate-950/35">
+      <div className="inline-flex items-center gap-1" role="tablist" aria-label="Режим панели плана">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'current'}
+          data-testid="plan-tab-current"
+          onClick={() => setViewMode('current')}
+          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[0.6875rem] font-medium transition-colors ${
+            viewMode === 'current'
+              ? 'mwai-accent-soft font-semibold'
+              : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800'
+          }`}
+        >
+          {isTreePlan ? <Layers className="h-3 w-3" /> : <ListChecks className="h-3 w-3" />}
+          План
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={viewMode === 'history'}
+          data-testid="plan-tab-history"
+          onClick={() => setViewMode('history')}
+          className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[0.6875rem] font-medium transition-colors ${
+            viewMode === 'history'
+              ? 'mwai-accent-soft font-semibold'
+              : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800'
+          }`}
+        >
+          <History className="h-3 w-3" />
+          История
+          {planHistory.length > 0 && (
+            <span className="font-mono text-[0.625rem] opacity-80 tabular-nums">
+              ({planHistory.length})
+            </span>
+          )}
+        </button>
+      </div>
+
+      {onToggleAutonomousEnabled && (
+        <button
+          type="button"
+          data-testid="plan-autonomous-quick-toggle"
+          onClick={() => onToggleAutonomousEnabled(!autonomousEnabled)}
+          title={
+            autonomousEnabled
+              ? `Автономное выполнение включено (${autonomousDelaySec === 0 ? 'без отсрочки' : `пауза ${formatCountdownDuration(autonomousDelaySec)}`}). Нажмите, чтобы выключить.`
+              : 'Автономное выполнение выключено. Нажмите, чтобы агент сам переходил к следующим этапам плана.'
+          }
+          aria-pressed={autonomousEnabled}
+          className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors tabular-nums ${
+            autonomousEnabled
+              ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-300'
+              : 'border-slate-300/80 bg-white/60 text-slate-500 hover:text-slate-800 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:text-slate-200'
+          }`}
+        >
+          <Timer className="h-3 w-3" />
+          {autonomousEnabled
+            ? autonomousDelaySec === 0
+              ? 'Авто: сразу'
+              : `Авто: ${formatCountdownDuration(autonomousDelaySec)}`
+            : 'Авто: выкл'}
+        </button>
+      )}
+    </div>
+  );
+
+  // History view
+  if (viewMode === 'history') {
+    return (
+      <div className="flex flex-1 flex-col min-h-0 text-xs" data-testid="agent-plan-history-view">
+        {renderTopModeBar()}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-300/70 px-2.5 py-1.5 dark:border-slate-800">
+          <div className="text-[0.71875rem] font-semibold text-slate-800 dark:text-slate-200">
+            История планов ({planHistory.length})
+          </div>
+          {planHistory.length > 0 && onClearPlanHistory && (
             <button
               type="button"
-              onClick={() => setShowManualBuilder(true)}
-              data-testid="plan-manual-create-open"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:bg-slate-900"
+              onClick={onClearPlanHistory}
+              data-testid="plan-history-clear-all"
+              className="rounded-md px-1.5 py-0.5 text-[0.65625rem] font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
             >
-              Задать план вручную
+              Очистить историю
             </button>
+          )}
+        </div>
+
+        <div className="flex-1 overflow-y-auto px-2.5 py-2 space-y-2">
+          {planHistory.length === 0 ? (
+            <div className="py-10 text-center text-[0.71875rem] text-slate-500 dark:text-slate-400">
+              Завершённые, заменённые и архивированные планы проекта будут сохраняться здесь.
+            </div>
           ) : (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const goal = manualGoal.trim();
-                const steps = manualStepsText
-                  .split(/\r?\n/)
-                  .map((s) => s.replace(/^[-*\d.)\s]+/, '').trim())
-                  .filter(Boolean);
-                if (!goal || steps.length === 0) return;
-                onCreateManualPlan(goal, steps);
-                setManualGoal('');
-                setManualStepsText('');
-                setShowManualBuilder(false);
-              }}
-              className="mx-auto max-w-sm space-y-2 rounded-xl border border-slate-300/80 bg-white/75 p-3 text-left dark:border-slate-800 dark:bg-slate-900/65"
-            >
-              <input
-                type="text"
-                value={manualGoal}
-                onChange={(e) => setManualGoal(e.target.value)}
-                placeholder="Цель задачи (например: Исправить парсер и выпустить v0.7.5)"
-                aria-label="Цель задачи"
-                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-              <textarea
-                rows={4}
-                value={manualStepsText}
-                onChange={(e) => setManualStepsText(e.target.value)}
-                placeholder={'Шаги (каждый с новой строки):\n1. Изучить модуль\n2. Внести правки\n3. Запустить тесты'}
-                aria-label="Список шагов плана"
-                className="w-full resize-none rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setShowManualBuilder(false)}
-                  className="rounded-lg px-2.5 py-1 text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100"
+            planHistory.map((item) => {
+              const prog = summarizePlanProgress(item);
+              const isOpen = Boolean(expandedHistoryIds[item.id]);
+              const reasonLabel =
+                ARCHIVE_REASON_LABEL[item.archiveReason ?? 'replaced'] ?? 'В архиве';
+              return (
+                <div
+                  key={item.id}
+                  data-testid={`plan-history-item-${item.id}`}
+                  className="rounded-xl border border-slate-300/75 bg-white/65 dark:border-slate-800 dark:bg-slate-900/55"
                 >
-                  Отмена
-                </button>
-                <button
-                  type="submit"
-                  className="rounded-lg mwai-accent-btn px-3 py-1 text-xs font-semibold"
-                >
-                  Создать план
-                </button>
-              </div>
-            </form>
+                  <div className="flex items-start gap-1.5 px-2.5 py-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedHistoryIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                      }
+                      aria-expanded={isOpen}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[0.75rem] font-semibold text-slate-900 dark:text-slate-100">
+                          {item.title}
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[0.59375rem] font-medium ${
+                            item.archiveReason === 'completed'
+                              ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                          }`}
+                        >
+                          {reasonLabel}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[0.625rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                        <span>
+                          {prog.done}/{prog.total} этапов ({prog.percent}%)
+                        </span>
+                        {prog.nestedTotal > 0 && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              подзадач: {prog.nestedDone}/{prog.nestedTotal}
+                            </span>
+                          </>
+                        )}
+                        {item.archivedAt && (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span>{formatShortDate(item.archivedAt)}</span>
+                          </>
+                        )}
+                      </div>
+                    </button>
+                    <div className="flex shrink-0 items-center gap-0.5">
+                      {onRestoreHistoryPlan && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onRestoreHistoryPlan(item.id);
+                            setViewMode('current');
+                          }}
+                          data-testid={`plan-history-restore-${item.id}`}
+                          title="Сделать этот план активным"
+                          aria-label={`Восстановить план ${item.title}`}
+                          className="rounded p-1 text-slate-400 hover:bg-sky-500/10 hover:text-sky-600 dark:hover:text-sky-400"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      {onDeleteHistoryPlan && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteHistoryPlan(item.id)}
+                          data-testid={`plan-history-delete-${item.id}`}
+                          title="Удалить план из истории"
+                          aria-label={`Удалить план ${item.title} из истории`}
+                          className="rounded p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExpandedHistoryIds((prev) => ({ ...prev, [item.id]: !prev[item.id] }))
+                        }
+                        aria-label={isOpen ? 'Свернуть план' : 'Развернуть план'}
+                        className="rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                      >
+                        {isOpen ? (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {isOpen && (
+                    <div className="border-t border-slate-200/75 px-2.5 py-2 space-y-2 dark:border-slate-800/80">
+                      {item.goal && item.goal !== item.title && (
+                        <div className="text-[0.6875rem] text-slate-600 dark:text-slate-300">
+                          {item.goal}
+                        </div>
+                      )}
+                      {item.report && (
+                        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/8 p-2 space-y-1 text-[0.6875rem]">
+                          <div className="font-semibold text-emerald-900 dark:text-emerald-200">
+                            Итоговый отчёт
+                          </div>
+                          <div className="text-slate-700 dark:text-slate-200">
+                            {item.report.summary}
+                          </div>
+                          {item.report.completedItems.length > 0 && (
+                            <ul className="list-disc pl-4 space-y-0.5 text-[0.65625rem] text-slate-600 dark:text-slate-300">
+                              {item.report.completedItems.slice(0, 12).map((line, i) => (
+                                <li key={i}>{line}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+                      <HistoryTreePreview steps={item.steps} />
+                    </div>
+                  )}
+                </div>
+              );
+            })
           )}
         </div>
       </div>
     );
   }
 
+  // Empty current plan view
+  if (!plan) {
+    return (
+      <div className="flex flex-1 flex-col min-h-0 text-xs" data-testid="agent-plan-empty">
+        {renderTopModeBar()}
+        <div className="flex flex-1 flex-col min-h-0 overflow-y-auto p-4">
+          <div className="my-auto space-y-3 text-center">
+            <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl border border-slate-300/80 bg-white/60 text-slate-600 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-300">
+              <ListChecks className="h-5 w-5" />
+            </div>
+            <div className="space-y-1">
+              <div className="text-[0.8125rem] font-semibold text-slate-900 dark:text-slate-100">
+                План задачи ещё не создан
+              </div>
+              <p className="mx-auto max-w-[280px] text-[0.71875rem] leading-relaxed text-slate-500 dark:text-slate-400">
+                При запуске новой задачи агент автоматически составит пошаговый план первым шагом и
+                сразу начнёт выполнение без паузы.
+              </p>
+            </div>
+
+            {!showManualBuilder ? (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowManualBuilder(true)}
+                  data-testid="plan-manual-create-open"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white/80 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:bg-slate-900"
+                >
+                  Задать план вручную
+                </button>
+                {planHistory.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('history')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white/60 px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-white dark:border-slate-700 dark:bg-slate-900/50 dark:text-slate-300"
+                  >
+                    <History className="h-3.5 w-3.5" />
+                    История ({planHistory.length})
+                  </button>
+                )}
+              </div>
+            ) : (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const goal = manualGoal.trim();
+                  const steps = manualStepsText
+                    .split(/\r?\n/)
+                    .map((s) => s.replace(/^[-*\d.)\s]+/, '').trim())
+                    .filter(Boolean);
+                  if (!goal || steps.length === 0) return;
+                  onCreateManualPlan(goal, steps);
+                  setManualGoal('');
+                  setManualStepsText('');
+                  setShowManualBuilder(false);
+                }}
+                className="mx-auto max-w-sm space-y-2 rounded-xl border border-slate-300/80 bg-white/75 p-3 text-left dark:border-slate-800 dark:bg-slate-900/65"
+              >
+                <input
+                  type="text"
+                  value={manualGoal}
+                  onChange={(e) => setManualGoal(e.target.value)}
+                  placeholder="Цель задачи (например: Рефакторинг модулей и релиз)"
+                  aria-label="Цель задачи"
+                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <textarea
+                  rows={4}
+                  value={manualStepsText}
+                  onChange={(e) => setManualStepsText(e.target.value)}
+                  placeholder={'Шаги (каждый с новой строки):\n1. Изучить модуль\n2. Внести правки\n3. Запустить тесты'}
+                  aria-label="Список шагов плана"
+                  className="w-full resize-none rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowManualBuilder(false)}
+                    className="rounded-lg px-2.5 py-1 text-xs text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100"
+                  >
+                    Отмена
+                  </button>
+                  <button
+                    type="submit"
+                    className="rounded-lg mwai-accent-btn px-3 py-1 text-xs font-semibold"
+                  >
+                    Создать план
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Recursive multi-level step node renderer
+  const renderStepNode = (step: PlanStep, index: number, pathPrefix: string, depth: number) => {
+    const numberLabel = pathPrefix ? `${pathPrefix}.${index + 1}` : `${index + 1}`;
+    const isReplying = replyingStepId === step.id;
+    const isSplitting = splittingStepId === step.id;
+    const stepComments = plan.comments.filter((c) => c.stepId === step.id);
+    const children = step.children ?? [];
+    const substeps = step.substeps ?? [];
+    const childrenDone = children.filter(
+      (c) => c.status === 'done' || c.status === 'skipped',
+    ).length;
+    const substepsDone = substeps.filter(
+      (sub) => sub.status === 'done' || sub.status === 'skipped',
+    ).length;
+    const childCountTotal = children.length + substeps.length;
+    const childCountDone = childrenDone + substepsDone;
+
+    const hasNote = Boolean(step.aiNote?.trim());
+    const hasGoal = Boolean(step.goal?.trim() && step.goal.trim() !== step.title.trim());
+    const hasReport = Boolean(step.report);
+    const hasDetails =
+      hasNote ||
+      hasGoal ||
+      hasReport ||
+      stepComments.length > 0 ||
+      children.length > 0 ||
+      substeps.length > 0;
+    const hasUnreadStepComments = stepComments.some((c) => c.author === 'user' && !c.acknowledged);
+    const isExpanded = Boolean(expandedStepIds[step.id]) || isReplying || isSplitting;
+    const isActiveTarget = activeNodeId === step.id;
+
+    const previewActiveChild =
+      children.find((c) => c.status === 'in_progress') ??
+      substeps.find((s) => s.status === 'in_progress') ??
+      (step.status === 'in_progress'
+        ? children.find((c) => c.status === 'pending') ??
+          substeps.find((s) => s.status === 'pending')
+        : undefined);
+
+    return (
+      <div
+        key={step.id}
+        ref={registerStepRef(step.id)}
+        data-testid={`plan-step-${step.id}`}
+        data-depth={depth}
+        data-active-node={isActiveTarget ? 'true' : 'false'}
+        data-expanded={isExpanded ? 'true' : 'false'}
+        {...bindContextMenu(() => ({
+          title: `Этап ${numberLabel}`,
+          items: [
+            ...(hasDetails
+              ? [
+                  {
+                    id: 'step-toggle-details',
+                    label: isExpanded ? 'Свернуть подробности' : 'Развернуть подробности',
+                    icon: isExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    ),
+                    onSelect: () => toggleStepExpanded(step.id),
+                  },
+                ]
+              : []),
+            {
+              id: 'step-comment',
+              label: 'Комментировать шаг',
+              icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
+              onSelect: () => openStepComment(step.id),
+            },
+            ...(onSplitStep
+              ? [
+                  {
+                    id: 'step-split',
+                    label:
+                      childCountTotal > 0 ? 'Изменить подэтапы' : 'Разбить на подэтапы / подплан',
+                    icon: <GitBranchPlus className="h-3.5 w-3.5" />,
+                    onSelect: () =>
+                      openStepSplit(
+                        step.id,
+                        children.length > 0
+                          ? children.map((c) => c.title)
+                          : substeps.map((s) => s.title),
+                      ),
+                  },
+                ]
+              : []),
+            {
+              id: 'step-done',
+              label: 'Отметить выполненным',
+              icon: <CheckCircle2 className="h-3.5 w-3.5" />,
+              disabled: step.status === 'done',
+              dividerBefore: true,
+              onSelect: () => onUpdateStepStatus(step.id, 'done'),
+            },
+            {
+              id: 'step-progress',
+              label: 'Поставить «В работе»',
+              icon: <Loader2 className="h-3.5 w-3.5" />,
+              disabled: step.status === 'in_progress',
+              onSelect: () => onUpdateStepStatus(step.id, 'in_progress'),
+            },
+            {
+              id: 'step-pending',
+              label: 'Вернуть в «Ожидает»',
+              icon: <Circle className="h-3.5 w-3.5" />,
+              disabled: step.status === 'pending',
+              onSelect: () => onUpdateStepStatus(step.id, 'pending'),
+            },
+            {
+              id: 'step-copy',
+              label: 'Скопировать текст шага',
+              icon: <Copy className="h-3.5 w-3.5" />,
+              dividerBefore: true,
+              onSelect: () => {
+                navigator.clipboard?.writeText(step.title).catch(() => {});
+              },
+            },
+            ...(onRemoveStep
+              ? [
+                  {
+                    id: 'step-delete',
+                    label: 'Удалить шаг из плана',
+                    icon: <Trash2 className="h-3.5 w-3.5" />,
+                    danger: true,
+                    onSelect: () => onRemoveStep(step.id),
+                  },
+                ]
+              : []),
+          ],
+        }))}
+        className={`rounded-lg border transition-colors ${
+          depth === 0 ? 'px-2 py-1.5' : 'px-1.5 py-1'
+        } ${
+          isActiveTarget && isAgentRunning
+            ? 'border-sky-500/80 bg-sky-50/75 ring-1 ring-sky-500/25 dark:border-sky-400/70 dark:bg-sky-950/35'
+            : step.status === 'in_progress'
+              ? 'border-sky-400/70 bg-sky-50/55 dark:border-sky-500/50 dark:bg-sky-950/25'
+              : step.status === 'blocked'
+                ? 'border-amber-400/70 bg-amber-50/55 dark:border-amber-500/45 dark:bg-amber-950/25'
+                : depth > 0
+                  ? 'border-slate-300/60 bg-slate-50/60 dark:border-slate-800/80 dark:bg-slate-950/40'
+                  : 'border-slate-300/70 bg-white/55 dark:border-slate-800 dark:bg-slate-900/45'
+        }`}
+      >
+        {/* Compact primary row */}
+        <div className="flex items-start gap-1.5">
+          <button
+            type="button"
+            onClick={() => onUpdateStepStatus(step.id, NEXT_STATUS_CYCLE[step.status])}
+            title={`Статус: ${STATUS_LABEL[step.status]} (нажмите для переключения)`}
+            aria-label={`Переключить статус шага ${numberLabel}`}
+            className="mt-0.5 shrink-0 rounded hover:opacity-80"
+          >
+            <StepStatusIcon status={step.status} compact />
+          </button>
+
+          <div className="min-w-0 flex-1">
+            <div className="flex items-start justify-between gap-1">
+              {hasDetails ? (
+                <button
+                  type="button"
+                  onClick={() => toggleStepExpanded(step.id)}
+                  data-testid={`plan-step-toggle-${step.id}`}
+                  aria-expanded={isExpanded}
+                  aria-label={`${isExpanded ? 'Свернуть' : 'Развернуть'} подробности шага ${numberLabel}`}
+                  className="group min-w-0 flex-1 text-left"
+                >
+                  <span
+                    className={`${depth === 0 ? 'text-[0.75rem]' : 'text-[0.71875rem]'} font-medium leading-snug ${
+                      step.status === 'done'
+                        ? 'text-slate-500 line-through dark:text-slate-400'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
+                    <span className="mr-1 font-mono text-[0.65625rem] text-slate-400 tabular-nums">
+                      {numberLabel}.
+                    </span>
+                    {step.title}
+                  </span>
+                  {!isExpanded && previewActiveChild && (
+                    <div className="mt-0.5 truncate text-[0.65625rem] text-sky-700 dark:text-sky-300">
+                      ↳ {previewActiveChild.title}
+                    </div>
+                  )}
+                  {!isExpanded && !previewActiveChild && hasReport && step.status === 'done' && (
+                    <div className="mt-0.5 truncate text-[0.625rem] text-emerald-700 dark:text-emerald-400">
+                      ✓ {step.report?.summary}
+                    </div>
+                  )}
+                </button>
+              ) : (
+                <div className="min-w-0 flex-1">
+                  <span
+                    className={`${depth === 0 ? 'text-[0.75rem]' : 'text-[0.71875rem]'} font-medium leading-snug ${
+                      step.status === 'done'
+                        ? 'text-slate-500 line-through dark:text-slate-400'
+                        : 'text-slate-900 dark:text-slate-100'
+                    }`}
+                  >
+                    <span className="mr-1 font-mono text-[0.65625rem] text-slate-400 tabular-nums">
+                      {numberLabel}.
+                    </span>
+                    {step.title}
+                  </span>
+                </div>
+              )}
+
+              {/* Compact right-hand indicators & actions */}
+              <div className="flex shrink-0 items-center gap-0.5">
+                {childCountTotal > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => toggleStepExpanded(step.id)}
+                    title={`Подэтапы: ${childCountDone} из ${childCountTotal}`}
+                    className="rounded px-1 py-0.5 font-mono text-[0.59375rem] text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800 tabular-nums"
+                  >
+                    {childCountDone}/{childCountTotal}
+                  </button>
+                )}
+                {hasReport && !isExpanded && (
+                  <button
+                    type="button"
+                    onClick={() => toggleStepExpanded(step.id)}
+                    title="Есть отчёт по этапу — нажмите, чтобы посмотреть"
+                    aria-label={`Показать отчёт по этапу ${numberLabel}`}
+                    className="rounded p-0.5 text-emerald-600/80 hover:bg-emerald-500/10 dark:text-emerald-400"
+                  >
+                    <FileCheck2 className="h-3 w-3" />
+                  </button>
+                )}
+                {hasNote && !hasReport && !isExpanded && (
+                  <button
+                    type="button"
+                    onClick={() => toggleStepExpanded(step.id)}
+                    title="Есть мини-отчёт по шагу — нажмите, чтобы развернуть"
+                    aria-label={`Показать отчёт шага ${numberLabel}`}
+                    className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                  >
+                    <FileText className="h-3 w-3" />
+                  </button>
+                )}
+                {stepComments.length > 0 && !isExpanded && (
+                  <button
+                    type="button"
+                    onClick={() => toggleStepExpanded(step.id)}
+                    title={`Комментарии: ${stepComments.length}`}
+                    aria-label={`Показать комментарии шага ${numberLabel}`}
+                    className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[0.59375rem] tabular-nums ${
+                      hasUnreadStepComments
+                        ? 'bg-sky-500/15 font-semibold text-sky-700 dark:text-sky-300'
+                        : 'text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                    }`}
+                  >
+                    <MessageSquare className="h-2.5 w-2.5" />
+                    {stepComments.length}
+                  </button>
+                )}
+                {onSplitStep && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      openStepSplit(
+                        step.id,
+                        children.length > 0
+                          ? children.map((c) => c.title)
+                          : substeps.map((s) => s.title),
+                      )
+                    }
+                    data-testid={`plan-step-split-${step.id}`}
+                    title={childCountTotal > 0 ? 'Изменить подэтапы' : 'Разбить на подэтапы / подплан'}
+                    aria-label={`Разбить шаг ${numberLabel} на подшаги`}
+                    className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  >
+                    <GitBranchPlus className="h-3 w-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => openStepComment(step.id)}
+                  title="Добавить комментарий или правку к этому шагу"
+                  aria-label={`Комментировать шаг ${numberLabel}`}
+                  className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                >
+                  <MessageSquarePlus className="h-3 w-3" />
+                </button>
+                {onRemoveStep && (
+                  <button
+                    type="button"
+                    onClick={() => onRemoveStep(step.id)}
+                    data-testid={`plan-step-delete-${step.id}`}
+                    title={`Удалить шаг ${numberLabel}`}
+                    aria-label={`Удалить шаг ${numberLabel}`}
+                    className="rounded p-0.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                )}
+                {hasDetails && (
+                  <button
+                    type="button"
+                    onClick={() => toggleStepExpanded(step.id)}
+                    data-testid={`plan-step-expand-${step.id}`}
+                    aria-expanded={isExpanded}
+                    title={isExpanded ? 'Свернуть подробности' : 'Развернуть подробности'}
+                    aria-label={`${isExpanded ? 'Свернуть' : 'Развернуть'} шаг ${numberLabel}`}
+                    className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                  >
+                    {isExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Expanded details: goal, recursive children, legacy substeps, report, AI note, comments, inline forms */}
+            {isExpanded && (
+              <div
+                data-testid={`plan-step-details-${step.id}`}
+                className="mt-1.5 space-y-1.5 border-t border-slate-200/75 pt-1.5 dark:border-slate-800/80"
+              >
+                {hasGoal && (
+                  <div className="text-[0.65625rem] leading-snug text-slate-500 dark:text-slate-400">
+                    Цель этапа: {step.goal}
+                  </div>
+                )}
+
+                {children.length > 0 && (
+                  <div
+                    data-testid={`plan-step-children-${step.id}`}
+                    className="space-y-1 border-l-2 border-slate-300/65 pl-2 dark:border-slate-700/75"
+                  >
+                    {children.map((child, childIdx) =>
+                      renderStepNode(child, childIdx, numberLabel, depth + 1),
+                    )}
+                  </div>
+                )}
+
+                {substeps.length > 0 && (
+                  <div className="space-y-1" data-testid={`plan-step-substeps-${step.id}`}>
+                    {substeps.map((sub, subIdx) => (
+                      <div
+                        key={sub.id}
+                        ref={registerStepRef(sub.id)}
+                        data-testid={`plan-substep-${sub.id}`}
+                        className={`flex items-start gap-1.5 rounded-md px-1.5 py-1 ${
+                          activeNodeId === sub.id && isAgentRunning
+                            ? 'bg-sky-500/15 ring-1 ring-sky-500/30'
+                            : 'bg-slate-100/75 dark:bg-slate-950/45'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateSubStepStatus?.(
+                              step.id,
+                              sub.id,
+                              NEXT_STATUS_CYCLE[sub.status],
+                            )
+                          }
+                          title={`Подшаг ${numberLabel}.${subIdx + 1}: ${STATUS_LABEL[sub.status]} (нажмите для переключения)`}
+                          aria-label={`Переключить статус подшага ${numberLabel}.${subIdx + 1}`}
+                          className="mt-0.5 shrink-0 rounded hover:opacity-80"
+                        >
+                          <StepStatusIcon status={sub.status} compact />
+                        </button>
+                        <div className="min-w-0 flex-1">
+                          <div
+                            className={`text-[0.6875rem] leading-snug ${
+                              sub.status === 'done'
+                                ? 'text-slate-500 line-through dark:text-slate-400'
+                                : 'text-slate-800 dark:text-slate-200'
+                            }`}
+                          >
+                            <span className="mr-1 font-mono text-[0.625rem] text-slate-400 tabular-nums">
+                              {numberLabel}.{subIdx + 1}
+                            </span>
+                            {sub.title}
+                          </div>
+                          {sub.aiNote && (
+                            <div className="mt-0.5 text-[0.65625rem] leading-snug text-slate-500 dark:text-slate-400">
+                              {sub.aiNote}
+                            </div>
+                          )}
+                        </div>
+                        {onRemoveStep && (
+                          <button
+                            type="button"
+                            onClick={() => onRemoveStep(step.id, sub.id)}
+                            data-testid={`plan-substep-delete-${sub.id}`}
+                            title={`Удалить подшаг ${numberLabel}.${subIdx + 1}`}
+                            aria-label={`Удалить подшаг ${numberLabel}.${subIdx + 1}`}
+                            className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                          >
+                            <Trash2 className="h-2.5 w-2.5" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {hasReport && step.report && (
+                  <div
+                    data-testid={`plan-step-report-${step.id}`}
+                    className="rounded-md border border-emerald-500/30 bg-emerald-500/8 px-2 py-1.5 text-[0.6875rem] leading-snug dark:bg-emerald-950/25"
+                  >
+                    <div className="flex items-center gap-1 font-semibold text-emerald-800 dark:text-emerald-300">
+                      <FileCheck2 className="h-3 w-3 shrink-0" />
+                      Отчёт по этапу
+                    </div>
+                    <div className="mt-0.5 text-slate-700 dark:text-slate-200">
+                      {step.report.summary}
+                    </div>
+                    {step.report.completedItems.length > 0 && (
+                      <ul className="mt-1 list-disc pl-4 space-y-0.5 text-[0.65625rem] text-slate-600 dark:text-slate-300">
+                        {step.report.completedItems.slice(0, 8).map((item, i) => (
+                          <li key={i}>{item}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
+
+                {hasNote && (
+                  <div
+                    data-testid={`plan-step-note-${step.id}`}
+                    className="rounded-md bg-slate-100/70 px-2 py-1 text-[0.6875rem] leading-relaxed text-slate-600 dark:bg-slate-950/50 dark:text-slate-300"
+                  >
+                    {step.aiNote}
+                  </div>
+                )}
+
+                {stepComments.length > 0 && (
+                  <div className="space-y-1" data-testid={`plan-step-comments-${step.id}`}>
+                    {stepComments.map((c) => (
+                      <div
+                        key={c.id}
+                        className={`flex items-start gap-1.5 rounded-md px-2 py-1 text-[0.6875rem] leading-snug ${
+                          c.author === 'user'
+                            ? 'bg-sky-500/10 text-slate-800 dark:bg-sky-500/15 dark:text-slate-100'
+                            : 'bg-slate-200/60 text-slate-700 dark:bg-slate-800/70 dark:text-slate-300'
+                        }`}
+                      >
+                        {c.author === 'user' ? (
+                          <User className="mt-0.5 h-3 w-3 shrink-0 text-sky-600 dark:text-sky-400" />
+                        ) : (
+                          <Bot className="mt-0.5 h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <span className="whitespace-pre-wrap break-words">{c.text}</span>
+                          {c.author === 'user' && !c.acknowledged && (
+                            <span className="ml-1.5 font-mono text-[0.59375rem] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300">
+                              · в работе
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {isSplitting && onSplitStep && (
+                  <form
+                    onSubmit={(e) => handleSubmitStepSplit(e, step.id)}
+                    data-testid={`plan-step-split-form-${step.id}`}
+                    className="space-y-1.5 rounded-md border border-slate-300/80 bg-white/80 p-1.5 dark:border-slate-700 dark:bg-slate-950/70"
+                  >
+                    <textarea
+                      rows={3}
+                      autoFocus
+                      value={splitSubstepsDraft}
+                      onChange={(e) => setSplitSubstepsDraft(e.target.value)}
+                      placeholder={'Подэтапы (каждый с новой строки):\n1. Проверить конфиг\n2. Прогнать тесты'}
+                      aria-label={`Подшаги для шага ${numberLabel}`}
+                      className="w-full resize-none rounded border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                    <div className="flex items-center justify-end gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setSplittingStepId(null)}
+                        className="rounded px-2 py-0.5 text-[0.65625rem] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100"
+                      >
+                        Отмена
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={!splitSubstepsDraft.trim()}
+                        className="rounded mwai-accent-btn px-2 py-0.5 text-[0.65625rem] font-semibold disabled:opacity-40"
+                      >
+                        Сохранить подэтапы
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {isReplying && (
+                  <form
+                    onSubmit={(e) => handleSubmitStepComment(e, step.id)}
+                    className="flex items-center gap-1.5"
+                  >
+                    <input
+                      type="text"
+                      autoFocus
+                      value={stepCommentDraft}
+                      onChange={(e) => setStepCommentDraft(e.target.value)}
+                      placeholder="Правка к шагу (сразу применится)…"
+                      aria-label={`Комментарий к шагу ${numberLabel}`}
+                      className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!stepCommentDraft.trim()}
+                      aria-label="Отправить комментарий к шагу"
+                      className="rounded-md mwai-accent-btn p-1.5 disabled:opacity-40"
+                    >
+                      <CornerDownLeft className="h-3 w-3" />
+                    </button>
+                  </form>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="flex flex-1 flex-col min-h-0 text-xs" data-testid="agent-plan-panel-body">
+      {renderTopModeBar()}
+
       {/* Plan header + progress bar */}
       <div className="shrink-0 space-y-1.5 border-b border-slate-300/70 px-2.5 py-1.5 dark:border-slate-800">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
-            <div className="text-[0.78125rem] font-semibold leading-snug text-slate-900 dark:text-slate-100">
-              {plan.goal}
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[0.78125rem] font-semibold leading-snug text-slate-900 dark:text-slate-100">
+                {plan.title || plan.goal}
+              </span>
+              {isTreePlan && (
+                <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-sky-700 dark:text-sky-300">
+                  Дерево · {summary.maxDepth} ур.
+                </span>
+              )}
             </div>
+            {plan.goal && plan.goal !== plan.title && (
+              <div className="mt-0.5 text-[0.6875rem] leading-snug text-slate-600 dark:text-slate-400">
+                {plan.goal}
+              </div>
+            )}
             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[0.65625rem] text-slate-500 dark:text-slate-400 tabular-nums">
               <span>
-                {summary.done}/{summary.total} шагов ({summary.percent}%)
+                {summary.done}/{summary.total} этапов ({summary.percent}%)
               </span>
+              {summary.nestedTotal > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    подзадач: {summary.nestedDone}/{summary.nestedTotal}
+                  </span>
+                </>
+              )}
               {summary.substepsTotal > 0 && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -342,7 +1339,7 @@ export function AgentPlanPanel({
               )}
             </div>
           </div>
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-0.5">
             {expandableStepIds.length > 0 && (
               <button
                 type="button"
@@ -357,9 +1354,20 @@ export function AgentPlanPanel({
             )}
             <button
               type="button"
-              onClick={onClearPlan}
-              title="Очистить текущий план"
-              aria-label="Очистить текущий план"
+              onClick={() => onClearPlan({ archive: true })}
+              data-testid="plan-archive-current"
+              title="Убрать текущий план в историю"
+              aria-label="Убрать текущий план в историю"
+              className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-sky-500/10 hover:text-sky-600 dark:hover:text-sky-400"
+            >
+              <Archive className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => onClearPlan({ archive: false })}
+              data-testid="plan-delete-current"
+              title="Удалить текущий план без сохранения"
+              aria-label="Удалить текущий план"
               className="shrink-0 rounded-md p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
             >
               <Trash2 className="h-3.5 w-3.5" />
@@ -375,8 +1383,56 @@ export function AgentPlanPanel({
         </div>
       </div>
 
-      {/* Scrollable compact steps + questionnaire + general comments */}
-      <div className="flex-1 overflow-y-auto px-2.5 py-2 space-y-1.5">
+      {/* Scrollable multi-level tree + global report + questionnaire + general comments */}
+      <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-2.5 py-2 space-y-1.5">
+        {plan.report && (
+          <div
+            data-testid="plan-global-report"
+            className="mb-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/8 dark:bg-emerald-950/25"
+          >
+            <button
+              type="button"
+              aria-expanded={globalReportOpen}
+              onClick={() => setGlobalReportOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 px-2.5 py-2 text-left"
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <FileCheck2 className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                <span className="truncate text-[0.71875rem] font-semibold text-emerald-900 dark:text-emerald-200">
+                  Итоговый отчёт по плану
+                </span>
+              </div>
+              {globalReportOpen ? (
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-emerald-600/80 dark:text-emerald-400/80" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-emerald-600/80 dark:text-emerald-400/80" />
+              )}
+            </button>
+            {globalReportOpen && (
+              <div className="border-t border-emerald-500/20 px-2.5 py-2 space-y-1.5 text-[0.6875rem]">
+                <div className="text-slate-800 dark:text-slate-200">
+                  <span className="font-semibold">Суть: </span>
+                  {plan.report.summary}
+                </div>
+                {plan.report.completedItems.length > 0 && (
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-emerald-900 dark:text-emerald-300">
+                      Что сделано:
+                    </div>
+                    <ul className="list-disc pl-4 space-y-0.5 text-[0.65625rem] text-slate-700 dark:text-slate-300">
+                      {plan.report.completedItems.map((item, idx) => (
+                        <li key={idx} className="whitespace-pre-wrap break-words">
+                          {item}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {plan.questionnaire && (() => {
           const q = plan.questionnaire;
           if (q.status === 'submitted') {
@@ -487,7 +1543,6 @@ export function AgentPlanPanel({
                 </span>
               </div>
 
-              {/* Step pills for quick jumping */}
               {totalQ > 1 && (
                 <div className="flex flex-wrap items-center gap-1">
                   {q.questions.map((item, i) => {
@@ -514,7 +1569,6 @@ export function AgentPlanPanel({
                 </div>
               )}
 
-              {/* Active question */}
               <div className="space-y-1.5">
                 <div className="text-[0.75rem] font-semibold leading-snug text-slate-900 dark:text-slate-100">
                   {safeIdx + 1}. {currentQ.question}
@@ -575,7 +1629,6 @@ export function AgentPlanPanel({
                   </div>
                 )}
 
-                {/* Always-available custom text answer */}
                 <input
                   type="text"
                   data-testid="plan-question-custom-input"
@@ -599,7 +1652,6 @@ export function AgentPlanPanel({
                 />
               </div>
 
-              {/* Navigation & Submit */}
               <div className="flex items-center justify-between gap-2 pt-0.5">
                 <button
                   type="button"
@@ -637,409 +1689,7 @@ export function AgentPlanPanel({
           );
         })()}
 
-        {plan.steps.map((step, index) => {
-          const isReplying = replyingStepId === step.id;
-          const isSplitting = splittingStepId === step.id;
-          const stepComments = plan.comments.filter((c) => c.stepId === step.id);
-          const substeps = step.substeps ?? [];
-          const substepsDone = substeps.filter(
-            (sub) => sub.status === 'done' || sub.status === 'skipped',
-          ).length;
-          const hasNote = Boolean(step.aiNote?.trim());
-          const hasDetails = hasNote || stepComments.length > 0 || substeps.length > 0;
-          const hasUnreadStepComments = stepComments.some(
-            (c) => c.author === 'user' && !c.acknowledged,
-          );
-          const isExpanded = Boolean(expandedStepIds[step.id]) || isReplying || isSplitting;
-          const activeSubStep =
-            substeps.find((s) => s.status === 'in_progress') ??
-            (step.status === 'in_progress'
-              ? substeps.find((s) => s.status === 'pending')
-              : undefined);
-
-          return (
-            <div
-              key={step.id}
-              data-testid={`plan-step-${step.id}`}
-              data-expanded={isExpanded ? 'true' : 'false'}
-              {...bindContextMenu(() => ({
-                title: `Шаг ${index + 1}`,
-                items: [
-                  ...(hasDetails
-                    ? [
-                        {
-                          id: 'step-toggle-details',
-                          label: isExpanded ? 'Свернуть подробности' : 'Развернуть подробности',
-                          icon: isExpanded ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          ),
-                          onSelect: () => toggleStepExpanded(step.id),
-                        },
-                      ]
-                    : []),
-                  {
-                    id: 'step-comment',
-                    label: 'Комментировать шаг',
-                    icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
-                    onSelect: () => openStepComment(step.id),
-                  },
-                  ...(onSplitStep
-                    ? [
-                        {
-                          id: 'step-split',
-                          label:
-                            substeps.length > 0 ? 'Изменить подшаги' : 'Разбить на подшаги',
-                          icon: <GitBranchPlus className="h-3.5 w-3.5" />,
-                          onSelect: () =>
-                            openStepSplit(
-                              step.id,
-                              substeps.map((s) => s.title),
-                            ),
-                        },
-                      ]
-                    : []),
-                  {
-                    id: 'step-done',
-                    label: 'Отметить выполненным',
-                    icon: <CheckCircle2 className="h-3.5 w-3.5" />,
-                    disabled: step.status === 'done',
-                    dividerBefore: true,
-                    onSelect: () => onUpdateStepStatus(step.id, 'done'),
-                  },
-                  {
-                    id: 'step-progress',
-                    label: 'Поставить «В работе»',
-                    icon: <Loader2 className="h-3.5 w-3.5" />,
-                    disabled: step.status === 'in_progress',
-                    onSelect: () => onUpdateStepStatus(step.id, 'in_progress'),
-                  },
-                  {
-                    id: 'step-pending',
-                    label: 'Вернуть в «Ожидает»',
-                    icon: <Circle className="h-3.5 w-3.5" />,
-                    disabled: step.status === 'pending',
-                    onSelect: () => onUpdateStepStatus(step.id, 'pending'),
-                  },
-                  {
-                    id: 'step-copy',
-                    label: 'Скопировать текст шага',
-                    icon: <Copy className="h-3.5 w-3.5" />,
-                    dividerBefore: true,
-                    onSelect: () => {
-                      navigator.clipboard?.writeText(step.title).catch(() => {});
-                    },
-                  },
-                ],
-              }))}
-              className={`rounded-lg border px-2 py-1.5 transition-colors ${
-                step.status === 'in_progress'
-                  ? 'border-sky-400/70 bg-sky-50/55 dark:border-sky-500/50 dark:bg-sky-950/25'
-                  : step.status === 'blocked'
-                    ? 'border-amber-400/70 bg-amber-50/55 dark:border-amber-500/45 dark:bg-amber-950/25'
-                    : 'border-slate-300/70 bg-white/55 dark:border-slate-800 dark:bg-slate-900/45'
-              }`}
-            >
-              {/* Compact primary row */}
-              <div className="flex items-start gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => onUpdateStepStatus(step.id, NEXT_STATUS_CYCLE[step.status])}
-                  title={`Статус: ${STATUS_LABEL[step.status]} (нажмите для переключения)`}
-                  aria-label={`Переключить статус шага ${index + 1}`}
-                  className="mt-0.5 shrink-0 rounded hover:opacity-80"
-                >
-                  <StepStatusIcon status={step.status} compact />
-                </button>
-
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-start justify-between gap-1">
-                    {hasDetails ? (
-                      <button
-                        type="button"
-                        onClick={() => toggleStepExpanded(step.id)}
-                        data-testid={`plan-step-toggle-${step.id}`}
-                        aria-expanded={isExpanded}
-                        aria-label={`${isExpanded ? 'Свернуть' : 'Развернуть'} подробности шага ${index + 1}`}
-                        className="group min-w-0 flex-1 text-left"
-                      >
-                        <span
-                          className={`text-[0.75rem] font-medium leading-snug ${
-                            step.status === 'done'
-                              ? 'text-slate-500 line-through dark:text-slate-400'
-                              : 'text-slate-900 dark:text-slate-100'
-                          }`}
-                        >
-                          <span className="mr-1 font-mono text-[0.65625rem] text-slate-400 tabular-nums">
-                            {index + 1}.
-                          </span>
-                          {step.title}
-                        </span>
-                        {!isExpanded && activeSubStep && (
-                          <div className="mt-0.5 truncate text-[0.65625rem] text-sky-700 dark:text-sky-300">
-                            ↳ {activeSubStep.title}
-                          </div>
-                        )}
-                      </button>
-                    ) : (
-                      <div className="min-w-0 flex-1">
-                        <span
-                          className={`text-[0.75rem] font-medium leading-snug ${
-                            step.status === 'done'
-                              ? 'text-slate-500 line-through dark:text-slate-400'
-                              : 'text-slate-900 dark:text-slate-100'
-                          }`}
-                        >
-                          <span className="mr-1 font-mono text-[0.65625rem] text-slate-400 tabular-nums">
-                            {index + 1}.
-                          </span>
-                          {step.title}
-                        </span>
-                      </div>
-                    )}
-
-                    {/* Compact right-hand indicators & actions */}
-                    <div className="flex shrink-0 items-center gap-0.5">
-                      {substeps.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => toggleStepExpanded(step.id)}
-                          title={`Подшаги: ${substepsDone} из ${substeps.length}`}
-                          className="rounded px-1 py-0.5 font-mono text-[0.59375rem] text-slate-500 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800 tabular-nums"
-                        >
-                          {substepsDone}/{substeps.length}
-                        </button>
-                      )}
-                      {hasNote && !isExpanded && (
-                        <button
-                          type="button"
-                          onClick={() => toggleStepExpanded(step.id)}
-                          title="Есть отчёт по шагу — нажмите, чтобы развернуть"
-                          aria-label={`Показать отчёт шага ${index + 1}`}
-                          className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                        >
-                          <FileText className="h-3 w-3" />
-                        </button>
-                      )}
-                      {stepComments.length > 0 && !isExpanded && (
-                        <button
-                          type="button"
-                          onClick={() => toggleStepExpanded(step.id)}
-                          title={`Комментарии: ${stepComments.length}`}
-                          aria-label={`Показать комментарии шага ${index + 1}`}
-                          className={`inline-flex items-center gap-0.5 rounded px-1 py-0.5 font-mono text-[0.59375rem] tabular-nums ${
-                            hasUnreadStepComments
-                              ? 'bg-sky-500/15 font-semibold text-sky-700 dark:text-sky-300'
-                              : 'text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200'
-                          }`}
-                        >
-                          <MessageSquare className="h-2.5 w-2.5" />
-                          {stepComments.length}
-                        </button>
-                      )}
-                      {onSplitStep && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            openStepSplit(
-                              step.id,
-                              substeps.map((s) => s.title),
-                            )
-                          }
-                          data-testid={`plan-step-split-${step.id}`}
-                          title={substeps.length > 0 ? 'Изменить подшаги' : 'Разбить шаг на подшаги'}
-                          aria-label={`Разбить шаг ${index + 1} на подшаги`}
-                          className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                        >
-                          <GitBranchPlus className="h-3 w-3" />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => openStepComment(step.id)}
-                        title="Добавить комментарий или правку к этому шагу"
-                        aria-label={`Комментировать шаг ${index + 1}`}
-                        className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                      >
-                        <MessageSquarePlus className="h-3 w-3" />
-                      </button>
-                      {hasDetails && (
-                        <button
-                          type="button"
-                          onClick={() => toggleStepExpanded(step.id)}
-                          data-testid={`plan-step-expand-${step.id}`}
-                          aria-expanded={isExpanded}
-                          title={isExpanded ? 'Свернуть подробности' : 'Развернуть подробности'}
-                          aria-label={`${isExpanded ? 'Свернуть' : 'Развернуть'} шаг ${index + 1}`}
-                          className="rounded p-0.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-800 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                        >
-                          {isExpanded ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* Expanded details: sub-steps, AI report note, comments, inline forms */}
-                  {isExpanded && (
-                    <div
-                      data-testid={`plan-step-details-${step.id}`}
-                      className="mt-1.5 space-y-1.5 border-t border-slate-200/75 pt-1.5 dark:border-slate-800/80"
-                    >
-                      {substeps.length > 0 && (
-                        <div className="space-y-1" data-testid={`plan-step-substeps-${step.id}`}>
-                          {substeps.map((sub, subIdx) => (
-                            <div
-                              key={sub.id}
-                              data-testid={`plan-substep-${sub.id}`}
-                              className="flex items-start gap-1.5 rounded-md bg-slate-100/75 px-1.5 py-1 dark:bg-slate-950/45"
-                            >
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onUpdateSubStepStatus?.(
-                                    step.id,
-                                    sub.id,
-                                    NEXT_STATUS_CYCLE[sub.status],
-                                  )
-                                }
-                                title={`Подшаг ${index + 1}.${subIdx + 1}: ${STATUS_LABEL[sub.status]} (нажмите для переключения)`}
-                                aria-label={`Переключить статус подшага ${index + 1}.${subIdx + 1}`}
-                                className="mt-0.5 shrink-0 rounded hover:opacity-80"
-                              >
-                                <StepStatusIcon status={sub.status} compact />
-                              </button>
-                              <div className="min-w-0 flex-1">
-                                <div
-                                  className={`text-[0.6875rem] leading-snug ${
-                                    sub.status === 'done'
-                                      ? 'text-slate-500 line-through dark:text-slate-400'
-                                      : 'text-slate-800 dark:text-slate-200'
-                                  }`}
-                                >
-                                  <span className="mr-1 font-mono text-[0.625rem] text-slate-400 tabular-nums">
-                                    {index + 1}.{subIdx + 1}
-                                  </span>
-                                  {sub.title}
-                                </div>
-                                {sub.aiNote && (
-                                  <div className="mt-0.5 text-[0.65625rem] leading-snug text-slate-500 dark:text-slate-400">
-                                    {sub.aiNote}
-                                  </div>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {hasNote && (
-                        <div
-                          data-testid={`plan-step-note-${step.id}`}
-                          className="rounded-md bg-slate-100/70 px-2 py-1 text-[0.6875rem] leading-relaxed text-slate-600 dark:bg-slate-950/50 dark:text-slate-300"
-                        >
-                          {step.aiNote}
-                        </div>
-                      )}
-
-                      {stepComments.length > 0 && (
-                        <div className="space-y-1" data-testid={`plan-step-comments-${step.id}`}>
-                          {stepComments.map((c) => (
-                            <div
-                              key={c.id}
-                              className={`flex items-start gap-1.5 rounded-md px-2 py-1 text-[0.6875rem] leading-snug ${
-                                c.author === 'user'
-                                  ? 'bg-sky-500/10 text-slate-800 dark:bg-sky-500/15 dark:text-slate-100'
-                                  : 'bg-slate-200/60 text-slate-700 dark:bg-slate-800/70 dark:text-slate-300'
-                              }`}
-                            >
-                              {c.author === 'user' ? (
-                                <User className="mt-0.5 h-3 w-3 shrink-0 text-sky-600 dark:text-sky-400" />
-                              ) : (
-                                <Bot className="mt-0.5 h-3 w-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                              )}
-                              <div className="min-w-0 flex-1">
-                                <span className="whitespace-pre-wrap break-words">{c.text}</span>
-                                {c.author === 'user' && !c.acknowledged && (
-                                  <span className="ml-1.5 font-mono text-[0.59375rem] font-semibold uppercase tracking-wide text-sky-700 dark:text-sky-300">
-                                    · в работе
-                                  </span>
-                                )}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {isSplitting && onSplitStep && (
-                        <form
-                          onSubmit={(e) => handleSubmitStepSplit(e, step.id)}
-                          data-testid={`plan-step-split-form-${step.id}`}
-                          className="space-y-1.5 rounded-md border border-slate-300/80 bg-white/80 p-1.5 dark:border-slate-700 dark:bg-slate-950/70"
-                        >
-                          <textarea
-                            rows={3}
-                            autoFocus
-                            value={splitSubstepsDraft}
-                            onChange={(e) => setSplitSubstepsDraft(e.target.value)}
-                            placeholder={'Подшаги (каждый с новой строки):\n1. Проверить конфиг\n2. Прогнать тесты'}
-                            aria-label={`Подшаги для шага ${index + 1}`}
-                            className="w-full resize-none rounded border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                          />
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => setSplittingStepId(null)}
-                              className="rounded px-2 py-0.5 text-[0.65625rem] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-100"
-                            >
-                              Отмена
-                            </button>
-                            <button
-                              type="submit"
-                              disabled={!splitSubstepsDraft.trim()}
-                              className="rounded mwai-accent-btn px-2 py-0.5 text-[0.65625rem] font-semibold disabled:opacity-40"
-                            >
-                              Сохранить подшаги
-                            </button>
-                          </div>
-                        </form>
-                      )}
-
-                      {isReplying && (
-                        <form
-                          onSubmit={(e) => handleSubmitStepComment(e, step.id)}
-                          className="flex items-center gap-1.5"
-                        >
-                          <input
-                            type="text"
-                            autoFocus
-                            value={stepCommentDraft}
-                            onChange={(e) => setStepCommentDraft(e.target.value)}
-                            placeholder="Правка к шагу (сразу применится)…"
-                            aria-label={`Комментарий к шагу ${index + 1}`}
-                            className="flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                          />
-                          <button
-                            type="submit"
-                            disabled={!stepCommentDraft.trim()}
-                            aria-label="Отправить комментарий к шагу"
-                            className="rounded-md mwai-accent-btn p-1.5 disabled:opacity-40"
-                          >
-                            <CornerDownLeft className="h-3 w-3" />
-                          </button>
-                        </form>
-                      )}
-                    </div>
-                  )}
-                </div>
-              </div>
-            </div>
-          );
-        })}
+        {plan.steps.map((step, index) => renderStepNode(step, index, '', 0))}
 
         {/* General plan-level comments */}
         {generalComments.length > 0 && (
@@ -1076,7 +1726,7 @@ export function AgentPlanPanel({
         )}
       </div>
 
-      {/* Bottom composer: immediately injects user comment into running agent loop or triggers fix */}
+      {/* Bottom composer */}
       <form
         onSubmit={handleSubmitGeneral}
         className="shrink-0 border-t border-slate-300/70 bg-white/55 p-2 dark:border-slate-800 dark:bg-slate-950/55"

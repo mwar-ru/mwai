@@ -46,12 +46,18 @@ import {
   Smartphone,
   Star,
   Sun,
+  Timer,
   Trash2,
   Upload,
   Volume2,
   Wrench,
   X,
 } from 'lucide-react';
+import {
+  AUTONOMOUS_PLAN_DELAY_PRESETS,
+  clampAutonomousPlanDelaySec,
+  formatCountdownDuration,
+} from '../../core/agentPlan';
 import {
   buildBuiltinToolsCatalog,
   countBuiltinTools,
@@ -4256,6 +4262,94 @@ export function SettingsDrawer({
                         { value: '120', label: '120 шагов' },
                       ]}
                     />
+                  </div>
+                </div>
+
+                {/* Autonomous multi-stage plan execution */}
+                <div
+                  data-testid="settings-autonomous-plan-card"
+                  className="rounded-xl border border-slate-200 bg-white/60 p-3.5 dark:border-slate-800 dark:bg-slate-900/50 space-y-3"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                        <Timer className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+                        Автономное выполнение плана
+                      </div>
+                      <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                        Когда включено, после завершения текущего этапа или подплана агент не
+                        останавливается, а запускает следующий этап глобального плана через
+                        заданную паузу (в ленте чата появится таймер с кнопками «Остановить» и
+                        «Продолжить»). По умолчанию выключено.
+                      </div>
+                    </div>
+                    <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white/80 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+                      <input
+                        type="checkbox"
+                        data-testid="settings-autonomous-plan-toggle"
+                        checked={Boolean(settings.autonomousPlanExecution)}
+                        onChange={(e) =>
+                          onUpdateSettings({
+                            autonomousPlanExecution: e.target.checked,
+                          })
+                        }
+                        className="h-3.5 w-3.5 accent-emerald-600"
+                      />
+                      <span>{settings.autonomousPlanExecution ? 'Включено' : 'Выключено'}</span>
+                    </label>
+                  </div>
+
+                  <div className="space-y-2 border-t border-slate-200/80 pt-2.5 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
+                        Пауза перед следующим этапом (0 — без отсрочки, до 3600 с):
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="number"
+                          min={0}
+                          max={3600}
+                          step={5}
+                          data-testid="settings-autonomous-plan-delay-input"
+                          aria-label="Пауза перед следующим этапом плана в секундах"
+                          value={settings.autonomousPlanDelaySec ?? 60}
+                          onChange={(e) => {
+                            const nextDelay = clampAutonomousPlanDelaySec(e.target.value);
+                            onUpdateSettings({ autonomousPlanDelaySec: nextDelay });
+                          }}
+                          className="w-24 rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs tabular-nums dark:border-slate-700 dark:bg-slate-900"
+                        />
+                        <span className="text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                          сек (
+                          {(settings.autonomousPlanDelaySec ?? 60) === 0
+                            ? 'без отсрочки'
+                            : formatCountdownDuration(settings.autonomousPlanDelaySec ?? 60)}
+                          )
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {AUTONOMOUS_PLAN_DELAY_PRESETS.map((preset) => {
+                        const isActive = (settings.autonomousPlanDelaySec ?? 60) === preset.seconds;
+                        return (
+                          <button
+                            key={preset.seconds}
+                            type="button"
+                            data-testid={`settings-autonomous-delay-preset-${preset.seconds}`}
+                            onClick={() =>
+                              onUpdateSettings({ autonomousPlanDelaySec: preset.seconds })
+                            }
+                            className={`rounded-lg border px-2 py-1 text-[0.6875rem] font-medium transition-colors ${
+                              isActive
+                                ? 'mwai-accent-soft font-semibold'
+                                : 'border-slate-200 bg-white/70 text-slate-600 hover:bg-white dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-300 dark:hover:bg-slate-900'
+                            }`}
+                          >
+                            {preset.label}
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
 

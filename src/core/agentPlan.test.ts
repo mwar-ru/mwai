@@ -3,13 +3,23 @@ import assert from 'node:assert/strict';
 import {
   acknowledgeUserPlanComments,
   addPlanComment,
+  addPlanSteps,
   applyPlanAgentToolCall,
+  archivePlanIntoHistory,
+  buildAutonomousPlanStepDirective,
+  clampAutonomousPlanDelaySec,
   createProjectPlan,
+  deserializeProjectPlanStorage,
+  findNextAutonomousPlanStep,
+  formatCountdownDuration,
   formatPlanForPrompt,
   formatUserCommentDirective,
   getUnreadUserPlanComments,
   reconcileStaleLeadingInProgressSteps,
+  removePlanFromHistory,
+  removePlanStep,
   resolveActivePlanStepSummary,
+  serializeProjectPlanStorage,
   splitPlanStep,
   summarizePlanProgress,
   updatePlanStep,
@@ -482,4 +492,191 @@ test('refining a ready plan preserves existing steps via plan_add_step, plan_rem
   assert.equal(replaced.nextPlan?.title, 'Совершенно новая задача');
   assert.equal(replaced.nextPlan?.steps.length, 2);
   assert.equal(replaced.nextPlan?.comments.length, 0);
+  assert.ok(replaced.archivedPlan, 'previous plan should be archived on replace');
+  assert.equal(replaced.archivedPlan?.archiveReason, 'replaced');
 });
+
+test('multi-level nested plan tree bubbles status, generates sub-plan and global reports, and tracks activeNodeId/ancestors', () => {
+  const globalPlan = createProjectPlan({
+    title: 'Глобальная миграция ядра',
+    goal: 'Перевести сервисы на новый движок',
+    isGlobal: true,
+    steps: [
+      {
+        title: 'Этап 1: Подготовка схемы',
+        goal: 'Обновить типы и миграции',
+        children: [
+          {
+            title: 'Аудит таблиц',
+            children: ['Проверить users', 'Проверить sessions'],
+          },
+          { title: 'Написать SQL миграцию' },
+        ],
+      },
+      { title: 'Этап 2: Финальные тесты' },
+    ],
+  });
+
+  assert.equal(globalPlan.isGlobal, true);
+  const initialProgress = summarizePlanProgress(globalPlan);
+  assert.equal(initialProgress.total, 2);
+  assert.equal(initialProgress.nestedTotal, 4);
+  assert.equal(initialProgress.maxDepth, 3);
+
+  const active1 = resolveActivePlanStepSummary(globalPlan);
+  assert.ok(active1);
+  assert.equal(active1.activeNodeId, 'step-1.1.1');
+  assert.deepEqual(active1.activeAncestorIds, ['step-1', 'step-1.1']);
+
+  // Complete depth-3 leaves -> depth-2 parent should become done with sub-plan report
+  let plan = updatePlanStep(globalPlan, 'step-1.1.1', { status: 'done', aiNote: 'Таблица users ок' });
+  plan = updatePlanStep(plan, 'step-1.1.2', { status: 'done', aiNote: 'Таблица sessions ок' });
+  const stage11 = plan.steps[0].children![0];
+  assert.equal(stage11.status, 'done');
+  assert.ok(stage11.report, 'completed sub-plan node should auto-generate report');
+  assert.equal(stage11.report?.completedItems.length, 2);
+
+  // Next active node should now be step-1.2
+  const active2 = resolveActivePlanStepSummary(plan);
+  assert.equal(active2?.activeNodeId, 'step-1.2');
+  assert.deepEqual(active2?.activeAncestorIds, ['step-1']);
+
+  // Complete remaining child of step-1 -> step-1 should become done with report
+  plan = updatePlanStep(plan, 'step-1.2', { status: 'done', aiNote: 'Миграция готова' });
+  assert.equal(plan.steps[0].status, 'done');
+  assert.ok(plan.steps[0].report, 'completed level-1 parent should have report');
+
+  // Complete step-2 -> whole global plan gets completion report
+  plan = updatePlanStep(plan, 'step-2', { status: 'done', aiNote: 'Все тесты зелёные' });
+  assert.equal(summarizePlanProgress(plan).openCount, 0);
+  assert.ok(plan.report, 'completed global plan should generate final report');
+  assert.equal(plan.report?.completedItems.length, 6);
+  assert.ok(plan.report?.completedItems.some((item) => item.includes('Проверить users')));
+  assert.ok(plan.report?.completedItems.some((item) => item.includes('Этап 2: Финальные тесты')));
+});
+
+test('plan_create with parent_step_id nests micro-plan inside global plan and individual nested steps can be removed', () => {
+  const created = applyPlanAgentToolCall(
+    null,
+    'plan_create',
+    {
+      title: 'Большой релиз',
+      is_global: true,
+      steps: [{ title: 'Бэкенд' }, { title: 'Фронтенд' }],
+    },
+    1,
+    'auto',
+  );
+  assert.equal(created.status, 'ok');
+  const nested = applyPlanAgentToolCall(
+    created.nextPlan,
+    'plan_create',
+    {
+      parent_step_id: 'step-1',
+      title: 'Подплан бэкенда',
+      goal: 'Реализовать API',
+      steps: [{ title: 'Схема БД' }, { title: 'Роуты API' }],
+    },
+    2,
+    'auto',
+  );
+  assert.equal(nested.status, 'ok');
+  assert.equal(nested.archivedPlan, undefined);
+  assert.equal(nested.nextPlan?.steps.length, 2);
+  assert.equal(nested.nextPlan?.steps[0].children?.length, 2);
+  assert.equal(nested.nextPlan?.steps[0].children?.[0].id, 'step-1.1');
+
+  // Add a third child under step-1 via addPlanSteps
+  const added = addPlanSteps(nested.nextPlan!, ['Интеграционные тесты'], { parentStepId: 'step-1' });
+  assert.equal(added.addedSteps.length, 1);
+  assert.equal(added.plan.steps[0].children?.length, 3);
+
+  // Remove a single nested child step manually
+  const removedChild = removePlanStep(added.plan, 'step-1.2');
+  assert.ok(removedChild.removedLabel);
+  assert.equal(removedChild.plan.steps[0].children?.length, 2);
+  assert.deepEqual(
+    removedChild.plan.steps[0].children?.map((c) => c.id),
+    ['step-1.1', 'step-1.3'],
+  );
+
+  // Prompt rendering includes nested nodes
+  const promptText = formatPlanForPrompt(removedChild.plan, 'auto');
+  assert.match(promptText, /Глобальный план/);
+  assert.match(promptText, /step-1\.1/);
+  assert.match(promptText, /Интеграционные тесты/);
+});
+
+test('plan history archiving, removal, and project_plans.json storage serialization round-trip cleanly', () => {
+  const planA = createProjectPlan({
+    title: 'План A',
+    steps: [{ title: 'Шаг 1', status: 'done' }],
+  });
+  const planB = createProjectPlan({
+    title: 'План B',
+    steps: [{ title: 'Шаг B1' }],
+  });
+
+  let history = archivePlanIntoHistory([], planA, 'completed', '2026-12-27T10:00:00.000Z');
+  assert.equal(history.length, 1);
+  assert.equal(history[0].id, planA.id);
+  assert.equal(history[0].archiveReason, 'completed');
+  assert.ok(history[0].report);
+
+  // Round-trip with active plan + history
+  const payload = serializeProjectPlanStorage(planB, history);
+  assert.ok(payload);
+  const restored = deserializeProjectPlanStorage(payload);
+  assert.equal(restored.plan?.id, planB.id);
+  assert.equal(restored.planHistory.length, 1);
+  assert.equal(restored.planHistory[0].id, planA.id);
+
+  // Round-trip with NO active plan (only history kept)
+  const historyOnlyPayload = serializeProjectPlanStorage(null, history);
+  assert.ok(historyOnlyPayload);
+  const restoredHistoryOnly = deserializeProjectPlanStorage(historyOnlyPayload);
+  assert.equal(restoredHistoryOnly.plan, undefined);
+  assert.equal(restoredHistoryOnly.planHistory.length, 1);
+
+  // Delete from history
+  history = removePlanFromHistory(history, planA.id);
+  assert.equal(history.length, 0);
+  assert.equal(serializeProjectPlanStorage(null, history), null);
+});
+
+test('autonomous plan execution helpers pick next open leaf step, pause on blocked/questionnaire, and format delays', () => {
+  assert.equal(clampAutonomousPlanDelaySec(-10), 0);
+  assert.equal(clampAutonomousPlanDelaySec(60), 60);
+  assert.equal(clampAutonomousPlanDelaySec(99999), 3600);
+  assert.equal(formatCountdownDuration(0), '0 с');
+  assert.equal(formatCountdownDuration(45), '45 с');
+  assert.equal(formatCountdownDuration(65), '1:05');
+
+  const plan = createProjectPlan({
+    title: 'Автономный план',
+    steps: [
+      {
+        title: 'Этап 1',
+        children: [
+          { title: 'Подшаг 1.1', status: 'done' },
+          { title: 'Подшаг 1.2', status: 'pending' },
+        ],
+      },
+      { title: 'Этап 2', status: 'pending' },
+    ],
+  });
+  const next = findNextAutonomousPlanStep(plan);
+  assert.ok(next);
+  assert.equal(next.stepId, 'step-1.2');
+  assert.equal(next.pathLabel, '1.2');
+  assert.deepEqual(next.parentTitles, ['Этап 1']);
+
+  const directive = buildAutonomousPlanStepDirective(plan, next);
+  assert.match(directive, /step-1\.2/);
+  assert.match(directive, /Подшаг 1\.2/);
+
+  // Blocked step pauses autonomous continuation
+  const blockedPlan = updatePlanStep(plan, 'step-1.2', { status: 'blocked' });
+  assert.equal(findNextAutonomousPlanStep(blockedPlan), null);
+});
+

@@ -6,6 +6,7 @@ import type {
   PlanQuestionItem,
   PlanQuestionOption,
   PlanQuestionnaire,
+  PlanReportSummary,
   PlanStep,
   PlanStepStatus,
   PlanSubStep,
@@ -23,6 +24,11 @@ export interface PlanProgressSummary {
   percent: number;
   substepsTotal: number;
   substepsDone: number;
+  /** Total recursive nested child steps (from `children`) across all depths. */
+  nestedTotal: number;
+  nestedDone: number;
+  /** Maximum nesting depth present in this plan (1 = flat steps, 2+ = multi-level tree). */
+  maxDepth: number;
 }
 
 export interface ActivePlanStepSummary {
@@ -39,6 +45,10 @@ export interface ActivePlanStepSummary {
     title: string;
     status: PlanStepStatus;
   };
+  /** Deepest currently active step/substep ID for auto-scroll targeting. */
+  activeNodeId: string;
+  /** Ancestor step IDs leading to `activeNodeId` (for automatic tree expansion). */
+  activeAncestorIds: string[];
   bannerText: string;
 }
 
@@ -57,11 +67,14 @@ export type PlanStepInput =
   | {
       id?: string;
       title: string;
+      goal?: string;
       status?: PlanStepStatus;
       aiNote?: string;
       note?: string;
       verificationHint?: string;
       substeps?: PlanSubStepInput[];
+      children?: PlanStepInput[];
+      report?: Partial<PlanReportSummary>;
     };
 
 const VALID_STATUSES = new Set<PlanStepStatus>([
@@ -167,12 +180,218 @@ export function resolveSubStepIndex(
   return -1;
 }
 
+function deriveParentStatusFromChildren(
+  currentStatus: PlanStepStatus,
+  children: Array<{ status: PlanStepStatus }>,
+): PlanStepStatus {
+  if (children.length === 0) return currentStatus;
+  const allClosed = children.every((s) => s.status === 'done' || s.status === 'skipped');
+  if (allClosed) {
+    return children.some((s) => s.status === 'done') ? 'done' : 'skipped';
+  }
+  if (children.some((s) => s.status === 'blocked')) {
+    return 'blocked';
+  }
+  if (children.some((s) => s.status === 'in_progress' || s.status === 'done')) {
+    return 'in_progress';
+  }
+  return 'pending';
+}
+
+function normalizeChildSteps(
+  parentId: string,
+  rawChildren: PlanStepInput[] | undefined,
+  parentStatus: PlanStepStatus,
+): PlanStep[] | undefined {
+  if (!Array.isArray(rawChildren) || rawChildren.length === 0) return undefined;
+  const parsed: PlanStep[] = [];
+  for (let idx = 0; idx < rawChildren.length; idx++) {
+    const item = rawChildren[idx];
+    const childId =
+      typeof item === 'object' && item && item.id && String(item.id).trim()
+        ? String(item.id).trim()
+        : `${parentId}.${parsed.length + 1}`;
+    const defaultChildStatus: PlanStepStatus = parentStatus === 'done' ? 'done' : 'pending';
+    const built = buildPlanStepFromInput(item, childId, defaultChildStatus);
+    if (built) parsed.push(built);
+  }
+  if (parsed.length === 0) return undefined;
+  if (parentStatus === 'in_progress' && parsed.every((c) => c.status === 'pending')) {
+    parsed[0] = { ...parsed[0], status: 'in_progress' };
+  }
+  return parsed;
+}
+
+export function hasNestedPlanTree(plan?: ProjectTaskPlan | null): boolean {
+  if (!plan) return false;
+  if (plan.isGlobal) return true;
+  const walk = (steps: PlanStep[]): boolean =>
+    steps.some((s) => (s.children && s.children.length > 0) || (s.children ? walk(s.children) : false));
+  return walk(plan.steps);
+}
+
+export function buildStepSubplanReport(
+  step: PlanStep,
+  options?: { summary?: string; completedItems?: string[]; nowIso?: string },
+): PlanReportSummary {
+  const now = options?.nowIso ?? new Date().toISOString();
+  const collected: string[] = [];
+  if (Array.isArray(options?.completedItems) && options.completedItems.length > 0) {
+    for (const item of options.completedItems) {
+      const clean = String(item ?? '').trim();
+      if (clean && !collected.includes(clean)) collected.push(clean);
+    }
+  } else {
+    const collectChildren = (nodes: PlanStep[], prefix = '') => {
+      for (const n of nodes) {
+        if (n.status === 'done') {
+          const note = n.aiNote?.trim() ? ` — ${n.aiNote.trim()}` : '';
+          collected.push(`${prefix}${n.title}${note}`);
+        }
+        if (n.children && n.children.length > 0) {
+          collectChildren(n.children, `${prefix}${n.title} → `);
+        }
+        if (n.substeps && n.substeps.length > 0) {
+          for (const sub of n.substeps) {
+            if (sub.status === 'done') {
+              const subNote = sub.aiNote?.trim() ? ` — ${sub.aiNote.trim()}` : '';
+              collected.push(`${prefix}${n.title} → ${sub.title}${subNote}`);
+            }
+          }
+        }
+      }
+    };
+    if (step.children && step.children.length > 0) {
+      collectChildren(step.children);
+    } else if (step.substeps && step.substeps.length > 0) {
+      for (const sub of step.substeps) {
+        if (sub.status === 'done') {
+          const subNote = sub.aiNote?.trim() ? ` — ${sub.aiNote.trim()}` : '';
+          collected.push(`${sub.title}${subNote}`);
+        }
+      }
+    } else if (step.aiNote?.trim()) {
+      collected.push(`${step.title} — ${step.aiNote.trim()}`);
+    }
+  }
+
+  const totalCount =
+    step.children && step.children.length > 0
+      ? step.children.length
+      : step.substeps && step.substeps.length > 0
+        ? step.substeps.length
+        : 1;
+  const defaultSummary =
+    step.aiNote?.trim() ||
+    (step.goal?.trim()
+      ? `Этап «${step.title}» завершён (${totalCount} подзадач): ${step.goal.trim()}`
+      : `Этап «${step.title}» выполнен (${totalCount} подзадач).`);
+
+  return {
+    summary: options?.summary?.trim() || defaultSummary,
+    completedItems: collected.slice(0, 40),
+    generatedAt: now,
+  };
+}
+
+export function buildPlanCompletionReport(
+  plan: ProjectTaskPlan,
+  options?: { summary?: string; completedItems?: string[]; nowIso?: string },
+): PlanReportSummary {
+  const now = options?.nowIso ?? new Date().toISOString();
+  const progress = summarizePlanProgress(plan);
+  const completedItems: string[] = [];
+
+  if (Array.isArray(options?.completedItems) && options.completedItems.length > 0) {
+    for (const item of options.completedItems) {
+      const clean = String(item ?? '').trim();
+      if (clean && !completedItems.includes(clean)) completedItems.push(clean);
+    }
+  } else {
+    const collect = (nodes: PlanStep[], depth = 0) => {
+      for (const node of nodes) {
+        if (node.status === 'done') {
+          const indent = depth > 0 ? `${'  '.repeat(depth)}↳ ` : '';
+          const note = node.report?.summary || node.aiNote?.trim();
+          const suffix = note && note !== node.title ? ` — ${note}` : '';
+          completedItems.push(`${indent}${node.title}${suffix}`);
+        }
+        if (node.children && node.children.length > 0) {
+          collect(node.children, depth + 1);
+        } else if (node.substeps && node.substeps.length > 0) {
+          for (const sub of node.substeps) {
+            if (sub.status === 'done') {
+              const subNote = sub.aiNote?.trim() ? ` — ${sub.aiNote.trim()}` : '';
+              completedItems.push(`${'  '.repeat(depth + 1)}↳ ${sub.title}${subNote}`);
+            }
+          }
+        }
+      }
+    };
+    collect(plan.steps);
+  }
+
+  const nestedNote =
+    progress.nestedTotal > 0 ? `, вложенных задач: ${progress.nestedDone}/${progress.nestedTotal}` : '';
+  const defaultSummary =
+    progress.openCount === 0
+      ? `План «${plan.title}» полностью выполнен (${progress.done}/${progress.total} этапов${nestedNote}). Цель: ${plan.goal}`
+      : `Промежуточный итог по плану «${plan.title}»: выполнено ${progress.done}/${progress.total} этапов${nestedNote}. Цель: ${plan.goal}`;
+
+  return {
+    summary: options?.summary?.trim() || plan.report?.summary || defaultSummary,
+    completedItems: completedItems.slice(0, 80),
+    generatedAt: now,
+  };
+}
+
+function maybeAttachCompletionReports(plan: ProjectTaskPlan, nowIso: string): ProjectTaskPlan {
+  const refreshNodes = (nodes: PlanStep[]): PlanStep[] =>
+    nodes.map((node) => {
+      let nextNode = node;
+      if (node.children && node.children.length > 0) {
+        const nextChildren = refreshNodes(node.children);
+        const derivedStatus = deriveParentStatusFromChildren(node.status, nextChildren);
+        const allClosed = nextChildren.every((c) => c.status === 'done' || c.status === 'skipped');
+        const nextReport = allClosed
+          ? node.report ?? buildStepSubplanReport({ ...node, children: nextChildren, status: derivedStatus }, { nowIso })
+          : node.report;
+        nextNode = {
+          ...node,
+          status: derivedStatus,
+          children: nextChildren,
+          ...(nextReport ? { report: nextReport } : {}),
+        };
+      }
+      return nextNode;
+    });
+
+  const nextSteps = refreshNodes(plan.steps);
+  const candidate: ProjectTaskPlan = {
+    ...plan,
+    steps: nextSteps,
+    isGlobal: plan.isGlobal || nextSteps.some((s) => Boolean(s.children && s.children.length > 0)) || undefined,
+  };
+  const prog = summarizePlanProgress(candidate);
+  if (prog.total > 0 && prog.openCount === 0) {
+    return {
+      ...candidate,
+      report: buildPlanCompletionReport(candidate, {
+        summary: candidate.report?.summary,
+        nowIso,
+      }),
+    };
+  }
+  return candidate;
+}
+
 export function createProjectPlan(input: {
   title: string;
   goal?: string;
   steps: PlanStepInput[];
   initialFirstStepStatus?: PlanStepStatus;
   createdAfterMessageId?: string;
+  isGlobal?: boolean;
   nowIso?: string;
 }): ProjectTaskPlan {
   const now = input.nowIso ?? new Date().toISOString();
@@ -187,45 +406,24 @@ export function createProjectPlan(input: {
       typeof item === 'object' && item && item.id && String(item.id).trim()
         ? String(item.id).trim()
         : `step-${steps.length + 1}`;
-    if (typeof item === 'string') {
-      const clean = item.trim();
-      if (!clean) continue;
-      steps.push({
-        id: stepId,
-        title: clean,
-        status: steps.length === 0 ? firstStepStatus : 'pending',
-      });
-      continue;
-    }
-    const clean = String(item?.title ?? '').trim();
-    if (!clean) continue;
-    const status = item.status
-      ? normalizePlanStatus(item.status)
-      : steps.length === 0
-        ? firstStepStatus
-        : 'pending';
-    const rawNote = item.aiNote ?? item.note;
-    const substeps = normalizeSubSteps(stepId, item.substeps, status);
-    steps.push({
-      id: stepId,
-      title: clean,
-      status,
-      aiNote: rawNote ? String(rawNote).trim() || undefined : undefined,
-      verificationHint: item.verificationHint ? String(item.verificationHint).trim() : undefined,
-      ...(substeps ? { substeps } : {}),
-    });
+    const defaultStatus = steps.length === 0 ? firstStepStatus : 'pending';
+    const built = buildPlanStepFromInput(item, stepId, defaultStatus);
+    if (built) steps.push(built);
   }
 
-  return {
-    id: `plan-${Date.now()}`,
+  const hasChildren = steps.some((s) => Boolean(s.children && s.children.length > 0));
+  const created: ProjectTaskPlan = {
+    id: `plan-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
     title,
     goal,
     createdAt: now,
     updatedAt: now,
     steps,
     comments: [],
+    ...(input.isGlobal || hasChildren ? { isGlobal: true } : {}),
     ...(input.createdAfterMessageId ? { createdAfterMessageId: input.createdAfterMessageId } : {}),
   };
+  return maybeAttachCompletionReports(created, now);
 }
 
 function nextUniqueStepNumber(steps: PlanStep[]): number {
@@ -294,13 +492,31 @@ function buildPlanStepFromInput(
   const status = item.status ? normalizePlanStatus(item.status) : defaultStatus;
   const rawNote = item.aiNote ?? item.note;
   const substeps = normalizeSubSteps(stepId, item.substeps, status);
+  const children = normalizeChildSteps(stepId, item.children, status);
+  const effectiveStatus = children
+    ? deriveParentStatusFromChildren(status, children)
+    : status;
+  const goal = item.goal ? String(item.goal).trim() || undefined : undefined;
+  const report =
+    item.report && typeof item.report === 'object' && item.report.summary
+      ? {
+          summary: String(item.report.summary).trim(),
+          completedItems: Array.isArray(item.report.completedItems)
+            ? item.report.completedItems.map((x) => String(x)).filter(Boolean)
+            : [],
+          generatedAt: item.report.generatedAt || new Date().toISOString(),
+        }
+      : undefined;
   return {
     id: stepId,
     title: clean,
-    status,
+    ...(goal ? { goal } : {}),
+    status: effectiveStatus,
     aiNote: rawNote ? String(rawNote).trim() || undefined : undefined,
     verificationHint: item.verificationHint ? String(item.verificationHint).trim() : undefined,
     ...(substeps ? { substeps } : {}),
+    ...(children ? { children } : {}),
+    ...(report ? { report } : {}),
   };
 }
 
@@ -308,10 +524,124 @@ function buildPlanStepFromInput(
  * Inserts one or more steps into an existing plan without disturbing existing steps,
  * comments, or questionnaire history. Generates unique `step-N` identifiers.
  */
+export interface FoundPlanStepNode {
+  step: PlanStep;
+  ancestorIds: string[];
+  depth: number;
+}
+
+/**
+ * Recursively locates any step in a multi-level plan tree by exact ID or top-level index.
+ */
+export function findPlanStepNode(
+  steps: PlanStep[],
+  stepIdOrIndex: string | number,
+): FoundPlanStepNode | null {
+  const topIdx = resolveStepIndex(steps, stepIdOrIndex);
+  if (topIdx !== -1) {
+    return { step: steps[topIdx], ancestorIds: [], depth: 0 };
+  }
+  const key = String(stepIdOrIndex ?? '').trim();
+  if (!key) return null;
+  const search = (
+    nodes: PlanStep[],
+    ancestors: string[],
+    depth: number,
+  ): FoundPlanStepNode | null => {
+    for (const node of nodes) {
+      if (node.id === key) {
+        return { step: node, ancestorIds: ancestors, depth };
+      }
+      if (node.children && node.children.length > 0) {
+        const hit = search(node.children, [...ancestors, node.id], depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  return search(steps, [], 0);
+}
+
+function collectAllStepIds(steps: PlanStep[], out = new Set<string>()): Set<string> {
+  for (const s of steps) {
+    out.add(s.id);
+    if (s.children && s.children.length > 0) collectAllStepIds(s.children, out);
+  }
+  return out;
+}
+
+function mapStepTreeById(
+  steps: PlanStep[],
+  targetId: string,
+  transform: (node: PlanStep) => PlanStep,
+): { steps: PlanStep[]; matched: boolean } {
+  let matched = false;
+  const next = steps.map((node) => {
+    if (node.id === targetId) {
+      matched = true;
+      return transform(node);
+    }
+    if (node.children && node.children.length > 0) {
+      const sub = mapStepTreeById(node.children, targetId, transform);
+      if (sub.matched) {
+        matched = true;
+        const derivedStatus = deriveParentStatusFromChildren(node.status, sub.steps);
+        return {
+          ...node,
+          status: derivedStatus,
+          children: sub.steps,
+        };
+      }
+    }
+    return node;
+  });
+  return { steps: matched ? next : steps, matched };
+}
+
+function removeStepFromTreeById(
+  steps: PlanStep[],
+  targetId: string,
+): { steps: PlanStep[]; removedLabel: string | null } {
+  for (let i = 0; i < steps.length; i++) {
+    const node = steps[i];
+    if (node.id === targetId) {
+      return {
+        steps: steps.filter((_, idx) => idx !== i),
+        removedLabel: `${node.id} («${node.title}»)`,
+      };
+    }
+    if (node.children && node.children.length > 0) {
+      const sub = removeStepFromTreeById(node.children, targetId);
+      if (sub.removedLabel) {
+        const remainingChildren = sub.steps.length > 0 ? sub.steps : undefined;
+        const nextStatus = remainingChildren
+          ? deriveParentStatusFromChildren(node.status, remainingChildren)
+          : node.status;
+        const nextSteps = steps.map((s, idx) =>
+          idx === i
+            ? {
+                ...s,
+                status: nextStatus,
+                children: remainingChildren,
+              }
+            : s,
+        );
+        return { steps: nextSteps, removedLabel: sub.removedLabel };
+      }
+    }
+  }
+  return { steps, removedLabel: null };
+}
+
+/**
+ * Inserts one or more steps into an existing plan (top-level or nested under `parentStepId`)
+ * without disturbing existing steps, comments, or questionnaire history.
+ */
 export function addPlanSteps(
   plan: ProjectTaskPlan,
   rawSteps: PlanStepInput[],
   options?: {
+    parentStepId?: string | number;
     afterStepId?: string | number;
     beforeStepId?: string | number;
     index?: number;
@@ -322,8 +652,56 @@ export function addPlanSteps(
 ): { plan: ProjectTaskPlan; addedSteps: PlanStep[] } {
   const now = options?.nowIso ?? new Date().toISOString();
   const defaultStatus = options?.defaultStatus ?? 'pending';
+  const usedIds = collectAllStepIds(plan.steps);
+
+  if (options?.parentStepId !== undefined && options.parentStepId !== '') {
+    const foundParent = findPlanStepNode(plan.steps, options.parentStepId);
+    if (!foundParent) {
+      return { plan, addedSteps: [] };
+    }
+    const parentNode = foundParent.step;
+    const existingChildren = parentNode.children ?? [];
+    let childOrdinal = existingChildren.length + 1;
+    const addedSteps: PlanStep[] = [];
+    for (const item of rawSteps) {
+      let candidateId =
+        typeof item === 'object' && item && item.id && String(item.id).trim()
+          ? String(item.id).trim()
+          : `${parentNode.id}.${childOrdinal++}`;
+      while (usedIds.has(candidateId)) {
+        candidateId = `${parentNode.id}.${childOrdinal++}`;
+      }
+      const built = buildPlanStepFromInput(item, candidateId, defaultStatus);
+      if (!built) continue;
+      usedIds.add(built.id);
+      addedSteps.push(built);
+    }
+    if (addedSteps.length === 0) return { plan, addedSteps: [] };
+
+    const mapped = mapStepTreeById(plan.steps, parentNode.id, (node) => {
+      const nextChildren = [...(node.children ?? []), ...addedSteps];
+      return {
+        ...node,
+        children: nextChildren,
+        status: deriveParentStatusFromChildren(node.status, nextChildren),
+      };
+    });
+    const nextPlan = maybeAttachCompletionReports(
+      {
+        ...plan,
+        isGlobal: true,
+        updatedAt: now,
+        steps: mapped.steps,
+        ...(options?.createdAfterMessageId
+          ? { createdAfterMessageId: options.createdAfterMessageId }
+          : {}),
+      },
+      now,
+    );
+    return { plan: nextPlan, addedSteps };
+  }
+
   let nextNum = nextUniqueStepNumber(plan.steps);
-  const usedIds = new Set(plan.steps.map((s) => s.id));
   const addedSteps: PlanStep[] = [];
 
   for (const item of rawSteps) {
@@ -363,18 +741,23 @@ export function addPlanSteps(
   ];
 
   return {
-    plan: {
-      ...plan,
-      updatedAt: now,
-      steps: nextSteps,
-      ...(options?.createdAfterMessageId ? { createdAfterMessageId: options.createdAfterMessageId } : {}),
-    },
+    plan: maybeAttachCompletionReports(
+      {
+        ...plan,
+        updatedAt: now,
+        steps: nextSteps,
+        ...(options?.createdAfterMessageId
+          ? { createdAfterMessageId: options.createdAfterMessageId }
+          : {}),
+      },
+      now,
+    ),
     addedSteps,
   };
 }
 
 /**
- * Removes a step (or a specific substep inside a step) from an existing plan.
+ * Removes a step at any nesting depth (or a specific substep inside a step) from an existing plan.
  */
 export function removePlanStep(
   plan: ProjectTaskPlan,
@@ -386,11 +769,11 @@ export function removePlanStep(
   },
 ): { plan: ProjectTaskPlan; removedLabel: string | null } {
   const now = options?.nowIso ?? new Date().toISOString();
-  const targetIdx = resolveStepIndex(plan.steps, stepIdOrIndex);
-  if (targetIdx === -1) {
+  const found = findPlanStepNode(plan.steps, stepIdOrIndex);
+  if (!found) {
     return { plan, removedLabel: null };
   }
-  const targetStep = plan.steps[targetIdx];
+  const targetStep = found.step;
 
   if (options?.subStepIdOrIndex !== undefined && options.subStepIdOrIndex !== '') {
     if (!targetStep.substeps || targetStep.substeps.length === 0) {
@@ -402,42 +785,47 @@ export function removePlanStep(
     }
     const removedSub = targetStep.substeps[subIdx];
     const remainingSubs = targetStep.substeps.filter((_, i) => i !== subIdx);
-    const nextSteps = plan.steps.map((step, idx) =>
-      idx === targetIdx
-        ? {
-            ...step,
-            substeps: remainingSubs.length > 0 ? remainingSubs : undefined,
-            status:
-              remainingSubs.length > 0
-                ? deriveParentStatusFromSubsteps(step.status, remainingSubs)
-                : step.status,
-          }
-        : step,
-    );
+    const mapped = mapStepTreeById(plan.steps, targetStep.id, (step) => ({
+      ...step,
+      substeps: remainingSubs.length > 0 ? remainingSubs : undefined,
+      status:
+        remainingSubs.length > 0
+          ? deriveParentStatusFromSubsteps(step.status, remainingSubs)
+          : step.status,
+    }));
     return {
-      plan: {
-        ...plan,
-        updatedAt: now,
-        steps: nextSteps,
-        ...(options?.createdAfterMessageId
-          ? { createdAfterMessageId: options.createdAfterMessageId }
-          : {}),
-      },
+      plan: maybeAttachCompletionReports(
+        {
+          ...plan,
+          updatedAt: now,
+          steps: mapped.steps,
+          ...(options?.createdAfterMessageId
+            ? { createdAfterMessageId: options.createdAfterMessageId }
+            : {}),
+        },
+        now,
+      ),
       removedLabel: `${removedSub.id} («${removedSub.title}»)`,
     };
   }
 
-  const nextSteps = plan.steps.filter((_, idx) => idx !== targetIdx);
+  const removed = removeStepFromTreeById(plan.steps, targetStep.id);
+  if (!removed.removedLabel) {
+    return { plan, removedLabel: null };
+  }
   return {
-    plan: {
-      ...plan,
-      updatedAt: now,
-      steps: nextSteps,
-      ...(options?.createdAfterMessageId
-        ? { createdAfterMessageId: options.createdAfterMessageId }
-        : {}),
-    },
-    removedLabel: `${targetStep.id} («${targetStep.title}»)`,
+    plan: maybeAttachCompletionReports(
+      {
+        ...plan,
+        updatedAt: now,
+        steps: removed.steps,
+        ...(options?.createdAfterMessageId
+          ? { createdAfterMessageId: options.createdAfterMessageId }
+          : {}),
+      },
+      now,
+    ),
+    removedLabel: removed.removedLabel,
   };
 }
 
@@ -454,6 +842,7 @@ export function mergeOrCreateProjectPlan(
     steps: PlanStepInput[];
     mode?: 'merge' | 'append' | 'replace';
     replace?: boolean;
+    isGlobal?: boolean;
     initialFirstStepStatus?: PlanStepStatus;
     createdAfterMessageId?: string;
     policy?: AgentPolicy;
@@ -480,6 +869,7 @@ export function mergeOrCreateProjectPlan(
       title: input.title,
       goal: input.goal,
       steps: input.steps,
+      isGlobal: input.isGlobal,
       initialFirstStepStatus: input.initialFirstStepStatus,
       createdAfterMessageId: input.createdAfterMessageId,
       nowIso: now,
@@ -884,23 +1274,44 @@ export function updatePlanStep(
   patch: {
     status?: PlanStepStatus;
     title?: string;
+    goal?: string;
     aiNote?: string;
     linkedStepNumber?: number;
     substeps?: PlanSubStepInput[];
+    children?: PlanStepInput[];
+    reportSummary?: string;
+    completedItems?: string[];
   },
   nowIso = new Date().toISOString(),
 ): ProjectTaskPlan {
-  const targetIdx = resolveStepIndex(plan.steps, stepIdOrIndex);
-  if (targetIdx === -1) return plan;
+  const found = findPlanStepNode(plan.steps, stepIdOrIndex);
+  if (!found) return plan;
 
-  const nextSteps = plan.steps.map((step, idx) => {
-    if (idx !== targetIdx) return step;
+  const cascadeChildrenStatus = (nodes: PlanStep[], status: PlanStepStatus): PlanStep[] =>
+    nodes.map((child) => {
+      if (status === 'done' && child.status === 'skipped') return child;
+      return {
+        ...child,
+        status,
+        ...(child.substeps
+          ? {
+              substeps: child.substeps.map((sub) =>
+                status === 'done' && sub.status === 'skipped' ? sub : { ...sub, status },
+              ),
+            }
+          : {}),
+        ...(child.children ? { children: cascadeChildrenStatus(child.children, status) } : {}),
+      };
+    });
+
+  const mapped = mapStepTreeById(plan.steps, found.step.id, (step) => {
     const linked = new Set(step.linkedStepNumbers ?? []);
     if (typeof patch.linkedStepNumber === 'number' && Number.isFinite(patch.linkedStepNumber)) {
       linked.add(patch.linkedStepNumber);
     }
     const nextStatus =
       patch.status !== undefined ? normalizePlanStatus(patch.status) : step.status;
+
     let nextSubsteps = step.substeps;
     if (patch.substeps !== undefined) {
       nextSubsteps = normalizeSubSteps(step.id, patch.substeps, nextStatus);
@@ -913,44 +1324,119 @@ export function updatePlanStep(
         nextSubsteps = nextSubsteps.map((sub) => ({ ...sub, status: 'pending' as const }));
       }
     }
-    return {
+
+    let nextChildren = step.children;
+    if (patch.children !== undefined) {
+      nextChildren = normalizeChildSteps(step.id, patch.children, nextStatus);
+    } else if (patch.status !== undefined && nextChildren && nextChildren.length > 0) {
+      if (nextStatus === 'done') {
+        nextChildren = cascadeChildrenStatus(nextChildren, 'done');
+      } else if (nextStatus === 'pending' && nextChildren.every((c) => c.status === 'done')) {
+        nextChildren = cascadeChildrenStatus(nextChildren, 'pending');
+      }
+    }
+
+    const updatedStep: PlanStep = {
       ...step,
       ...(patch.title !== undefined && patch.title.trim() ? { title: patch.title.trim() } : {}),
+      ...(patch.goal !== undefined ? { goal: patch.goal.trim() || undefined } : {}),
       ...(patch.status !== undefined ? { status: nextStatus } : {}),
       ...(patch.aiNote !== undefined ? { aiNote: patch.aiNote.trim() || undefined } : {}),
       ...(linked.size > 0 ? { linkedStepNumbers: Array.from(linked).sort((a, b) => a - b) } : {}),
       ...(patch.substeps !== undefined || nextSubsteps !== step.substeps
         ? { substeps: nextSubsteps }
         : {}),
+      ...(patch.children !== undefined || nextChildren !== step.children
+        ? { children: nextChildren }
+        : {}),
     };
+
+    if (
+      patch.reportSummary?.trim() ||
+      (Array.isArray(patch.completedItems) && patch.completedItems.length > 0) ||
+      (updatedStep.status === 'done' &&
+        ((updatedStep.children && updatedStep.children.length > 0) ||
+          (updatedStep.substeps && updatedStep.substeps.length > 0)))
+    ) {
+      updatedStep.report = buildStepSubplanReport(updatedStep, {
+        summary: patch.reportSummary,
+        completedItems: patch.completedItems,
+        nowIso,
+      });
+    }
+    return updatedStep;
   });
 
-  return {
-    ...plan,
-    updatedAt: nowIso,
-    steps: nextSteps,
-  };
+  return maybeAttachCompletionReports(
+    {
+      ...plan,
+      updatedAt: nowIso,
+      steps: mapped.steps,
+    },
+    nowIso,
+  );
 }
 
 export function splitPlanStep(
   plan: ProjectTaskPlan,
   stepIdOrIndex: string | number,
-  rawSubsteps: PlanSubStepInput[],
+  rawSubsteps: PlanStepInput[],
   nowIso = new Date().toISOString(),
+  options?: { asSubplan?: boolean; goal?: string },
 ): ProjectTaskPlan {
-  const targetIdx = resolveStepIndex(plan.steps, stepIdOrIndex);
-  if (targetIdx === -1) return plan;
-  const target = plan.steps[targetIdx];
-  const normalized = normalizeSubSteps(target.id, rawSubsteps, target.status);
-  if (!normalized || normalized.length === 0) return plan;
-  const nextSteps = plan.steps.map((step, idx) =>
-    idx === targetIdx ? { ...step, substeps: normalized } : step,
+  const found = findPlanStepNode(plan.steps, stepIdOrIndex);
+  if (!found) return plan;
+  const target = found.step;
+  const hasRichChildren = rawSubsteps.some(
+    (item) =>
+      typeof item === 'object' &&
+      item !== null &&
+      (Boolean(item.children?.length) || Boolean(item.substeps?.length) || Boolean(item.goal)),
   );
-  return {
-    ...plan,
-    updatedAt: nowIso,
-    steps: nextSteps,
-  };
+  const useRecursiveChildren =
+    Boolean(options?.asSubplan) ||
+    found.depth > 0 ||
+    Boolean(target.children && target.children.length > 0) ||
+    hasRichChildren;
+
+  if (useRecursiveChildren) {
+    const normalizedChildren = normalizeChildSteps(target.id, rawSubsteps, target.status);
+    if (!normalizedChildren || normalizedChildren.length === 0) return plan;
+    const mapped = mapStepTreeById(plan.steps, target.id, (step) => ({
+      ...step,
+      ...(options?.goal?.trim() ? { goal: options.goal.trim() } : {}),
+      children: normalizedChildren,
+      status: deriveParentStatusFromChildren(step.status, normalizedChildren),
+    }));
+    return maybeAttachCompletionReports(
+      {
+        ...plan,
+        isGlobal: true,
+        updatedAt: nowIso,
+        steps: mapped.steps,
+      },
+      nowIso,
+    );
+  }
+
+  const normalized = normalizeSubSteps(
+    target.id,
+    rawSubsteps as PlanSubStepInput[],
+    target.status,
+  );
+  if (!normalized || normalized.length === 0) return plan;
+  const mapped = mapStepTreeById(plan.steps, target.id, (step) => ({
+    ...step,
+    substeps: normalized,
+  }));
+  return maybeAttachCompletionReports(
+    {
+      ...plan,
+      updatedAt: nowIso,
+      steps: mapped.steps,
+    },
+    nowIso,
+  );
 }
 
 export function updatePlanSubStep(
@@ -965,9 +1451,9 @@ export function updatePlanSubStep(
   },
   nowIso = new Date().toISOString(),
 ): ProjectTaskPlan {
-  const targetIdx = resolveStepIndex(plan.steps, stepIdOrIndex);
-  if (targetIdx === -1) return plan;
-  const targetStep = plan.steps[targetIdx];
+  const found = findPlanStepNode(plan.steps, stepIdOrIndex);
+  if (!found) return plan;
+  const targetStep = found.step;
   if (!targetStep.substeps || targetStep.substeps.length === 0) return plan;
 
   const subIdx = resolveSubStepIndex(targetStep.substeps, subStepIdOrIndex);
@@ -989,24 +1475,29 @@ export function updatePlanSubStep(
     linked.add(patch.linkedStepNumber);
   }
 
-  const nextSteps = plan.steps.map((step, idx) =>
-    idx === targetIdx
-      ? {
-          ...step,
-          status: derivedStatus,
-          substeps: nextSubsteps,
-          ...(linked.size > 0
-            ? { linkedStepNumbers: Array.from(linked).sort((a, b) => a - b) }
-            : {}),
-        }
-      : step,
-  );
+  const mapped = mapStepTreeById(plan.steps, targetStep.id, (step) => {
+    const updatedStep: PlanStep = {
+      ...step,
+      status: derivedStatus,
+      substeps: nextSubsteps,
+      ...(linked.size > 0
+        ? { linkedStepNumbers: Array.from(linked).sort((a, b) => a - b) }
+        : {}),
+    };
+    if (derivedStatus === 'done') {
+      updatedStep.report = buildStepSubplanReport(updatedStep, { nowIso });
+    }
+    return updatedStep;
+  });
 
-  return {
-    ...plan,
-    updatedAt: nowIso,
-    steps: nextSteps,
-  };
+  return maybeAttachCompletionReports(
+    {
+      ...plan,
+      updatedAt: nowIso,
+      steps: mapped.steps,
+    },
+    nowIso,
+  );
 }
 
 export function resolveStepIndex(steps: PlanStep[], stepIdOrIndex: string | number): number {
@@ -1037,10 +1528,8 @@ export function addPlanComment(
   const cleanText = comment.text.trim();
   if (!cleanText) return plan;
   const now = comment.createdAt ?? new Date().toISOString();
-  const resolvedStepId =
-    comment.stepId && resolveStepIndex(plan.steps, comment.stepId) !== -1
-      ? plan.steps[resolveStepIndex(plan.steps, comment.stepId)].id
-      : undefined;
+  const foundStep = comment.stepId ? findPlanStepNode(plan.steps, comment.stepId) : null;
+  const resolvedStepId = foundStep ? foundStep.step.id : undefined;
 
   const entry: PlanComment = {
     id: `pc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1087,6 +1576,9 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
       percent: 0,
       substepsTotal: 0,
       substepsDone: 0,
+      nestedTotal: 0,
+      nestedDone: 0,
+      maxDepth: 0,
     };
   }
   let done = 0;
@@ -1096,20 +1588,39 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
   let skipped = 0;
   let substepsTotal = 0;
   let substepsDone = 0;
+  let nestedTotal = 0;
+  let nestedDone = 0;
+  let maxDepth = 1;
+
+  const walkNested = (nodes: PlanStep[], depth: number) => {
+    for (const node of nodes) {
+      if (depth > maxDepth) maxDepth = depth;
+      if (depth > 1) {
+        nestedTotal += 1;
+        if (node.status === 'done' || node.status === 'skipped') nestedDone += 1;
+      }
+      if (node.substeps && node.substeps.length > 0) {
+        if (depth + 1 > maxDepth) maxDepth = depth + 1;
+        substepsTotal += node.substeps.length;
+        for (const sub of node.substeps) {
+          if (sub.status === 'done' || sub.status === 'skipped') substepsDone += 1;
+        }
+      }
+      if (node.children && node.children.length > 0) {
+        walkNested(node.children, depth + 1);
+      }
+    }
+  };
+
   for (const s of plan.steps) {
     if (s.status === 'done') done += 1;
     else if (s.status === 'in_progress') inProgress += 1;
     else if (s.status === 'blocked') blocked += 1;
     else if (s.status === 'skipped') skipped += 1;
     else pending += 1;
-
-    if (s.substeps && s.substeps.length > 0) {
-      substepsTotal += s.substeps.length;
-      for (const sub of s.substeps) {
-        if (sub.status === 'done' || sub.status === 'skipped') substepsDone += 1;
-      }
-    }
   }
+  walkNested(plan.steps, 1);
+
   const total = plan.steps.length;
   const openCount = pending + inProgress + blocked;
   const closed = done + skipped;
@@ -1125,7 +1636,17 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
     percent,
     substepsTotal,
     substepsDone,
+    nestedTotal,
+    nestedDone,
+    maxDepth,
   };
+}
+
+function pickActiveIndex<T extends { status: PlanStepStatus }>(items: T[]): number {
+  let idx = items.findIndex((s) => s.status === 'in_progress');
+  if (idx === -1) idx = items.findIndex((s) => s.status === 'pending');
+  if (idx === -1) idx = items.findIndex((s) => s.status === 'blocked');
+  return idx;
 }
 
 export function resolveActivePlanStepSummary(
@@ -1133,13 +1654,7 @@ export function resolveActivePlanStepSummary(
 ): ActivePlanStepSummary | null {
   if (!plan || plan.steps.length === 0) return null;
 
-  let activeIdx = plan.steps.findIndex((s) => s.status === 'in_progress');
-  if (activeIdx === -1) {
-    activeIdx = plan.steps.findIndex((s) => s.status === 'pending');
-  }
-  if (activeIdx === -1) {
-    activeIdx = plan.steps.findIndex((s) => s.status === 'blocked');
-  }
+  const activeIdx = pickActiveIndex(plan.steps);
   if (activeIdx === -1) return null;
 
   const step = plan.steps[activeIdx];
@@ -1147,31 +1662,49 @@ export function resolveActivePlanStepSummary(
   const stepIndex = activeIdx + 1;
   const doneSteps = plan.steps.filter((s) => s.status === 'done' || s.status === 'skipped').length;
 
+  const activeAncestorIds: string[] = [];
+  let activeNodeId = step.id;
   let activeSubStep: ActivePlanStepSummary['activeSubStep'];
-  if (step.substeps && step.substeps.length > 0) {
-    let subIdx = step.substeps.findIndex((sub) => sub.status === 'in_progress');
-    if (subIdx === -1) {
-      subIdx = step.substeps.findIndex((sub) => sub.status === 'pending');
-    }
-    if (subIdx === -1) {
-      subIdx = step.substeps.findIndex((sub) => sub.status === 'blocked');
-    }
+  const trailSegments: string[] = [`Шаг ${stepIndex}/${totalSteps}: ${step.title}`];
+
+  let cursor = step;
+  while (cursor.children && cursor.children.length > 0) {
+    const childIdx = pickActiveIndex(cursor.children);
+    if (childIdx === -1) break;
+    activeAncestorIds.push(cursor.id);
+    const child = cursor.children[childIdx];
+    activeNodeId = child.id;
+    activeSubStep = {
+      id: child.id,
+      index: childIdx + 1,
+      total: cursor.children.length,
+      title: child.title,
+      status: child.status,
+    };
+    trailSegments.push(`${childIdx + 1}/${cursor.children.length}: ${child.title}`);
+    cursor = child;
+  }
+
+  if (cursor.substeps && cursor.substeps.length > 0) {
+    const subIdx = pickActiveIndex(cursor.substeps);
     if (subIdx !== -1) {
-      const sub = step.substeps[subIdx];
+      if (!activeAncestorIds.includes(cursor.id)) {
+        activeAncestorIds.push(cursor.id);
+      }
+      const sub = cursor.substeps[subIdx];
+      activeNodeId = sub.id;
       activeSubStep = {
         id: sub.id,
         index: subIdx + 1,
-        total: step.substeps.length,
+        total: cursor.substeps.length,
         title: sub.title,
         status: sub.status,
       };
+      trailSegments.push(`${subIdx + 1}/${cursor.substeps.length}: ${sub.title}`);
     }
   }
 
-  const baseLabel = `Шаг ${stepIndex}/${totalSteps}: ${step.title}`;
-  const bannerText = activeSubStep
-    ? `${baseLabel} → ${activeSubStep.index}/${activeSubStep.total}: ${activeSubStep.title}`
-    : baseLabel;
+  const bannerText = trailSegments.join(' → ');
 
   return {
     stepId: step.id,
@@ -1181,6 +1714,8 @@ export function resolveActivePlanStepSummary(
     status: step.status,
     doneSteps,
     activeSubStep,
+    activeNodeId,
+    activeAncestorIds,
     bannerText,
   };
 }
@@ -1200,26 +1735,49 @@ export function formatPlanForPrompt(plan?: ProjectTaskPlan | null, policy?: Agen
     blocked: '[!]',
     skipped: '[-]',
   };
+  const planKind = plan.isGlobal || hasNestedPlanTree(plan) ? 'Глобальный план (дерево)' : 'Активный план';
+  const nestedNote =
+    summary.nestedTotal > 0 ? `, подзадач: ${summary.nestedDone}/${summary.nestedTotal}` : '';
   const lines = [
-    `Активный план: «${plan.title}» (${summary.done}/${summary.total} готово, открыто: ${summary.openCount})`,
+    `${planKind}: «${plan.title}» (${summary.done}/${summary.total} готово${nestedNote}, открыто: ${summary.openCount})`,
     `Цель: ${plan.goal}`,
   ];
-  for (const step of plan.steps) {
-    const notePart = step.aiNote ? ` — заметка ИИ: ${step.aiNote}` : '';
-    lines.push(`- ${statusIcon[step.status]} (${step.id}) ${step.title}${notePart}`);
-    if (step.substeps && step.substeps.length > 0) {
-      for (const sub of step.substeps) {
-        const subNote = sub.aiNote ? ` — ${sub.aiNote}` : '';
-        lines.push(`  - ${statusIcon[sub.status]} (${sub.id}) ${sub.title}${subNote}`);
+
+  const renderNodes = (nodes: PlanStep[], depth: number) => {
+    const indent = '  '.repeat(depth);
+    for (const step of nodes) {
+      const notePart = step.aiNote ? ` — заметка ИИ: ${step.aiNote}` : '';
+      lines.push(`${indent}- ${statusIcon[step.status]} (${step.id}) ${step.title}${notePart}`);
+      if (step.goal && step.goal !== step.title) {
+        lines.push(`${indent}  Цель этапа: ${step.goal}`);
+      }
+      if (step.report?.summary) {
+        lines.push(`${indent}  Отчёт по этапу: ${step.report.summary}`);
+      }
+      if (step.children && step.children.length > 0) {
+        renderNodes(step.children, depth + 1);
+      }
+      if (step.substeps && step.substeps.length > 0) {
+        for (const sub of step.substeps) {
+          const subNote = sub.aiNote ? ` — ${sub.aiNote}` : '';
+          lines.push(`${indent}  - ${statusIcon[sub.status]} (${sub.id}) ${sub.title}${subNote}`);
+        }
+      }
+      const stepComments = plan.comments.filter((c) => c.stepId === step.id).slice(-3);
+      for (const c of stepComments) {
+        const who = c.author === 'user' ? 'ПОЛЬЗОВАТЕЛЬ' : 'ИИ';
+        const fresh = c.author === 'user' && !c.acknowledged ? ' [НОВОЕ УКАЗАНИЕ]' : '';
+        lines.push(`${indent}    ↳ ${who}${fresh}: ${c.text}`);
       }
     }
-    const stepComments = plan.comments.filter((c) => c.stepId === step.id).slice(-3);
-    for (const c of stepComments) {
-      const who = c.author === 'user' ? 'ПОЛЬЗОВАТЕЛЬ' : 'ИИ';
-      const fresh = c.author === 'user' && !c.acknowledged ? ' [НОВОЕ УКАЗАНИЕ]' : '';
-      lines.push(`    ↳ ${who}${fresh}: ${c.text}`);
-    }
+  };
+
+  renderNodes(plan.steps, 0);
+
+  if (plan.report?.summary) {
+    lines.push(`Итоговый отчёт по плану: ${plan.report.summary}`);
   }
+
   const generalComments = plan.comments.filter((c) => !c.stepId).slice(-5);
   if (generalComments.length > 0) {
     lines.push('Общие комментарии к плану:');
@@ -1255,7 +1813,7 @@ export function formatPlanForPrompt(plan?: ProjectTaskPlan | null, policy?: Agen
   }
   if (policy === 'plan' && summary.openCount > 0 && !isQuestionnaireStubPlan(plan)) {
     lines.push(
-      'ℹ️ План уже сформирован. Если пользователь вносит правки, уточнения или дополнения — сохраняй и дополняй ЭТОТ план через plan_update_step / plan_add_step / plan_split_step / plan_remove_step, не теряя существующие шаги. Полная замена (plan_create с "replace": true) допустима только если пользователь явно отменил текущий план и попросил составить новый.',
+      'ℹ️ План уже сформирован. Если пользователь вносит правки, уточнения или дополнения — сохраняй и дополняй ЭТОТ план через plan_update_step / plan_add_step / plan_split_step / plan_remove_step (включая вложенные подпланы через parent_step_id), не теряя существующие шаги. Полная замена (plan_create с "replace": true) допустима только если пользователь явно отменил текущий план и попросил составить новый.',
     );
   }
   return lines.join('\n');
@@ -1272,17 +1830,17 @@ export function reconcileStaleLeadingInProgressSteps(
   nowIso = new Date().toISOString(),
 ): { plan: ProjectTaskPlan; reconciledIds: string[] } {
   if (!plan || plan.steps.length < 2) {
-    return { plan, reconciledIds: [] };
+    return { plan: maybeAttachCompletionReports(plan, nowIso), reconciledIds: [] };
   }
   const hasDoneLaterStep = plan.steps.slice(1).some((s) => s.status === 'done');
   if (!hasDoneLaterStep) {
-    return { plan, reconciledIds: [] };
+    return { plan: maybeAttachCompletionReports(plan, nowIso), reconciledIds: [] };
   }
   const openSteps = plan.steps.filter(
     (s) => s.status === 'pending' || s.status === 'in_progress' || s.status === 'blocked',
   );
   if (openSteps.length === 0) {
-    return { plan, reconciledIds: [] };
+    return { plan: maybeAttachCompletionReports(plan, nowIso), reconciledIds: [] };
   }
   const lastDoneIdx = plan.steps.reduce(
     (acc, s, idx) => (s.status === 'done' ? idx : acc),
@@ -1294,7 +1852,7 @@ export function reconcileStaleLeadingInProgressSteps(
     return idx >= 0 && idx < lastDoneIdx && s.status === 'in_progress' && untouched;
   });
   if (!allOpenAreStaleLeading) {
-    return { plan, reconciledIds: [] };
+    return { plan: maybeAttachCompletionReports(plan, nowIso), reconciledIds: [] };
   }
 
   const staleIdSet = new Set(openSteps.map((s) => s.id));
@@ -1315,11 +1873,14 @@ export function reconcileStaleLeadingInProgressSteps(
       : step,
   );
   return {
-    plan: {
-      ...plan,
-      updatedAt: nowIso,
-      steps: nextSteps,
-    },
+    plan: maybeAttachCompletionReports(
+      {
+        ...plan,
+        updatedAt: nowIso,
+        steps: nextSteps,
+      },
+      nowIso,
+    ),
     reconciledIds: openSteps.map((s) => s.id),
   };
 }
@@ -1330,8 +1891,8 @@ export function formatUserCommentDirective(
 ): string {
   if (comments.length === 0) return '';
   const items = comments.map((c) => {
-    const step = c.stepId ? plan.steps.find((s) => s.id === c.stepId) : undefined;
-    const prefix = step ? `[К шагу ${step.id}: «${step.title}»] ` : '[К общему плану] ';
+    const found = c.stepId ? findPlanStepNode(plan.steps, c.stepId) : null;
+    const prefix = found ? `[К шагу ${found.step.id}: «${found.step.title}»] ` : '[К общему плану] ';
     return `- ${prefix}${c.text}`;
   });
   return [
@@ -1354,6 +1915,8 @@ export function applyPlanAgentToolCall(
   summary: string;
   output: string;
   pauseForQuestionnaire?: boolean;
+  /** Previous plan archived when replaced or completed and superseded by a new plan. */
+  archivedPlan?: ProjectTaskPlan;
 } {
   const normalized = toolName.trim();
   const refreshMessageAnchor =
@@ -1371,11 +1934,49 @@ export function applyPlanAgentToolCall(
         output: 'Передайте непустой массив steps: [{"title": "Шаг 1"}, ...].',
       };
     }
+
+    const parentStepKey = (args.parent_step_id ?? args.parentStepId) as string | number | undefined;
+    if (
+      parentStepKey !== undefined &&
+      parentStepKey !== null &&
+      String(parentStepKey).trim() !== '' &&
+      currentPlan
+    ) {
+      const foundParent = findPlanStepNode(currentPlan.steps, parentStepKey);
+      if (!foundParent) {
+        return {
+          nextPlan: currentPlan,
+          status: 'error',
+          summary: `Родительский этап «${String(parentStepKey)}» не найден`,
+          output: `Доступные этапы: ${Array.from(collectAllStepIds(currentPlan.steps)).join(', ')}`,
+        };
+      }
+      const nestedPlan = splitPlanStep(
+        currentPlan,
+        foundParent.step.id,
+        rawSteps as PlanStepInput[],
+        new Date().toISOString(),
+        { asSubplan: true, goal },
+      );
+      const updated = refreshMessageAnchor
+        ? { ...nestedPlan, createdAfterMessageId: refreshMessageAnchor }
+        : nestedPlan;
+      const updatedParent = findPlanStepNode(updated.steps, foundParent.step.id)?.step;
+      const childCount = updatedParent?.children?.length ?? 0;
+      return {
+        nextPlan: updated,
+        status: 'ok',
+        summary: `Вложенный подплан для ${foundParent.step.id} («${foundParent.step.title}»): ${childCount} шагов`,
+        output: formatPlanForPrompt(updated, policy),
+      };
+    }
+
     const rawMode = typeof args.mode === 'string' ? args.mode.trim().toLowerCase() : undefined;
     const mode =
       rawMode === 'replace' || rawMode === 'append' || rawMode === 'merge' ? rawMode : undefined;
     const explicitReplace =
       args.replace === true || args.reset === true || mode === 'replace';
+    const isGlobal = args.is_global === true || args.isGlobal === true;
 
     const outcome = mergeOrCreateProjectPlan(currentPlan, {
       title,
@@ -1383,11 +1984,31 @@ export function applyPlanAgentToolCall(
       steps: rawSteps as PlanStepInput[],
       mode,
       replace: explicitReplace,
+      isGlobal,
       initialFirstStepStatus: policy === 'plan' ? 'pending' : 'in_progress',
       createdAfterMessageId: lastUserMessageId,
       policy,
     });
     const nextPlan = outcome.plan;
+
+    let archivedPlan: ProjectTaskPlan | undefined;
+    if (
+      outcome.action === 'replaced' &&
+      currentPlan &&
+      currentPlan.steps.length > 0 &&
+      !isQuestionnaireStubPlan(currentPlan)
+    ) {
+      const prevOpen = summarizePlanProgress(currentPlan).openCount;
+      const reason = prevOpen === 0 ? 'completed' : 'replaced';
+      const nowIso = new Date().toISOString();
+      const finalizedPrev = maybeAttachCompletionReports(currentPlan, nowIso);
+      archivedPlan = {
+        ...finalizedPrev,
+        archivedAt: nowIso,
+        archiveReason: reason,
+      };
+    }
+
     const summary =
       outcome.action === 'appended'
         ? `План «${nextPlan.title}» дополнен (+${outcome.addedCount} шагов, всего ${nextPlan.steps.length})`
@@ -1399,12 +2020,15 @@ export function applyPlanAgentToolCall(
     const preserveNotice =
       outcome.action === 'appended'
         ? '\n(Существующие шаги предыдущего плана автоматически сохранены и дополнены. Для полной отмены старого плана и создания нового с нуля передавайте "replace": true только по явному указанию пользователя.)'
-        : '';
+        : archivedPlan
+          ? `\n(Предыдущий план «${archivedPlan.title}» сохранён в историю планов.)`
+          : '';
     return {
       nextPlan,
       status: 'ok',
       summary,
       output: `${formatPlanForPrompt(nextPlan, policy)}${preserveNotice}`,
+      archivedPlan,
     };
   }
 
@@ -1423,6 +2047,7 @@ export function applyPlanAgentToolCall(
         ? [
             {
               title: String(args.title),
+              goal: args.goal !== undefined ? String(args.goal) : undefined,
               status: args.status ? normalizePlanStatus(args.status) : undefined,
               aiNote:
                 args.note !== undefined
@@ -1437,6 +2062,9 @@ export function applyPlanAgentToolCall(
               substeps: Array.isArray(args.substeps)
                 ? (args.substeps as PlanSubStepInput[])
                 : undefined,
+              children: Array.isArray(args.children)
+                ? (args.children as PlanStepInput[])
+                : undefined,
             },
           ]
         : [];
@@ -1446,9 +2074,10 @@ export function applyPlanAgentToolCall(
         status: 'error',
         summary: 'Не указан заголовок нового шага',
         output:
-          'Передайте {"title": "Новый шаг", "after_step_id": "step-2", "substeps": [...]} или массив "steps": [...].',
+          'Передайте {"title": "Новый шаг", "after_step_id": "step-2", "parent_step_id": "step-1", "children": [...]} или массив "steps": [...].',
       };
     }
+    const parentStepId = (args.parent_step_id ?? args.parentStepId) as string | number | undefined;
     const afterStepId = (args.after_step_id ?? args.afterStepId ?? args.after) as
       | string
       | number
@@ -1465,6 +2094,7 @@ export function applyPlanAgentToolCall(
           : undefined;
 
     const { plan: updated, addedSteps } = addPlanSteps(currentPlan, rawSteps, {
+      parentStepId,
       afterStepId,
       beforeStepId,
       index,
@@ -1475,7 +2105,9 @@ export function applyPlanAgentToolCall(
       return {
         nextPlan: currentPlan,
         status: 'error',
-        summary: 'Не удалось добавить шаг: пустой заголовок',
+        summary: parentStepId
+          ? `Не удалось добавить подшаг: родитель «${String(parentStepId)}» не найден или пустой заголовок`
+          : 'Не удалось добавить шаг: пустой заголовок',
         output: 'Передайте непустое поле title или непустой массив steps.',
       };
     }
@@ -1484,8 +2116,8 @@ export function applyPlanAgentToolCall(
       status: 'ok',
       summary:
         addedSteps.length === 1
-          ? `В план добавлен шаг ${addedSteps[0].id}: «${addedSteps[0].title}» (всего ${updated.steps.length})`
-          : `В план добавлено шагов: ${addedSteps.length} (всего ${updated.steps.length})`,
+          ? `В план добавлен шаг ${addedSteps[0].id}: «${addedSteps[0].title}»`
+          : `В план добавлено шагов: ${addedSteps.length}`,
       output: formatPlanForPrompt(updated, policy),
     };
   }
@@ -1515,13 +2147,13 @@ export function applyPlanAgentToolCall(
         nextPlan: currentPlan,
         status: 'error',
         summary: `Шаг «${String(stepKey)}» не найден в плане`,
-        output: `Доступные шаги: ${currentPlan.steps.map((s) => s.id).join(', ')}`,
+        output: `Доступные шаги: ${Array.from(collectAllStepIds(currentPlan.steps)).join(', ')}`,
       };
     }
     return {
       nextPlan: updated,
       status: 'ok',
-      summary: `Удалено из плана: ${removedLabel} (осталось шагов: ${updated.steps.length})`,
+      summary: `Удалено из плана: ${removedLabel} (осталось верхних этапов: ${updated.steps.length})`,
       output: formatPlanForPrompt(updated, policy),
     };
   }
@@ -1583,38 +2215,49 @@ export function applyPlanAgentToolCall(
       };
     }
     const stepKey = (args.step_id ?? args.stepId ?? args.id ?? args.index ?? '') as string | number;
-    const idx = resolveStepIndex(currentPlan.steps, stepKey);
-    if (idx === -1) {
+    const found = findPlanStepNode(currentPlan.steps, stepKey);
+    if (!found) {
       return {
         nextPlan: currentPlan,
         status: 'error',
         summary: `Шаг «${String(stepKey)}» не найден в плане`,
-        output: `Доступные шаги: ${currentPlan.steps.map((s) => s.id).join(', ')}`,
+        output: `Доступные шаги: ${Array.from(collectAllStepIds(currentPlan.steps)).join(', ')}`,
       };
     }
-    const rawSubsteps = Array.isArray(args.substeps)
-      ? (args.substeps as PlanSubStepInput[])
-      : Array.isArray(args.steps)
-        ? (args.steps as PlanSubStepInput[])
-        : [];
-    const updatedBase = splitPlanStep(currentPlan, stepKey, rawSubsteps);
+    const rawSubsteps = Array.isArray(args.children)
+      ? (args.children as PlanStepInput[])
+      : Array.isArray(args.substeps)
+        ? (args.substeps as PlanStepInput[])
+        : Array.isArray(args.steps)
+          ? (args.steps as PlanStepInput[])
+          : [];
+    const asSubplan =
+      args.as_subplan === true || args.asSubplan === true || Array.isArray(args.children);
+    const goal = typeof args.goal === 'string' && args.goal.trim() ? args.goal.trim() : undefined;
+    const updatedBase = splitPlanStep(
+      currentPlan,
+      found.step.id,
+      rawSubsteps,
+      new Date().toISOString(),
+      { asSubplan, goal },
+    );
     const updated = refreshMessageAnchor
       ? { ...updatedBase, createdAfterMessageId: refreshMessageAnchor }
       : updatedBase;
-    const target = updated.steps[idx];
-    const count = target.substeps?.length ?? 0;
+    const target = findPlanStepNode(updated.steps, found.step.id)?.step;
+    const count = (target?.children?.length ?? 0) + (target?.substeps?.length ?? 0);
     if (count === 0) {
       return {
         nextPlan: currentPlan,
         status: 'error',
         summary: 'Не переданы подшаги для разбиения',
-        output: 'Передайте непустой массив substeps: ["Подшаг 1", "Подшаг 2"].',
+        output: 'Передайте непустой массив substeps или children: ["Подшаг 1", "Подшаг 2"].',
       };
     }
     return {
       nextPlan: updated,
       status: 'ok',
-      summary: `Шаг ${target.id} разбит на ${count} подшагов`,
+      summary: `Шаг ${target?.id ?? found.step.id} разбит на ${count} подшагов`,
       output: formatPlanForPrompt(updated, policy),
     };
   }
@@ -1629,13 +2272,13 @@ export function applyPlanAgentToolCall(
       };
     }
     const stepKey = (args.step_id ?? args.stepId ?? args.id ?? args.index ?? '') as string | number;
-    const idx = resolveStepIndex(currentPlan.steps, stepKey);
-    if (idx === -1) {
+    const found = findPlanStepNode(currentPlan.steps, stepKey);
+    if (!found) {
       return {
         nextPlan: currentPlan,
         status: 'error',
         summary: `Шаг «${String(stepKey)}» не найден в плане`,
-        output: `Доступные шаги: ${currentPlan.steps.map((s) => s.id).join(', ')}`,
+        output: `Доступные шаги: ${Array.from(collectAllStepIds(currentPlan.steps)).join(', ')}`,
       };
     }
     const status = args.status !== undefined ? normalizePlanStatus(args.status) : undefined;
@@ -1646,10 +2289,11 @@ export function applyPlanAgentToolCall(
           ? String(args.ai_note)
           : undefined;
     const title = args.title !== undefined ? String(args.title) : undefined;
+    const goal = args.goal !== undefined ? String(args.goal) : undefined;
     const subStepKey = args.substep_id ?? args.substepId ?? args.substep;
 
     if (subStepKey !== undefined && subStepKey !== null && String(subStepKey).trim() !== '') {
-      const targetBefore = currentPlan.steps[idx];
+      const targetBefore = found.step;
       if (!targetBefore.substeps || targetBefore.substeps.length === 0) {
         return {
           nextPlan: currentPlan,
@@ -1667,7 +2311,7 @@ export function applyPlanAgentToolCall(
           output: `Доступные подшаги: ${targetBefore.substeps.map((s) => s.id).join(', ')}`,
         };
       }
-      const updatedBase = updatePlanSubStep(currentPlan, stepKey, subStepKey as string | number, {
+      const updatedBase = updatePlanSubStep(currentPlan, targetBefore.id, subStepKey as string | number, {
         status,
         aiNote,
         title,
@@ -1676,7 +2320,8 @@ export function applyPlanAgentToolCall(
       const updated = refreshMessageAnchor
         ? { ...updatedBase, createdAfterMessageId: refreshMessageAnchor }
         : updatedBase;
-      const updatedSub = updated.steps[idx].substeps?.[subIdx];
+      const updatedParent = findPlanStepNode(updated.steps, targetBefore.id)?.step;
+      const updatedSub = updatedParent?.substeps?.[subIdx];
       const progress = summarizePlanProgress(updated);
       return {
         nextPlan: updated,
@@ -1689,12 +2334,31 @@ export function applyPlanAgentToolCall(
     const rawSubsteps = Array.isArray(args.substeps)
       ? (args.substeps as PlanSubStepInput[])
       : undefined;
-    const updatedBase = updatePlanStep(currentPlan, stepKey, {
+    const rawChildren = Array.isArray(args.children)
+      ? (args.children as PlanStepInput[])
+      : undefined;
+    const reportSummary =
+      typeof args.report_summary === 'string'
+        ? args.report_summary
+        : typeof args.reportSummary === 'string'
+          ? args.reportSummary
+          : undefined;
+    const completedItems = Array.isArray(args.completed_items)
+      ? args.completed_items.map((x) => String(x)).filter(Boolean)
+      : Array.isArray(args.completedItems)
+        ? args.completedItems.map((x) => String(x)).filter(Boolean)
+        : undefined;
+
+    const updatedBase = updatePlanStep(currentPlan, found.step.id, {
       status,
       aiNote,
       title,
+      goal,
       linkedStepNumber: stepNumber,
+      reportSummary,
+      completedItems,
       ...(rawSubsteps ? { substeps: rawSubsteps } : {}),
+      ...(rawChildren ? { children: rawChildren } : {}),
     });
     const planTitlePatch =
       typeof args.plan_title === 'string' && args.plan_title.trim()
@@ -1704,18 +2368,40 @@ export function applyPlanAgentToolCall(
       typeof args.plan_goal === 'string' && args.plan_goal.trim()
         ? args.plan_goal.trim()
         : undefined;
-    const updated: ProjectTaskPlan = {
+    const planReportSummary =
+      typeof args.plan_report_summary === 'string'
+        ? args.plan_report_summary
+        : typeof args.planReportSummary === 'string'
+          ? args.planReportSummary
+          : undefined;
+    const planCompletedItems = Array.isArray(args.plan_completed_items)
+      ? args.plan_completed_items.map((x) => String(x)).filter(Boolean)
+      : Array.isArray(args.planCompletedItems)
+        ? args.planCompletedItems.map((x) => String(x)).filter(Boolean)
+        : undefined;
+
+    let updated: ProjectTaskPlan = {
       ...updatedBase,
       ...(planTitlePatch ? { title: planTitlePatch } : {}),
       ...(planGoalPatch ? { goal: planGoalPatch } : {}),
       ...(refreshMessageAnchor ? { createdAfterMessageId: refreshMessageAnchor } : {}),
     };
-    const target = updated.steps[idx];
+    if (planReportSummary?.trim() || (planCompletedItems && planCompletedItems.length > 0)) {
+      updated = {
+        ...updated,
+        report: buildPlanCompletionReport(updated, {
+          summary: planReportSummary,
+          completedItems: planCompletedItems,
+        }),
+      };
+    }
+
+    const target = findPlanStepNode(updated.steps, found.step.id)?.step;
     const progress = summarizePlanProgress(updated);
     return {
       nextPlan: updated,
       status: 'ok',
-      summary: `Шаг ${target.id} → ${target.status} (${progress.done}/${progress.total})`,
+      summary: `Шаг ${target?.id ?? found.step.id} → ${target?.status ?? status ?? 'ok'} (${progress.done}/${progress.total})`,
       output: formatPlanForPrompt(updated, policy),
     };
   }
@@ -1760,3 +2446,195 @@ export function applyPlanAgentToolCall(
       'Доступны: plan_create, plan_add_step, plan_update_step, plan_split_step, plan_remove_step, plan_add_comment, plan_ask_questions.',
   };
 }
+
+// ============================================================================
+// Plan History, Persistence Serialization & Autonomous Execution Helpers (v0.8.3)
+// ============================================================================
+
+const MAX_PLAN_HISTORY_ITEMS = 40;
+
+export function archivePlanIntoHistory(
+  history: ProjectTaskPlan[] | undefined,
+  plan: ProjectTaskPlan | null | undefined,
+  reason: 'completed' | 'replaced' | 'manual' = 'replaced',
+  nowIso = new Date().toISOString(),
+): ProjectTaskPlan[] {
+  const existing = Array.isArray(history) ? history : [];
+  if (!plan || plan.steps.length === 0 || isQuestionnaireStubPlan(plan)) {
+    return existing;
+  }
+  const finalized = maybeAttachCompletionReports(plan, nowIso);
+  const archived: ProjectTaskPlan = {
+    ...finalized,
+    archivedAt: plan.archivedAt || nowIso,
+    archiveReason: plan.archiveReason || reason,
+  };
+  const deduped = existing.filter((item) => item.id !== archived.id);
+  return [archived, ...deduped].slice(0, MAX_PLAN_HISTORY_ITEMS);
+}
+
+export function removePlanFromHistory(
+  history: ProjectTaskPlan[] | undefined,
+  planId: string,
+): ProjectTaskPlan[] {
+  if (!Array.isArray(history) || history.length === 0) return [];
+  return history.filter((item) => item.id !== planId);
+}
+
+/**
+ * Serializes active plan + planHistory into a single JSON-compatible object for
+ * `project_plans.json` (which stores `HashMap<String, serde_json::Value>` per project)
+ * without breaking existing Rust commands such as `append_plan_comment`.
+ */
+export function serializeProjectPlanStorage(
+  plan: ProjectTaskPlan | null | undefined,
+  planHistory: ProjectTaskPlan[] | undefined,
+): Record<string, unknown> | null {
+  const history = Array.isArray(planHistory) ? planHistory : [];
+  if (plan) {
+    return history.length > 0 ? { ...plan, __planHistory: history } : { ...plan };
+  }
+  if (history.length > 0) {
+    return { __historyOnly: true, __planHistory: history };
+  }
+  return null;
+}
+
+export function deserializeProjectPlanStorage(raw: unknown): {
+  plan?: ProjectTaskPlan;
+  planHistory: ProjectTaskPlan[];
+} {
+  if (!raw || typeof raw !== 'object') {
+    return { plan: undefined, planHistory: [] };
+  }
+  const record = raw as Record<string, unknown>;
+  const planHistory = Array.isArray(record.__planHistory)
+    ? (record.__planHistory as ProjectTaskPlan[]).filter(
+        (item) => item && typeof item === 'object' && typeof item.id === 'string',
+      )
+    : [];
+  if (record.__historyOnly === true || !Array.isArray(record.steps)) {
+    return { plan: undefined, planHistory };
+  }
+  const cleaned: Record<string, unknown> = { ...record };
+  delete cleaned.__planHistory;
+  delete cleaned.__historyOnly;
+  return {
+    plan: cleaned as unknown as ProjectTaskPlan,
+    planHistory,
+  };
+}
+
+export const AUTONOMOUS_PLAN_DELAY_PRESETS: Array<{ label: string; seconds: number }> = [
+  { label: 'Без отсрочки', seconds: 0 },
+  { label: '15 с', seconds: 15 },
+  { label: '30 с', seconds: 30 },
+  { label: '1 мин', seconds: 60 },
+  { label: '3 мин', seconds: 180 },
+  { label: '5 мин', seconds: 300 },
+  { label: '10 мин', seconds: 600 },
+];
+
+export function clampAutonomousPlanDelaySec(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(num) || num < 0) return 0;
+  return Math.min(3600, Math.round(num));
+}
+
+export function formatCountdownDuration(seconds: number): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  if (safe === 0) return '0 с';
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  if (mins === 0) return `${secs} с`;
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export interface NextAutonomousPlanStep {
+  stepId: string;
+  title: string;
+  pathLabel: string;
+  parentTitles: string[];
+  depth: number;
+}
+
+/**
+ * Finds the next actionable open step (depth-first) for autonomous continuation.
+ * Returns `null` if the plan is completed, paused on a pending questionnaire, or
+ * has a blocked top-level/nested node preventing autonomous progression.
+ */
+export function findNextAutonomousPlanStep(
+  plan?: ProjectTaskPlan | null,
+): NextAutonomousPlanStep | null {
+  if (!plan || plan.steps.length === 0) return null;
+  if (plan.questionnaire?.status === 'pending') return null;
+
+  const search = (
+    nodes: PlanStep[],
+    ancestors: string[],
+    pathParts: string[],
+    depth: number,
+  ): NextAutonomousPlanStep | null => {
+    for (let idx = 0; idx < nodes.length; idx++) {
+      const node = nodes[idx];
+      if (node.status === 'done' || node.status === 'skipped') continue;
+      if (node.status === 'blocked') return null;
+      const nextPath = [...pathParts, String(idx + 1)];
+      if (node.children && node.children.length > 0) {
+        const nested = search(node.children, [...ancestors, node.title], nextPath, depth + 1);
+        if (nested) return nested;
+        // If a parent is still open despite all children closed, pick parent to finalize its report.
+        return {
+          stepId: node.id,
+          title: node.title,
+          pathLabel: nextPath.join('.'),
+          parentTitles: ancestors,
+          depth,
+        };
+      }
+      return {
+        stepId: node.id,
+        title: node.title,
+        pathLabel: nextPath.join('.'),
+        parentTitles: ancestors,
+        depth,
+      };
+    }
+    return null;
+  };
+
+  return search(plan.steps, [], [], 0);
+}
+
+export function buildAutonomousPlanStepDirective(
+  plan: ProjectTaskPlan,
+  nextStep: NextAutonomousPlanStep,
+): string {
+  const trail =
+    nextStep.parentTitles.length > 0
+      ? ` (в рамках: ${nextStep.parentTitles.join(' → ')})`
+      : '';
+  return [
+    `Автономное продолжение плана «${plan.title}».`,
+    `Перейди к следующему этапу ${nextStep.pathLabel} (${nextStep.stepId}): «${nextStep.title}»${trail}.`,
+    'Если этот этап крупный — при необходимости детализируй его через plan_split_step / plan_create(parent_step_id=...).',
+    'По мере выполнения отмечай прогресс через plan_update_step (со статусом done, краткой заметкой note и, если закрыт подплан или весь план, полем report_summary и completed_items).',
+  ].join('\n');
+}
+
+export function formatGlobalPlanReportMarkdown(plan: ProjectTaskPlan): string {
+  const report = plan.report ?? buildPlanCompletionReport(plan);
+  const lines = [
+    `### Итоговый отчёт по плану «${plan.title}»`,
+    '',
+    `**Суть:** ${report.summary}`,
+  ];
+  if (report.completedItems.length > 0) {
+    lines.push('', '**Что сделано:**');
+    for (const item of report.completedItems) {
+      lines.push(`- ${item}`);
+    }
+  }
+  return lines.join('\n');
+}
+

@@ -117,6 +117,7 @@ import type {
   AgentPolicy,
   AppMode,
   AttachmentItem,
+  AutonomousPlanCountdown,
   ChatSession,
   CrossProjectAccessConfig,
   GodotImportReport,
@@ -131,6 +132,7 @@ import type {
   PortableProjectSyncEntry,
   PreviewServerStatus,
   ProjectSession,
+  ProjectTaskPlan,
   ProviderAuthHeader,
   ProviderConfig,
   ProviderProtocolId,
@@ -222,10 +224,18 @@ import {
   acknowledgeUserPlanComments,
   addPlanComment,
   applyPlanAgentToolCall,
+  archivePlanIntoHistory,
+  buildAutonomousPlanStepDirective,
+  clampAutonomousPlanDelaySec,
   createProjectPlan,
+  deserializeProjectPlanStorage,
+  findNextAutonomousPlanStep,
   formatUserCommentDirective,
   getUnreadUserPlanComments,
   reconcileStaleLeadingInProgressSteps,
+  removePlanFromHistory,
+  removePlanStep,
+  serializeProjectPlanStorage,
   splitPlanStep,
   submitPlanQuestionnaireAnswers,
   updatePlanStep,
@@ -1276,6 +1286,12 @@ export default function App() {
   const [agentLimitReachedByProject, setAgentLimitReachedByProject] = useState<
     Record<string, boolean>
   >({});
+  const [autonomousCountdownByProject, setAutonomousCountdownByProject] = useState<
+    Record<string, AutonomousPlanCountdown>
+  >({});
+  const autonomousCountdownRef = useRef<Record<string, AutonomousPlanCountdown>>({});
+  autonomousCountdownRef.current = autonomousCountdownByProject;
+  const launchAutonomousPlanContinuationRef = useRef<(projectId: string) => void>(() => {});
   const [pinnedFiles, setPinnedFiles] = useState(true);
   const [editingChat, setEditingChat] = useState<ChatSession | null>(null);
   const [editingProject, setEditingProject] = useState<ProjectSession | null>(null);
@@ -4210,6 +4226,81 @@ export default function App() {
     );
   };
 
+  const clearAutonomousCountdown = (projectId: string) => {
+    setAutonomousCountdownByProject((prev) => {
+      if (!prev[projectId]) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      return next;
+    });
+  };
+
+  const scheduleAutonomousPlanContinuation = (
+    projectId: string,
+    explicitPlan?: ProjectTaskPlan | null,
+  ) => {
+    if (!settingsRef.current.autonomousPlanExecution) return;
+    const curProj = projectsRef.current.find((p) => p.id === projectId);
+    if (!curProj) return;
+    if (curProj.policy !== 'auto' && curProj.policy !== 'build') return;
+    if (curProj.approvals.some((a) => a.status === 'pending')) return;
+    const planToCheck = explicitPlan ?? curProj.plan;
+    if (!planToCheck || planToCheck.questionnaire?.status === 'pending') return;
+    const nextAutoStep = findNextAutonomousPlanStep(planToCheck);
+    if (!nextAutoStep) return;
+
+    const delaySec = clampAutonomousPlanDelaySec(
+      settingsRef.current.autonomousPlanDelaySec ?? 60,
+    );
+    if (delaySec === 0) {
+      appendLog(
+        'info',
+        'agent::plan',
+        `Автономный переход к следующему этапу ${nextAutoStep.pathLabel}: ${nextAutoStep.title} (без отсрочки)`,
+      );
+      window.setTimeout(() => {
+        launchAutonomousPlanContinuationRef.current(projectId);
+      }, 250);
+      return;
+    }
+
+    const countdownEntry: AutonomousPlanCountdown = {
+      projectId,
+      planId: planToCheck.id,
+      planTitle: planToCheck.title,
+      nextStepId: nextAutoStep.stepId,
+      nextStepTitle: nextAutoStep.title,
+      nextStepPath: nextAutoStep.pathLabel,
+      totalSec: delaySec,
+      remainingSec: delaySec,
+      startedAt: Date.now(),
+    };
+    setAutonomousCountdownByProject((prev) => ({
+      ...prev,
+      [projectId]: countdownEntry,
+    }));
+    appendLog(
+      'info',
+      'agent::plan',
+      `Запланирован автономный переход к этапу ${nextAutoStep.pathLabel} («${nextAutoStep.title}») через ${delaySec} с`,
+    );
+  };
+
+  const handleToggleAutonomousPlanExecution = (enabled: boolean) => {
+    setSettings((prev) => ({
+      ...prev,
+      autonomousPlanExecution: enabled,
+    }));
+    if (!enabled) {
+      setAutonomousCountdownByProject({});
+    }
+    showToast(
+      enabled
+        ? 'Автономное выполнение плана включено'
+        : 'Автономное выполнение плана выключено',
+    );
+  };
+
   const handleSplitPlanStep = (stepId: string, substeps: string[]) => {
     setProjects((prev) =>
       prev.map((p) => {
@@ -4217,14 +4308,79 @@ export default function App() {
         return { ...p, plan: splitPlanStep(p.plan, stepId, substeps) };
       }),
     );
-    showToast(`Шаг разбит на подшаги (${substeps.length})`);
+    showToast(`Этап разбит на подэтапы (${substeps.length})`);
   };
 
-  const handleClearPlan = () => {
+  const handleRemovePlanStep = (stepId: string, subStepId?: string) => {
+    let removedLabel: string | undefined;
     setProjects((prev) =>
-      prev.map((p) => (p.id === activeProject.id ? { ...p, plan: undefined } : p)),
+      prev.map((p) => {
+        if (p.id !== activeProject.id || !p.plan) return p;
+        const outcome = removePlanStep(p.plan, stepId, { subStepIdOrIndex: subStepId });
+        if (!outcome.removedLabel) return p;
+        removedLabel = outcome.removedLabel;
+        if (outcome.plan.steps.length === 0) {
+          clearAutonomousCountdown(p.id);
+          return { ...p, plan: undefined };
+        }
+        return { ...p, plan: outcome.plan };
+      }),
     );
-    showToast('План задачи очищен');
+    if (removedLabel) {
+      showToast(`Удалено из плана: ${removedLabel}`);
+    }
+  };
+
+  const handleClearPlan = (options?: { archive?: boolean }) => {
+    const shouldArchive = Boolean(options?.archive);
+    clearAutonomousCountdown(activeProject.id);
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== activeProject.id) return p;
+        const nextHistory =
+          shouldArchive && p.plan
+            ? archivePlanIntoHistory(p.planHistory, p.plan, 'manual')
+            : p.planHistory;
+        return { ...p, plan: undefined, planHistory: nextHistory };
+      }),
+    );
+    showToast(shouldArchive ? 'План перенесён в историю' : 'План задачи удалён');
+  };
+
+  const handleRestoreHistoryPlan = (planId: string) => {
+    clearAutonomousCountdown(activeProject.id);
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== activeProject.id) return p;
+        const target = (p.planHistory ?? []).find((item) => item.id === planId);
+        if (!target) return p;
+        let nextHistory = removePlanFromHistory(p.planHistory, planId);
+        if (p.plan) {
+          nextHistory = archivePlanIntoHistory(nextHistory, p.plan, 'manual');
+        }
+        const restored = { ...target, archivedAt: undefined, archiveReason: undefined };
+        return { ...p, plan: restored, planHistory: nextHistory };
+      }),
+    );
+    showToast('План восстановлен из истории');
+  };
+
+  const handleDeleteHistoryPlan = (planId: string) => {
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProject.id
+          ? { ...p, planHistory: removePlanFromHistory(p.planHistory, planId) }
+          : p,
+      ),
+    );
+    showToast('План удалён из истории');
+  };
+
+  const handleClearPlanHistory = () => {
+    setProjects((prev) =>
+      prev.map((p) => (p.id === activeProject.id ? { ...p, planHistory: [] } : p)),
+    );
+    showToast('История планов очищена');
   };
 
   const handleOpenPlanQuestionnaire = () => {
@@ -4344,6 +4500,66 @@ export default function App() {
       attachments: [],
     });
   };
+
+  launchAutonomousPlanContinuationRef.current = (projectId: string) => {
+    clearAutonomousCountdown(projectId);
+    const curProj = projectsRef.current.find((p) => p.id === projectId);
+    if (!curProj?.plan) return;
+    if (curProj.policy !== 'auto' && curProj.policy !== 'build') return;
+    if (curProj.plan.questionnaire?.status === 'pending') return;
+    if (curProj.approvals.some((a) => a.status === 'pending')) return;
+    const scopeRunKey = getScopeRunKey('agent', projectId);
+    if (activeScopeRunsRef.current[scopeRunKey]) return;
+    const nextStep = findNextAutonomousPlanStep(curProj.plan);
+    if (!nextStep) return;
+    appendLog(
+      'info',
+      'agent::plan',
+      `Запуск следующего этапа плана (${nextStep.pathLabel}: ${nextStep.title}) в автономном режиме`,
+    );
+    handleSendMessage({
+      text: buildAutonomousPlanStepDirective(curProj.plan, nextStep),
+      noContext: false,
+      tempContext: false,
+      attachments: [],
+      overrideScopeType: 'agent',
+      overrideScopeId: projectId,
+    });
+  };
+
+  const hasActiveAutonomousCountdowns = Object.keys(autonomousCountdownByProject).length > 0;
+  useEffect(() => {
+    if (!hasActiveAutonomousCountdowns) return;
+    const timer = window.setInterval(() => {
+      if (!settingsRef.current.autonomousPlanExecution) {
+        setAutonomousCountdownByProject({});
+        return;
+      }
+      const dueProjects: string[] = [];
+      setAutonomousCountdownByProject((prev) => {
+        const entries = Object.entries(prev);
+        if (entries.length === 0) return prev;
+        let changed = false;
+        const next: Record<string, AutonomousPlanCountdown> = {};
+        for (const [pid, entry] of entries) {
+          const nextSec = Math.max(0, entry.remainingSec - 1);
+          changed = true;
+          if (nextSec <= 0) {
+            dueProjects.push(pid);
+          } else {
+            next[pid] = { ...entry, remainingSec: nextSec };
+          }
+        }
+        return changed ? next : prev;
+      });
+      for (const pid of dueProjects) {
+        window.setTimeout(() => {
+          launchAutonomousPlanContinuationRef.current(pid);
+        }, 0);
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [hasActiveAutonomousCountdowns]);
 
   const handleAddPlanComment = (text: string, stepId?: string) => {
     const trimmed = text.trim();
@@ -4581,8 +4797,14 @@ export default function App() {
               : {};
             const mappedProjects = snap.projects.map((rp) => {
               const uiProj = mapRustProjectToUi(rp);
-              const savedPlan = diskPlans[rp.id];
-              return savedPlan !== undefined ? { ...uiProj, plan: savedPlan } : uiProj;
+              const rawPlan = diskPlans[rp.id];
+              if (rawPlan === undefined) return uiProj;
+              const parsed = deserializeProjectPlanStorage(rawPlan);
+              return {
+                ...uiProj,
+                ...(parsed.plan ? { plan: parsed.plan } : {}),
+                ...(parsed.planHistory.length > 0 ? { planHistory: parsed.planHistory } : {}),
+              };
             });
             const mergedProjects = mergeProjectsOnHydration(mappedProjects, projectsRef.current);
             projectsRef.current = mergedProjects;
@@ -5300,17 +5522,19 @@ export default function App() {
     editingProject,
   ]);
 
-  // Sync active project task plan to Rust disk storage and mirror to Knowledge Folder (PLAN.json + PLAN.md)
+  // Sync active project task plan & planHistory to Rust disk storage and mirror to Knowledge Folder (PLAN.json + PLAN.md)
   useEffect(() => {
     if (!activeProject?.id) return;
     const projectId = activeProject.id;
     const projectName = activeProject.name;
     const planPayload = activeProject.plan ?? null;
+    const planHistoryPayload = activeProject.planHistory ?? [];
+    const serializedStorage = serializeProjectPlanStorage(planPayload, planHistoryPayload);
     const syncToKnowledge = settings.syncPlansToKnowledgeFolder ?? true;
     const knowledgeDir = settings.watchKnowledgeFolder || DEFAULT_WATCH_KNOWLEDGE_FOLDER;
     const timer = window.setTimeout(() => {
       if (isTauriRuntime() && hydratedFromDiskRef.current) {
-        void invokeBackend('save_project_plan', { projectId, plan: planPayload }).catch(() => {});
+        void invokeBackend('save_project_plan', { projectId, plan: serializedStorage }).catch(() => {});
       }
       if (syncToKnowledge && planPayload) {
         const slug = sanitizeProjectSlug(projectName || projectId);
@@ -5333,6 +5557,7 @@ export default function App() {
     activeProject?.id,
     activeProject?.name,
     activeProject?.plan,
+    activeProject?.planHistory,
     settings.syncPlansToKnowledgeFolder,
     settings.watchKnowledgeFolder,
   ]);
@@ -5535,6 +5760,7 @@ export default function App() {
   const stopScopeExecution = (scopeType: AppMode, scopeId: string) => {
     if (scopeType === 'agent') {
       pendingAgentInjectionsRef.current.delete(scopeId);
+      clearAutonomousCountdown(scopeId);
     }
     cancelScopeRun(scopeType, scopeId);
     const matching = activeSlotsRef.current.filter(
@@ -7172,12 +7398,17 @@ export default function App() {
       const diskPty = snap.pty_tails && typeof snap.pty_tails === 'object' ? snap.pty_tails : {};
       const mappedProjects = snap.projects.map((rp) => {
         const uiProj = mapRustProjectToUi(rp);
-        const savedPlan = diskPlans[rp.id];
+        const rawPlan = diskPlans[rp.id];
+        const parsedPlan =
+          rawPlan !== undefined ? deserializeProjectPlanStorage(rawPlan) : undefined;
         const savedApprovals = diskApprovals[rp.id];
         const savedPty = diskPty[rp.id];
         return {
           ...uiProj,
-          ...(savedPlan !== undefined ? { plan: savedPlan } : {}),
+          ...(parsedPlan?.plan ? { plan: parsedPlan.plan } : {}),
+          ...(parsedPlan && parsedPlan.planHistory.length > 0
+            ? { planHistory: parsedPlan.planHistory }
+            : {}),
           ...(Array.isArray(savedApprovals) ? { approvals: savedApprovals } : {}),
           ...(Array.isArray(savedPty) ? { ptyLines: savedPty } : {}),
         };
@@ -7335,8 +7566,14 @@ export default function App() {
           snap.project_plans && typeof snap.project_plans === 'object' ? snap.project_plans : {};
         const mappedProjects = snap.projects.map((rp) => {
           const uiProj = mapRustProjectToUi(rp);
-          const savedPlan = diskPlans[rp.id];
-          return savedPlan !== undefined ? { ...uiProj, plan: savedPlan } : uiProj;
+          const rawPlan = diskPlans[rp.id];
+          if (rawPlan === undefined) return uiProj;
+          const parsed = deserializeProjectPlanStorage(rawPlan);
+          return {
+            ...uiProj,
+            ...(parsed.plan ? { plan: parsed.plan } : {}),
+            ...(parsed.planHistory.length > 0 ? { planHistory: parsed.planHistory } : {}),
+          };
         });
         setProjects((prev) => mergeProjectsOnHydration(mappedProjects, prev));
         setActiveProjectId((prev) =>
@@ -9807,20 +10044,24 @@ export default function App() {
 
         completedCleanly = true;
         lastVisibleAnswer = cleanVisible;
+        let finalizedPlanForAutonomous = currentProjForGuard.plan ?? null;
         if (currentProjForGuard.plan) {
           const reconciled = reconcileStaleLeadingInProgressSteps(currentProjForGuard.plan);
-          if (reconciled.reconciledIds.length > 0) {
+          finalizedPlanForAutonomous = reconciled.plan;
+          if (reconciled.reconciledIds.length > 0 || reconciled.plan !== currentProjForGuard.plan) {
             setProjects((prev) =>
               prev.map((p) => (p.id === scopeId ? { ...p, plan: reconciled.plan } : p)),
             );
             projectsRef.current = projectsRef.current.map((p) =>
               p.id === scopeId ? { ...p, plan: reconciled.plan } : p,
             );
-            appendLog(
-              'info',
-              'agent::plan',
-              `Автозакрыт зависший стартовый шаг плана (${reconciled.reconciledIds.join(', ')}) после завершения всех остальных шагов`,
-            );
+            if (reconciled.reconciledIds.length > 0) {
+              appendLog(
+                'info',
+                'agent::plan',
+                `Автозакрыт зависший стартовый шаг плана (${reconciled.reconciledIds.join(', ')}) после завершения всех остальных шагов`,
+              );
+            }
           }
         }
         playUiSound('response_done', settingsRef.current.soundsEnabled);
@@ -9851,6 +10092,9 @@ export default function App() {
                 : '',
             detailsMarkdown: cleanVisible || undefined,
           });
+        }
+        if (!hasPendingApprovals) {
+          scheduleAutonomousPlanContinuation(scopeId, finalizedPlanForAutonomous);
         }
         break;
       }
@@ -10146,12 +10390,25 @@ export default function App() {
           );
           if (planOutcome.nextPlan) {
             const nextPlan = planOutcome.nextPlan;
-            projectsRef.current = projectsRef.current.map((p) =>
-              p.id === scopeId ? { ...p, plan: nextPlan } : p,
-            );
-            setProjects((prev) =>
-              prev.map((p) => (p.id === scopeId ? { ...p, plan: nextPlan } : p)),
-            );
+            const archivedPrev = planOutcome.archivedPlan;
+            const applyPlanPatch = (p: ProjectSession): ProjectSession =>
+              p.id === scopeId
+                ? {
+                    ...p,
+                    plan: nextPlan,
+                    ...(archivedPrev
+                      ? {
+                          planHistory: archivePlanIntoHistory(
+                            p.planHistory,
+                            archivedPrev,
+                            archivedPrev.archiveReason ?? 'replaced',
+                          ),
+                        }
+                      : {}),
+                  }
+                : p;
+            projectsRef.current = projectsRef.current.map(applyPlanPatch);
+            setProjects((prev) => prev.map(applyPlanPatch));
             if (planOutcome.pauseForQuestionnaire && nextPlan.questionnaire) {
               const q = nextPlan.questionnaire;
               pauseRunForQuestionnaire = true;
@@ -14729,6 +14986,9 @@ export default function App() {
     const scopeId =
       payload.overrideScopeId ??
       (scopeType === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current);
+    if (scopeType === 'agent') {
+      clearAutonomousCountdown(scopeId);
+    }
     const activeUiScopeId =
       modeRef.current === 'chat' ? activeChatIdRef.current : activeProjectIdRef.current;
     if (
@@ -16029,6 +16289,9 @@ export default function App() {
         recordLocalTextModelActivity(provider, selectedModel);
         playUiSound('response_done', settings.soundsEnabled);
         notifyModelOutcome('result', { scopeType, scopeId });
+        if (scopeType === 'agent' && toolAllowed) {
+          scheduleAutonomousPlanContinuation(scopeId);
+        }
       }
     }, 36);
 
@@ -17833,6 +18096,13 @@ export default function App() {
                           projectPolicy={activeProject.policy}
                           onOpenPlanQuestionnaire={handleOpenPlanQuestionnaire}
                           onStartPlanExecution={handleStartPlanExecution}
+                          autonomousCountdown={autonomousCountdownByProject[activeProject.id] ?? null}
+                          onCancelAutonomousCountdown={() =>
+                            stopScopeExecution('agent', activeProject.id)
+                          }
+                          onContinueAutonomousNow={() =>
+                            launchAutonomousPlanContinuationRef.current(activeProject.id)
+                          }
                           emptyTitle={`Проект «${activeProject.name}» готов к задачам`}
                           emptyDescription="Выберите политику Auto / Plan / Build / Watch и поставьте задачу. Вы можете переключаться в чаты или другие проекты прямо во время работы агента."
                           onToggleContext={handleToggleContext}
@@ -18046,10 +18316,17 @@ export default function App() {
                       onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
                       onUpdatePlanSubStepStatus={handleUpdatePlanSubStepStatus}
                       onSplitPlanStep={handleSplitPlanStep}
+                      onRemovePlanStep={handleRemovePlanStep}
                       onSubmitPlanQuestionnaire={handleSubmitPlanQuestionnaire}
                       focusPlanQuestionnaireNonce={focusPlanQuestionnaireNonce}
                       onCreateManualPlan={handleCreateManualPlan}
                       onClearPlan={handleClearPlan}
+                      onRestoreHistoryPlan={handleRestoreHistoryPlan}
+                      onDeleteHistoryPlan={handleDeleteHistoryPlan}
+                      onClearPlanHistory={handleClearPlanHistory}
+                      autonomousPlanExecution={Boolean(settings.autonomousPlanExecution)}
+                      autonomousPlanDelaySec={settings.autonomousPlanDelaySec ?? 60}
+                      onToggleAutonomousPlanExecution={handleToggleAutonomousPlanExecution}
                       onTogglePreviewServer={(start) => {
                         void handleTogglePreviewServer(start);
                       }}
@@ -18105,6 +18382,21 @@ export default function App() {
                       mode === 'agent' ? handleOpenPlanQuestionnaire : undefined
                     }
                     onStartPlanExecution={mode === 'agent' ? handleStartPlanExecution : undefined}
+                    autonomousCountdown={
+                      mode === 'agent'
+                        ? autonomousCountdownByProject[activeProject.id] ?? null
+                        : null
+                    }
+                    onCancelAutonomousCountdown={
+                      mode === 'agent'
+                        ? () => stopScopeExecution('agent', activeProject.id)
+                        : undefined
+                    }
+                    onContinueAutonomousNow={
+                      mode === 'agent'
+                        ? () => launchAutonomousPlanContinuationRef.current(activeProject.id)
+                        : undefined
+                    }
                     emptyTitle={
                       mode === 'chat'
                         ? 'Новый чистый диалог'
@@ -18328,10 +18620,17 @@ export default function App() {
                     onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
                     onUpdatePlanSubStepStatus={handleUpdatePlanSubStepStatus}
                     onSplitPlanStep={handleSplitPlanStep}
+                    onRemovePlanStep={handleRemovePlanStep}
                     onSubmitPlanQuestionnaire={handleSubmitPlanQuestionnaire}
                     focusPlanQuestionnaireNonce={focusPlanQuestionnaireNonce}
                     onCreateManualPlan={handleCreateManualPlan}
                     onClearPlan={handleClearPlan}
+                    onRestoreHistoryPlan={handleRestoreHistoryPlan}
+                    onDeleteHistoryPlan={handleDeleteHistoryPlan}
+                    onClearPlanHistory={handleClearPlanHistory}
+                    autonomousPlanExecution={Boolean(settings.autonomousPlanExecution)}
+                    autonomousPlanDelaySec={settings.autonomousPlanDelaySec ?? 60}
+                    onToggleAutonomousPlanExecution={handleToggleAutonomousPlanExecution}
                     onTogglePreviewServer={(start) => {
                       void handleTogglePreviewServer(start);
                     }}

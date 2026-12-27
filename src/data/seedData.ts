@@ -635,6 +635,8 @@ export const SEED_SETTINGS: SettingsState = {
   officeDocumentToolsEnabled: true,
   maxAgentSteps: 40,
   unlimitedAgentSteps: false,
+  autonomousPlanExecution: false,
+  autonomousPlanDelaySec: 60,
   autoSelfLearn: true,
   autoCompactThresholdPct: 78,
   modelContextOverrides: {},
@@ -671,7 +673,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.8.2 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.8.3 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',
