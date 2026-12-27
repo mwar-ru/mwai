@@ -524,10 +524,118 @@ function parseToolArgumentsField(rawArgs: unknown): Record<string, unknown> | nu
   return null;
 }
 
+const ALLOWED_IMPLICIT_PLAN_CREATE_KEYS = new Set(['title', 'goal', 'description', 'steps']);
+const ALLOWED_IMPLICIT_PLAN_STEP_KEYS = new Set([
+  'title',
+  'substeps',
+  'status',
+  'note',
+  'notes',
+  'description',
+]);
+const ALLOWED_IMPLICIT_PLAN_QUESTIONS_KEYS = new Set(['title', 'intro', 'questions']);
+const ALLOWED_IMPLICIT_PLAN_UPDATE_KEYS = new Set([
+  'step_id',
+  'status',
+  'note',
+  'substep_id',
+  'substep_status',
+]);
+const ALLOWED_IMPLICIT_PLAN_SPLIT_KEYS = new Set(['step_id', 'substeps', 'note']);
+const VALID_PLAN_STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'blocked']);
+
+/**
+ * Recovers unambiguous bare payload-only plan tool calls emitted without a `{name, args}` wrapper
+ * (for example when a local model emits `{"title": "...", "goal": "...", "steps": [...]}` directly
+ * after prose instead of `<tool_call>{"name":"plan_create","args":{...}}</tool_call>`).
+ * Non-plan JSON objects are never matched.
+ */
+function inferImplicitBarePlanToolCall(
+  parsed: Record<string, unknown>,
+): { name: string; arguments: Record<string, unknown> } | null {
+  const keys = Object.keys(parsed);
+  if (keys.length === 0) return null;
+
+  // 1. Bare plan_create payload: { title, goal?, description?, steps: [...] }
+  if (
+    Array.isArray(parsed.steps) &&
+    parsed.steps.length > 0 &&
+    keys.every((k) => ALLOWED_IMPLICIT_PLAN_CREATE_KEYS.has(k))
+  ) {
+    const hasTitle = typeof parsed.title === 'string' && parsed.title.trim().length > 0;
+    const hasGoal = typeof parsed.goal === 'string' && parsed.goal.trim().length > 0;
+    if (!hasTitle && !hasGoal) return null;
+
+    let hasObjectStep = false;
+    const allStepsValid = parsed.steps.every((step) => {
+      if (typeof step === 'string') return step.trim().length > 0;
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return false;
+      const obj = step as Record<string, unknown>;
+      if (typeof obj.title !== 'string' || !obj.title.trim()) return false;
+      const stepKeys = Object.keys(obj);
+      if (stepKeys.some((k) => !ALLOWED_IMPLICIT_PLAN_STEP_KEYS.has(k))) return false;
+      hasObjectStep = true;
+      return true;
+    });
+
+    if (allStepsValid && (hasGoal || hasObjectStep)) {
+      return { name: 'plan_create', arguments: parsed };
+    }
+  }
+
+  // 2. Bare plan_ask_questions payload: { title?, intro?, questions: [{ question, options?, ... }] }
+  if (
+    Array.isArray(parsed.questions) &&
+    parsed.questions.length > 0 &&
+    keys.every((k) => ALLOWED_IMPLICIT_PLAN_QUESTIONS_KEYS.has(k))
+  ) {
+    const allQuestionsValid = parsed.questions.every((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return false;
+      const obj = item as Record<string, unknown>;
+      return typeof obj.question === 'string' && obj.question.trim().length > 0;
+    });
+    if (allQuestionsValid) {
+      return { name: 'plan_ask_questions', arguments: parsed };
+    }
+  }
+
+  // 3. Bare plan_update_step payload: { step_id: "step-1", status: "done", ... }
+  if (
+    typeof parsed.step_id === 'string' &&
+    /^step-\d+/i.test(parsed.step_id.trim()) &&
+    keys.every((k) => ALLOWED_IMPLICIT_PLAN_UPDATE_KEYS.has(k))
+  ) {
+    const statusOk =
+      typeof parsed.status === 'string' && VALID_PLAN_STEP_STATUSES.has(parsed.status.trim());
+    const subStatusOk =
+      typeof parsed.substep_status === 'string' &&
+      VALID_PLAN_STEP_STATUSES.has(parsed.substep_status.trim());
+    if (statusOk || subStatusOk) {
+      return { name: 'plan_update_step', arguments: parsed };
+    }
+  }
+
+  // 4. Bare plan_split_step payload: { step_id: "step-1", substeps: [...] }
+  if (
+    typeof parsed.step_id === 'string' &&
+    /^step-\d+/i.test(parsed.step_id.trim()) &&
+    Array.isArray(parsed.substeps) &&
+    parsed.substeps.length > 0 &&
+    keys.every((k) => ALLOWED_IMPLICIT_PLAN_SPLIT_KEYS.has(k))
+  ) {
+    return { name: 'plan_split_step', arguments: parsed };
+  }
+
+  return null;
+}
+
 function parseBareToolCallObject(
   parsed: Record<string, unknown> | null,
 ): { name: string; arguments: Record<string, unknown> } | null {
-  if (!parsed || typeof parsed.name !== 'string') return null;
+  if (!parsed) return null;
+  if (typeof parsed.name !== 'string') {
+    return inferImplicitBarePlanToolCall(parsed);
+  }
   const name = parsed.name.trim();
   if (!VALID_BARE_TOOL_NAME_RE.test(name)) return null;
 
@@ -571,12 +679,23 @@ function looksLikeTruncatedBareToolTail(
   if (/^\{\s*"(?:args|arguments)"\s*:[\s\S]*"name"\s*:\s*"/i.test(tail)) {
     return true;
   }
+  // Truncated streaming bare plan_create / plan_ask_questions / plan_update_step tails
+  if (
+    /^\{\s*"title"\s*:\s*"[^"\n]*"\s*,\s*"(?:goal|steps|questions)"\s*:/i.test(tail) ||
+    /^\{\s*"goal"\s*:\s*"[^"\n]*"\s*,\s*"(?:title|steps)"\s*:/i.test(tail) ||
+    /^\{\s*"steps"\s*:\s*\[\s*\{\s*"title"\s*:/i.test(tail) ||
+    /^\{\s*"questions"\s*:\s*\[\s*\{\s*"question"\s*:/i.test(tail) ||
+    /^\{\s*"step_id"\s*:\s*"step-\d+[^"\n]*"\s*,\s*"(?:status|substeps|substep_id)"\s*:/i.test(tail)
+  ) {
+    return true;
+  }
   return false;
 }
 
 /**
- * Extracts bare JSON tool calls (`{"name": "project_read_file", "args": {...}}` or `"arguments": ...`)
- * emitted without `<tool_call>` wrapper tags (including back-to-back concatenated `}{` calls and
+ * Extracts bare JSON tool calls (`{"name": "project_read_file", "args": {...}}` or `"arguments": ...`,
+ * as well as unambiguous bare `plan_create` / `plan_ask_questions` / `plan_update_step` / `plan_split_step`
+ * payloads) emitted without `<tool_call>` wrapper tags (including back-to-back concatenated `}{` calls and
  * truncated trailing bare tool calls). Non-tool JSON objects and prose code blocks are left untouched.
  */
 export function extractBareJsonToolCalls(
@@ -589,7 +708,8 @@ export function extractBareJsonToolCalls(
   let out = '';
   let cursor = 0;
 
-  const candidateRe = /\{\s*"(?:name|args|arguments|id|type)"\s*:/gi;
+  const candidateRe =
+    /\{\s*"(?:name|args|arguments|id|type|title|goal|description|steps|questions|intro|step_id)"\s*:/gi;
   let m: RegExpExecArray | null;
 
   while ((m = candidateRe.exec(maskedText)) !== null) {
@@ -632,9 +752,9 @@ export function extractBareJsonToolCalls(
 }
 
 /**
- * Recovers complete, balanced JSON tool calls (`{"name": "...", "args": {...}}`) emitted after
- * an opening `<tool_call>` / `<mcp_call>` / `<api_call>` tag whose closing tag was omitted
- * (for example when a local model stops early with `finish_reason=stop`).
+ * Recovers complete, balanced JSON tool calls (`{"name": "...", "args": {...}}` or unambiguous
+ * bare plan payloads) emitted after an opening `<tool_call>` / `<mcp_call>` / `<api_call>` tag
+ * whose closing tag was omitted (for example when a local model stops early with `finish_reason=stop`).
  */
 export function extractUnclosedTagJsonToolCalls(
   maskedText: string,
@@ -663,16 +783,26 @@ export function extractUnclosedTagJsonToolCalls(
     }
     const jsonRaw = restore(maskedText.slice(braceStart, span.endIdx + 1));
     const parsed = recoverJsonObject(jsonRaw);
-    if (!parsed || typeof parsed.name !== 'string' || !parsed.name.trim()) {
+    if (!parsed) {
       continue;
     }
-    const rawArgs = parsed.arguments ?? parsed.args;
-    const args = parseToolArgumentsField(rawArgs) ?? {};
-    calls.push({
-      name: parsed.name.trim(),
-      arguments: args,
-      rawFormat: 'xml',
-    });
+    if (typeof parsed.name === 'string' && parsed.name.trim()) {
+      const rawArgs = parsed.arguments ?? parsed.args;
+      const args = parseToolArgumentsField(rawArgs) ?? {};
+      calls.push({
+        name: parsed.name.trim(),
+        arguments: args,
+        rawFormat: 'xml',
+      });
+    } else {
+      const implicit = inferImplicitBarePlanToolCall(parsed);
+      if (!implicit) continue;
+      calls.push({
+        name: implicit.name,
+        arguments: implicit.arguments,
+        rawFormat: 'xml',
+      });
+    }
     out += maskedText.slice(cursor, tagStart);
     cursor = span.endIdx + 1;
     openTagRe.lastIndex = cursor;
@@ -716,6 +846,13 @@ export function parseAssistantPayload(raw: string): ParsedAssistantPayload {
       const args = parseToolArgumentsField(rawArgs) ?? {};
       toolCalls.push({ name: parsed.name.trim(), arguments: args, rawFormat });
       return '';
+    }
+    if (parsed) {
+      const implicit = inferImplicitBarePlanToolCall(parsed);
+      if (implicit) {
+        toolCalls.push({ name: implicit.name, arguments: implicit.arguments, rawFormat });
+        return '';
+      }
     }
     return '';
   };

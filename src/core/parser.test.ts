@@ -462,6 +462,98 @@ test('stripToolCallMarkup cleans orphaned <atem:parameter>...</atem:invoke></ate
   assert.equal(stripToolCallMarkup(codeExample), codeExample);
 });
 
+test('parseAssistantPayload recovers bare payload-only plan_create JSON (glimmer15-basalt step 8) and strips raw JSON from visibleText', async () => {
+  const { applyPlanAgentToolCall } = await import('./agentPlan');
+
+  const realTrace =
+    '<think>\nNeed plan_create now. Use steps array. Ensure JSON valid.\n</think>\n\n' +
+    'Итог исследования: недокументированный скрипт — `PSScripts/1_Scripts/Get-ChatterChannels.ps1` (1337 строк). ' +
+    'Его нет в `SCRIPT_CATALOG`, `PROGRESS` (там 18 скриптов), `MIGRATION_PLAN` и отчётах `Analysis/Scripts/` (только 18). ' +
+    'Сохраняю итоговый план работы.' +
+    JSON.stringify({
+      title: 'Документирование Get-ChatterChannels.ps1 и синхронизация анализа',
+      goal: 'Документировать новый недокументированный PowerShell-скрипт Get-ChatterChannels.ps1 и синхронизировать сводные документы проекта.',
+      steps: [
+        {
+          title: 'Создать индивидуальный отчёт Analysis/Scripts/Get-ChatterChannels.md',
+          substeps: ['По шаблону Decode.md', 'Описать API и режимы'],
+        },
+        {
+          title: 'Синхронизировать сводные документы',
+          substeps: ['SCRIPT_CATALOG.md', 'PROGRESS.md', 'MIGRATION_PLAN.md'],
+        },
+        {
+          title: 'Проверить полноту документации',
+          substeps: ['project_grep по Get-ChatterChannels'],
+        },
+        {
+          title: 'Принять решение о переносе на Python (без кода до решения)',
+          substeps: ['Оценить пробелы SDK'],
+        },
+        {
+          title: 'Реализация Python-порта (только после шага 4)',
+          substeps: ['Создать get_chatter_channels.py', 'Покрыть тестами'],
+        },
+      ],
+    });
+
+  const parsed = parseAssistantPayload(realTrace);
+  assert.equal(parsed.thinking, 'Need plan_create now. Use steps array. Ensure JSON valid.');
+  assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].name, 'plan_create');
+  assert.equal(parsed.toolCalls[0].rawFormat, 'json');
+  assert.equal(
+    parsed.toolCalls[0].arguments.title,
+    'Документирование Get-ChatterChannels.ps1 и синхронизация анализа',
+  );
+  assert.equal(
+    parsed.visibleText,
+    'Итог исследования: недокументированный скрипт — `PSScripts/1_Scripts/Get-ChatterChannels.ps1` (1337 строк). ' +
+      'Его нет в `SCRIPT_CATALOG`, `PROGRESS` (там 18 скриптов), `MIGRATION_PLAN` и отчётах `Analysis/Scripts/` (только 18). ' +
+      'Сохраняю итоговый план работы.',
+  );
+
+  // Applying the recovered tool call must create a complete 5-step plan in PLAN mode
+  const outcome = applyPlanAgentToolCall(
+    null,
+    parsed.toolCalls[0].name,
+    parsed.toolCalls[0].arguments,
+    8,
+    'plan',
+    'user-msg-1',
+  );
+  assert.equal(outcome.status, 'ok');
+  assert.ok(outcome.nextPlan);
+  assert.equal(outcome.nextPlan!.steps.length, 5);
+  assert.equal(outcome.nextPlan!.steps[0].substeps?.length, 2);
+
+  // Also works when wrapped in <tool_call> without "name", or for plan_ask_questions / plan_update_step
+  const wrappedNameless =
+    'Готово.<tool_call>{"title":"Уточнения","questions":[{"question":"Какая категория?","options":[{"label":"Network"}]}]}</tool_call>' +
+    '{"step_id":"step-1","status":"done","note":"Готово"}';
+  const wrappedParsed = parseAssistantPayload(wrappedNameless);
+  assert.equal(wrappedParsed.visibleText, 'Готово.');
+  assert.deepEqual(
+    wrappedParsed.toolCalls.map((c) => c.name),
+    ['plan_ask_questions', 'plan_update_step'],
+  );
+
+  // Streaming truncated bare plan_create tail is hidden cleanly
+  assert.equal(
+    stripToolCallMarkup('Сохраняю план.{"title": "Аудит", "goal": "Проверить", "steps": [{"title": "Шаг 1'),
+    'Сохраняю план.',
+  );
+
+  // Non-plan JSON in prose and fenced JSON blocks must NOT be extracted or stripped
+  const safeProse =
+    'Обычный объект: {"title": "Книга", "author": "Иван"} и пример в блоке:\n' +
+    '```json\n{"title": "План", "goal": "Тест", "steps": [{"title": "Шаг 1"}]}\n```';
+  const safeParsed = parseAssistantPayload(safeProse);
+  assert.equal(safeParsed.toolCalls.length, 0);
+  assert.equal(stripToolCallMarkup(safeProse), safeProse);
+});
+
+
 
 
 

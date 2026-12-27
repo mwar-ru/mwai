@@ -986,100 +986,15 @@ export function MessageFeed({
                     };
                   })}
                 >
-                  {/* Quiet metadata header (zero-pill discipline) */}
-                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[0.71875rem] text-slate-500 dark:text-slate-400">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <span
-                        className={`font-semibold ${
-                          isUser && !isTrigger
-                            ? 'mwai-accent-text'
-                            : 'text-slate-800 dark:text-slate-100'
-                        }`}
-                      >
-                        {isTrigger ? '⚙️ Система' : isUser ? 'Вы' : msg.model || 'Модель'}
-                      </span>
-                      {msg.stepNumber !== undefined && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums mwai-accent-text">
-                            шаг {msg.stepNumber}
-                          </span>
-                        </>
-                      )}
-                      {msg.sourceDevice && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span>{msg.sourceDevice}</span>
-                        </>
-                      )}
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className="tabular-nums"
-                        title={formatMessageTimestampFull(msg.createdAt) || msg.createdAt}
-                      >
-                        {formatMessageTimestampLabel(msg.createdAt)}
-                      </span>
-                      {isStreaming &&
-                      idx === messages.length - 1 &&
-                      !isUser &&
-                      !isTrigger &&
-                      activeRequestStartedAt ? (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span
-                            data-testid="live-response-timer"
-                            className="inline-flex items-center gap-1 font-mono font-medium tabular-nums mwai-accent-text"
-                            title="Живой таймер текущей генерации ответа"
-                          >
-                            <Clock className="h-3 w-3 animate-pulse" />
-                            {formatElapsedCompact(Math.max(0, liveNowMs - activeRequestStartedAt))}
-                          </span>
-                        </>
-                      ) : !isUser &&
-                        !isTrigger &&
-                        typeof msg.usage?.totalDurationMs === 'number' &&
-                        msg.usage.totalDurationMs > 0 ? (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <span
-                            className="font-mono tabular-nums text-slate-500 dark:text-slate-400"
-                            title="Время выполнения этого ответа"
-                          >
-                            {formatElapsedCompact(msg.usage.totalDurationMs)}
-                          </span>
-                        </>
-                      ) : null}
-                      {hasUsageStats && (
-                        <>
-                          <span aria-hidden="true">·</span>
-                          <button
-                            type="button"
-                            data-testid={`usage-toggle-${msg.id}`}
-                            aria-expanded={isUsageOpen}
-                            onClick={() =>
-                              setExpandedUsage((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
-                            }
-                            title="Показать подробную детализацию токенов и таймингов запроса"
-                            className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono tabular-nums text-slate-600 hover:bg-slate-300/40 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 transition-colors"
-                          >
-                            <Activity className="h-3 w-3 opacity-75 mwai-accent-text" />
-                            <span>
-                              {summaryTokens !== undefined ? `${summaryTokens} tok` : 'Метрики'}
-                              {summarySpeed && summarySpeed > 0
-                                ? ` (${summarySpeed.toFixed(1)} tok/s)`
-                                : ''}
-                            </span>
-                            <ChevronDown
-                              className={`h-3 w-3 opacity-70 transition-transform duration-150 ${
-                                isUsageOpen ? 'rotate-180' : ''
-                              }`}
-                            />
-                          </button>
-                        </>
-                      )}
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
+                  {/* Quiet metadata header: action buttons stay pinned top-right on Row 1, while overflowing metadata wraps cleanly across full-width Row 2 */}
+                  <div
+                    data-testid={`message-header-${msg.id}`}
+                    className="mb-1.5 flow-root text-[0.71875rem] text-slate-500 dark:text-slate-400"
+                  >
+                    <div
+                      data-testid={`message-actions-${msg.id}`}
+                      className="float-right ml-2 flex h-6 items-center gap-1"
+                    >
                       <button
                         type="button"
                         onClick={() => onToggleContext(msg.id, 'permanent')}
@@ -1089,7 +1004,7 @@ export function MessageFeed({
                             : 'Исключено из контекста (нажмите, чтобы включить)'
                         }
                         aria-label={`Постоянный контекст для сообщения ${msg.id}`}
-                        className={`rounded px-1.5 py-1 text-xs transition-colors ${
+                        className={`inline-flex h-6 items-center justify-center rounded px-1.5 text-xs transition-colors ${
                           msg.inContext
                             ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-medium'
                             : 'text-slate-400 hover:bg-slate-200/70 dark:hover:bg-slate-800'
@@ -1102,7 +1017,7 @@ export function MessageFeed({
                         onClick={() => onToggleContext(msg.id, 'temporary')}
                         title="Временный контекст (только на 1 следующий шаг)"
                         aria-label={`Временный контекст для сообщения ${msg.id}`}
-                        className={`rounded px-1.5 py-1 text-xs transition-colors ${
+                        className={`inline-flex h-6 items-center justify-center rounded px-1.5 text-xs transition-colors ${
                           msg.temporaryContext
                             ? 'mwai-accent-soft font-medium'
                             : 'text-slate-500 hover:bg-slate-300/50 dark:text-slate-400 dark:hover:bg-slate-800'
@@ -1120,7 +1035,7 @@ export function MessageFeed({
                             : 'Копировать сообщение'
                         }
                         aria-label={`Копировать сообщение ${msg.id}`}
-                        className="inline-flex items-center gap-1 rounded p-1 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                        className="inline-flex h-6 items-center justify-center gap-1 rounded px-1.5 text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
                       >
                         {copiedState?.id === msg.id ? (
                           <>
@@ -1143,10 +1058,122 @@ export function MessageFeed({
                         onClick={() => onDeleteMessage(msg.id)}
                         title="Удалить запись"
                         aria-label={`Удалить сообщение ${msg.id}`}
-                        className="rounded p-1 text-slate-400 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
+                        className="inline-flex h-6 items-center justify-center rounded px-1.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-400"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
+                    </div>
+
+                    <div
+                      data-testid={`message-meta-${msg.id}`}
+                      className="leading-6 break-words"
+                    >
+                      <span
+                        className={`font-semibold ${
+                          isUser && !isTrigger
+                            ? 'mwai-accent-text'
+                            : 'text-slate-800 dark:text-slate-100'
+                        }`}
+                      >
+                        {isTrigger ? '⚙️ Система' : isUser ? 'Вы' : msg.model || 'Модель'}
+                      </span>
+                      {msg.stepNumber !== undefined && (
+                        <>
+                          {' '}
+                          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                            <span aria-hidden="true" className="opacity-65">·</span>
+                            <span className="font-mono tabular-nums mwai-accent-text">
+                              шаг {msg.stepNumber}
+                            </span>
+                          </span>
+                        </>
+                      )}
+                      {msg.sourceDevice && (
+                        <>
+                          {' '}
+                          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                            <span aria-hidden="true" className="opacity-65">·</span>
+                            <span>{msg.sourceDevice}</span>
+                          </span>
+                        </>
+                      )}
+                      {' '}
+                      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                        <span aria-hidden="true" className="opacity-65">·</span>
+                        <span
+                          className="tabular-nums"
+                          title={formatMessageTimestampFull(msg.createdAt) || msg.createdAt}
+                        >
+                          {formatMessageTimestampLabel(msg.createdAt)}
+                        </span>
+                      </span>
+                      {isStreaming &&
+                      idx === messages.length - 1 &&
+                      !isUser &&
+                      !isTrigger &&
+                      activeRequestStartedAt ? (
+                        <>
+                          {' '}
+                          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                            <span aria-hidden="true" className="opacity-65">·</span>
+                            <span
+                              data-testid="live-response-timer"
+                              className="inline-flex items-center gap-1 font-mono font-medium tabular-nums mwai-accent-text"
+                              title="Живой таймер текущей генерации ответа"
+                            >
+                              <Clock className="h-3 w-3 animate-pulse" />
+                              {formatElapsedCompact(Math.max(0, liveNowMs - activeRequestStartedAt))}
+                            </span>
+                          </span>
+                        </>
+                      ) : !isUser &&
+                        !isTrigger &&
+                        typeof msg.usage?.totalDurationMs === 'number' &&
+                        msg.usage.totalDurationMs > 0 ? (
+                        <>
+                          {' '}
+                          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                            <span aria-hidden="true" className="opacity-65">·</span>
+                            <span
+                              className="font-mono tabular-nums text-slate-500 dark:text-slate-400"
+                              title="Время выполнения этого ответа"
+                            >
+                              {formatElapsedCompact(msg.usage.totalDurationMs)}
+                            </span>
+                          </span>
+                        </>
+                      ) : null}
+                      {hasUsageStats && (
+                        <>
+                          {' '}
+                          <span className="inline-flex items-center gap-1 whitespace-nowrap">
+                            <span aria-hidden="true" className="opacity-65">·</span>
+                            <button
+                              type="button"
+                              data-testid={`usage-toggle-${msg.id}`}
+                              aria-expanded={isUsageOpen}
+                              onClick={() =>
+                                setExpandedUsage((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
+                              }
+                              title="Показать подробную детализацию токенов и таймингов запроса"
+                              className="inline-flex items-center gap-1 rounded px-1 py-0.5 font-mono tabular-nums text-slate-600 hover:bg-slate-300/40 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 transition-colors"
+                            >
+                              <Activity className="h-3 w-3 opacity-75 mwai-accent-text" />
+                              <span>
+                                {summaryTokens !== undefined ? `${summaryTokens} tok` : 'Метрики'}
+                                {summarySpeed && summarySpeed > 0
+                                  ? ` (${summarySpeed.toFixed(1)} tok/s)`
+                                  : ''}
+                              </span>
+                              <ChevronDown
+                                className={`h-3 w-3 opacity-70 transition-transform duration-150 ${
+                                  isUsageOpen ? 'rotate-180' : ''
+                                }`}
+                              />
+                            </button>
+                          </span>
+                        </>
+                      )}
                     </div>
                   </div>
 

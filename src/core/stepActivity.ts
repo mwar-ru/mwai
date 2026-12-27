@@ -205,6 +205,20 @@ export function describeOffPlanDefault(params: {
   return 'Промежуточный шаг анализа модели завершён';
 }
 
+export function describeLiveCardPhase(params: {
+  hasThinking: boolean;
+  policy?: AgentPolicy;
+  hasActivePlanStep?: boolean;
+}): string {
+  const { hasThinking, policy, hasActivePlanStep = false } = params;
+  if (hasThinking) return 'Модель размышляет…';
+  if (hasActivePlanStep) return 'Модель выполняет шаг…';
+  if (policy === 'plan') return 'Модель анализирует проект…';
+  if (policy === 'build') return 'Модель готовит правки…';
+  if (policy === 'watch') return 'Модель проверяет проект и CI…';
+  return 'Модель готовит ответ…';
+}
+
 export function describeAgentStepActivity(params: {
   message: MessageItem;
   isStreaming: boolean;
@@ -260,60 +274,33 @@ export function describeAgentStepActivity(params: {
   const activePlanStep = resolveActivePlanStepSummary(activePlan);
   const planCompleted = Boolean(activePlan && activePlan.steps.length > 0 && !activePlanStep);
   const stableTopic = normalizeStableTopic(taskTopic, 82);
-  const stableSubject = activePlanStep
-    ? normalizeStableTopic(activePlanStep.activeSubStep?.title, 82) ??
-      normalizeStableTopic(activePlanStep.title, 82) ??
-      normalizeStableTopic(activePlan?.title, 82) ??
-      stableTopic
-    : stableTopic;
   const hasThinking = Boolean(message.thinking && message.thinking.trim().length > 0);
 
+  // While streaming on the active card, keep the card line strictly to the live micro-phase
+  // ("Модель размышляет…", "Модель готовит ответ…") — the current task / plan step is shown
+  // once in the bottom streaming banner so the two blocks never duplicate the same text.
   if (isLiveCard) {
     if (busyLabel && /очеред/i.test(busyLabel)) {
       return { text: busyLabel, phase: 'running' };
     }
     if (hasThinking) {
-      if (activePlanStep) {
-        return {
-          text: stableSubject
-            ? `Модель размышляет: ${stableSubject}`
-            : 'Модель размышляет над задачей…',
-          phase: 'running',
-        };
-      }
       return {
-        text: describeOffPlanDefault({
-          phase: 'running',
+        text: describeLiveCardPhase({
           hasThinking: true,
           policy: projectPolicy,
-          topic: stableTopic,
-          planCompleted,
+          hasActivePlanStep: Boolean(activePlanStep),
         }),
         phase: 'running',
       };
     }
-    if (activePlanStep?.activeSubStep) {
-      return {
-        text: `Модель работает над подшагом: ${activePlanStep.activeSubStep.title}`,
-        phase: 'running',
-      };
-    }
-    if (activePlanStep) {
-      return {
-        text: `Модель работает над шагом: ${activePlanStep.title}`,
-        phase: 'running',
-      };
-    }
     if (busyLabel?.trim()) {
-      return { text: `Модель: ${busyLabel.trim()}`, phase: 'running' };
+      return { text: busyLabel.trim(), phase: 'running' };
     }
     return {
-      text: describeOffPlanDefault({
-        phase: 'running',
+      text: describeLiveCardPhase({
         hasThinking: false,
         policy: projectPolicy,
-        topic: stableTopic,
-        planCompleted,
+        hasActivePlanStep: Boolean(activePlanStep),
       }),
       phase: 'running',
     };
@@ -376,15 +363,18 @@ export function describeStreamingBanner(params: {
     };
   }
 
+  const stableTopic = normalizeStableTopic(taskTopic, 86);
+
   if (!isChatMode) {
     const activePlanStep = resolveActivePlanStepSummary(activePlan);
     if (activePlanStep) {
       const liveTool = latestMessage?.toolCalls?.find((tc) => tc.status === 'running');
+      const hasVisibleText = Boolean(latestMessage?.content && latestMessage.content.trim().length > 0);
       const secondary = activePlanStep.activeSubStep
         ? `↳ Подшаг ${activePlanStep.activeSubStep.index}/${activePlanStep.activeSubStep.total}: ${activePlanStep.activeSubStep.title}`
-        : liveTool
+        : liveTool && hasVisibleText
           ? describeSingleToolCall(liveTool)
-          : undefined;
+          : 'Можно свободно переключаться между чатами и проектами';
       return {
         primary: `План · Шаг ${activePlanStep.stepIndex}/${activePlanStep.totalSteps}: ${activePlanStep.title}`,
         secondary,
@@ -393,31 +383,22 @@ export function describeStreamingBanner(params: {
     }
 
     const planCompleted = Boolean(activePlan && activePlan.steps.length > 0 && !activePlanStep);
-    const stableTopic = normalizeStableTopic(taskTopic, 78);
+    const secondaryOffPlan = planCompleted
+      ? 'Основной план завершён — можно свободно переключаться между чатами и проектами'
+      : 'Вне активного плана — можно свободно переключаться между чатами и проектами';
 
-    if (latestMessage && latestMessage.role === 'assistant') {
-      const liveActivity = describeAgentStepActivity({
-        message: latestMessage,
-        isStreaming: true,
-        isLatestMessage: true,
-        activePlan,
-        busyLabel,
-        taskTopic: stableTopic,
-        projectPolicy,
-      });
-      if (liveActivity) {
-        return {
-          primary: liveActivity.text,
-          secondary: 'Вне активного плана — можно свободно переключаться между чатами и проектами',
-          isPlan: false,
-        };
-      }
+    if (stableTopic) {
+      return {
+        primary: `Задача: ${stableTopic}`,
+        secondary: secondaryOffPlan,
+        isPlan: false,
+      };
     }
 
     if (busyLabel?.trim()) {
       return {
         primary: busyLabel.trim(),
-        secondary: 'Можно свободно переключаться между чатами и проектами',
+        secondary: secondaryOffPlan,
         isPlan: false,
       };
     }
@@ -427,10 +408,18 @@ export function describeStreamingBanner(params: {
         phase: 'running',
         hasThinking: false,
         policy: projectPolicy,
-        topic: stableTopic,
+        topic: null,
         planCompleted,
       }),
       secondary: 'Можно свободно переключаться между чатами и проектами',
+      isPlan: false,
+    };
+  }
+
+  if (stableTopic) {
+    return {
+      primary: `Запрос: ${stableTopic}`,
+      secondary: busyLabel?.trim() || undefined,
       isPlan: false,
     };
   }

@@ -69,7 +69,7 @@ test('describeSingleToolCall formats file read, grep, shell, and plan calls clea
   );
 });
 
-test('describeAgentStepActivity never leaves empty streaming or completed assistant cards blank', () => {
+test('describeAgentStepActivity keeps live card concise (phase only) while banner carries task/plan context', () => {
   const emptyStreamingMsg: MessageItem = {
     id: 'm1',
     role: 'assistant',
@@ -88,7 +88,7 @@ test('describeAgentStepActivity never leaves empty streaming or completed assist
   });
   assert.ok(withPlan);
   assert.equal(withPlan.phase, 'running');
-  assert.match(withPlan.text, /Зафиксировать ширину цифр/);
+  assert.equal(withPlan.text, 'Модель выполняет шаг…');
 
   const thinkStep1 = describeAgentStepActivity({
     message: {
@@ -110,25 +110,43 @@ test('describeAgentStepActivity never leaves empty streaming or completed assist
     activePlan: SAMPLE_PLAN,
   });
   assert.ok(thinkStep1 && thinkStep2);
-  assert.equal(thinkStep1.text, 'Модель размышляет: Зафиксировать ширину цифр');
+  assert.equal(thinkStep1.text, 'Модель размышляет…');
   assert.equal(thinkStep2.text, thinkStep1.text);
   assert.doesNotMatch(thinkStep1.text, /getCapabilities/i);
 
+  const userTask = 'Изучи проект. Там кстати новый скрипт PS появился, который еще не документировался';
   const thinkWithoutPlan = describeAgentStepActivity({
     message: {
       ...emptyStreamingMsg,
-      thinking: 'Wait examine getCapabilities buffer:',
+      thinking: 'Wait examine Get-ChatterChannels.ps1:',
     },
     isStreaming: true,
     isLatestMessage: true,
     activePlan: null,
-    taskTopic: 'Исправить адаптацию панели ввода',
+    taskTopic: userTask,
+    projectPolicy: 'plan',
+  });
+  const offPlanBanner = describeStreamingBanner({
+    isChatMode: false,
+    activePlan: null,
+    latestMessage: {
+      ...emptyStreamingMsg,
+      thinking: 'Wait examine Get-ChatterChannels.ps1:',
+    },
+    taskTopic: userTask,
+    projectPolicy: 'plan',
   });
   assert.ok(thinkWithoutPlan);
-  assert.equal(thinkWithoutPlan.text, 'Модель размышляет: Исправить адаптацию панели ввода');
+  assert.equal(thinkWithoutPlan.text, 'Модель размышляет…');
+  assert.equal(
+    offPlanBanner.primary,
+    'Задача: Изучи проект. Там кстати новый скрипт PS появился, который еще не документировался',
+  );
+  assert.match(offPlanBanner.secondary || '', /Вне активного плана/);
+  assert.notEqual(thinkWithoutPlan.text, offPlanBanner.primary);
 });
 
-test('describeStreamingBanner shows active plan step + substep, or queue status when waiting', () => {
+test('describeStreamingBanner shows active plan step + substep, task topic, or queue status when waiting', () => {
   const planBanner = describeStreamingBanner({
     isChatMode: false,
     activePlan: SAMPLE_PLAN,
@@ -155,9 +173,16 @@ test('describeStreamingBanner shows active plan step + substep, or queue status 
   assert.equal(offPlanBuildBanner.isPlan, false);
   assert.match(offPlanBuildBanner.primary, /Режим Build/);
   assert.match(offPlanBuildBanner.secondary || '', /переключаться/);
+
+  const chatTopicBanner = describeStreamingBanner({
+    isChatMode: true,
+    taskTopic: 'Сравни два алгоритма сжатия',
+  });
+  assert.equal(chatTopicBanner.isPlan, false);
+  assert.equal(chatTopicBanner.primary, 'Запрос: Сравни два алгоритма сжатия');
 });
 
-test('describeAgentStepActivity uses policy-aware off-plan stubs and ignores stale finished plan titles', () => {
+test('describeAgentStepActivity uses policy-aware stubs on live cards and descriptive context on historical cards', () => {
   const finishedPlan: ProjectTaskPlan = {
     ...SAMPLE_PLAN,
     steps: SAMPLE_PLAN.steps.map((s) => ({
@@ -186,7 +211,7 @@ test('describeAgentStepActivity uses policy-aware off-plan stubs and ignores sta
   });
   assert.ok(buildStub);
   assert.equal(buildStub.phase, 'running');
-  assert.match(buildStub.text, /Режим Build/);
+  assert.equal(buildStub.text, 'Модель готовит правки…');
 
   const postPlanWithNewTopic = describeAgentStepActivity({
     message: { ...liveEmpty, thinking: 'Inspect package.json' },
@@ -197,7 +222,17 @@ test('describeAgentStepActivity uses policy-aware off-plan stubs and ignores sta
     projectPolicy: 'build',
   });
   assert.ok(postPlanWithNewTopic);
-  assert.equal(postPlanWithNewTopic.text, 'Модель размышляет: Создать интерактивное HTML-демо проекта');
+  assert.equal(postPlanWithNewTopic.text, 'Модель размышляет…');
+
+  const postPlanBanner = describeStreamingBanner({
+    isChatMode: false,
+    activePlan: finishedPlan,
+    latestMessage: { ...liveEmpty, thinking: 'Inspect package.json' },
+    taskTopic: 'Создать интерактивное HTML-демо проекта',
+    projectPolicy: 'build',
+  });
+  assert.equal(postPlanBanner.primary, 'Задача: Создать интерактивное HTML-демо проекта');
+  assert.match(postPlanBanner.secondary || '', /Основной план завершён/);
 
   const postPlanNoTopicDone = describeAgentStepActivity({
     message: liveEmpty,
@@ -210,4 +245,5 @@ test('describeAgentStepActivity uses policy-aware off-plan stubs and ignores sta
   assert.equal(postPlanNoTopicDone.phase, 'done');
   assert.match(postPlanNoTopicDone.text, /после завершения плана/i);
 });
+
 
