@@ -1,10 +1,14 @@
-use crate::project::pty::{strip_ansi_escape_codes, ShellCommandOutput};
+use crate::project::pty::ShellCommandOutput;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::Path;
-use std::time::Duration;
 use tokio::sync::RwLock;
 
+#[cfg(not(target_os = "android"))]
+use crate::project::pty::strip_ansi_escape_codes;
+#[cfg(not(target_os = "android"))]
+use std::path::Path;
+#[cfg(not(target_os = "android"))]
+use std::time::Duration;
 #[cfg(not(target_os = "android"))]
 use tokio::process::Command as TokioCommand;
 
