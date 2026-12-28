@@ -158,6 +158,63 @@ export function computeGradientColor(accentHex: string): string {
   return rgbToHex(hslToRgb({ h: nextHue, s: nextSat, l: nextLight }));
 }
 
+export function computeCircularHueDistance(hueA: number, hueB: number): number {
+  const a = ((hueA % 360) + 360) % 360;
+  const b = ((hueB % 360) + 360) % 360;
+  const diff = Math.abs(a - b);
+  return Math.min(diff, 360 - diff);
+}
+
+/**
+ * Picks a vivid, WCAG-contrasted highlight color for structural action icons
+ * (e.g. split-right / split-bottom "new pane" region) that never blends into the
+ * active app accent or gradient hue.
+ */
+export function computeDistinctSplitHighlightColor(
+  accentHex: string,
+  secondaryAccentHex: string,
+  surfaceHex: string,
+  isDark: boolean,
+): { color: string; bg: string } {
+  const accentHsl = rgbToHsl(hexToRgb(normalizeHexColor(accentHex)));
+  const secondaryHsl = rgbToHsl(hexToRgb(normalizeHexColor(secondaryAccentHex)));
+  // Preferred hues: sky-cyan first (matches neutral blue UI expectation), then crisp teal/emerald,
+  // warm amber, violet, and rose so whichever accent theme is active, the highlight pops cleanly.
+  const candidates = [198, 154, 38, 282, 342];
+  const minHueGap = 42;
+
+  let chosenHue = candidates[0];
+  let bestMinDist = -1;
+
+  for (const hue of candidates) {
+    const d1 = accentHsl.s < 12 ? 180 : computeCircularHueDistance(hue, accentHsl.h);
+    const d2 = secondaryHsl.s < 12 ? 180 : computeCircularHueDistance(hue, secondaryHsl.h);
+    const minDist = Math.min(d1, d2);
+    if (minDist >= minHueGap) {
+      chosenHue = hue;
+      bestMinDist = minDist;
+      break;
+    }
+    if (minDist > bestMinDist) {
+      bestMinDist = minDist;
+      chosenHue = hue;
+    }
+  }
+
+  const startLight = isDark ? 68 : 38;
+  const color = ensureAccentContrast(
+    { h: chosenHue, s: isDark ? 78 : 80, l: startLight },
+    startLight,
+    surfaceHex,
+    isDark,
+    4.5,
+  );
+  return {
+    color,
+    bg: hexToRgba(color, isDark ? 0.24 : 0.18),
+  };
+}
+
 export function hexToRgba(hex: string, alpha: number): string {
   const { r, g, b } = hexToRgb(hex);
   const clamped = Math.max(0, Math.min(1, alpha));
@@ -774,6 +831,13 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
     4.6,
   );
 
+  const splitAddHighlight = computeDistinctSplitHighlightColor(
+    accent,
+    gradientEnd,
+    terminalBarBg,
+    isDark,
+  );
+
   return {
     '--mwai-accent': accent,
     '--mwai-accent-2': gradientEnd,
@@ -807,6 +871,8 @@ export function buildThemeCssVars(input: ThemeEngineInput): Record<string, strin
     '--mwai-user-msg-border': userMsgBorder,
     '--mwai-msg-backdrop': msgBackdrop,
     '--mwai-accent-text': accentTextHex,
+    '--mwai-split-add': splitAddHighlight.color,
+    '--mwai-split-add-bg': splitAddHighlight.bg,
     '--mwai-aura-1': hexToRgba(accent, (isDark ? 0.24 : 0.26) * Math.max(0.25, wpFactor)),
     '--mwai-aura-2': hexToRgba(gradientEnd, (isDark ? 0.2 : 0.22) * Math.max(0.25, wpFactor)),
   };

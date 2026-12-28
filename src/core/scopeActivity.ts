@@ -66,6 +66,24 @@ export function summarizeUnreadCounts(
   return { totalCount, unreadScopes, hasError };
 }
 
+/**
+ * Aggregates unread activity across both chats and agent projects, returning
+ * the number of distinct conversations (`unreadScopes`) with unread AI replies.
+ */
+export function summarizeAllUnreadScopes(
+  unreadMap: ScopeUnreadMap,
+  chatIds: string[],
+  projectIds: string[],
+): { totalCount: number; unreadScopes: number; hasError: boolean } {
+  const chats = summarizeUnreadCounts(unreadMap, 'chat', chatIds);
+  const projects = summarizeUnreadCounts(unreadMap, 'agent', projectIds);
+  return {
+    totalCount: chats.totalCount + projects.totalCount,
+    unreadScopes: chats.unreadScopes + projects.unreadScopes,
+    hasError: chats.hasError || projects.hasError,
+  };
+}
+
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
 }

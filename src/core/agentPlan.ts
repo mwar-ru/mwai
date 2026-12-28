@@ -1642,6 +1642,104 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
   };
 }
 
+export interface PlanProgressLevelTier {
+  level: 1 | 2 | 3;
+  label: string;
+  total: number;
+  done: number;
+  inProgress: number;
+  blocked: number;
+  skipped: number;
+  pending: number;
+  percent: number;
+  donePct: number;
+  inProgressPct: number;
+  blockedPct: number;
+  skippedPct: number;
+}
+
+const LEVEL_TIER_LABELS: Record<1 | 2 | 3, string> = {
+  1: 'Уровень 1 (план)',
+  2: 'Уровень 2 (подпланы)',
+  3: 'Уровень 3 (подшаги)',
+};
+
+/**
+ * Computes compact status breakdowns per nesting depth (1..maxLevels, capped at 3)
+ * for rendering layered thin progress bars inside the unified Plan tab header.
+ * Deeper nodes beyond maxLevels are rolled into level `maxLevels` so no task is lost.
+ */
+export function summarizePlanProgressByDepth(
+  plan?: ProjectTaskPlan | null,
+  maxLevels: 1 | 2 | 3 = 3,
+): PlanProgressLevelTier[] {
+  if (!plan || plan.steps.length === 0) return [];
+  const buckets: Record<1 | 2 | 3, {
+    total: number;
+    done: number;
+    inProgress: number;
+    blocked: number;
+    skipped: number;
+    pending: number;
+  }> = {
+    1: { total: 0, done: 0, inProgress: 0, blocked: 0, skipped: 0, pending: 0 },
+    2: { total: 0, done: 0, inProgress: 0, blocked: 0, skipped: 0, pending: 0 },
+    3: { total: 0, done: 0, inProgress: 0, blocked: 0, skipped: 0, pending: 0 },
+  };
+
+  const clampLevel = (depth: number): 1 | 2 | 3 => {
+    const capped = Math.min(Math.max(depth, 1), maxLevels);
+    return capped as 1 | 2 | 3;
+  };
+
+  const addStatus = (level: 1 | 2 | 3, status: PlanStepStatus) => {
+    const b = buckets[level];
+    b.total += 1;
+    if (status === 'done') b.done += 1;
+    else if (status === 'in_progress') b.inProgress += 1;
+    else if (status === 'blocked') b.blocked += 1;
+    else if (status === 'skipped') b.skipped += 1;
+    else b.pending += 1;
+  };
+
+  const walk = (nodes: PlanStep[], depth: number) => {
+    const level = clampLevel(depth);
+    for (const node of nodes) {
+      addStatus(level, node.status);
+      if (node.substeps && node.substeps.length > 0) {
+        const subLevel = clampLevel(depth + 1);
+        for (const sub of node.substeps) {
+          addStatus(subLevel, sub.status);
+        }
+      }
+      if (node.children && node.children.length > 0) {
+        walk(node.children, depth + 1);
+      }
+    }
+  };
+
+  walk(plan.steps, 1);
+
+  const result: PlanProgressLevelTier[] = [];
+  for (const lvl of [1, 2, 3] as const) {
+    if (lvl > maxLevels) break;
+    const b = buckets[lvl];
+    if (b.total === 0) continue;
+    const closed = b.done + b.skipped;
+    result.push({
+      level: lvl,
+      label: LEVEL_TIER_LABELS[lvl],
+      ...b,
+      percent: Math.round((closed / b.total) * 100),
+      donePct: (b.done / b.total) * 100,
+      inProgressPct: (b.inProgress / b.total) * 100,
+      blockedPct: (b.blocked / b.total) * 100,
+      skippedPct: (b.skipped / b.total) * 100,
+    });
+  }
+  return result;
+}
+
 function pickActiveIndex<T extends { status: PlanStepStatus }>(items: T[]): number {
   let idx = items.findIndex((s) => s.status === 'in_progress');
   if (idx === -1) idx = items.findIndex((s) => s.status === 'pending');

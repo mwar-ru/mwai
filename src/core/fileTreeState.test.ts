@@ -1,6 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  collectAllDirPaths,
   createDefaultProjectFileTreeState,
   findFileNodeByPath,
   loadProjectFileTreeState,
@@ -73,5 +74,35 @@ describe('fileTreeState persistence', () => {
     assert.equal(findFileNodeByPath(tree, 'src/App.tsx')?.name, 'App.tsx');
     assert.equal(findFileNodeByPath(tree, 'src\\App.tsx')?.name, 'App.tsx');
     assert.equal(findFileNodeByPath(tree, 'missing.ts'), null);
+  });
+
+  it('collects all nested directory paths recursively for expand-all', () => {
+    const tree: ProjectFileNode[] = [
+      {
+        name: 'src',
+        path: 'src',
+        kind: 'dir',
+        children: [
+          {
+            name: 'components',
+            path: 'src\\components',
+            kind: 'dir',
+            children: [
+              { name: 'TopBar.tsx', path: 'src/components/TopBar.tsx', kind: 'file', language: 'tsx' },
+            ],
+          },
+          { name: 'App.tsx', path: 'src/App.tsx', kind: 'file', language: 'tsx' },
+        ],
+      },
+      {
+        name: 'docs',
+        path: '/docs/',
+        kind: 'dir',
+        children: [],
+      },
+      { name: 'README.md', path: 'README.md', kind: 'file', language: 'markdown' },
+    ];
+    assert.deepEqual(collectAllDirPaths(tree), ['src', 'src/components', 'docs']);
+    assert.deepEqual(collectAllDirPaths([]), []);
   });
 });

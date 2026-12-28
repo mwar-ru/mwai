@@ -4,6 +4,10 @@ import {
   type LayoutPresetsByTier,
   type SplitLayoutNode,
 } from './splitLayout';
+import {
+  sanitizePaneDisplayPrefsMap,
+  type PaneDisplayPrefsMap,
+} from './paneDisplayPrefs';
 
 export type AgentSidePanelTab = 'none' | 'plan' | 'files' | 'terminal' | 'preview' | 'git';
 
@@ -66,6 +70,7 @@ export interface PersistedUiNavState {
   grid2x2ExpandedPanel?: AgentPanelKey | null;
   filesPanelLayoutMode?: FilesPanelLayoutMode;
   filesPanelSplitRatio?: number;
+  paneDisplayPrefs?: PaneDisplayPrefsMap;
   workspaceSplitTree?: SplitLayoutNode;
   layoutPresetsByTier?: LayoutPresetsByTier;
 }
@@ -939,6 +944,12 @@ export function parsePersistedUiNavState(raw: string | null | undefined): Partia
     }
     if (parsed.layoutPresetsByTier && typeof parsed.layoutPresetsByTier === 'object') {
       out.layoutPresetsByTier = sanitizeLayoutPresetsByTier(parsed.layoutPresetsByTier);
+    }
+    if (parsed.paneDisplayPrefs && typeof parsed.paneDisplayPrefs === 'object') {
+      const sanitizedPrefs = sanitizePaneDisplayPrefsMap(parsed.paneDisplayPrefs);
+      if (Object.keys(sanitizedPrefs).length > 0) {
+        out.paneDisplayPrefs = sanitizedPrefs;
+      }
     }
     return out;
   } catch {

@@ -42,8 +42,22 @@ import {
   hasNestedPlanTree,
   resolveActivePlanStepSummary,
   summarizePlanProgress,
+  summarizePlanProgressByDepth,
+  type PlanProgressLevelTier,
 } from '../../core/agentPlan';
 import { useContextMenuBinder } from '../ui/ContextMenu';
+
+export interface PlanHeaderState {
+  hasPlan: boolean;
+  hasActiveNode: boolean;
+  followActiveStep: boolean;
+  expandableCount: number;
+  allExpanded: boolean;
+  historyCount: number;
+  isTreePlan: boolean;
+  progressLevels: PlanProgressLevelTier[];
+  overallPercent: number;
+}
 
 interface AgentPlanPanelProps {
   plan?: ProjectTaskPlan;
@@ -52,6 +66,12 @@ interface AgentPlanPanelProps {
   autonomousEnabled?: boolean;
   autonomousDelaySec?: number;
   onToggleAutonomousEnabled?: (enabled: boolean) => void;
+  hideModeBar?: boolean;
+  viewMode?: 'current' | 'history';
+  onViewModeChange?: (mode: 'current' | 'history') => void;
+  scrollToActiveNonce?: number;
+  toggleExpandAllNonce?: number;
+  onHeaderStateChange?: (state: PlanHeaderState) => void;
   onAddUserComment: (text: string, stepId?: string) => void;
   onUpdateStepStatus: (stepId: string, status: PlanStepStatus) => void;
   onUpdateSubStepStatus?: (stepId: string, subStepId: string, status: PlanStepStatus) => void;
@@ -210,6 +230,12 @@ export function AgentPlanPanel({
   autonomousEnabled = false,
   autonomousDelaySec = 60,
   onToggleAutonomousEnabled,
+  hideModeBar = false,
+  viewMode: controlledViewMode,
+  onViewModeChange,
+  scrollToActiveNonce = 0,
+  toggleExpandAllNonce = 0,
+  onHeaderStateChange,
   onAddUserComment,
   onUpdateStepStatus,
   onUpdateSubStepStatus,
@@ -223,7 +249,12 @@ export function AgentPlanPanel({
   onDeleteHistoryPlan,
   onClearPlanHistory,
 }: AgentPlanPanelProps) {
-  const [viewMode, setViewMode] = useState<'current' | 'history'>('current');
+  const [internalViewMode, setInternalViewMode] = useState<'current' | 'history'>('current');
+  const viewMode = controlledViewMode ?? internalViewMode;
+  const setViewMode = (mode: 'current' | 'history') => {
+    if (onViewModeChange) onViewModeChange(mode);
+    else setInternalViewMode(mode);
+  };
   const [expandedHistoryIds, setExpandedHistoryIds] = useState<Record<string, boolean>>({});
   const [globalReportOpen, setGlobalReportOpen] = useState(true);
 
@@ -275,6 +306,7 @@ export function AgentPlanPanel({
   const [manualStepsText, setManualStepsText] = useState('');
 
   const summary = useMemo(() => summarizePlanProgress(plan), [plan]);
+  const progressLevels = useMemo(() => summarizePlanProgressByDepth(plan, 3), [plan]);
   const activeSummary = useMemo(() => resolveActivePlanStepSummary(plan), [plan]);
   const unreadUserComments = useMemo(() => getUnreadUserPlanComments(plan).length, [plan]);
   const generalComments = useMemo(
@@ -405,14 +437,62 @@ export function AgentPlanPanel({
   const toggleAllExpanded = () => {
     if (allExpanded) {
       setExpandedStepIds({});
+      setRootExpanded(false);
     } else {
       const next: Record<string, boolean> = {};
       for (const id of expandableStepIds) {
         next[id] = true;
       }
       setExpandedStepIds(next);
+      setRootExpanded(true);
     }
   };
+
+  // External triggers from the unified Plan tab header
+  const lastScrollNonceRef = useRef(scrollToActiveNonce);
+  useEffect(() => {
+    if (scrollToActiveNonce > 0 && scrollToActiveNonce !== lastScrollNonceRef.current) {
+      lastScrollNonceRef.current = scrollToActiveNonce;
+      handleManualScrollToActive();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scrollToActiveNonce]);
+
+  const lastExpandNonceRef = useRef(toggleExpandAllNonce);
+  useEffect(() => {
+    if (toggleExpandAllNonce > 0 && toggleExpandAllNonce !== lastExpandNonceRef.current) {
+      lastExpandNonceRef.current = toggleExpandAllNonce;
+      toggleAllExpanded();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [toggleExpandAllNonce]);
+
+  // Report compact header state to the unified tab header
+  const onHeaderStateChangeRef = useRef(onHeaderStateChange);
+  onHeaderStateChangeRef.current = onHeaderStateChange;
+  useEffect(() => {
+    onHeaderStateChangeRef.current?.({
+      hasPlan: Boolean(plan),
+      hasActiveNode: Boolean(activeNodeId),
+      followActiveStep,
+      expandableCount: expandableStepIds.length,
+      allExpanded,
+      historyCount: planHistory.length,
+      isTreePlan,
+      progressLevels,
+      overallPercent: summary.percent,
+    });
+  }, [
+    plan,
+    activeNodeId,
+    followActiveStep,
+    expandableStepIds.length,
+    allExpanded,
+    planHistory.length,
+    isTreePlan,
+    progressLevels,
+    summary.percent,
+  ]);
 
   const openStepComment = (stepId: string) => {
     setSplittingStepId(null);
@@ -566,7 +646,7 @@ export function AgentPlanPanel({
   if (viewMode === 'history') {
     return (
       <div className="flex flex-1 flex-col min-h-0 text-xs" data-testid="agent-plan-history-view">
-        {renderTopModeBar()}
+        {!hideModeBar && renderTopModeBar()}
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-300/70 px-2.5 py-1.5 dark:border-slate-800">
           <div className="text-[0.71875rem] font-semibold text-slate-800 dark:text-slate-200">
             История планов ({planHistory.length})
@@ -728,7 +808,7 @@ export function AgentPlanPanel({
   if (!plan) {
     return (
       <div className="flex flex-1 flex-col min-h-0 text-xs" data-testid="agent-plan-empty">
-        {renderTopModeBar()}
+        {!hideModeBar && renderTopModeBar()}
         <div className="flex flex-1 flex-col min-h-0 overflow-y-auto p-4">
           <div className="my-auto space-y-3 text-center">
             <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl border border-slate-300/80 bg-white/60 text-slate-600 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-300">
@@ -1355,7 +1435,7 @@ export function AgentPlanPanel({
 
   return (
     <div className="flex flex-1 flex-col min-h-0 text-xs" data-testid="agent-plan-panel-body">
-      {renderTopModeBar()}
+      {!hideModeBar && renderTopModeBar()}
 
       {/* Unified scrollable multi-level tree: collapsible root branch + report + questionnaire + steps + comments */}
       <div
@@ -1477,7 +1557,7 @@ export function AgentPlanPanel({
                         : ''}
                     </span>
                   </div>
-                  {expandableStepIds.length > 0 && (
+                  {!hideModeBar && expandableStepIds.length > 0 && (
                     <button
                       type="button"
                       onClick={toggleAllExpanded}

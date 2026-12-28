@@ -12,6 +12,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
+  ChevronsUpDown,
   Code2,
   Columns2,
   Copy,
@@ -19,17 +20,23 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  FileText,
   Folder,
   FolderOpen,
+  FolderTree,
   GitCommitHorizontal,
   Globe,
   GripVertical,
+  History,
   Image as ImageIcon,
+  Layers,
   LayoutGrid,
   ListChecks,
   Loader2,
+  LocateFixed,
   Maximize2,
   MessageSquare,
+  Minus,
   MoreHorizontal,
   MoveLeft,
   MoveRight,
@@ -44,8 +51,10 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Timer,
   Trash2,
   Volume2,
+  WrapText,
   X,
 } from 'lucide-react';
 import type {
@@ -59,7 +68,11 @@ import type {
   SettingsState,
   SlashCommandConfig,
 } from '../../types/mwai';
-import { summarizePlanProgress } from '../../core/agentPlan';
+import {
+  formatCountdownDuration,
+  summarizePlanProgress,
+  summarizePlanProgressByDepth,
+} from '../../core/agentPlan';
 import {
   buildSafeSvgDataUrl,
   classifyProjectAsset,
@@ -73,7 +86,7 @@ import {
   resolvePreviewDemoActionMode,
   type ExternalHtmlDemoCandidate,
 } from '../../core/htmlDemo';
-import { AgentPlanPanel } from './AgentPlanPanel';
+import { AgentPlanPanel, type PlanHeaderState } from './AgentPlanPanel';
 import { AssetImageViewport } from './AssetImageViewport';
 import { GitHistoryPanel } from './GitHistoryPanel';
 import { FileGitPreviewPane } from './FileGitPreviewPane';
@@ -109,13 +122,24 @@ import {
   type WorkspacePaneKind,
 } from '../../core/splitLayout';
 import { partitionRemoteWatchDevices } from '../../core/settingsSync';
+import { SplitAddBottomIcon, SplitAddRightIcon } from '../ui/SplitPaneIcons';
 import {
+  collectAllDirPaths,
   findFileNodeByPath,
   loadProjectFileTreeState,
   normalizeTreePath,
   saveProjectFileTreeState,
   toggleExpandedDirPath,
 } from '../../core/fileTreeState';
+import {
+  DEFAULT_PANE_DISPLAY_PREFS,
+  DEFAULT_PANE_FONT_SIZE_PX,
+  MAX_PANE_FONT_SIZE_PX,
+  MIN_PANE_FONT_SIZE_PX,
+  stepPaneFontSizeFromWheel,
+  type AdjustablePaneKey,
+  type PaneDisplayPrefs,
+} from '../../core/paneDisplayPrefs';
 
 import {
   clampFilesSplitRatio,
@@ -944,6 +968,9 @@ interface AgentSidePanelProps {
   onChangeFilesLayoutMode?: (mode: FilesPanelLayoutMode) => void;
   filesSplitRatio?: number;
   onChangeFilesSplitRatio?: (ratio: number) => void;
+  filesDisplayPrefs?: PaneDisplayPrefs;
+  terminalDisplayPrefs?: PaneDisplayPrefs;
+  onUpdatePaneDisplayPrefs?: (key: AdjustablePaneKey, patch: Partial<PaneDisplayPrefs>) => void;
   widthPx?: number;
   platform: SettingsState['platform'];
   isTauri: boolean;
@@ -1278,6 +1305,9 @@ export function AgentSidePanel({
   onChangeFilesLayoutMode,
   filesSplitRatio,
   onChangeFilesSplitRatio,
+  filesDisplayPrefs,
+  terminalDisplayPrefs,
+  onUpdatePaneDisplayPrefs,
   widthPx,
   platform,
   isTauri,
@@ -1389,12 +1419,77 @@ export function AgentSidePanel({
     if (onChangeFilesSplitRatio) onChangeFilesSplitRatio(clamped);
     else setLocalFilesSplitRatio(clamped);
   };
+  const effectiveFilesDisplayPrefs = filesDisplayPrefs ?? DEFAULT_PANE_DISPLAY_PREFS.files;
+  const effectiveTerminalDisplayPrefs = terminalDisplayPrefs ?? DEFAULT_PANE_DISPLAY_PREFS.terminal;
+  const filesFontSize = effectiveFilesDisplayPrefs.fontSizePx;
+  const filesWordWrap = effectiveFilesDisplayPrefs.wordWrap;
+  const terminalFontSize = effectiveTerminalDisplayPrefs.fontSizePx;
+  const terminalWordWrap = effectiveTerminalDisplayPrefs.wordWrap;
+  const [codePreviewScrollEl, setCodePreviewScrollEl] = useState<HTMLDivElement | null>(null);
+  const [ptyOutputEl, setPtyOutputEl] = useState<HTMLDivElement | null>(null);
+  const filesFontSizeRef = useRef(filesFontSize);
+  const terminalFontSizeRef = useRef(terminalFontSize);
+  const onUpdatePaneDisplayPrefsRef = useRef(onUpdatePaneDisplayPrefs);
+  filesFontSizeRef.current = filesFontSize;
+  terminalFontSizeRef.current = terminalFontSize;
+  onUpdatePaneDisplayPrefsRef.current = onUpdatePaneDisplayPrefs;
+
+  useEffect(() => {
+    if (!codePreviewScrollEl) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      const update = onUpdatePaneDisplayPrefsRef.current;
+      if (!update) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const next = stepPaneFontSizeFromWheel(filesFontSizeRef.current, e.deltaY);
+      if (next !== filesFontSizeRef.current) {
+        update('files', { fontSizePx: next });
+      }
+    };
+    codePreviewScrollEl.addEventListener('wheel', handleWheel, { passive: false });
+    return () => codePreviewScrollEl.removeEventListener('wheel', handleWheel);
+  }, [codePreviewScrollEl]);
+
+  useEffect(() => {
+    if (!ptyOutputEl) return;
+    const handleWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      const update = onUpdatePaneDisplayPrefsRef.current;
+      if (!update) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const next = stepPaneFontSizeFromWheel(terminalFontSizeRef.current, e.deltaY);
+      if (next !== terminalFontSizeRef.current) {
+        update('terminal', { fontSizePx: next });
+      }
+    };
+    ptyOutputEl.addEventListener('wheel', handleWheel, { passive: false });
+    return () => ptyOutputEl.removeEventListener('wheel', handleWheel);
+  }, [ptyOutputEl]);
+
   const panelSectionRef = useRef<HTMLElement | null>(null);
   const [panelWidth, setPanelWidth] = useState<number>(widthPx ?? 420);
   const [panelMenuOpen, setPanelMenuOpen] = useState(false);
   const panelMenuBtnRef = useRef<HTMLButtonElement | null>(null);
   const [panelSwitcherOpen, setPanelSwitcherOpen] = useState(false);
   const panelSwitcherBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [filesLayoutMenuOpen, setFilesLayoutMenuOpen] = useState(false);
+  const filesLayoutBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [planViewMode, setPlanViewMode] = useState<'current' | 'history'>('current');
+  const [planScrollNonce, setPlanScrollNonce] = useState(0);
+  const [planExpandAllNonce, setPlanExpandAllNonce] = useState(0);
+  const [planHeaderState, setPlanHeaderState] = useState<PlanHeaderState>(() => ({
+    hasPlan: Boolean(project.plan),
+    hasActiveNode: false,
+    followActiveStep: true,
+    expandableCount: 0,
+    allExpanded: false,
+    historyCount: project.planHistory?.length ?? 0,
+    isTreePlan: false,
+    progressLevels: summarizePlanProgressByDepth(project.plan, 3),
+    overallPercent: summarizePlanProgress(project.plan).percent,
+  }));
   const filesContainerRef = useRef<HTMLDivElement | null>(null);
   const filesPreviewPaneRef = useRef<HTMLDivElement | null>(null);
   const [filesContainerSize, setFilesContainerSize] = useState<{ w: number; h: number }>({
@@ -1802,10 +1897,22 @@ export function AgentSidePanel({
     });
   };
 
+  const allDirPaths = useMemo(() => collectAllDirPaths(project.files), [project.files]);
+  const allDirsExpanded =
+    allDirPaths.length > 0 && allDirPaths.every((p) => expandedDirs.includes(p));
+
   const handleCollapseAllDirs = () => {
     setExpandedDirs([]);
     saveProjectFileTreeState(fileTreeProjectKey, {
       expandedDirs: [],
+      selectedFilePath: selectedFile?.path ?? null,
+    });
+  };
+
+  const handleExpandAllDirs = () => {
+    setExpandedDirs(allDirPaths);
+    saveProjectFileTreeState(fileTreeProjectKey, {
+      expandedDirs: allDirPaths,
       selectedFilePath: selectedFile?.path ?? null,
     });
   };
@@ -2030,22 +2137,90 @@ export function AgentSidePanel({
   const hasMoveOrderActions = Boolean(onMovePanelOrder && (canMovePrev || canMoveNext));
   const hasMoveRowActions = Boolean(onMovePanelRow && (canMoveRowUp || canMoveRowDown));
   const hasAnyMoveControls = Boolean(onMovePanelOrder || onMovePanelRow || (gridExpandable && onToggleGridExpand));
-  const showInlineFilesLayout = activeTab === 'files' && panelWidth >= 560;
+
+  const planProgressSummary = summarizePlanProgress(project.plan);
+  const planProgressLevels = summarizePlanProgressByDepth(project.plan, 3);
+  const planHistoryCount = project.planHistory?.length ?? planHeaderState.historyCount;
+  const planHasProgress = activeTab === 'plan' && planProgressLevels.length > 0;
+  const planProgressTooltip = planProgressLevels
+    .map(
+      (tier) =>
+        `${tier.label}: ${tier.done + tier.skipped}/${tier.total} (${tier.percent}%)` +
+        (tier.inProgress > 0 ? `, в работе: ${tier.inProgress}` : '') +
+        (tier.blocked > 0 ? `, блокеров: ${tier.blocked}` : ''),
+    )
+    .join('\n');
+  const planLevel1Tier = planProgressLevels.find((t) => t.level === 1);
+
+  const showInlineSplitButtons = Boolean(onSplitPane) && panelWidth >= 220;
+  const showInlineFilesLayoutDropdown = activeTab === 'files' && panelWidth >= 330;
+  const showInlineFilesDirActions = activeTab === 'files' && panelWidth >= 310;
+  const showInlineFilesGitignore =
+    activeTab === 'files' && Boolean(onToggleShowGitignoredFiles) && panelWidth >= 360;
+
+  const showInlinePlanHistory = activeTab === 'plan' && panelWidth >= 300;
+  const showInlinePlanJump =
+    activeTab === 'plan' &&
+    planViewMode === 'current' &&
+    Boolean(project.plan) &&
+    planHeaderState.hasActiveNode &&
+    panelWidth >= 240;
+  const showInlinePlanExpandAll =
+    activeTab === 'plan' &&
+    planViewMode === 'current' &&
+    planHeaderState.expandableCount > 0 &&
+    panelWidth >= 270;
+  const showInlinePlanAutonomous =
+    activeTab === 'plan' && Boolean(onToggleAutonomousPlanExecution) && panelWidth >= 430;
+  const showInlinePlanPercent =
+    activeTab === 'plan' && planHasProgress && planViewMode === 'current' && panelWidth >= 210;
+
   const showInlineArrows =
     activeTab === 'files'
-      ? panelWidth >= (showInlineFilesLayout ? 720 : 380)
-      : panelWidth >= 340;
+      ? panelWidth >= 440
+      : activeTab === 'plan'
+        ? panelWidth >= 470
+        : panelWidth >= 340;
+
+  const hasPlanOverflowItems =
+    activeTab === 'plan' &&
+    (!showInlinePlanHistory ||
+      (planViewMode === 'current' &&
+        Boolean(project.plan) &&
+        planHeaderState.hasActiveNode &&
+        !showInlinePlanJump) ||
+      (planViewMode === 'current' &&
+        planHeaderState.expandableCount > 0 &&
+        !showInlinePlanExpandAll) ||
+      (Boolean(onToggleAutonomousPlanExecution) && !showInlinePlanAutonomous));
+
+  const hasFilesOverflowItems =
+    activeTab === 'files' &&
+    (!showInlineFilesLayoutDropdown ||
+      !showInlineFilesDirActions ||
+      (Boolean(onToggleShowGitignoredFiles) && !showInlineFilesGitignore));
+
+  const hasDisplayOverflowItems =
+    (activeTab === 'files' || activeTab === 'terminal') && Boolean(onUpdatePaneDisplayPrefs);
+
+  const hasSplitOverflowItems = Boolean(onSplitPane) && !showInlineSplitButtons;
+
   const showPanelOverflowMenu =
-    (activeTab === 'files' && !showInlineFilesLayout) ||
+    hasPlanOverflowItems ||
+    hasFilesOverflowItems ||
+    hasDisplayOverflowItems ||
+    hasSplitOverflowItems ||
     (!showInlineArrows && hasAnyMoveControls);
 
   const filesLayoutOptions = [
-    { id: 'auto', label: 'Авто', title: 'Автоматически по размеру блока' },
-    { id: 'horizontal', label: 'Слева', title: 'Дерево слева, просмотр справа', icon: <Columns2 className="h-3 w-3" /> },
-    { id: 'vertical', label: 'Сверху', title: 'Дерево сверху, просмотр снизу', icon: <Rows2 className="h-3 w-3" /> },
-    { id: 'tree', label: 'Дерево', title: 'Только дерево файлов' },
-    { id: 'preview', label: 'Просмотр', title: 'Только просмотр файла' },
+    { id: 'auto', label: 'Авто', title: 'Автоматически по размеру блока', icon: <LayoutGrid className="h-3 w-3 shrink-0" /> },
+    { id: 'horizontal', label: 'Слева', title: 'Дерево слева, просмотр справа', icon: <Columns2 className="h-3 w-3 shrink-0" /> },
+    { id: 'vertical', label: 'Сверху', title: 'Дерево сверху, просмотр снизу', icon: <Rows2 className="h-3 w-3 shrink-0" /> },
+    { id: 'tree', label: 'Дерево', title: 'Только дерево файлов', icon: <FolderTree className="h-3 w-3 shrink-0" /> },
+    { id: 'preview', label: 'Просмотр', title: 'Только просмотр файла', icon: <FileText className="h-3 w-3 shrink-0" /> },
   ] as const;
+  const activeFilesLayoutOption =
+    filesLayoutOptions.find((opt) => opt.id === activeFilesLayoutMode) ?? filesLayoutOptions[0];
 
   const startFilesSplitDrag = (
     axis: 'horizontal' | 'vertical',
@@ -2168,8 +2343,90 @@ export function AgentSidePanel({
       }
     >
       {/* Single-line compact panel header */}
-      <div className="flex h-8 min-h-8 shrink-0 flex-nowrap items-center justify-between gap-1 border-b border-slate-300/70 px-2 text-[0.71875rem] font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100">
-        <div className="flex min-w-0 items-center gap-1.5">
+      <div
+        className="relative flex h-8 min-h-8 shrink-0 flex-nowrap items-center justify-between gap-1 overflow-x-clip border-b border-slate-300/70 px-2 text-[0.71875rem] font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100"
+        title={planHasProgress ? planProgressTooltip : undefined}
+      >
+        {planHasProgress && planLevel1Tier && (
+          <>
+            {/* Subtle full-height Level 1 progress background wash */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 flex overflow-hidden"
+            >
+              {(planLevel1Tier.donePct + planLevel1Tier.skippedPct) > 0 && (
+                <div
+                  style={{ width: `${Math.min(100, planLevel1Tier.donePct + planLevel1Tier.skippedPct)}%` }}
+                  className="h-full bg-emerald-500/[0.08] transition-[width] duration-300 dark:bg-emerald-400/[0.11]"
+                />
+              )}
+              {planLevel1Tier.inProgressPct > 0 && (
+                <div
+                  style={{ width: `${Math.min(100, planLevel1Tier.inProgressPct)}%` }}
+                  className="h-full bg-sky-500/[0.08] transition-[width] duration-300 dark:bg-sky-400/[0.11]"
+                />
+              )}
+              {planLevel1Tier.blockedPct > 0 && (
+                <div
+                  style={{ width: `${Math.min(100, planLevel1Tier.blockedPct)}%` }}
+                  className="h-full bg-amber-500/[0.10] transition-[width] duration-300 dark:bg-amber-400/[0.13]"
+                />
+              )}
+            </div>
+            {/* Ultra-thin stacked progress rail (1..3 levels) flush with header bottom border */}
+            <div
+              data-testid="plan-header-progress"
+              data-levels={planProgressLevels.length}
+              data-overall-percent={planProgressSummary.percent}
+              aria-label={`Прогресс плана: ${planProgressTooltip.replace(/\n/g, '; ')}`}
+              className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col gap-[1px]"
+            >
+              {planProgressLevels.map((tier) => {
+                const heightClass =
+                  tier.level === 1 ? 'h-[2px]' : 'h-[1.5px]';
+                const opacityClass =
+                  tier.level === 1
+                    ? 'opacity-95'
+                    : tier.level === 2
+                      ? 'opacity-80'
+                      : 'opacity-65';
+                return (
+                  <div
+                    key={tier.level}
+                    data-testid={`plan-header-progress-level-${tier.level}`}
+                    className={`flex w-full overflow-hidden bg-slate-400/15 dark:bg-slate-600/25 ${heightClass} ${opacityClass}`}
+                  >
+                    {tier.donePct > 0 && (
+                      <div
+                        style={{ width: `${tier.donePct}%` }}
+                        className="h-full bg-emerald-500 transition-[width] duration-300 dark:bg-emerald-400"
+                      />
+                    )}
+                    {tier.inProgressPct > 0 && (
+                      <div
+                        style={{ width: `${tier.inProgressPct}%` }}
+                        className="h-full bg-sky-500 transition-[width] duration-300 dark:bg-sky-400"
+                      />
+                    )}
+                    {tier.blockedPct > 0 && (
+                      <div
+                        style={{ width: `${tier.blockedPct}%` }}
+                        className="h-full bg-amber-500 transition-[width] duration-300 dark:bg-amber-400"
+                      />
+                    )}
+                    {tier.skippedPct > 0 && (
+                      <div
+                        style={{ width: `${tier.skippedPct}%` }}
+                        className="h-full bg-slate-400/75 transition-[width] duration-300 dark:bg-slate-500/75"
+                      />
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+        <div className="relative z-[1] flex min-w-0 items-center gap-1.5">
           {onChangePanePanel ? (
             <>
               <button
@@ -2253,39 +2510,170 @@ export function AgentSidePanel({
                       : 'HTML-демо'}
             </span>
           )}
-          {showInlineFilesLayout && (
-            <div
-              role="group"
-              aria-label="Расположение дерева файлов и предпросмотра"
-              className="inline-flex shrink-0 flex-nowrap items-center gap-0.5 rounded bg-slate-200/75 p-0.5 text-[0.65625rem] font-medium dark:bg-slate-950/75"
+          {activeTab === 'plan' && showInlinePlanPercent && (
+            <span
+              data-testid="plan-header-percent"
+              className="shrink-0 font-mono text-[0.625rem] font-semibold text-slate-600 tabular-nums dark:text-slate-300"
             >
-              {filesLayoutOptions.map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  data-testid={`files-layout-${opt.id}`}
-                  aria-pressed={activeFilesLayoutMode === opt.id}
-                  onClick={() => {
-                    handleSetFilesLayoutMode(opt.id);
-                    if (opt.id === 'tree') setTightPaneStage('tree');
-                    if (opt.id === 'preview') setTightPaneStage('preview');
-                  }}
-                  title={opt.title}
-                  className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 transition-colors whitespace-nowrap ${
-                    activeFilesLayoutMode === opt.id
-                      ? 'mwai-accent-soft shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                  }`}
-                >
-                  {'icon' in opt ? opt.icon : null}
-                  <span>{opt.label}</span>
-                </button>
-              ))}
+              {planProgressSummary.percent}%
+              {planProgressLevels.length > 1 && (
+                <span className="ml-0.5 text-[0.5625rem] opacity-65">
+                  ·{planProgressLevels.length}у
+                </span>
+              )}
+            </span>
+          )}
+          {activeTab === 'plan' && showInlinePlanHistory && (
+            <div className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-200/75 p-0.5 text-[0.625rem] font-medium dark:bg-slate-950/75">
+              <button
+                type="button"
+                data-testid="plan-tab-current"
+                aria-pressed={planViewMode === 'current'}
+                onClick={() => setPlanViewMode('current')}
+                title="Текущий план"
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors whitespace-nowrap ${
+                  planViewMode === 'current'
+                    ? 'mwai-accent-soft shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                <Layers className="h-2.5 w-2.5 shrink-0" />
+                {panelWidth >= 370 && <span>План</span>}
+              </button>
+              <button
+                type="button"
+                data-testid="plan-tab-history"
+                aria-pressed={planViewMode === 'history'}
+                onClick={() => setPlanViewMode('history')}
+                title={`История планов (${planHistoryCount})`}
+                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors whitespace-nowrap ${
+                  planViewMode === 'history'
+                    ? 'mwai-accent-soft shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                <History className="h-2.5 w-2.5 shrink-0" />
+                {panelWidth >= 370 && <span>История</span>}
+                <span className="font-mono text-[0.59375rem] opacity-75 tabular-nums">
+                  {planHistoryCount}
+                </span>
+              </button>
+            </div>
+          )}
+          {showInlineFilesLayoutDropdown && (
+            <div className="relative shrink-0">
+              <button
+                ref={filesLayoutBtnRef}
+                type="button"
+                data-testid="files-layout-dropdown-btn"
+                aria-haspopup="menu"
+                aria-expanded={filesLayoutMenuOpen}
+                onClick={() => setFilesLayoutMenuOpen((v) => !v)}
+                title={`Вид панели файлов: ${activeFilesLayoutOption.title}`}
+                className="inline-flex items-center gap-1 rounded border border-slate-300/80 bg-white/75 px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-700 transition-colors hover:bg-white dark:border-slate-700/80 dark:bg-slate-800/75 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                {activeFilesLayoutOption.icon}
+                <span>{activeFilesLayoutOption.label}</span>
+                <ChevronDown className="h-2.5 w-2.5 shrink-0 opacity-60" />
+              </button>
+              <PortalPopover
+                open={filesLayoutMenuOpen}
+                anchorEl={filesLayoutBtnRef.current}
+                onClose={() => setFilesLayoutMenuOpen(false)}
+                align="left"
+                role="menu"
+                testId="files-layout-menu"
+                minWidth={172}
+                maxWidth={228}
+                className="mwai-popover w-44 rounded-lg border border-slate-300/90 bg-white/98 p-1 text-[0.71875rem] font-normal shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
+              >
+                {filesLayoutOptions.map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="menuitem"
+                    data-testid={`files-layout-${opt.id}`}
+                    aria-pressed={activeFilesLayoutMode === opt.id}
+                    onClick={() => {
+                      handleSetFilesLayoutMode(opt.id);
+                      if (opt.id === 'tree') setTightPaneStage('tree');
+                      if (opt.id === 'preview') setTightPaneStage('preview');
+                      setFilesLayoutMenuOpen(false);
+                    }}
+                    className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1.5 text-left transition-colors ${
+                      activeFilesLayoutMode === opt.id
+                        ? 'mwai-accent-soft font-medium'
+                        : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {opt.icon}
+                      {opt.label}
+                    </span>
+                    {activeFilesLayoutMode === opt.id && <Check className="h-3 w-3" />}
+                  </button>
+                ))}
+              </PortalPopover>
             </div>
           )}
         </div>
 
-        <div className="flex shrink-0 flex-nowrap items-center gap-0.5">
+        <div className="relative z-[1] flex shrink-0 flex-nowrap items-center gap-0.5">
+          {showInlinePlanJump && (
+            <button
+              type="button"
+              data-testid="plan-scroll-to-active-btn"
+              onClick={() => setPlanScrollNonce((n) => n + 1)}
+              aria-pressed={planHeaderState.followActiveStep}
+              title={
+                planHeaderState.followActiveStep
+                  ? 'Автоподскролл к текущему шагу включён — нажмите, чтобы прокрутить к нему'
+                  : 'Прокрутить к текущему шагу и включить автоподскролл'
+              }
+              aria-label="К текущему шагу"
+              className={`rounded p-1 transition-colors ${
+                planHeaderState.followActiveStep
+                  ? 'mwai-accent-soft'
+                  : 'text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+              }`}
+            >
+              <LocateFixed className="h-3 w-3" />
+            </button>
+          )}
+          {showInlinePlanExpandAll && (
+            <button
+              type="button"
+              data-testid="plan-toggle-expand-all"
+              onClick={() => setPlanExpandAllNonce((n) => n + 1)}
+              aria-pressed={planHeaderState.allExpanded}
+              title={planHeaderState.allExpanded ? 'Свернуть все шаги' : 'Развернуть все шаги'}
+              aria-label={planHeaderState.allExpanded ? 'Свернуть все' : 'Развернуть все'}
+              className="rounded p-1 text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              {planHeaderState.allExpanded ? (
+                <ChevronsDownUp className="h-3 w-3" />
+              ) : (
+                <ChevronsUpDown className="h-3 w-3" />
+              )}
+            </button>
+          )}
+          {showInlinePlanAutonomous && onToggleAutonomousPlanExecution && (
+            <button
+              type="button"
+              data-testid="plan-autonomous-toggle"
+              aria-pressed={autonomousPlanExecution}
+              onClick={() => onToggleAutonomousPlanExecution(!autonomousPlanExecution)}
+              title={`Автоматически запускать следующий шаг плана через ${formatCountdownDuration(autonomousPlanDelaySec)} после завершения`}
+              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors whitespace-nowrap ${
+                autonomousPlanExecution
+                  ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:border-emerald-400/40 dark:bg-emerald-500/18 dark:text-emerald-300'
+                  : 'border-slate-300/80 bg-white/70 text-slate-600 hover:bg-white dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:text-slate-200'
+              }`}
+            >
+              <Timer className="h-2.5 w-2.5 shrink-0" />
+              <span>{autonomousPlanExecution ? 'Авто: вкл' : 'Авто'}</span>
+            </button>
+          )}
           {activeTab === 'files' && (
             <button
               type="button"
@@ -2319,7 +2707,7 @@ export function AgentSidePanel({
               <Search className="h-3 w-3" />
             </button>
           )}
-          {activeTab === 'files' && onToggleShowGitignoredFiles && (
+          {showInlineFilesGitignore && onToggleShowGitignoredFiles && (
             <button
               type="button"
               data-testid="files-toggle-gitignore"
@@ -2342,10 +2730,22 @@ export function AgentSidePanel({
               ) : (
                 <EyeOff className="h-3 w-3 shrink-0" />
               )}
-              {panelWidth >= 400 && <span className="font-mono">.gitignore</span>}
+              {panelWidth >= 460 && <span className="font-mono">.gitignore</span>}
             </button>
           )}
-          {activeTab === 'files' && expandedDirs.length > 0 && (
+          {showInlineFilesDirActions && allDirPaths.length > 0 && !allDirsExpanded && (
+            <button
+              type="button"
+              data-testid="files-expand-all-dirs"
+              onClick={handleExpandAllDirs}
+              title="Развернуть все папки"
+              aria-label="Развернуть все папки"
+              className="rounded p-1 text-slate-600 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <ChevronsUpDown className="h-3 w-3" />
+            </button>
+          )}
+          {showInlineFilesDirActions && expandedDirs.length > 0 && (
             <button
               type="button"
               data-testid="files-collapse-all-dirs"
@@ -2357,7 +2757,7 @@ export function AgentSidePanel({
               <ChevronsDownUp className="h-3 w-3" />
             </button>
           )}
-          {activeTab === 'files' && onRefreshProjectFiles && (
+          {showInlineFilesDirActions && onRefreshProjectFiles && (
             <button
               type="button"
               onClick={onRefreshProjectFiles}
@@ -2798,7 +3198,7 @@ export function AgentSidePanel({
               <Search className="h-3 w-3" />
             </button>
           )}
-          {onSplitPane && (
+          {showInlineSplitButtons && onSplitPane && (
             <>
               <button
                 type="button"
@@ -2813,7 +3213,7 @@ export function AgentSidePanel({
                 aria-label={`Разделить блок ${activeTab} по горизонтали`}
                 className="rounded p-1 text-slate-500 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
               >
-                <Columns2 className="h-3 w-3" />
+                <SplitAddRightIcon className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
@@ -2828,7 +3228,7 @@ export function AgentSidePanel({
                 aria-label={`Разделить блок ${activeTab} по вертикали`}
                 className="rounded p-1 text-slate-500 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
               >
-                <Rows2 className="h-3 w-3" />
+                <SplitAddBottomIcon className="h-3.5 w-3.5" />
               </button>
             </>
           )}
@@ -2945,38 +3345,186 @@ export function AgentSidePanel({
                 maxWidth={240}
                 className="mwai-popover w-52 rounded-lg border border-slate-300/90 bg-white/98 p-1.5 text-[0.71875rem] font-normal shadow-2xl backdrop-blur-md dark:border-slate-700/90 dark:bg-slate-900/98"
               >
-                {activeTab === 'files' && !showInlineFilesLayout && (
+                {hasPlanOverflowItems && (
                   <div className="mb-1 border-b border-slate-200/80 pb-1 dark:border-slate-800">
                     <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
-                      Расположение
+                      План
                     </div>
-                    {filesLayoutOptions.map((opt) => (
+                    {!showInlinePlanHistory && (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="plan-menu-current"
+                          onClick={() => {
+                            setPlanViewMode('current');
+                            setPanelMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
+                            planViewMode === 'current'
+                              ? 'mwai-accent-soft font-medium'
+                              : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            <Layers className="h-3 w-3" />
+                            Текущий план
+                          </span>
+                          {planViewMode === 'current' && <Check className="h-3 w-3" />}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="plan-menu-history"
+                          onClick={() => {
+                            setPlanViewMode('history');
+                            setPanelMenuOpen(false);
+                          }}
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
+                            planViewMode === 'history'
+                              ? 'mwai-accent-soft font-medium'
+                              : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            <History className="h-3 w-3" />
+                            История ({planHistoryCount})
+                          </span>
+                          {planViewMode === 'history' && <Check className="h-3 w-3" />}
+                        </button>
+                      </>
+                    )}
+                    {planViewMode === 'current' &&
+                      Boolean(project.plan) &&
+                      planHeaderState.hasActiveNode &&
+                      !showInlinePlanJump && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="plan-menu-jump-active"
+                          onClick={() => {
+                            setPlanScrollNonce((n) => n + 1);
+                            setPanelMenuOpen(false);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          <LocateFixed className="h-3 w-3" />
+                          <span>К текущему шагу</span>
+                        </button>
+                      )}
+                    {planViewMode === 'current' &&
+                      planHeaderState.expandableCount > 0 &&
+                      !showInlinePlanExpandAll && (
+                        <button
+                          type="button"
+                          role="menuitem"
+                          data-testid="plan-menu-toggle-expand-all"
+                          onClick={() => {
+                            setPlanExpandAllNonce((n) => n + 1);
+                            setPanelMenuOpen(false);
+                          }}
+                          className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                        >
+                          {planHeaderState.allExpanded ? (
+                            <ChevronsDownUp className="h-3 w-3" />
+                          ) : (
+                            <ChevronsUpDown className="h-3 w-3" />
+                          )}
+                          <span>
+                            {planHeaderState.allExpanded ? 'Свернуть все шаги' : 'Развернуть все шаги'}
+                          </span>
+                        </button>
+                      )}
+                    {onToggleAutonomousPlanExecution && !showInlinePlanAutonomous && (
                       <button
-                        key={opt.id}
                         type="button"
-                        role="menuitem"
-                        data-testid={`files-layout-${opt.id}`}
-                        aria-pressed={activeFilesLayoutMode === opt.id}
+                        role="menuitemcheckbox"
+                        aria-checked={autonomousPlanExecution}
+                        data-testid="plan-menu-autonomous-toggle"
                         onClick={() => {
-                          handleSetFilesLayoutMode(opt.id);
-                          if (opt.id === 'tree') setTightPaneStage('tree');
-                          if (opt.id === 'preview') setTightPaneStage('preview');
+                          onToggleAutonomousPlanExecution(!autonomousPlanExecution);
                           setPanelMenuOpen(false);
                         }}
                         className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
-                          activeFilesLayoutMode === opt.id
+                          autonomousPlanExecution
                             ? 'mwai-accent-soft font-medium'
                             : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
                         }`}
                       >
                         <span className="inline-flex items-center gap-1.5">
-                          {'icon' in opt ? opt.icon : <LayoutGrid className="h-3 w-3 opacity-60" />}
-                          {opt.label}
+                          <Timer className="h-3 w-3" />
+                          <span>Автовыполнение</span>
                         </span>
-                        {activeFilesLayoutMode === opt.id && <Check className="h-3 w-3" />}
+                        {autonomousPlanExecution && <Check className="h-3 w-3" />}
                       </button>
-                    ))}
-                    {onToggleShowGitignoredFiles && (
+                    )}
+                    {planHasProgress && (
+                      <div className="mt-1 space-y-1 border-t border-slate-200/70 px-2 pt-1 text-[0.625rem] text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                        {planProgressLevels.map((tier) => (
+                          <div key={tier.level} className="space-y-0.5">
+                            <div className="flex items-center justify-between tabular-nums">
+                              <span>{tier.label}</span>
+                              <span className="font-mono font-medium text-slate-700 dark:text-slate-200">
+                                {tier.done + tier.skipped}/{tier.total} ({tier.percent}%)
+                              </span>
+                            </div>
+                            <div className="flex h-1 w-full overflow-hidden rounded-full bg-slate-300/40 dark:bg-slate-700/60">
+                              {tier.donePct > 0 && (
+                                <div style={{ width: `${tier.donePct}%` }} className="h-full bg-emerald-500 dark:bg-emerald-400" />
+                              )}
+                              {tier.inProgressPct > 0 && (
+                                <div style={{ width: `${tier.inProgressPct}%` }} className="h-full bg-sky-500 dark:bg-sky-400" />
+                              )}
+                              {tier.blockedPct > 0 && (
+                                <div style={{ width: `${tier.blockedPct}%` }} className="h-full bg-amber-500 dark:bg-amber-400" />
+                              )}
+                              {tier.skippedPct > 0 && (
+                                <div style={{ width: `${tier.skippedPct}%` }} className="h-full bg-slate-400/75 dark:bg-slate-500/75" />
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {hasFilesOverflowItems && (
+                  <div className="mb-1 border-b border-slate-200/80 pb-1 dark:border-slate-800">
+                    {!showInlineFilesLayoutDropdown && (
+                      <>
+                        <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
+                          Расположение
+                        </div>
+                        {filesLayoutOptions.map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            role="menuitem"
+                            data-testid={`files-menu-layout-${opt.id}`}
+                            aria-pressed={activeFilesLayoutMode === opt.id}
+                            onClick={() => {
+                              handleSetFilesLayoutMode(opt.id);
+                              if (opt.id === 'tree') setTightPaneStage('tree');
+                              if (opt.id === 'preview') setTightPaneStage('preview');
+                              setPanelMenuOpen(false);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
+                              activeFilesLayoutMode === opt.id
+                                ? 'mwai-accent-soft font-medium'
+                                : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-1.5">
+                              {opt.icon}
+                              {opt.label}
+                            </span>
+                            {activeFilesLayoutMode === opt.id && <Check className="h-3 w-3" />}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                    {onToggleShowGitignoredFiles && !showInlineFilesGitignore && (
                       <button
                         type="button"
                         role="menuitemcheckbox"
@@ -2985,7 +3533,7 @@ export function AgentSidePanel({
                           onToggleShowGitignoredFiles();
                           setPanelMenuOpen(false);
                         }}
-                        className={`mt-1 flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
+                        className={`mt-0.5 flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
                           showGitignoredFiles
                             ? 'mwai-accent-soft font-medium'
                             : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
@@ -3002,6 +3550,184 @@ export function AgentSidePanel({
                         {showGitignoredFiles && <Check className="h-3 w-3" />}
                       </button>
                     )}
+                    {!showInlineFilesDirActions && allDirPaths.length > 0 && !allDirsExpanded && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="files-menu-expand-all-dirs"
+                        onClick={() => {
+                          handleExpandAllDirs();
+                          setPanelMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <ChevronsUpDown className="h-3 w-3" />
+                        <span>Развернуть все папки</span>
+                      </button>
+                    )}
+                    {!showInlineFilesDirActions && expandedDirs.length > 0 && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        data-testid="files-menu-collapse-all-dirs"
+                        onClick={() => {
+                          handleCollapseAllDirs();
+                          setPanelMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <ChevronsDownUp className="h-3 w-3" />
+                        <span>Свернуть все папки</span>
+                      </button>
+                    )}
+                    {!showInlineFilesDirActions && onRefreshProjectFiles && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          onRefreshProjectFiles();
+                          setPanelMenuOpen(false);
+                        }}
+                        className="flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>Обновить дерево</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {hasDisplayOverflowItems &&
+                  onUpdatePaneDisplayPrefs &&
+                  (() => {
+                    const paneKey: AdjustablePaneKey =
+                      activeTab === 'terminal' ? 'terminal' : 'files';
+                    const prefs =
+                      paneKey === 'terminal'
+                        ? effectiveTerminalDisplayPrefs
+                        : effectiveFilesDisplayPrefs;
+                    return (
+                      <div
+                        data-testid={`${paneKey}-display-menu-section`}
+                        className="mb-1 border-b border-slate-200/80 pb-1 dark:border-slate-800"
+                      >
+                        <div className="flex items-center justify-between px-2 py-0.5">
+                          <span className="text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
+                            Отображение
+                          </span>
+                          <span
+                            className="text-[0.59375rem] text-slate-400"
+                            title="Также работает через Ctrl + колёсико мыши над текстом"
+                          >
+                            Ctrl+колесо
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 px-2 py-1">
+                          <span className="text-slate-700 dark:text-slate-200">Шрифт</span>
+                          <div className="inline-flex items-center rounded-md border border-slate-300/80 bg-slate-100/80 p-0.5 dark:border-slate-700 dark:bg-slate-800/80">
+                            <button
+                              type="button"
+                              data-testid={`${paneKey}-font-decrease`}
+                              aria-label="Уменьшить шрифт"
+                              title="Уменьшить размер шрифта (Ctrl+колёсико вниз)"
+                              disabled={prefs.fontSizePx <= MIN_PANE_FONT_SIZE_PX}
+                              onClick={() =>
+                                onUpdatePaneDisplayPrefs(paneKey, {
+                                  fontSizePx: prefs.fontSizePx - 1,
+                                })
+                              }
+                              className="rounded p-0.5 text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+                            >
+                              <Minus className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`${paneKey}-font-reset`}
+                              aria-label="Сбросить размер шрифта по умолчанию"
+                              title={`Сбросить на ${DEFAULT_PANE_FONT_SIZE_PX}px`}
+                              onClick={() =>
+                                onUpdatePaneDisplayPrefs(paneKey, {
+                                  fontSizePx: DEFAULT_PANE_FONT_SIZE_PX,
+                                })
+                              }
+                              className="min-w-[2.5rem] rounded px-1 py-0.5 text-center font-mono text-[0.65625rem] font-semibold tabular-nums text-slate-700 transition-colors hover:bg-slate-200/80 dark:text-slate-200 dark:hover:bg-slate-700"
+                            >
+                              {prefs.fontSizePx}px
+                            </button>
+                            <button
+                              type="button"
+                              data-testid={`${paneKey}-font-increase`}
+                              aria-label="Увеличить шрифт"
+                              title="Увеличить размер шрифта (Ctrl+колёсико вверх)"
+                              disabled={prefs.fontSizePx >= MAX_PANE_FONT_SIZE_PX}
+                              onClick={() =>
+                                onUpdatePaneDisplayPrefs(paneKey, {
+                                  fontSizePx: prefs.fontSizePx + 1,
+                                })
+                              }
+                              className="rounded p-0.5 text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-slate-100"
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          role="menuitemcheckbox"
+                          aria-checked={prefs.wordWrap}
+                          data-testid={`${paneKey}-word-wrap-toggle`}
+                          onClick={() =>
+                            onUpdatePaneDisplayPrefs(paneKey, { wordWrap: !prefs.wordWrap })
+                          }
+                          className={`flex w-full items-center justify-between gap-2 rounded px-2 py-1 text-left transition-colors ${
+                            prefs.wordWrap
+                              ? 'mwai-accent-soft font-medium'
+                              : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-200 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            <WrapText className="h-3 w-3 shrink-0" />
+                            <span>Перенос по словам</span>
+                          </span>
+                          {prefs.wordWrap && <Check className="h-3 w-3 shrink-0" />}
+                        </button>
+                      </div>
+                    );
+                  })()}
+
+                {hasSplitOverflowItems && onSplitPane && (
+                  <div className="mb-1 border-b border-slate-200/80 pb-1 dark:border-slate-800">
+                    <div className="px-2 py-0.5 text-[0.625rem] font-semibold uppercase tracking-wide text-slate-400">
+                      Разделить блок
+                    </div>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!canSplitHorizontal}
+                      data-testid={`panel-menu-split-h-${activeTab}`}
+                      onClick={() => {
+                        onSplitPane('horizontal');
+                        setPanelMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <SplitAddRightIcon className="h-3.5 w-3.5" />
+                      <span>Добавить столбец справа</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={!canSplitVertical}
+                      data-testid={`panel-menu-split-v-${activeTab}`}
+                      onClick={() => {
+                        onSplitPane('vertical');
+                        setPanelMenuOpen(false);
+                      }}
+                      className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-slate-700 hover:bg-slate-200/70 disabled:opacity-40 disabled:pointer-events-none dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <SplitAddBottomIcon className="h-3.5 w-3.5" />
+                      <span>Добавить строку снизу</span>
+                    </button>
                   </div>
                 )}
 
@@ -3127,6 +3853,12 @@ export function AgentSidePanel({
           autonomousEnabled={autonomousPlanExecution}
           autonomousDelaySec={autonomousPlanDelaySec}
           onToggleAutonomousEnabled={onToggleAutonomousPlanExecution}
+          hideModeBar
+          viewMode={planViewMode}
+          onViewModeChange={setPlanViewMode}
+          scrollToActiveNonce={planScrollNonce}
+          toggleExpandAllNonce={planExpandAllNonce}
+          onHeaderStateChange={setPlanHeaderState}
           onAddUserComment={(text, stepId) => onAddPlanComment?.(text, stepId)}
           onUpdateStepStatus={(stepId, status) => onUpdatePlanStepStatus?.(stepId, status)}
           onUpdateSubStepStatus={
@@ -3614,10 +4346,23 @@ export function AgentSidePanel({
                           />
                         </div>
                       ) : (
-                        <div className="flex-1 min-h-0 overflow-auto">
+                        <div
+                          ref={setCodePreviewScrollEl}
+                          data-testid="files-code-preview-scroll"
+                          className={
+                            filesWordWrap
+                              ? 'flex-1 min-h-0 overflow-y-auto overflow-x-hidden'
+                              : 'flex-1 min-h-0 overflow-auto'
+                          }
+                        >
                           <pre
                             data-testid="asset-code-preview"
-                            className="rounded-lg border border-slate-300/80 bg-[#edf2f7] py-2 font-mono text-xs leading-relaxed text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto"
+                            data-font-size={filesFontSize}
+                            data-word-wrap={filesWordWrap ? 'true' : 'false'}
+                            style={{ fontSize: `${filesFontSize}px`, lineHeight: 1.55 }}
+                            className={`rounded-lg border border-slate-300/80 bg-[#edf2f7] py-2 font-mono text-slate-800 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200 ${
+                              filesWordWrap ? 'overflow-x-hidden' : 'min-w-full w-max'
+                            }`}
                           >
                             {highlightedFileLines.map((rowTokens, idx) => {
                               const rawLine = codeRawLines[idx] ?? '';
@@ -3627,11 +4372,20 @@ export function AgentSidePanel({
                                 codeSearchQuery.trim().length > 0 &&
                                 lineStartOrdinal !== undefined;
                               return (
-                                <div key={idx} className="flex px-3">
+                                <div
+                                  key={idx}
+                                  className={filesWordWrap ? 'flex px-3' : 'flex min-w-max px-3'}
+                                >
                                   <span className="mr-3 w-7 shrink-0 select-none text-right text-slate-400 dark:text-slate-600 tabular-nums">
                                     {idx + 1}
                                   </span>
-                                  <span className="whitespace-pre-wrap break-words flex-1 min-w-0">
+                                  <span
+                                    className={
+                                      filesWordWrap
+                                        ? 'whitespace-pre-wrap break-words flex-1 min-w-0'
+                                        : 'whitespace-pre flex-1'
+                                    }
+                                  >
                                     {hasLineSearchHit ? (
                                       splitTextBySearchQuery(
                                         rawLine,
@@ -3813,7 +4567,11 @@ export function AgentSidePanel({
                 </div>
               )}
               <div
+                ref={setPtyOutputEl}
                 data-testid="pty-output-area"
+                data-font-size={terminalFontSize}
+                data-word-wrap={terminalWordWrap ? 'true' : 'false'}
+                style={{ fontSize: `${terminalFontSize}px`, lineHeight: 1.45 }}
                 {...bindContextMenu(() => {
                   const sel = window.getSelection()?.toString() ?? '';
                   const items: ContextMenuItem[] = [];
@@ -3889,7 +4647,11 @@ export function AgentSidePanel({
                   }
                   return { title: 'Терминал (PTY)', items };
                 })}
-                className="flex-1 overflow-y-auto p-3 space-y-1"
+                className={
+                  terminalWordWrap
+                    ? 'flex-1 overflow-y-auto overflow-x-hidden p-3 space-y-1'
+                    : 'flex-1 overflow-auto p-3 space-y-1'
+                }
               >
                 {project.ptyLines.length === 0 ? (
                   <div className="text-slate-600 dark:text-slate-400">
@@ -3916,9 +4678,16 @@ export function AgentSidePanel({
                               ? 'text-rose-700 dark:text-rose-400'
                               : 'text-slate-800 dark:text-slate-200';
                     return (
-                      <div key={i} className={`whitespace-pre-wrap break-words ${toneClass}`}>
+                      <div
+                        key={i}
+                        className={
+                          terminalWordWrap
+                            ? `whitespace-pre-wrap break-words ${toneClass}`
+                            : `whitespace-pre w-max min-w-full ${toneClass}`
+                        }
+                      >
                         {parsed.timestamp && (
-                          <span className="mr-2 select-none text-[0.6875rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                          <span className="mr-2 select-none text-[0.85em] text-slate-500 dark:text-slate-400 tabular-nums">
                             [{parsed.timestamp}]
                           </span>
                         )}

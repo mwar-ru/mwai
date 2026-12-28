@@ -5,6 +5,7 @@ import {
   formatLastReplyDateTime,
   makeScopeActivityKey,
   markScopeUnread,
+  summarizeAllUnreadScopes,
   summarizeUnreadCounts,
 } from './scopeActivity';
 
@@ -24,9 +25,16 @@ test('markScopeUnread, clearScopeUnread, and summarizeUnreadCounts track chat an
   const chatSummary = summarizeUnreadCounts(map, 'chat', ['chat-1']);
   assert.deepEqual(chatSummary, { totalCount: 1, unreadScopes: 1, hasError: false });
 
+  // Multiple unread messages inside proj-mwai still count as 1 unread project + 1 unread chat = 2
+  const combined = summarizeAllUnreadScopes(map, ['chat-1', 'chat-2'], ['proj-mwai', 'proj-other']);
+  assert.deepEqual(combined, { totalCount: 3, unreadScopes: 2, hasError: true });
+
   map = clearScopeUnread(map, 'agent', 'proj-mwai');
   assert.equal(map[makeScopeActivityKey('agent', 'proj-mwai')], undefined);
   assert.equal(map[makeScopeActivityKey('chat', 'chat-1')].count, 1);
+
+  const afterClear = summarizeAllUnreadScopes(map, ['chat-1', 'chat-2'], ['proj-mwai']);
+  assert.deepEqual(afterClear, { totalCount: 1, unreadScopes: 1, hasError: false });
 });
 
 test('formatLastReplyDateTime displays compact date and time for ISO strings and preserves legacy HH:MM', () => {

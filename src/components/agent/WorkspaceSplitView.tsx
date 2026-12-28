@@ -2,17 +2,16 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
-  Columns2,
   FolderOpen,
   GitCommitHorizontal,
   Globe,
   ListChecks,
   MessageSquare,
   RotateCcw,
-  Rows2,
   Terminal,
   X,
 } from 'lucide-react';
+import { SplitAddBottomIcon, SplitAddRightIcon } from '../ui/SplitPaneIcons';
 import {
   canSplitPaneInBounds,
   clampSplitRatioForContainer,
@@ -642,7 +641,7 @@ export function FeedPaneHeaderBar({
           }
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
         >
-          <Columns2 className="h-3 w-3" />
+          <SplitAddRightIcon className="h-3.5 w-3.5" />
           <span className="hidden @[620px]:inline">+ Столбец</span>
         </button>
         <button
@@ -657,7 +656,7 @@ export function FeedPaneHeaderBar({
           }
           className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.65625rem] font-medium text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 disabled:opacity-35 disabled:pointer-events-none dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
         >
-          <Rows2 className="h-3 w-3" />
+          <SplitAddBottomIcon className="h-3.5 w-3.5" />
           <span className="hidden @[620px]:inline">+ Строка</span>
         </button>
         {showReset && onResetLayout && (

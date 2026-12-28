@@ -22,6 +22,7 @@ import {
   markScopeUnread,
   saveScopeLastReplyMap,
   saveScopeUnreadMap,
+  summarizeAllUnreadScopes,
   type ScopeLastReplyMap,
   type ScopeUnreadMap,
 } from './core/scopeActivity';
@@ -61,6 +62,15 @@ import {
   type DesktopLayoutTier,
   type FilesPanelLayoutMode,
 } from './core/uiLayout';
+import {
+  patchPaneDisplayPrefs,
+  resetPaneDisplayPrefs,
+  resolvePaneDisplayPrefs,
+  sanitizePaneDisplayPrefsMap,
+  type AdjustablePaneKey,
+  type PaneDisplayPrefs,
+  type PaneDisplayPrefsMap,
+} from './core/paneDisplayPrefs';
 import {
   MIN_FEED_WIDTH_PX,
   canEnableSplitWorkspace,
@@ -754,6 +764,7 @@ interface PersistedWorkspace {
   layoutPresetsByTier?: LayoutPresetsByTier;
   filesPanelLayoutMode?: FilesPanelLayoutMode;
   filesPanelSplitRatio?: number;
+  paneDisplayPrefs?: PaneDisplayPrefsMap;
   providers: ProviderConfig[];
   selectedProviderId: string;
   selectedModel: string;
@@ -884,6 +895,9 @@ function loadWorkspace(): PersistedWorkspace {
           filesPanelSplitRatio: clampFilesSplitRatio(
             nav.filesPanelSplitRatio ?? parsed.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO,
           ),
+          paneDisplayPrefs: sanitizePaneDisplayPrefsMap(
+            nav.paneDisplayPrefs ?? parsed.paneDisplayPrefs ?? parsed.settings?.paneDisplayPrefs,
+          ),
           providers: finalProviders,
           selectedProviderId: nextSelectedProviderId,
           selectedModel: nextSelectedModel,
@@ -947,6 +961,7 @@ function loadWorkspace(): PersistedWorkspace {
     layoutPresetsByTier: sanitizeLayoutPresetsByTier(nav.layoutPresetsByTier),
     filesPanelLayoutMode: nav.filesPanelLayoutMode ?? 'auto',
     filesPanelSplitRatio: clampFilesSplitRatio(nav.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO),
+    paneDisplayPrefs: sanitizePaneDisplayPrefsMap(nav.paneDisplayPrefs),
     providers: seeded.providers,
     selectedProviderId: POLLINATIONS_PROVIDER_ID,
     selectedModel: POLLINATIONS_DEFAULT_MODEL,
@@ -1253,6 +1268,11 @@ export default function App() {
   const [filesPanelSplitRatio, setFilesPanelSplitRatio] = useState<number>(() =>
     clampFilesSplitRatio(initial.filesPanelSplitRatio ?? DEFAULT_FILES_SPLIT_RATIO),
   );
+  const [paneDisplayPrefs, setPaneDisplayPrefs] = useState<PaneDisplayPrefsMap>(() =>
+    sanitizePaneDisplayPrefsMap(initial.paneDisplayPrefs ?? initial.settings.paneDisplayPrefs),
+  );
+  const paneDisplayPrefsRef = useRef<PaneDisplayPrefsMap>(paneDisplayPrefs);
+  paneDisplayPrefsRef.current = paneDisplayPrefs;
   const [agentSideTab, setAgentSideTab] = useState<AgentSidePanelTab>(() =>
     resolveInitialAgentSideTab(initial.agentSideTabDesktop, initialVertical),
   );
@@ -2023,6 +2043,7 @@ export default function App() {
       layoutPresetsByTier,
       filesPanelLayoutMode,
       filesPanelSplitRatio,
+      paneDisplayPrefs,
     };
     latestUiNavSnapshotRef.current = navPayload;
     uiNavDirtyRef.current = true;
@@ -2046,6 +2067,7 @@ export default function App() {
     layoutPresetsByTier,
     filesPanelLayoutMode,
     filesPanelSplitRatio,
+    paneDisplayPrefs,
   ]);
 
   // Persist full workspace to localStorage (debounced so project edits/streaming/resizing never freeze UI + pagehide flush)
@@ -2065,6 +2087,7 @@ export default function App() {
       layoutPresetsByTier,
       filesPanelLayoutMode,
       filesPanelSplitRatio,
+      paneDisplayPrefs,
       providers,
       selectedProviderId,
       selectedModel,
@@ -2097,6 +2120,7 @@ export default function App() {
     layoutPresetsByTier,
     filesPanelLayoutMode,
     filesPanelSplitRatio,
+    paneDisplayPrefs,
     providers,
     selectedProviderId,
     selectedModel,
@@ -6853,6 +6877,39 @@ export default function App() {
     }));
   }, [workspaceSplitTree]);
 
+  const commitPaneDisplayPrefs = (nextPrefs: PaneDisplayPrefsMap) => {
+    paneDisplayPrefsRef.current = nextPrefs;
+    setPaneDisplayPrefs(nextPrefs);
+    setSettings((prev) => ({
+      ...prev,
+      paneDisplayPrefs: Object.keys(nextPrefs).length > 0 ? nextPrefs : undefined,
+    }));
+  };
+
+  const handleUpdatePaneDisplayPrefs = (
+    key: AdjustablePaneKey,
+    patch: Partial<PaneDisplayPrefs>,
+  ) => {
+    const nextPrefs = patchPaneDisplayPrefs(paneDisplayPrefsRef.current, key, patch);
+    commitPaneDisplayPrefs(nextPrefs);
+  };
+
+  const forgetClosedTabDisplayPrefs = (prevTree: SplitLayoutNode, nextTree: SplitLayoutNode) => {
+    const prevPanels = new Set(collectTreePanels(prevTree));
+    const nextPanels = new Set(collectTreePanels(nextTree));
+    let nextPrefs = paneDisplayPrefsRef.current;
+    let changed = false;
+    for (const key of ['files', 'terminal'] as const) {
+      if (prevPanels.has(key) && !nextPanels.has(key) && nextPrefs[key] !== undefined) {
+        nextPrefs = resetPaneDisplayPrefs(nextPrefs, key);
+        changed = true;
+      }
+    }
+    if (changed) {
+      commitPaneDisplayPrefs(nextPrefs);
+    }
+  };
+
   const handleToggleDesktopPanel = (panel: keyof AgentDesktopPanels) => {
     setWorkspaceSplitTree((prev) => {
       const next = togglePanelInSplitTree(
@@ -6861,6 +6918,7 @@ export default function App() {
         activeWorkspaceTierRef.current === 'cols1' ? 'vertical' : undefined,
       );
       syncDerivedPanelsFromSplitTree(next);
+      forgetClosedTabDisplayPrefs(prev, next);
       return next;
     });
   };
@@ -6893,6 +6951,7 @@ export default function App() {
     setWorkspaceSplitTree((prev) => {
       const next = closePaneNode(prev, leafId);
       syncDerivedPanelsFromSplitTree(next);
+      forgetClosedTabDisplayPrefs(prev, next);
       return next;
     });
   };
@@ -6901,6 +6960,7 @@ export default function App() {
     setWorkspaceSplitTree((prev) => {
       const next = setPanePanel(prev, leafId, panel);
       syncDerivedPanelsFromSplitTree(next);
+      forgetClosedTabDisplayPrefs(prev, next);
       return next;
     });
   };
@@ -18342,6 +18402,17 @@ export default function App() {
         drawerOpen={topbarDrawerOpen}
         onDrawerOpenChange={setTopbarDrawerOpen}
         showSidebarToggleOnDesktop={!sidebarPinned}
+        {...(() => {
+          const summary = summarizeAllUnreadScopes(
+            unreadByScope,
+            chats.map((c) => c.id),
+            projects.map((p) => p.id),
+          );
+          return {
+            sidebarUnreadCount: summary.unreadScopes,
+            sidebarUnreadHasError: summary.hasError,
+          };
+        })()}
         onTriggerSearch={() => triggerContextualSearch()}
         onChangeMode={setMode}
         onToggleSidebar={() => setSidebarMobileOpen((v) => !v)}
@@ -18725,6 +18796,9 @@ export default function App() {
                       onChangeFilesLayoutMode={setFilesPanelLayoutMode}
                       filesSplitRatio={filesPanelSplitRatio}
                       onChangeFilesSplitRatio={setFilesPanelSplitRatio}
+                      filesDisplayPrefs={resolvePaneDisplayPrefs(paneDisplayPrefs, 'files')}
+                      terminalDisplayPrefs={resolvePaneDisplayPrefs(paneDisplayPrefs, 'terminal')}
+                      onUpdatePaneDisplayPrefs={handleUpdatePaneDisplayPrefs}
                       fileTreeSearchOpen={fileTreeSearchOpen}
                       onFileTreeSearchOpenChange={setFileTreeSearchOpen}
                       fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
@@ -19056,6 +19130,9 @@ export default function App() {
                     onChangeFilesLayoutMode={setFilesPanelLayoutMode}
                     filesSplitRatio={filesPanelSplitRatio}
                     onChangeFilesSplitRatio={setFilesPanelSplitRatio}
+                    filesDisplayPrefs={resolvePaneDisplayPrefs(paneDisplayPrefs, 'files')}
+                    terminalDisplayPrefs={resolvePaneDisplayPrefs(paneDisplayPrefs, 'terminal')}
+                    onUpdatePaneDisplayPrefs={handleUpdatePaneDisplayPrefs}
                     fileTreeSearchOpen={fileTreeSearchOpen}
                     onFileTreeSearchOpenChange={setFileTreeSearchOpen}
                     fileTreeSearchFocusNonce={fileTreeSearchFocusNonce}
@@ -19091,7 +19168,16 @@ export default function App() {
                     onOpenDiffInFilesPreview={handleOpenDiffInFilesPreview}
                     onAddSlashCommand={handleAddSlashCommand}
                     onDeleteSlashCommand={handleDeleteSlashCommand}
-                    onClose={() => handleChangeAgentSideTab('none')}
+                    onClose={() => {
+                      if (agentSideTab === 'files' || agentSideTab === 'terminal') {
+                        const nextPrefs = resetPaneDisplayPrefs(
+                          paneDisplayPrefsRef.current,
+                          agentSideTab,
+                        );
+                        commitPaneDisplayPrefs(nextPrefs);
+                      }
+                      handleChangeAgentSideTab('none');
+                    }}
                     onRunPtyCommand={handleRunPtyCommand}
                     onStartPty={handleStartPtySession}
                     onStopPty={handleStopPtySession}

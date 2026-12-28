@@ -5,11 +5,16 @@ import {
   WALLPAPER_OPTIONS,
   buildThemeCssVars,
   buildWallpaperCss,
+  computeCircularHueDistance,
+  computeDistinctSplitHighlightColor,
   computeGradientColor,
   computeRootFontSizePx,
+  contrastRatio,
+  hexToRgb,
   isRandomizedWallpaper,
   normalizeHexColor,
   resolveUiScale,
+  rgbToHsl,
 } from './themeEngine';
 
 test('normalizeHexColor validates short and full hex values', () => {
@@ -288,6 +293,46 @@ test('terminal theme tokens match light/dark theme with subtle distinction and >
       }
     }
   }
+});
+
+test('split-add icon highlight avoids blending with active accent hue and keeps >= 4.5 contrast', () => {
+  const presets = [...ACCENT_PRESETS.map((p) => p.hex), '#0ea5e9', '#10b981', '#f59e0b', '#ec4899'];
+  for (const isDark of [false, true]) {
+    for (const accent of presets) {
+      const vars = buildThemeCssVars({
+        accentColor: accent,
+        accentIntensity: 80,
+        wallpaperIntensity: 50,
+        gradientEnabled: true,
+        isDark,
+      });
+      const splitHex = vars['--mwai-split-add'];
+      const splitBg = vars['--mwai-split-add-bg'];
+      const barBg = vars['--mwai-terminal-bar-bg'];
+
+      assert.match(splitHex, /^#[0-9a-f]{6}$/);
+      assert.ok(splitBg.startsWith('rgba('));
+      assert.ok(
+        contrastRatio(splitHex, barBg) >= 4.5,
+        `split-add ${splitHex} on ${barBg} contrast should be >= 4.5 (accent ${accent}, dark=${isDark})`,
+      );
+
+      const accentHue = rgbToHsl(hexToRgb(accent)).h;
+      const splitHue = rgbToHsl(hexToRgb(splitHex)).h;
+      const gap = computeCircularHueDistance(accentHue, splitHue);
+      assert.ok(
+        gap >= 38,
+        `split-add hue ${splitHue}° too close to accent ${accent} (${accentHue}°), gap=${gap}°`,
+      );
+    }
+  }
+
+  // On default sky-blue theme (#0ea5e9), highlight must shift away from blue
+  const onSky = computeDistinctSplitHighlightColor('#0ea5e9', '#6366f1', '#10182b', true);
+  assert.ok(computeCircularHueDistance(rgbToHsl(hexToRgb(onSky.color)).h, 199) >= 40);
+  // On emerald theme (#10b981), highlight prefers crisp sky-cyan (198°)
+  const onEmerald = computeDistinctSplitHighlightColor('#10b981', '#0ea5e9', '#10182b', true);
+  assert.ok(computeCircularHueDistance(rgbToHsl(hexToRgb(onEmerald.color)).h, 158) >= 40);
 });
 
 

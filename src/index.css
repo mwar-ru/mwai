@@ -22,6 +22,8 @@
     --mwai-accent-soft: rgba(14, 165, 233, 0.16);
     --mwai-accent-border: rgba(14, 165, 233, 0.38);
     --mwai-accent-text: #0369a1;
+    --mwai-split-add: #047857;
+    --mwai-split-add-bg: rgba(16, 185, 129, 0.2);
     --mwai-canvas-bg: #d6e0ec;
     --mwai-chrome-bg: rgba(232, 239, 247, 0.88);
     --mwai-sidebar-bg: rgba(228, 236, 245, 0.90);
@@ -42,6 +44,8 @@
 
   .dark {
     --mwai-accent-text: #38bdf8;
+    --mwai-split-add: #34d399;
+    --mwai-split-add-bg: rgba(52, 211, 153, 0.24);
     --mwai-canvas-bg: #070b14;
     --mwai-chrome-bg: rgba(11, 17, 32, 0.82);
     --mwai-sidebar-bg: rgba(13, 20, 36, 0.84);

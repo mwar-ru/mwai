@@ -719,3 +719,73 @@ test('unblockPlanStepsForExecution and autoAdvancePlanOnWorkActivity clear stuck
   const noop = autoAdvancePlanOnWorkActivity(healed.plan);
   assert.equal(noop.changed, false);
 });
+
+test('summarizePlanProgressByDepth computes up to 3 layered progress tiers and folds deeper levels into tier 3', async () => {
+  const { summarizePlanProgressByDepth } = await import('./agentPlan');
+
+  assert.deepEqual(summarizePlanProgressByDepth(null), []);
+
+  const plan = createProjectPlan({
+    title: 'Миграция',
+    steps: [
+      {
+        title: 'Этап 1',
+        status: 'done',
+        children: [
+          {
+            title: 'Подплан 1.1',
+            status: 'done',
+            substeps: [
+              { title: 'Подшаг 1.1.1', status: 'done' },
+              { title: 'Подшаг 1.1.2', status: 'skipped' },
+            ],
+          },
+        ],
+      },
+      {
+        title: 'Этап 2',
+        status: 'in_progress',
+        children: [
+          {
+            title: 'Подплан 2.1',
+            status: 'in_progress',
+            children: [
+              {
+                title: 'Подшаг 2.1.1',
+                status: 'blocked',
+                children: [{ title: 'Глубокий 2.1.1.1', status: 'blocked' }],
+              },
+            ],
+          },
+          { title: 'Подплан 2.2', status: 'in_progress' },
+        ],
+      },
+    ],
+  });
+
+  const tiers = summarizePlanProgressByDepth(plan, 3);
+  assert.equal(tiers.length, 3);
+
+  assert.equal(tiers[0].level, 1);
+  assert.equal(tiers[0].total, 2);
+  assert.equal(tiers[0].done, 1);
+  assert.equal(tiers[0].blocked, 1);
+  assert.equal(tiers[0].percent, 50);
+
+  assert.equal(tiers[1].level, 2);
+  assert.equal(tiers[1].total, 3);
+  assert.equal(tiers[1].done, 1);
+  assert.equal(tiers[1].blocked, 1);
+  assert.equal(tiers[1].inProgress, 1);
+  assert.equal(tiers[1].percent, 33);
+
+  // Level 3 includes 2 substeps + 1 child + 1 folded level-4 child = 4 items (1 done, 1 skipped, 2 blocked)
+  assert.equal(tiers[2].level, 3);
+  assert.equal(tiers[2].total, 4);
+  assert.equal(tiers[2].done, 1);
+  assert.equal(tiers[2].skipped, 1);
+  assert.equal(tiers[2].blocked, 2);
+  assert.equal(tiers[2].pending, 0);
+  assert.equal(tiers[2].percent, 50);
+});
+

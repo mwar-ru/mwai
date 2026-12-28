@@ -1,4 +1,5 @@
 import type { LayoutPresetsByTier } from '../core/splitLayout';
+import type { PaneDisplayPrefsMap } from '../core/paneDisplayPrefs';
 
 export type AppMode = 'chat' | 'agent';
 export type AgentPolicy = 'auto' | 'plan' | 'build' | 'watch';
@@ -736,6 +737,8 @@ export interface SettingsState {
   defaultGitStorageMode?: 'in_project' | 'separate_dir';
   /** Per-width-breakpoint saved split layouts synced in app config. */
   layoutPresetsByTier?: LayoutPresetsByTier;
+  /** Per-tab font size and word-wrap preferences (files preview, terminal), reset when the tab is closed. */
+  paneDisplayPrefs?: PaneDisplayPrefsMap;
   platformPaths?: Partial<Record<PlatformKind, PlatformPathsConfig>>;
   watchDigestTemplate?: string;
   watchAiAnalysis?: WatchAiAnalysisConfig;

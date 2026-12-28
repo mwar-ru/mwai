@@ -93,6 +93,8 @@ interface TopBarProps {
   drawerOpen?: boolean;
   onDrawerOpenChange?: (open: boolean) => void;
   showSidebarToggleOnDesktop?: boolean;
+  sidebarUnreadCount?: number;
+  sidebarUnreadHasError?: boolean;
   onTriggerSearch?: () => void;
   onChangeMode?: (mode: AppMode) => void;
   onToggleSidebar: () => void;
@@ -125,6 +127,8 @@ export function TopBar({
   drawerOpen,
   onDrawerOpenChange,
   showSidebarToggleOnDesktop = false,
+  sidebarUnreadCount = 0,
+  sidebarUnreadHasError = false,
   onTriggerSearch,
   onChangeMode,
   onToggleSidebar,
@@ -820,13 +824,32 @@ export function TopBar({
               type="button"
               data-testid="sidebar-toggle-button"
               onClick={onToggleSidebar}
-              aria-label="Открыть или скрыть боковую панель"
-              title="Открыть список чатов и проектов"
-              className={`flex h-8 w-8 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/70 ${
+              aria-label={
+                sidebarUnreadCount > 0
+                  ? `Открыть или скрыть боковую панель (непрочитанных: ${sidebarUnreadCount})`
+                  : 'Открыть или скрыть боковую панель'
+              }
+              title={
+                sidebarUnreadCount > 0
+                  ? `Открыть список чатов и проектов (непрочитанных: ${sidebarUnreadCount})`
+                  : 'Открыть список чатов и проектов'
+              }
+              className={`relative flex h-8 w-8 sm:h-7 sm:w-7 shrink-0 items-center justify-center rounded-lg text-slate-600 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/70 ${
                 showSidebarToggleOnDesktop ? '' : 'lg:hidden'
               }`}
             >
               <Menu className="h-4 w-4" />
+              {sidebarUnreadCount > 0 && (
+                <span
+                  data-testid="sidebar-toggle-unread-badge"
+                  aria-label={`Непрочитанных чатов и проектов: ${sidebarUnreadCount}`}
+                  className={`pointer-events-none absolute -top-0.5 -right-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full px-1 text-[0.5625rem] font-bold leading-none tabular-nums text-white shadow-sm ring-1 ring-white dark:ring-slate-950 ${
+                    sidebarUnreadHasError ? 'bg-rose-500' : 'bg-emerald-500'
+                  }`}
+                >
+                  {sidebarUnreadCount > 99 ? '99+' : sidebarUnreadCount}
+                </span>
+              )}
             </button>
 
             {showWordmarkInline && (

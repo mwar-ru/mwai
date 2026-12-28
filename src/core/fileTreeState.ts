@@ -35,6 +35,25 @@ export function toggleExpandedDirPath(expandedDirs: string[], dirPath: string): 
   return Array.from(set).slice(0, MAX_EXPANDED_DIRS_PER_PROJECT);
 }
 
+export function collectAllDirPaths(nodes: ProjectFileNode[]): string[] {
+  const result = new Set<string>();
+  const visit = (list: ProjectFileNode[]) => {
+    for (const node of list) {
+      if (node.kind === 'dir') {
+        const clean = normalizeTreePath(node.path);
+        if (clean) result.add(clean);
+        if (result.size >= MAX_EXPANDED_DIRS_PER_PROJECT) return;
+        if (node.children?.length) {
+          visit(node.children);
+          if (result.size >= MAX_EXPANDED_DIRS_PER_PROJECT) return;
+        }
+      }
+    }
+  };
+  visit(nodes);
+  return Array.from(result);
+}
+
 export function findFileNodeByPath(
   nodes: ProjectFileNode[],
   targetPath: string | null | undefined,
