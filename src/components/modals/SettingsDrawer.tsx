@@ -63,6 +63,7 @@ import {
   countBuiltinTools,
 } from '../../core/builtinToolsCatalog';
 import {
+  BUILTIN_CUSTOM_COMMAND_EXAMPLES,
   getMcpExampleInfo,
   normalizeSlashCommandName,
   resolveCustomSlashCommand,
@@ -886,6 +887,7 @@ export function SettingsDrawer({
   const [newSlashExecutionMode, setNewSlashExecutionMode] =
     useState<SlashCommandExecutionMode>('background');
   const [newSlashError, setNewSlashError] = useState<string | null>(null);
+  const [newSlashExampleHint, setNewSlashExampleHint] = useState<string | null>(null);
 
   // Inline edit state for custom slash / shell commands
   const [editingCmdKey, setEditingCmdKey] = useState<string | null>(null);
@@ -3983,7 +3985,7 @@ export function SettingsDrawer({
                                 Промпт
                               </button>
                             </div>
-                            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                            <div className="grid grid-cols-1 items-start gap-1.5 sm:grid-cols-2">
                               <input
                                 type="text"
                                 value={editCmdName}
@@ -4205,6 +4207,7 @@ export function SettingsDrawer({
                     setNewSlashStartup(false);
                     setNewSlashAgentAccess('always');
                     setNewSlashExecutionMode('background');
+                    setNewSlashExampleHint(null);
                   }}
                   className="space-y-2 rounded-xl border border-dashed border-slate-300 p-3 dark:border-slate-700"
                 >
@@ -4237,7 +4240,42 @@ export function SettingsDrawer({
                       </button>
                     </div>
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <div className="flex flex-wrap items-center gap-1.5 text-[0.65625rem]">
+                    <span className="text-slate-500 dark:text-slate-400">
+                      Готовый пример:
+                    </span>
+                    {BUILTIN_CUSTOM_COMMAND_EXAMPLES.map((ex) => (
+                      <button
+                        key={ex.id}
+                        type="button"
+                        data-testid={`slash-example-${ex.id}`}
+                        onClick={() => {
+                          const existingLower = new Set(
+                            slashCommands.map((c) => c.command.trim().toLowerCase()),
+                          );
+                          let candidate = ex.command;
+                          let idx = 2;
+                          while (existingLower.has(candidate.toLowerCase())) {
+                            candidate = `${ex.command}-${idx}`;
+                            idx += 1;
+                          }
+                          setNewSlashKind(ex.kind);
+                          setNewSlashName(candidate);
+                          setNewSlashDesc(ex.description);
+                          setNewSlashScript(ex.scriptBody);
+                          setNewSlashStartup(false);
+                          setNewSlashAgentAccess(ex.agentAccessMode);
+                          setNewSlashExecutionMode('background');
+                          setNewSlashError(null);
+                          setNewSlashExampleHint(ex.usageHint);
+                        }}
+                        className="rounded-md border border-slate-300/80 bg-white/70 px-2 py-0.5 font-medium text-slate-700 transition hover:border-sky-400 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-300 dark:hover:border-sky-500/70 dark:hover:text-sky-300"
+                      >
+                        {ex.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-2">
                     <input
                       type="text"
                       value={newSlashName}
@@ -4269,6 +4307,20 @@ export function SettingsDrawer({
                     aria-label="Действие или шаблон слэш-команды"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
+                  <div className="text-[0.65625rem] leading-relaxed text-slate-500 dark:text-slate-400">
+                    Аргументы: <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">{'{{args}}'}</code> (обычная подстановка),{' '}
+                    <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">{'{{args_ps}}'}</code> (безопасная строка PowerShell в кавычках),{' '}
+                    <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">{'{{args_sh}}'}</code> (безопасная строка Bash/sh).
+                    Вручную: <code className="font-mono">/имя аргумент</code>; для агента передаётся в <code className="font-mono">&quot;args&quot;</code>.
+                  </div>
+                  {newSlashExampleHint && (
+                    <div
+                      data-testid="slash-example-hint"
+                      className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[0.6875rem] text-sky-800 dark:text-sky-200"
+                    >
+                      {newSlashExampleHint}
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-4">
                     <label className="flex items-center gap-2 text-[0.71875rem] text-slate-700 dark:text-slate-300">
                       <input

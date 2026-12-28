@@ -87,6 +87,100 @@ export function validateSlashCommandDraft(
   return null;
 }
 
+export interface CustomCommandExample {
+  id: string;
+  label: string;
+  command: string;
+  description: string;
+  kind: 'shell' | 'prompt';
+  agentAccessMode: SlashCommandAgentAccess;
+  scriptBody: string;
+  usageHint: string;
+}
+
+export const BUILTIN_CUSTOM_COMMAND_EXAMPLES: CustomCommandExample[] = [
+  {
+    id: 'ext-read-ps',
+    label: 'Чтение папки (PowerShell)',
+    command: '/ext-read',
+    description:
+      'Чтение файлов из внешней папки C:\\Example\\SharedDocs (без аргументов — список относительных путей, с аргументом — относительный или абсолютный путь внутри папки)',
+    kind: 'shell',
+    agentAccessMode: 'always',
+    usageHint: 'После вставки замените C:\\Example\\SharedDocs на свою папку. Проверка: /ext-read и /ext-read docs\\notes.txt',
+    scriptBody: [
+      "$root = [System.IO.Path]::GetFullPath('C:\\Example\\SharedDocs').TrimEnd('\\')",
+      "$arg = ({{args_ps}}).Trim().Trim('\"').Trim(\"'\")",
+      "if (-not (Test-Path -LiteralPath $root -PathType Container)) { Write-Error \"Папка не найдена: $root\"; exit 1 }",
+      "if (-not $arg) {",
+      "  Get-ChildItem -LiteralPath $root -File -Recurse | ForEach-Object { $_.FullName.Substring($root.Length + 1) }",
+      "  exit 0",
+      "}",
+      "$target = if ([System.IO.Path]::IsPathRooted($arg)) { $arg } else { Join-Path $root $arg }",
+      "$full = [System.IO.Path]::GetFullPath($target).TrimEnd('\\')",
+      "$prefix = $root + '\\'",
+      "if (-not $full.Equals($root, [System.StringComparison]::OrdinalIgnoreCase) -and -not $full.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {",
+      "  Write-Error \"Доступ запрещён: путь вне $root\"; exit 1",
+      "}",
+      "if (Test-Path -LiteralPath $full -PathType Container) {",
+      "  Get-ChildItem -LiteralPath $full -File -Recurse | ForEach-Object { $_.FullName.Substring($root.Length + 1) }",
+      "  exit 0",
+      "}",
+      "if (-not (Test-Path -LiteralPath $full -PathType Leaf)) { Write-Error \"Файл не найден: $full\"; exit 1 }",
+      "Get-Content -LiteralPath $full -Raw -Encoding UTF8",
+    ].join('\n'),
+  },
+  {
+    id: 'ext-read-sh',
+    label: 'Чтение папки (Bash / sh)',
+    command: '/ext-read-sh',
+    description:
+      'Чтение файлов из внешней папки /path/to/shared (без аргументов — список относительных путей, с аргументом — относительный или абсолютный путь внутри папки)',
+    kind: 'shell',
+    agentAccessMode: 'always',
+    usageHint: 'После вставки замените /path/to/shared на свою папку. Проверка: /ext-read-sh и /ext-read-sh docs/notes.txt',
+    scriptBody: [
+      "ROOT=\"$(cd '/path/to/shared' 2>/dev/null && pwd -P)\" || { echo \"Папка не найдена: /path/to/shared\" >&2; exit 1; }",
+      "ARG={{args_sh}}",
+      "ARG=\"${ARG#\\\"}\"",
+      "ARG=\"${ARG%\\\"}\"",
+      "if [ -z \"$ARG\" ]; then",
+      "  (cd \"$ROOT\" && find . -type f | sed 's|^\\./||' | sort)",
+      "  exit 0",
+      "fi",
+      "case \"$ARG\" in",
+      "  /*) TARGET=\"$ARG\" ;;",
+      "  *) TARGET=\"$ROOT/$ARG\" ;;",
+      "esac",
+      "FULL=\"$(realpath -m \"$TARGET\" 2>/dev/null || printf '%s' \"$TARGET\")\"",
+      "case \"$FULL\" in",
+      "  \"$ROOT\"|\"$ROOT\"/*) ;;",
+      "  *) echo \"Доступ запрещён: путь вне $ROOT\" >&2; exit 1 ;;",
+      "esac",
+      "if [ -d \"$FULL\" ]; then",
+      "  (cd \"$ROOT\" && find \"$FULL\" -type f | sed \"s|^$ROOT/||\" | sort)",
+      "elif [ -f \"$FULL\" ]; then",
+      "  cat \"$FULL\"",
+      "else",
+      "  echo \"Файл не найден: $FULL\" >&2; exit 1",
+      "fi",
+    ].join('\n'),
+  },
+];
+
+export function escapePowerShellSingleQuoted(value: string): string {
+  return `'${value.replace(/'/g, "''")}'`;
+}
+
+export function escapePosixSingleQuoted(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function slashCommandHasArgsPlaceholder(script?: string | null): boolean {
+  if (!script) return false;
+  return /\{\{\s*(?:args|input|args_ps|args_sh)\s*\}\}/i.test(script);
+}
+
 export function resolveCustomSlashCommand(
   rawText: string,
   commands: SlashCommandConfig[],
@@ -104,7 +198,9 @@ export function resolveCustomSlashCommand(
 
   const expanded = match.script
     .trim()
-    .replace(/\{\{\s*(?:args|input)\s*\}\}/gi, argText);
+    .replace(/\{\{\s*args_ps\s*\}\}/gi, () => escapePowerShellSingleQuoted(argText))
+    .replace(/\{\{\s*args_sh\s*\}\}/gi, () => escapePosixSingleQuoted(argText))
+    .replace(/\{\{\s*(?:args|input)\s*\}\}/gi, () => argText);
 
   if (/^(?:sh|shell|cmd):/i.test(expanded)) {
     const shellCmd = expanded.replace(/^(?:sh|shell|cmd):/i, '').trim();
@@ -358,13 +454,18 @@ export function buildCustomCommandsPromptSection(
       continue;
     }
 
+    const hasArgs = slashCommandHasArgsPlaceholder(cmd.script);
+    const argsCallHint = hasArgs
+      ? `{"command": "${cmd.command}", "args": "опц. аргумент (или пустая строка)"}`
+      : `{"command": "${cmd.command}"}`;
+
     if (access === 'always') {
       alwaysLines.push(
-        `- ${cmd.command} (инструмент): ${cmd.description} — вызывай через project_run_slash_command: {"command": "${cmd.command}", "args": "опц."} (доступен всегда, даже если команды shell отключены)`,
+        `- ${cmd.command} (инструмент${hasArgs ? ', поддерживает args' : ''}): ${cmd.description} — вызывай через project_run_slash_command: ${argsCallHint} (доступен всегда, даже если команды shell отключены)`,
       );
     } else {
       askLines.push(
-        `- ${cmd.command} (shell с разрешения): ${cmd.description} — вызывай через project_run_slash_command: {"command": "${cmd.command}", "args": "опц."} (подчиняется настройке команд shell и правам проекта)`,
+        `- ${cmd.command} (shell с разрешения${hasArgs ? ', поддерживает args' : ''}): ${cmd.description} — вызывай через project_run_slash_command: ${argsCallHint} (подчиняется настройке команд shell и правам проекта)`,
       );
     }
   }

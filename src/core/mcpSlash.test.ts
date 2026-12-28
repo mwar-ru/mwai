@@ -1,8 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  BUILTIN_CUSTOM_COMMAND_EXAMPLES,
   buildCustomCommandsPromptSection,
   buildMcpPromptSection,
+  escapePosixSingleQuoted,
+  escapePowerShellSingleQuoted,
   evaluateAgentSlashCommand,
   getMcpExampleInfo,
   normalizeSlashCommandName,
@@ -12,6 +15,7 @@ import {
   resolveCustomSlashCommand,
   resolveSlashCommandAgentAccess,
   simulatePreviewMcpProbe,
+  slashCommandHasArgsPlaceholder,
   validateMcpServerDraft,
   validateSlashCommandDraft,
 } from './mcpSlash';
@@ -237,6 +241,96 @@ test('resolveSlashCommandAgentAccess and evaluateAgentSlashCommand handle always
   assert.equal(promptRes.decision, 'allow_prompt');
   if (promptRes.decision === 'allow_prompt') {
     assert.equal(promptRes.prompt, 'Проверь авторизацию');
+  }
+});
+
+test('safe arg placeholders escape quotes/dollar signs and built-in examples resolve cleanly', () => {
+  assert.equal(escapePowerShellSingleQuoted("docs\\O'Brien.txt"), "'docs\\O''Brien.txt'");
+  assert.equal(escapePosixSingleQuoted("docs/O'Brien.txt"), "'docs/O'\\''Brien.txt'");
+  assert.equal(slashCommandHasArgsPlaceholder('sh:echo {{args_ps}}'), true);
+  assert.equal(slashCommandHasArgsPlaceholder('sh:echo hi'), false);
+
+  const psEx = BUILTIN_CUSTOM_COMMAND_EXAMPLES.find((e) => e.id === 'ext-read-ps');
+  const shEx = BUILTIN_CUSTOM_COMMAND_EXAMPLES.find((e) => e.id === 'ext-read-sh');
+  assert.ok(psEx && shEx);
+  assert.ok(!psEx.scriptBody.includes('T1-Share'));
+  assert.ok(!psEx.description.includes('T1-Share'));
+
+  const cmds: SlashCommandConfig[] = [
+    {
+      command: psEx.command,
+      description: psEx.description,
+      category: 'custom',
+      agentAccessMode: psEx.agentAccessMode,
+      script: `sh:${psEx.scriptBody}`,
+    },
+    {
+      command: shEx.command,
+      description: shEx.description,
+      category: 'custom',
+      agentAccessMode: shEx.agentAccessMode,
+      script: `sh:${shEx.scriptBody}`,
+    },
+    {
+      command: '/dollar-test',
+      description: 'Проверка знака доллара',
+      category: 'custom',
+      agentAccessMode: 'always',
+      script: 'sh:echo {{args}}',
+    },
+  ];
+
+  // Ensure draft validation accepts both built-in examples
+  assert.equal(
+    validateSlashCommandDraft(
+      { command: psEx.command, description: psEx.description, script: `sh:${psEx.scriptBody}` },
+      [],
+    ),
+    null,
+  );
+  assert.equal(
+    validateSlashCommandDraft(
+      { command: shEx.command, description: shEx.description, script: `sh:${shEx.scriptBody}` },
+      [],
+    ),
+    null,
+  );
+
+  // Prompt explicitly documents args support
+  const prompt = buildCustomCommandsPromptSection(cmds);
+  assert.match(prompt, /\/ext-read.*поддерживает args/);
+  assert.match(prompt, /\/ext-read-sh.*поддерживает args/);
+
+  // Empty args and nested path args expand safely for agent even when global shell is 'off'
+  const emptyRes = evaluateAgentSlashCommand({
+    rawCommand: '/ext-read',
+    rawArgs: '',
+    commands: cmds,
+    policy: 'auto',
+    localShellToolMode: 'off',
+  });
+  assert.equal(emptyRes.decision, 'allow_shell');
+  if (emptyRes.decision === 'allow_shell') {
+    assert.ok(emptyRes.script.includes("('')"));
+  }
+
+  const pathRes = evaluateAgentSlashCommand({
+    rawCommand: '/ext-read',
+    rawArgs: "docs\\O'Brien $1.txt",
+    commands: cmds,
+    policy: 'auto',
+    localShellToolMode: 'off',
+  });
+  assert.equal(pathRes.decision, 'allow_shell');
+  if (pathRes.decision === 'allow_shell') {
+    assert.ok(pathRes.script.includes("('docs\\O''Brien $1.txt')"));
+  }
+
+  // Raw {{args}} does not treat $& or $1 as JS replacement tokens
+  const dollarRes = resolveCustomSlashCommand('/dollar-test price=$& item=$1', cmds);
+  assert.equal(dollarRes?.kind, 'shell');
+  if (dollarRes?.kind === 'shell') {
+    assert.equal(dollarRes.script, 'echo price=$& item=$1');
   }
 });
 
