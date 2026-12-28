@@ -168,6 +168,21 @@ export const BUILTIN_CUSTOM_COMMAND_EXAMPLES: CustomCommandExample[] = [
   },
 ];
 
+export function pickCustomCommandExampleForPlatform(
+  platform?: string | null,
+  userAgent?: string | null,
+): CustomCommandExample {
+  const norm = (platform ?? '').trim().toLowerCase();
+  const isWindows =
+    norm === 'windows' ||
+    ((!norm || norm === 'web') && /win/i.test(userAgent ?? ''));
+  const targetId = isWindows ? 'ext-read-ps' : 'ext-read-sh';
+  return (
+    BUILTIN_CUSTOM_COMMAND_EXAMPLES.find((ex) => ex.id === targetId) ??
+    BUILTIN_CUSTOM_COMMAND_EXAMPLES[1]
+  );
+}
+
 export function escapePowerShellSingleQuoted(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }

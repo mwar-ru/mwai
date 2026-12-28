@@ -63,9 +63,9 @@ import {
   countBuiltinTools,
 } from '../../core/builtinToolsCatalog';
 import {
-  BUILTIN_CUSTOM_COMMAND_EXAMPLES,
   getMcpExampleInfo,
   normalizeSlashCommandName,
+  pickCustomCommandExampleForPlatform,
   resolveCustomSlashCommand,
   resolveSlashCommandAgentAccess,
   validateMcpServerDraft,
@@ -3985,13 +3985,13 @@ export function SettingsDrawer({
                                 Промпт
                               </button>
                             </div>
-                            <div className="grid grid-cols-1 items-start gap-1.5 sm:grid-cols-2">
+                            <div className="flex flex-col gap-2">
                               <input
                                 type="text"
                                 value={editCmdName}
                                 onChange={(e) => setEditCmdName(e.target.value)}
                                 aria-label="Редактировать имя команды"
-                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-950"
                               />
                               <AutoGrowTextarea
                                 minRows={1}
@@ -3999,7 +3999,7 @@ export function SettingsDrawer({
                                 value={editCmdDesc}
                                 onChange={(e) => setEditCmdDesc(e.target.value)}
                                 aria-label="Редактировать описание команды"
-                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs dark:border-slate-700 dark:bg-slate-950"
+                                className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                               />
                             </div>
                             <AutoGrowTextarea
@@ -4229,7 +4229,10 @@ export function SettingsDrawer({
                       </button>
                       <button
                         type="button"
-                        onClick={() => setNewSlashKind('prompt')}
+                        onClick={() => {
+                          setNewSlashKind('prompt');
+                          setNewSlashExampleHint(null);
+                        }}
                         className={`rounded-md px-2 py-0.5 text-[0.6875rem] font-medium ${
                           newSlashKind === 'prompt'
                             ? 'mwai-accent-soft shadow-xs'
@@ -4240,49 +4243,53 @@ export function SettingsDrawer({
                       </button>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5 text-[0.65625rem]">
-                    <span className="text-slate-500 dark:text-slate-400">
-                      Готовый пример:
-                    </span>
-                    {BUILTIN_CUSTOM_COMMAND_EXAMPLES.map((ex) => (
-                      <button
-                        key={ex.id}
-                        type="button"
-                        data-testid={`slash-example-${ex.id}`}
-                        onClick={() => {
-                          const existingLower = new Set(
-                            slashCommands.map((c) => c.command.trim().toLowerCase()),
-                          );
-                          let candidate = ex.command;
-                          let idx = 2;
-                          while (existingLower.has(candidate.toLowerCase())) {
-                            candidate = `${ex.command}-${idx}`;
-                            idx += 1;
-                          }
-                          setNewSlashKind(ex.kind);
-                          setNewSlashName(candidate);
-                          setNewSlashDesc(ex.description);
-                          setNewSlashScript(ex.scriptBody);
-                          setNewSlashStartup(false);
-                          setNewSlashAgentAccess(ex.agentAccessMode);
-                          setNewSlashExecutionMode('background');
-                          setNewSlashError(null);
-                          setNewSlashExampleHint(ex.usageHint);
-                        }}
-                        className="rounded-md border border-slate-300/80 bg-white/70 px-2 py-0.5 font-medium text-slate-700 transition hover:border-sky-400 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-300 dark:hover:border-sky-500/70 dark:hover:text-sky-300"
-                      >
-                        {ex.label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="grid grid-cols-1 items-start gap-2 sm:grid-cols-2">
+                  {newSlashKind === 'shell' &&
+                    (() => {
+                      const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+                      const ex = pickCustomCommandExampleForPlatform(settings.platform, ua);
+                      return (
+                        <div className="flex flex-wrap items-center gap-1.5 text-[0.65625rem]">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            Готовый пример:
+                          </span>
+                          <button
+                            type="button"
+                            data-testid={`slash-example-${ex.id}`}
+                            onClick={() => {
+                              const existingLower = new Set(
+                                slashCommands.map((c) => c.command.trim().toLowerCase()),
+                              );
+                              let candidate = ex.command;
+                              let idx = 2;
+                              while (existingLower.has(candidate.toLowerCase())) {
+                                candidate = `${ex.command}-${idx}`;
+                                idx += 1;
+                              }
+                              setNewSlashKind(ex.kind);
+                              setNewSlashName(candidate);
+                              setNewSlashDesc(ex.description);
+                              setNewSlashScript(ex.scriptBody);
+                              setNewSlashStartup(false);
+                              setNewSlashAgentAccess(ex.agentAccessMode);
+                              setNewSlashExecutionMode('background');
+                              setNewSlashError(null);
+                              setNewSlashExampleHint(ex.usageHint);
+                            }}
+                            className="rounded-md border border-slate-300/80 bg-white/70 px-2 py-0.5 font-medium text-slate-700 transition hover:border-sky-400 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-300 dark:hover:border-sky-500/70 dark:hover:text-sky-300"
+                          >
+                            {ex.label}
+                          </button>
+                        </div>
+                      );
+                    })()}
+                  <div className="flex flex-col gap-2">
                     <input
                       type="text"
                       value={newSlashName}
                       onChange={(e) => setNewSlashName(e.target.value)}
                       placeholder={newSlashKind === 'shell' ? '/tests' : '/review'}
                       aria-label="Имя новой слэш-команды"
-                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                     <AutoGrowTextarea
                       minRows={1}
@@ -4291,7 +4298,7 @@ export function SettingsDrawer({
                       onChange={(e) => setNewSlashDesc(e.target.value)}
                       placeholder="Краткое описание"
                       aria-label="Описание слэш-команды"
-                      className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-900"
                     />
                   </div>
                   <AutoGrowTextarea
@@ -4307,13 +4314,44 @@ export function SettingsDrawer({
                     aria-label="Действие или шаблон слэш-команды"
                     className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
                   />
-                  <div className="text-[0.65625rem] leading-relaxed text-slate-500 dark:text-slate-400">
-                    Аргументы: <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">{'{{args}}'}</code> (обычная подстановка),{' '}
-                    <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">{'{{args_ps}}'}</code> (безопасная строка PowerShell в кавычках),{' '}
-                    <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">{'{{args_sh}}'}</code> (безопасная строка Bash/sh).
-                    Вручную: <code className="font-mono">/имя аргумент</code>; для агента передаётся в <code className="font-mono">&quot;args&quot;</code>.
-                  </div>
-                  {newSlashExampleHint && (
+                  {newSlashKind === 'shell' ? (
+                    (() => {
+                      const ua = typeof navigator !== 'undefined' ? navigator.userAgent : '';
+                      const isPs =
+                        pickCustomCommandExampleForPlatform(settings.platform, ua).id ===
+                        'ext-read-ps';
+                      const safeToken = isPs ? '{{args_ps}}' : '{{args_sh}}';
+                      const safeLabel = isPs ? 'PowerShell' : 'Bash/sh';
+                      return (
+                        <div className="text-[0.65625rem] leading-relaxed text-slate-500 dark:text-slate-400">
+                          Аргументы:{' '}
+                          <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">
+                            {safeToken}
+                          </code>{' '}
+                          (безопасная строка {safeLabel}),{' '}
+                          <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">
+                            {'{{args}}'}
+                          </code>{' '}
+                          (как есть). Вручную: <code className="font-mono">/имя аргумент</code>; для агента — поле{' '}
+                          <code className="font-mono">&quot;args&quot;</code>.
+                        </div>
+                      );
+                    })()
+                  ) : (
+                    <div className="text-[0.65625rem] leading-relaxed text-slate-500 dark:text-slate-400">
+                      Аргументы:{' '}
+                      <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">
+                        {'{{args}}'}
+                      </code>{' '}
+                      или{' '}
+                      <code className="rounded bg-slate-200/70 px-1 py-0.5 font-mono dark:bg-slate-800">
+                        {'{{input}}'}
+                      </code>
+                      . Вручную: <code className="font-mono">/имя текст</code>; для агента — поле{' '}
+                      <code className="font-mono">&quot;args&quot;</code>.
+                    </div>
+                  )}
+                  {newSlashKind === 'shell' && newSlashExampleHint && (
                     <div
                       data-testid="slash-example-hint"
                       className="rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-[0.6875rem] text-sky-800 dark:text-sky-200"
@@ -4321,8 +4359,8 @@ export function SettingsDrawer({
                       {newSlashExampleHint}
                     </div>
                   )}
-                  <div className="flex flex-wrap items-center gap-4">
-                    <label className="flex items-center gap-2 text-[0.71875rem] text-slate-700 dark:text-slate-300">
+                  <div className="flex flex-col gap-2">
+                    <label className="flex w-fit items-center gap-2 text-[0.71875rem] text-slate-700 dark:text-slate-300">
                       <input
                         type="checkbox"
                         checked={newSlashStartup}
@@ -4331,33 +4369,35 @@ export function SettingsDrawer({
                       />
                       Автозапуск при старте
                     </label>
-                    <div className="w-56">
-                      <AnimatedSelect<SlashCommandAgentAccess>
-                        value={newSlashAgentAccess}
-                        onChange={setNewSlashAgentAccess}
-                        ariaLabel="Доступ агента к новой команде"
-                        size="sm"
-                        options={[
-                          { value: 'always', label: 'Агент: всегда (как инструмент)' },
-                          { value: 'ask', label: 'Агент: с разрешения (как shell)' },
-                          { value: 'off', label: 'Агент: только вручную' },
-                        ]}
-                      />
-                    </div>
-                    {newSlashKind === 'shell' && (
-                      <div className="w-48">
-                        <AnimatedSelect<SlashCommandExecutionMode>
-                          value={newSlashExecutionMode}
-                          onChange={setNewSlashExecutionMode}
-                          ariaLabel="Режим выполнения новой команды"
+                    <div className="flex flex-wrap items-center gap-2">
+                      <div className="min-w-[205px] flex-1">
+                        <AnimatedSelect<SlashCommandAgentAccess>
+                          value={newSlashAgentAccess}
+                          onChange={setNewSlashAgentAccess}
+                          ariaLabel="Доступ агента к новой команде"
                           size="sm"
                           options={[
-                            { value: 'background', label: 'В фоне (PTY + ответ в чате)' },
-                            { value: 'terminal', label: 'В терминале (отдельное окно + PTY)' },
+                            { value: 'always', label: 'Агент: всегда (как инструмент)' },
+                            { value: 'ask', label: 'Агент: с разрешения (как shell)' },
+                            { value: 'off', label: 'Агент: только вручную' },
                           ]}
                         />
                       </div>
-                    )}
+                      {newSlashKind === 'shell' && (
+                        <div className="min-w-[190px] flex-1">
+                          <AnimatedSelect<SlashCommandExecutionMode>
+                            value={newSlashExecutionMode}
+                            onChange={setNewSlashExecutionMode}
+                            ariaLabel="Режим выполнения новой команды"
+                            size="sm"
+                            options={[
+                              { value: 'background', label: 'В фоне (PTY + ответ в чате)' },
+                              { value: 'terminal', label: 'В терминале (отдельное окно + PTY)' },
+                            ]}
+                          />
+                        </div>
+                      )}
+                    </div>
                   </div>
                   {newSlashError && (
                     <div className="text-[0.6875rem] text-rose-600 dark:text-rose-400">

@@ -11,6 +11,7 @@ import {
   normalizeSlashCommandName,
   parseMcpAgentToolName,
   parseReasoningEffortArg,
+  pickCustomCommandExampleForPlatform,
   queryLikelyTargetsMcp,
   resolveCustomSlashCommand,
   resolveSlashCommandAgentAccess,
@@ -332,6 +333,14 @@ test('safe arg placeholders escape quotes/dollar signs and built-in examples res
   if (dollarRes?.kind === 'shell') {
     assert.equal(dollarRes.script, 'echo price=$& item=$1');
   }
+
+  // OS detection picks PowerShell on Windows and Bash/sh on all other platforms
+  assert.equal(pickCustomCommandExampleForPlatform('windows').id, 'ext-read-ps');
+  assert.equal(pickCustomCommandExampleForPlatform('linux', 'Mozilla/5.0 (Windows NT 10.0)').id, 'ext-read-sh');
+  assert.equal(pickCustomCommandExampleForPlatform('macos').id, 'ext-read-sh');
+  assert.equal(pickCustomCommandExampleForPlatform('android').id, 'ext-read-sh');
+  assert.equal(pickCustomCommandExampleForPlatform('web', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)').id, 'ext-read-ps');
+  assert.equal(pickCustomCommandExampleForPlatform('web', 'Mozilla/5.0 (X11; Linux x86_64)').id, 'ext-read-sh');
 });
 
 test('buildMcpPromptSection includes parameter hints, description label, and call format when requested', () => {
