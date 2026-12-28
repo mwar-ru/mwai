@@ -11,6 +11,7 @@ export type GuardrailId =
   | 'self_check_guard'
   | 'hallucination_guard'
   | 'reasoning_loop_detector'
+  | 'empty_after_tool'
   | 'stream_error_retry';
 
 export interface SupervisorHistoryEntry {
@@ -186,7 +187,7 @@ export function evaluateStreamCompleteness(params: {
   const looksLikeHeadingOrList = /^(?:#{1,6}\s|[-*+]\s|\d+\.\s|\|)/.test(lastLine);
   const reasoningMentionsTool = Boolean(
     params.reasoning &&
-      /\b(?:git_[a-z_]+|project_[a-z_]+|plan_[a-z_]+|mcp__[a-z0-9_.-]+|tool_call|web_search)\b/i.test(
+      /\b(?:git_[a-z_]+|project_[a-z_]+|plan_[a-z_]+|mcp__[a-z0-9_.-]+|mcp::[a-z0-9_.-]+::[a-z0-9_.:-]+|tool_call|web_search)\b/i.test(
         params.reasoning,
       ),
   );
@@ -480,3 +481,96 @@ export function computeRetryDelayMs(attempt: number): number {
   const clamped = Math.max(1, Math.min(4, attempt));
   return clamped * 1200;
 }
+
+export function evaluateChatNoToolResponse(params: {
+  visibleText: string;
+  rawContent?: string | null;
+  reasoning?: string | null;
+  hasAnyChatTool: boolean;
+  history: SupervisorHistoryEntry[];
+  nudgesUsed: number;
+  maxNudges?: number;
+  promptTemplates?: PromptTemplatesConfig;
+}): SupervisorNudgeDecision {
+  const {
+    visibleText,
+    rawContent,
+    reasoning,
+    hasAnyChatTool,
+    history,
+    nudgesUsed,
+    maxNudges = 3,
+    promptTemplates,
+  } = params;
+
+  const trimmed = visibleText.trim();
+
+  if (nudgesUsed >= maxNudges) {
+    return {
+      shouldContinue: false,
+      escalatedStop: true,
+      issueLabel: `пауза супервизора чата: ${nudgesUsed} попыток без результата`,
+    };
+  }
+
+  // Guard 1: Reasoning text loop inside <think> without an actionable answer or tool call
+  if (detectReasoningTextLoop(reasoning)) {
+    return {
+      shouldContinue: true,
+      guardrail: 'reasoning_loop_detector',
+      issueLabel: 'reasoning loop — смена стратегии',
+      summary:
+        '⚙️ Система: Обнаружено зацикливание рассуждений — запрошено конкретное действие или ответ',
+      nudgePrompt: hasAnyChatTool
+        ? resolvePromptTemplate(promptTemplates, 'reasoningLoopPrompt')
+        : 'Системный супервизор (ReasoningLoopDetector): в рассуждениях обнаружены повторы без прогресса. Прекрати повторять анализ и дай чёткий, прямой ответ на вопрос пользователя по существу.',
+    };
+  }
+
+  // Guard 2: Unparsed or headless tool markup (only when tools are active in chat)
+  if (hasAnyChatTool && hasUnparsedToolMarkup(rawContent)) {
+    return {
+      shouldContinue: true,
+      guardrail: 'unparsed_tool_markup',
+      issueLabel: 'неподдерживаемый формат tool_call — повтор',
+      summary:
+        '⚙️ Система: Обнаружен вызов инструмента в неверной или неполной разметке — запрошен повтор в <tool_call>',
+      nudgePrompt:
+        'В твоём предыдущем ответе был вызов инструмента в неподдерживаемой или неполной разметке (без открывающего тега или корректного имени) — он НЕ выполнился. Повтори нужный вызов строго в формате <tool_call>{"name": "имя_инструмента", "args": {...}}</tool_call> без других XML-обёрток и префиксов.',
+    };
+  }
+
+  // Guard 3: Empty answer after tool execution — force synthesis instead of blank turn
+  if (history.length > 0 && !trimmed) {
+    return {
+      shouldContinue: true,
+      guardrail: 'empty_after_tool',
+      issueLabel: 'пустой ответ после инструмента — повтор',
+      summary:
+        '⚙️ Система: После вызова инструментов модель вернула пустой ответ — запрошен итог',
+      nudgePrompt: hasAnyChatTool
+        ? 'Системный супервизор: предыдущий ответ после выполнения инструментов оказался пустым. Если данных недостаточно — вызови следующий нужный <tool_call>; иначе сформулируй точный, понятный ответ пользователю на русском языке на основе уже полученных данных.'
+        : 'Системный супервизор: предыдущий ответ оказался пустым. Сформулируй понятный и точный ответ на вопрос пользователя.',
+    };
+  }
+
+  // Guard 4: Intent Nudge in chat when tools are available (promises action without calling a tool).
+  // Skip clarifying questions ending in '?' so normal follow-up questions are never harassed.
+  if (
+    hasAnyChatTool &&
+    ((!trimmed && history.length === 0) ||
+      (trimmed.length < 650 && !trimmed.endsWith('?') && INTENT_PROMISE_RE.test(trimmed)))
+  ) {
+    return {
+      shouldContinue: true,
+      guardrail: 'intent_nudge',
+      issueLabel: 'intent nudge — переход к действию',
+      summary:
+        '⚙️ Система: Модель пообещала действие без вызова инструмента — запрошено реальное выполнение',
+      nudgePrompt: resolvePromptTemplate(promptTemplates, 'intentNudgePrompt'),
+    };
+  }
+
+  return { shouldContinue: false };
+}
+

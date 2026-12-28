@@ -321,7 +321,7 @@ export function stripToolCallMarkup(raw: string): string {
 }
 
 const BULLET_TOOL_HEADER_RE =
-  /(^|\n)([ \t]*(?:►|▶|▸)[ \t]*([a-z][a-z0-9_]*_[a-z0-9_]+|mcp__[a-zA-Z0-9_.-]+)[ \t]*(?:\r?\n[ \t]*|[ \t]+))(?=\{)/g;
+  /(^|\n)([ \t]*(?:►|▶|▸)[ \t]*([a-z][a-z0-9_]*_[a-z0-9_]+|mcp__[a-zA-Z0-9_.-]+|mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+)[ \t]*(?:\r?\n[ \t]*|[ \t]+))(?=\{)/g;
 
 function scanBalancedJsonSpan(text: string, braceStart: number): { endIdx: number; truncated: boolean } {
   let depth = 0;
@@ -505,8 +505,9 @@ export function stripThinkBlocks(raw: string): string {
 }
 
 const KNOWN_MWAI_TOOL_NAME_RE =
-  /^(?:(?:plan|project|git|github|memory|watch)_[a-z0-9_]+|web_search|mcp__[a-zA-Z0-9_.-]+)$/i;
-const VALID_BARE_TOOL_NAME_RE = /^[a-z][a-z0-9_.-]{1,80}$/i;
+  /^(?:(?:plan|project|git|github|memory|watch)_[a-z0-9_]+|web_search|generate_document|mcp__[a-zA-Z0-9_.-]+|mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+)$/i;
+const VALID_BARE_TOOL_NAME_RE =
+  /^(?:mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+|[a-z][a-z0-9_.-]{1,120})$/i;
 const ALLOWED_BARE_TOOL_KEYS = new Set(['name', 'args', 'arguments', 'id', 'type']);
 
 function parseToolArgumentsField(rawArgs: unknown): Record<string, unknown> | null {
@@ -679,7 +680,7 @@ function looksLikeTruncatedBareToolTail(
     const afterNameQuote = tail.slice(nameMatch[0].length);
     const nameClosed = afterNameQuote.startsWith('"');
     if (!nameClosed) {
-      return /^(?:plan_|project_|git_|github_|memory_|watch_|web_search|mcp__)/i.test(partialName);
+      return /^(?:plan_|project_|git_|github_|memory_|watch_|web_search|generate_document|mcp__|mcp::)/i.test(partialName);
     }
     if (!VALID_BARE_TOOL_NAME_RE.test(partialName)) return false;
     if (

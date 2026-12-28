@@ -5,6 +5,7 @@ import {
   computeRetryDelayMs,
   detectReasoningTextLoop,
   detectRepeatedToolLoop,
+  evaluateChatNoToolResponse,
   evaluateNoToolResponse,
   hasUnparsedToolMarkup,
   isRetryableStreamError,
@@ -623,3 +624,95 @@ test('unlimited agent runs ignore cumulative total nudge cap but still stop on c
   assert.equal(finiteBudgetStop.escalatedStop, true);
   assert.match(finiteBudgetStop.issueLabel ?? '', /исчерпан бюджет подталкиваний \(24\/24\)/);
 });
+
+test('evaluateChatNoToolResponse protects chat mode from stalls, loops, markup leaks, and empty replies without nagging normal Q&A', () => {
+  // 1. Exact glimmer15-basalt promise stub with tools available -> triggers intent_nudge
+  const promiseDecision = evaluateChatNoToolResponse({
+    visibleText: 'Проверю права доступа и найду самую свежую сделку по дате создания.',
+    rawContent: 'Проверю права доступа и найду самую свежую сделку по дате создания.',
+    hasAnyChatTool: true,
+    history: [],
+    nudgesUsed: 0,
+  });
+  assert.equal(promiseDecision.shouldContinue, true);
+  assert.equal(promiseDecision.guardrail, 'intent_nudge');
+
+  // 2. Normal substantive answer passes through untouched
+  const normalAnswer = evaluateChatNoToolResponse({
+    visibleText: 'Самая новая сделка в CRM — #4521 «Поставка оборудования», создана 28.12.2026.',
+    hasAnyChatTool: true,
+    history: [
+      {
+        stepNumber: 1,
+        toolSignatures: ['mcp::srv::whoami:{}'],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+    ],
+    nudgesUsed: 0,
+  });
+  assert.equal(normalAnswer.shouldContinue, false);
+
+  // 3. Clarifying question ending in '?' does not trigger intent_nudge
+  const clarifyingQuestion = evaluateChatNoToolResponse({
+    visibleText: 'Уточните, пожалуйста, проверить все воронки или только основную?',
+    hasAnyChatTool: true,
+    history: [],
+    nudgesUsed: 0,
+  });
+  assert.equal(clarifyingQuestion.shouldContinue, false);
+
+  // 4. Unparsed/broken tool markup triggers unparsed_tool_markup retry
+  const brokenMarkup = evaluateChatNoToolResponse({
+    visibleText: 'Проверяю.',
+    rawContent: 'Проверяю.<atem:parameter name="id">1</atem:parameter></atem:invoke>',
+    hasAnyChatTool: true,
+    history: [],
+    nudgesUsed: 0,
+  });
+  assert.equal(brokenMarkup.shouldContinue, true);
+  assert.equal(brokenMarkup.guardrail, 'unparsed_tool_markup');
+
+  // 5. Empty response after tool results forces synthesis
+  const emptyAfterTool = evaluateChatNoToolResponse({
+    visibleText: '   ',
+    hasAnyChatTool: true,
+    history: [
+      {
+        stepNumber: 1,
+        toolSignatures: ['mcp::srv::whoami:{}'],
+        hadMutatingFileEdit: false,
+        hadVerificationCommand: false,
+        hadError: false,
+      },
+    ],
+    nudgesUsed: 0,
+  });
+  assert.equal(emptyAfterTool.shouldContinue, true);
+  assert.equal(emptyAfterTool.guardrail, 'empty_after_tool');
+
+  // 6. Reasoning loop triggers even without tools
+  const repeatedLine = 'Мне нужно ещё раз внимательно подумать о том же самом вопросе.';
+  const reasoningLoop = evaluateChatNoToolResponse({
+    visibleText: 'Думаю…',
+    reasoning: Array.from({ length: 8 }, () => repeatedLine).join('\n'),
+    hasAnyChatTool: false,
+    history: [],
+    nudgesUsed: 0,
+  });
+  assert.equal(reasoningLoop.shouldContinue, true);
+  assert.equal(reasoningLoop.guardrail, 'reasoning_loop_detector');
+
+  // 7. Reaching maxNudges escalates cleanly and stops
+  const escalated = evaluateChatNoToolResponse({
+    visibleText: 'Проверю сейчас.',
+    hasAnyChatTool: true,
+    history: [],
+    nudgesUsed: 3,
+    maxNudges: 3,
+  });
+  assert.equal(escalated.shouldContinue, false);
+  assert.equal(escalated.escalatedStop, true);
+});
+

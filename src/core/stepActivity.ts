@@ -157,8 +157,10 @@ export function describeSingleToolCall(tc: ToolCallTrace): string {
         ? 'Модель выполняет веб-поиск'
         : 'Модель выполнила веб-поиск';
   }
-  if (name.startsWith('mcp__')) {
-    const shortMcp = name.replace(/^mcp__/, '').replace(/__/g, ' / ');
+  if (name.startsWith('mcp__') || name.startsWith('mcp::')) {
+    const shortMcp = name.startsWith('mcp::')
+      ? name.replace(/^mcp::/, '').replace(/::/g, ' / ')
+      : name.replace(/^mcp__/, '').replace(/__/g, ' / ');
     return running
       ? `Модель обращается к MCP (${shortMcp})`
       : `Модель получила ответ от MCP (${shortMcp})`;

@@ -287,7 +287,9 @@ import {
 import {
   buildToolCallSignature,
   computeRetryDelayMs,
+  detectReasoningTextLoop,
   detectRepeatedToolLoop,
+  evaluateChatNoToolResponse,
   evaluateNoToolResponse,
   evaluateStreamCompleteness,
   isRetryableStreamError,
@@ -16198,7 +16200,12 @@ export default function App() {
     if (isTauriRuntime() && scopeType === 'chat') {
       const chatRunId = beginScopeRun(scopeType, scopeId, 'Подготовка ответа…');
       void (async () => {
-        const MAX_CHAT_TOOL_STEPS = 6;
+        const MAX_CHAT_TOOL_STEPS = 10;
+        const MAX_CHAT_TRUNCATED_RETRIES = 2;
+        const MAX_CHAT_STREAM_CONTINUATIONS = 2;
+        const MAX_CHAT_STREAM_ERROR_RETRIES = 2;
+        const MAX_CHAT_NO_TOOL_NUDGES = 3;
+        const MAX_CHAT_LOOP_BREAKS = 2;
         try {
           // Ensure enabled HTTP/SSE MCP servers are probed once before constructing the Chat prompt
           const enabledHttpMcp = mcpServersRef.current.filter(
@@ -16438,8 +16445,16 @@ export default function App() {
 
           markScopeRun(scopeType, scopeId, 'Генерация ответа…', chatRunId);
           let retriedChatReasoningEffort = false;
+          let chatTruncatedRetries = 0;
+          let chatStreamContinuationRetries = 0;
+          let chatStreamErrorRetries = 0;
+          let chatConsecutiveNoToolNudges = 0;
+          let chatLoopBreaksUsed = 0;
+          let chatStreamingReasoningLoopStopped = false;
+          const chatSupervisorHistory: SupervisorHistoryEntry[] = [];
           try {
           for (let step = 0; step < MAX_CHAT_TOOL_STEPS; step++) {
+            chatStreamingReasoningLoopStopped = false;
             if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) break;
             markScopeRun(
               scopeType,
@@ -16515,6 +16530,7 @@ export default function App() {
               finalSnap = await new Promise<StreamSnapshot>((resolve) => {
                 let settled = false;
                 let lastChatRepetitionCheckLen = 0;
+                let lastChatReasoningCheckLen = 0;
                 const settleResolve = (val: StreamSnapshot) => {
                   if (settled) return;
                   settled = true;
@@ -16586,6 +16602,28 @@ export default function App() {
                         ),
                       );
                       settleResolve({ ...snap, status: 'done', content: cleaned });
+                      return;
+                    }
+                  }
+
+                  if (
+                    snap.status === 'streaming' &&
+                    snap.reasoning &&
+                    snap.reasoning.length >= 600 &&
+                    snap.reasoning.length - lastChatReasoningCheckLen >= 350
+                  ) {
+                    lastChatReasoningCheckLen = snap.reasoning.length;
+                    if (detectReasoningTextLoop(snap.reasoning)) {
+                      chatStreamingReasoningLoopStopped = true;
+                      void invokeBackend('stop_llm_request', { requestId: nativeReqId }).catch(
+                        () => {},
+                      );
+                      appendLog(
+                        'warn',
+                        'chat::supervisor',
+                        'Автостоп зацикливания рассуждений <think> в чате — запрос смены стратегии',
+                      );
+                      settleResolve({ ...snap, status: 'done' });
                       return;
                     }
                   }
@@ -16710,6 +16748,28 @@ export default function App() {
                     continue;
                   }
                 }
+                if (
+                  chatStreamErrorRetries < MAX_CHAT_STREAM_ERROR_RETRIES &&
+                  step < MAX_CHAT_TOOL_STEPS - 1 &&
+                  isRetryableStreamError(finalSnap.error)
+                ) {
+                  chatStreamErrorRetries += 1;
+                  const delayMs = computeRetryDelayMs(chatStreamErrorRetries);
+                  appendLog(
+                    'warn',
+                    'chat::retry',
+                    `Временный сбой потока LLM (${finalSnap.error}) — повтор #${chatStreamErrorRetries} через ${delayMs} мс`,
+                  );
+                  markScopeRun(
+                    scopeType,
+                    scopeId,
+                    `Повтор после сбоя сети (#${chatStreamErrorRetries})…`,
+                    chatRunId,
+                  );
+                  await new Promise((r) => setTimeout(r, delayMs));
+                  if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) break;
+                  continue;
+                }
                 appendLog('error', 'llm::stream', finalSnap.error);
                 playUiSound('error', settingsRef.current.soundsEnabled);
                 notifyModelOutcome('error', { scopeType, scopeId });
@@ -16717,15 +16777,167 @@ export default function App() {
               }
               break;
             }
+            chatStreamErrorRetries = 0;
 
             const parsedStep = hasAnyChatTool
               ? extractAgentToolCalls(finalSnap.content)
               : { toolCalls: [], visibleText: finalSnap.content, thinking: '', hasTruncatedToolCall: false };
 
-            if (parsedStep.toolCalls.length === 0 || step === MAX_CHAT_TOOL_STEPS - 1) {
-              const finalText = hasAnyChatTool
-                ? stripToolCallMarkup(parsedStep.visibleText || finalSnap.content)
-                : parsedStep.visibleText || finalSnap.content;
+            const cleanChatVisible = hasAnyChatTool
+              ? stripToolCallMarkup(
+                  parsedStep.visibleText.trim() ||
+                    (parsedStep.toolCalls.length > 0 ? '' : finalSnap.content),
+                )
+              : parsedStep.visibleText || finalSnap.content;
+
+            // Chat Guard #1: truncated tool call detection & retry
+            if (hasAnyChatTool && parsedStep.hasTruncatedToolCall && parsedStep.toolCalls.length === 0) {
+              chatTruncatedRetries += 1;
+              appendLog(
+                'warn',
+                'chat::guard',
+                `Сработала защита #${chatTruncatedRetries} (truncated tool call) в чате`,
+              );
+              if (chatTruncatedRetries <= MAX_CHAT_TRUNCATED_RETRIES && step < MAX_CHAT_TOOL_STEPS - 1) {
+                const retryPrompt = renderPromptTemplate(
+                  resolvePromptTemplate(
+                    settingsRef.current.promptTemplates,
+                    'truncatedToolRetryPrompt',
+                  ),
+                  { attempt: String(chatTruncatedRetries) },
+                );
+                updateMessagesForScope(scopeType, scopeId, (prev) =>
+                  prev.map((m) =>
+                    m.id === assistantMsgId
+                      ? {
+                          ...m,
+                          content: cleanChatVisible || 'Вызов инструмента оборвался — повторяю…',
+                          rawContent: finalSnap.content || m.rawContent,
+                          thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
+                          stepIssueLabel: 'truncated tool call — повтор',
+                          toolCalls:
+                            recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                        }
+                      : m,
+                  ),
+                );
+                conversation.push({ role: 'assistant', content: cleanChatVisible || '(вызов инструмента оборвался)' });
+                conversation.push({ role: 'user', content: retryPrompt });
+                markScopeRun(scopeType, scopeId, `Повтор оборванного вызова (#${chatTruncatedRetries})…`, chatRunId);
+                continue;
+              }
+            } else {
+              chatTruncatedRetries = 0;
+            }
+
+            if (parsedStep.toolCalls.length === 0) {
+              // Chat Guard #2: stream completeness (length, stream_eof, unclosed <think>, mid-word cutoff)
+              if (
+                !chatStreamingReasoningLoopStopped &&
+                chatStreamContinuationRetries < MAX_CHAT_STREAM_CONTINUATIONS &&
+                step < MAX_CHAT_TOOL_STEPS - 1
+              ) {
+                const completeness = evaluateStreamCompleteness({
+                  content: cleanChatVisible,
+                  reasoning: parsedStep.thinking || finalSnap.reasoning,
+                  finishReason: finalSnap.usage?.finish_reason,
+                  hasToolCalls: false,
+                  promptTemplates: settingsRef.current.promptTemplates,
+                });
+                if (completeness.isIncomplete && completeness.nudgePrompt) {
+                  chatStreamContinuationRetries += 1;
+                  appendLog(
+                    'warn',
+                    'chat::stream_resume',
+                    `Обрыв вывода в чате (${completeness.reason}) — запрашиваю продолжение #${chatStreamContinuationRetries}`,
+                  );
+                  updateMessagesForScope(scopeType, scopeId, (prev) =>
+                    prev.map((m) =>
+                      m.id === assistantMsgId
+                        ? {
+                            ...m,
+                            content: cleanChatVisible,
+                            rawContent: finalSnap.content || m.rawContent,
+                            thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
+                            stepIssueLabel: completeness.reason || 'stream truncated',
+                            toolCalls:
+                              recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                          }
+                        : m,
+                    ),
+                  );
+                  conversation.push({ role: 'assistant', content: finalSnap.content });
+                  conversation.push({ role: 'user', content: completeness.nudgePrompt });
+                  markScopeRun(
+                    scopeType,
+                    scopeId,
+                    `Продолжение ответа (#${chatStreamContinuationRetries})…`,
+                    chatRunId,
+                  );
+                  continue;
+                }
+              }
+              chatStreamContinuationRetries = 0;
+
+              // Chat Guard #3: reasoning loop, unparsed tool markup, empty answer after tools, intent nudge
+              const chatNudge =
+                step < MAX_CHAT_TOOL_STEPS - 1
+                  ? evaluateChatNoToolResponse({
+                      visibleText: cleanChatVisible,
+                      rawContent: finalSnap.content,
+                      reasoning: parsedStep.thinking || finalSnap.reasoning,
+                      hasAnyChatTool,
+                      history: chatSupervisorHistory,
+                      nudgesUsed: chatConsecutiveNoToolNudges,
+                      maxNudges: MAX_CHAT_NO_TOOL_NUDGES,
+                      promptTemplates: settingsRef.current.promptTemplates,
+                    })
+                  : { shouldContinue: false };
+
+              if (chatNudge.shouldContinue && chatNudge.nudgePrompt) {
+                chatConsecutiveNoToolNudges += 1;
+                appendLog(
+                  'warn',
+                  'chat::supervisor',
+                  `Супервизор чата (${chatNudge.guardrail}) запросил продолжение #${chatConsecutiveNoToolNudges}`,
+                );
+                updateMessagesForScope(scopeType, scopeId, (prev) =>
+                  prev.map((m) =>
+                    m.id === assistantMsgId
+                      ? {
+                          ...m,
+                          content: cleanChatVisible,
+                          rawContent: finalSnap.content || m.rawContent,
+                          thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
+                          stepIssueLabel: chatNudge.issueLabel,
+                          toolCalls:
+                            recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                        }
+                      : m,
+                  ),
+                );
+                conversation.push({
+                  role: 'assistant',
+                  content:
+                    chatNudge.guardrail === 'unparsed_tool_markup'
+                      ? cleanChatVisible || '(попытка вызова инструмента в неверной разметке)'
+                      : chatNudge.guardrail === 'reasoning_loop_detector'
+                        ? cleanChatVisible || '(рассуждения зациклились без вывода ответа или инструмента)'
+                        : finalSnap.content,
+                });
+                conversation.push({ role: 'user', content: chatNudge.nudgePrompt });
+                markScopeRun(
+                  scopeType,
+                  scopeId,
+                  chatNudge.guardrail === 'intent_nudge'
+                    ? 'Переход к вызову инструмента…'
+                    : 'Корректировка ответа…',
+                  chatRunId,
+                );
+                continue;
+              }
+
+              const finalText = cleanChatVisible;
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
                   m.id === assistantMsgId
@@ -16734,6 +16946,9 @@ export default function App() {
                         content: finalText,
                         rawContent: finalSnap.content || m.rawContent,
                         thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
+                        stepIssueLabel: chatNudge.escalatedStop
+                          ? chatNudge.issueLabel
+                          : m.stepIssueLabel,
                         toolCalls:
                           recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
                       }
@@ -16766,9 +16981,37 @@ export default function App() {
               break;
             }
 
-            // Execute requested MCP / web_search tool calls and feed results back to the model
+            // Reset no-tool streak once the model actually invokes tools
+            chatConsecutiveNoToolNudges = 0;
+            chatStreamContinuationRetries = 0;
+
+            if (step === MAX_CHAT_TOOL_STEPS - 1) {
+              const finalText = cleanChatVisible;
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        content: finalText,
+                        rawContent: finalSnap.content || m.rawContent,
+                        thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
+                        stepIssueLabel: 'лимит шагов инструментов в чате',
+                        toolCalls:
+                          recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                      }
+                    : m,
+                ),
+              );
+              break;
+            }
+
+            // Execute requested MCP / web_search / generate_document tool calls and feed results back to the model
             const resultBlocks: string[] = [];
+            const stepToolSignatures: string[] = [];
+            let stepHadError = false;
+            let stepErrorSig: string | undefined;
             for (const tc of parsedStep.toolCalls) {
+              stepToolSignatures.push(buildToolCallSignature(tc.name, tc.args ?? {}));
               if (isScopeRunCancelled(scopeType, scopeId, chatRunId)) break;
               markScopeRun(scopeType, scopeId, `Выполняется ${tc.name}…`, chatRunId);
               const callId = `chat-tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -16918,13 +17161,57 @@ export default function App() {
                 'chat::tool',
                 `${tc.name}: ${execResult.summary}`,
               );
+              if (execResult.status !== 'ok') {
+                stepHadError = true;
+                stepErrorSig = `${tc.name}:${execResult.summary.slice(0, 120)}`;
+              }
               resultBlocks.push(formatToolResultMessage(execResult));
             }
 
-            conversation.push({ role: 'assistant', content: finalSnap.content });
+            const loopCheck = detectRepeatedToolLoop(
+              chatSupervisorHistory,
+              stepToolSignatures,
+              stepErrorSig,
+            );
+            chatSupervisorHistory.push({
+              stepNumber: step + 1,
+              toolSignatures: stepToolSignatures,
+              hadMutatingFileEdit: false,
+              hadVerificationCommand: false,
+              hadError: stepHadError,
+              errorSignature: stepErrorSig,
+            });
+
+            if (parsedStep.hasTruncatedToolCall) {
+              resultBlocks.push(
+                '[СИСТЕМНОЕ ПРИМЕЧАНИЕ]: Последний вызов инструмента в твоём предыдущем ответе оборвался до закрытия тега и НЕ выполнился. Все завершённые вызовы выше выполнены. Если оборванный вызов всё ещё нужен — повтори его полностью.',
+              );
+            }
+
+            conversation.push({
+              role: 'assistant',
+              content: formatCanonicalAssistantToolTurn(
+                parsedStep.visibleText,
+                finalSnap.content,
+                parsedStep.toolCalls,
+              ),
+            });
+            let chatToolFollowUp = `${resultBlocks.join('\n\n')}\n\nИспользуй полученные результаты инструментов выше. Если данных ещё недостаточно для точного ответа — вызови следующий нужный инструмент через <tool_call>{"name": "...", "args": {...}}</tool_call>; если данных достаточно — дай точный, полный ответ пользователю на русском языке.`;
+            if (loopCheck.isLoop && chatLoopBreaksUsed < MAX_CHAT_LOOP_BREAKS) {
+              chatLoopBreaksUsed += 1;
+              appendLog('warn', 'chat::supervisor', `Разорван цикл инструментов в чате: ${loopCheck.reason}`);
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? { ...m, stepIssueLabel: `стоп-цикл #${chatLoopBreaksUsed}` }
+                    : m,
+                ),
+              );
+              chatToolFollowUp = `${resultBlocks.join('\n\n')}\n\n[СИСТЕМНЫЙ СУПЕРВИЗОР — СТОП-ЦИКЛ #${chatLoopBreaksUsed}]: ${loopCheck.reason}. Немедленно смени подход: НЕ повторяй тот же вызов с теми же аргументами. Попробуй другой инструмент/параметры или дай честный, полный ответ на основе уже полученных данных.`;
+            }
             conversation.push({
               role: 'user',
-              content: `${resultBlocks.join('\n\n')}\n\nИспользуй полученные результаты инструментов выше, чтобы точно ответить на вопрос пользователя на русском языке.`,
+              content: chatToolFollowUp,
             });
           }
           } finally {

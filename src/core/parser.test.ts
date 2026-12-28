@@ -553,7 +553,44 @@ test('parseAssistantPayload recovers bare payload-only plan_create JSON (glimmer
   assert.equal(stripToolCallMarkup(safeProse), safeProse);
 });
 
+test('parseAssistantPayload recovers bare JSON and bullet mcp::server::tool calls (glimmer15-basalt chat trace)', () => {
+  const realTrace =
+    '<think>\nCall whoami first.\n</think>\n\n' +
+    'Проверю права доступа и найду самую свежую сделку по дате создания.' +
+    '{"name": "mcp::mcp-1798474837895::whoami", "args": {}}';
 
+  const parsed = parseAssistantPayload(realTrace);
+  assert.equal(parsed.thinking, 'Call whoami first.');
+  assert.equal(
+    parsed.visibleText,
+    'Проверю права доступа и найду самую свежую сделку по дате создания.',
+  );
+  assert.equal(parsed.toolCalls.length, 1);
+  assert.equal(parsed.toolCalls[0].name, 'mcp::mcp-1798474837895::whoami');
+  assert.deepEqual(parsed.toolCalls[0].arguments, {});
+  assert.equal(parsed.toolCalls[0].rawFormat, 'json');
 
+  // Bullet fallback and no-args known MCP tool name also work
+  const bulletTrace = 'Проверяю.\n► mcp::srv-1::analytics_query {"sql": "SELECT 1"}';
+  const bulletParsed = parseAssistantPayload(bulletTrace);
+  assert.equal(bulletParsed.toolCalls.length, 1);
+  assert.equal(bulletParsed.toolCalls[0].name, 'mcp::srv-1::analytics_query');
+  assert.deepEqual(bulletParsed.toolCalls[0].arguments, { sql: 'SELECT 1' });
 
+  const noArgsTrace = 'Проверю.{"name": "mcp::srv-1::whoami"}';
+  const noArgsParsed = parseAssistantPayload(noArgsTrace);
+  assert.equal(noArgsParsed.toolCalls.length, 1);
+  assert.equal(noArgsParsed.toolCalls[0].name, 'mcp::srv-1::whoami');
+  assert.deepEqual(noArgsParsed.toolCalls[0].arguments, {});
 
+  // Truncated streaming bare mcp:: call tail is stripped cleanly
+  assert.equal(
+    stripToolCallMarkup('Проверяю.{"name": "mcp::mcp-1798474837895::who'),
+    'Проверяю.',
+  );
+
+  // Arbitrary colon strings that are not mcp::server::tool must NOT be treated as tool calls
+  const nonTool = 'Пример: {"name": "foo: bar", "args": {}}';
+  assert.equal(parseAssistantPayload(nonTool).toolCalls.length, 0);
+  assert.equal(stripToolCallMarkup(nonTool), nonTool);
+});
