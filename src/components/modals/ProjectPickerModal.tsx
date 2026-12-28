@@ -6,6 +6,13 @@ import {
   normalizeRemoteRepoKey,
   normalizeRemoteRepoSlug,
 } from '../../core/crossAccess';
+import {
+  buildRemoteRepoPlaceholder,
+  ensureGitConnections,
+  formatGitConnectionDisplayName,
+  getDefaultGitConnection,
+  resolveGitConnectionById,
+} from '../../core/gitConnections';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import { normalizeRemoteRepoInput } from '../../core/watchKnowledge';
 import type {
@@ -13,24 +20,29 @@ import type {
   CrossAccessMode,
   CrossProjectAccessConfig,
   CrossProjectScope,
+  GitServiceConnection,
   ProjectSession,
   RemoteGitRepoSummary,
 } from '../../types/mwai';
+import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { PathPickerInput } from '../ui/PathPickerInput';
 
 interface ProjectPickerModalProps {
   open: boolean;
   allProjects?: ProjectSession[];
+  gitConnections?: GitServiceConnection[];
   onClose: () => void;
   onListRemoteUserRepos?: (opts?: {
     query?: string;
     limit?: number;
+    connectionId?: string;
   }) => Promise<RemoteGitRepoSummary[]>;
   onCreateProject: (data: {
     name: string;
     rootPath: string;
     gitDirOverride?: string;
     remoteRepo?: string;
+    gitConnectionId?: string;
     initialPolicy?: AgentPolicy;
     crossAccess?: CrossProjectAccessConfig;
   }) => void;
@@ -39,6 +51,7 @@ interface ProjectPickerModalProps {
 export function ProjectPickerModal({
   open,
   allProjects = [],
+  gitConnections: gitConnectionsProp,
   onClose,
   onListRemoteUserRepos,
   onCreateProject,
@@ -48,6 +61,7 @@ export function ProjectPickerModal({
   const [name, setName] = useState('');
   const [rootPath, setRootPath] = useState('');
   const [remoteRepo, setRemoteRepo] = useState('');
+  const [gitConnectionId, setGitConnectionId] = useState('');
   const [gitDirOverride, setGitDirOverride] = useState('');
   const [watchOnlyMode, setWatchOnlyMode] = useState(false);
   const [managerMode, setManagerMode] = useState(false);
@@ -75,6 +89,18 @@ export function ProjectPickerModal({
   }, [open, mounted]);
 
   if (!mounted) return null;
+
+  const normalizedConnections = ensureGitConnections({ gitConnections: gitConnectionsProp });
+  const defaultConnection = getDefaultGitConnection({ gitConnections: normalizedConnections });
+  const selectedConnection = resolveGitConnectionById(gitConnectionId, {
+    gitConnections: normalizedConnections,
+  });
+  const remotePlaceholder = buildRemoteRepoPlaceholder({
+    connection: selectedConnection,
+    projectName: name,
+    includeUrlHint: true,
+  });
+  const manualRemotePlaceholder = `${selectedConnection.owner || 'owner'}/repo`;
 
   const normalizedRemote = normalizeRemoteRepoInput(remoteRepo);
   const canSubmit =
@@ -192,6 +218,7 @@ export function ProjectPickerModal({
               name: name.trim(),
               rootPath: cleanRoot,
               remoteRepo: normalizedRemote || undefined,
+              gitConnectionId: gitConnectionId.trim() || undefined,
               gitDirOverride: gitDirOverride.trim() || undefined,
               initialPolicy: managerMode
                 ? 'auto'
@@ -205,6 +232,7 @@ export function ProjectPickerModal({
             setName('');
             setRootPath('');
             setRemoteRepo('');
+            setGitConnectionId('');
             setGitDirOverride('');
             setWatchOnlyMode(false);
             setManagerMode(false);
@@ -473,7 +501,7 @@ export function ProjectPickerModal({
                                 addManualRemoteRepo();
                               }
                             }}
-                            placeholder="owner/repo"
+                            placeholder={manualRemotePlaceholder}
                             className="min-w-0 flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
                           />
                           <button
@@ -602,6 +630,30 @@ export function ProjectPickerModal({
             />
           </div>
 
+          {normalizedConnections.length > 1 && (
+            <div>
+              <span className="mb-1 block font-medium text-slate-700 dark:text-slate-300">
+                Git-сервис проекта
+              </span>
+              <AnimatedSelect<string>
+                value={gitConnectionId}
+                onChange={setGitConnectionId}
+                ariaLabel="Выбор Git-сервиса проекта"
+                size="sm"
+                options={[
+                  {
+                    value: '',
+                    label: `По умолчанию · ${formatGitConnectionDisplayName(defaultConnection)}`,
+                  },
+                  ...normalizedConnections.map((c) => ({
+                    value: c.id,
+                    label: formatGitConnectionDisplayName(c),
+                  })),
+                ]}
+              />
+            </div>
+          )}
+
           <div>
             <label
               htmlFor="proj-remote-repo-input"
@@ -623,7 +675,7 @@ export function ProjectPickerModal({
                   if (repoShort) setName(repoShort);
                 }
               }}
-              placeholder="owner/repo или https://github.com/owner/repo"
+              placeholder={remotePlaceholder}
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             />
           </div>

@@ -505,7 +505,7 @@ export function stripThinkBlocks(raw: string): string {
 }
 
 const KNOWN_MWAI_TOOL_NAME_RE =
-  /^(?:(?:plan|project|git|github|memory|watch)_[a-z0-9_]+|web_search|generate_document|mcp__[a-zA-Z0-9_.-]+|mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+)$/i;
+  /^(?:(?:plan|project|git|github|memory|watch)_[a-z0-9_]+|mcp_rule_(?:upsert|delete)|web_search|generate_document|mcp__[a-zA-Z0-9_.-]+|mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+)$/i;
 const VALID_BARE_TOOL_NAME_RE =
   /^(?:mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+|[a-z][a-z0-9_.-]{1,120})$/i;
 const ALLOWED_BARE_TOOL_KEYS = new Set(['name', 'args', 'arguments', 'id', 'type']);

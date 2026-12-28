@@ -1,5 +1,6 @@
 import type {
   ApprovalRequest,
+  McpRuleItem,
   ProjectSession,
   SelfLearningRule,
 } from '../types/mwai';
@@ -17,6 +18,8 @@ export interface RemoteMcpServerConfig {
   enabled: boolean;
   learned_notes?: string | null;
   auth_token?: string | null;
+  auto_learn?: boolean | null;
+  rules?: McpRuleItem[] | null;
 }
 
 export interface RemoteSlashCommandDef {

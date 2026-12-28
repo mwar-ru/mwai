@@ -982,6 +982,8 @@ async fn add_project(
     remote_repo: Option<String>,
     initial_policy: Option<AgentPolicy>,
     cross_access: Option<serde_json::Value>,
+    git_connection_id: Option<String>,
+    extra_remote_targets: Option<Vec<serde_json::Value>>,
 ) -> Result<ProjectEntry, String> {
     let mut guard = state.write().await;
     guard.add_project(
@@ -991,6 +993,8 @@ async fn add_project(
         remote_repo,
         initial_policy,
         cross_access,
+        git_connection_id,
+        extra_remote_targets,
     )
 }
 
@@ -1006,6 +1010,8 @@ async fn update_project(
     description: Option<String>,
     policy: Option<AgentPolicy>,
     cross_access: Option<serde_json::Value>,
+    git_connection_id: Option<String>,
+    extra_remote_targets: Option<Vec<serde_json::Value>>,
 ) -> Result<ProjectEntry, String> {
     let mut guard = state.write().await;
     guard.update_project(
@@ -1017,6 +1023,8 @@ async fn update_project(
         description,
         policy,
         cross_access,
+        git_connection_id,
+        extra_remote_targets,
     )
 }
 
@@ -3340,6 +3348,149 @@ async fn apply_git_identity(
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct VerifyGitConnectionResult {
+    ok: bool,
+    service: String,
+    url: String,
+    owner: Option<String>,
+    summary: String,
+}
+
+#[tauri::command]
+async fn verify_git_connection(
+    git_service: Option<String>,
+    git_service_url: Option<String>,
+    git_service_token: Option<String>,
+) -> Result<VerifyGitConnectionResult, String> {
+    let service_raw = git_service
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let service_url = git_service_url
+        .unwrap_or_default()
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let token = git_service_token.unwrap_or_default().trim().to_string();
+
+    let effective_service = if !service_raw.is_empty() && service_raw != "custom" {
+        service_raw
+    } else {
+        let low = service_url.to_ascii_lowercase();
+        if low.contains("gitlab") {
+            "gitlab".to_string()
+        } else if low.contains("gitea") || low.contains("forgejo") || low.contains("codeberg.org") {
+            "gitea".to_string()
+        } else if low.contains("bitbucket.org") {
+            "bitbucket".to_string()
+        } else {
+            "github".to_string()
+        }
+    };
+
+    let base_url = if !service_url.is_empty() {
+        service_url
+    } else {
+        match effective_service.as_str() {
+            "gitlab" => "https://gitlab.com".to_string(),
+            "gitea" => "https://codeberg.org".to_string(),
+            "bitbucket" => "https://bitbucket.org".to_string(),
+            _ => "https://github.com".to_string(),
+        }
+    };
+
+    if token.is_empty() {
+        return Err("Укажите токен доступа для проверки подключения к Git-сервису.".to_string());
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .user_agent(concat!("mwai/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Ошибка HTTP-клиента проверки Git-сервиса: {e}"))?;
+
+    let (api_url, req) = match effective_service.as_str() {
+        "gitlab" => {
+            let url = format!("{base_url}/api/v4/user");
+            (url.clone(), client.get(url).header("PRIVATE-TOKEN", &token))
+        }
+        "gitea" | "forgejo" => {
+            let url = format!("{base_url}/api/v1/user");
+            (
+                url.clone(),
+                client
+                    .get(url)
+                    .header("Authorization", format!("token {token}")),
+            )
+        }
+        "bitbucket" => {
+            let api_base = if base_url.contains("api.bitbucket.org") {
+                base_url.clone()
+            } else {
+                "https://api.bitbucket.org".to_string()
+            };
+            let url = format!("{api_base}/2.0/user");
+            (url.clone(), client.get(url).bearer_auth(&token))
+        }
+        _ => {
+            let api_base = if base_url == "https://github.com"
+                || base_url == "http://github.com"
+                || base_url.is_empty()
+            {
+                "https://api.github.com".to_string()
+            } else if base_url.contains("api.github.com") {
+                base_url.clone()
+            } else {
+                format!("{base_url}/api/v3")
+            };
+            let url = format!("{api_base}/user");
+            (
+                url.clone(),
+                client
+                    .get(url)
+                    .header("Accept", "application/vnd.github+json")
+                    .bearer_auth(&token),
+            )
+        }
+    };
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Не удалось подключиться к {effective_service} ({api_url}): {e}"))?;
+    if !resp.status().is_success() {
+        let code = resp.status();
+        return Err(format!(
+            "Проверка токена {effective_service} завершилась ошибкой HTTP {code}. Проверьте токен, права доступа (scopes) и URL сервиса."
+        ));
+    }
+
+    let user_json: serde_json::Value = resp.json().await.unwrap_or_default();
+    let owner = user_json
+        .get("login")
+        .or_else(|| user_json.get("username"))
+        .or_else(|| user_json.get("nickname"))
+        .or_else(|| user_json.get("display_name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let summary = match &owner {
+        Some(login) => format!("Подключение к {effective_service} подтверждено: {login}"),
+        None => format!("Подключение к {effective_service} подтверждено"),
+    };
+
+    Ok(VerifyGitConnectionResult {
+        ok: true,
+        service: effective_service,
+        url: base_url,
+        owner,
+        summary,
+    })
+}
+
 #[tauri::command]
 async fn list_user_git_repos(
     git_service: Option<String>,
@@ -3994,6 +4145,7 @@ pub fn run() {
             list_sync_settings_backups,
             restore_sync_settings_backup,
             apply_git_identity,
+            verify_git_connection,
             list_user_git_repos,
             fetch_project_latest_release,
             github_find_repo_for_project,

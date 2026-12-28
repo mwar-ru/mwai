@@ -9,6 +9,7 @@ import type {
 } from '../types/mwai';
 import { isForbiddenRepoDeletionCommand } from './projectPermissions';
 import { assessShellCommand, isCatastrophicShellCommand } from './shellGuard';
+import { formatMcpRulesForPrompt, isMcpAutoLearnEnabled } from './mcpRules';
 
 export interface McpToolInfo {
   name: string;
@@ -378,7 +379,11 @@ export function queryLikelyTargetsMcp(
     const nameLower = srv.name.trim().toLowerCase();
     if (nameLower.length >= 3 && qLower.includes(nameLower)) return true;
 
-    const noteTokens = (srv.learnedNotes || '')
+    const rulesText = (srv.rules ?? [])
+      .filter((r) => r.enabled)
+      .map((r) => `${r.title} ${r.content} ${r.toolName ?? ''}`)
+      .join(' ');
+    const noteTokens = `${srv.learnedNotes || ''} ${rulesText}`
       .toLowerCase()
       .split(/[^\p{L}\p{N}_-]+/u)
       .filter((t) => t.length >= 5);
@@ -403,7 +408,7 @@ export function queryLikelyTargetsMcp(
 export function buildMcpPromptSection(
   servers: McpServerConfig[],
   toolsByServer: Record<string, McpToolInfo[]>,
-  options?: { includeCallFormat?: boolean },
+  options?: { includeCallFormat?: boolean; allowRuleLearning?: boolean },
 ): string {
   const enabled = servers.filter((s) => s.enabled);
   if (enabled.length === 0) return '';
@@ -416,12 +421,22 @@ export function buildMcpPromptSection(
       'Формат вызова инструмента: <tool_call>{"name": "ИМЯ_ИНСТРУМЕНТА", "args": {...}}</tool_call>',
     );
   }
+  let anyAutoLearn = false;
   for (const srv of enabled) {
     const tools = toolsByServer[srv.id] || [];
     const authLabel = srv.authToken?.trim() ? ', auth: Bearer' : '';
-    lines.push(`- ${srv.name} (id=${srv.id}, ${srv.transport}${authLabel})`);
+    const autoLearnEnabled = isMcpAutoLearnEnabled(srv);
+    if (autoLearnEnabled) anyAutoLearn = true;
+    lines.push(
+      `- ${srv.name} (id=${srv.id}, ${srv.transport}${authLabel}${autoLearnEnabled ? '' : ', дообучение отключено'})`,
+    );
     if (srv.learnedNotes?.trim()) {
-      lines.push(`  Описание и правила использования: ${srv.learnedNotes.trim()}`);
+      lines.push(`  Базовое описание: ${srv.learnedNotes.trim()}`);
+    }
+    const rulesBlock = formatMcpRulesForPrompt(srv);
+    if (rulesBlock) {
+      lines.push('  Правила работы и источники правды (обязательно соблюдай):');
+      lines.push(rulesBlock);
     }
     if (tools.length === 0) {
       lines.push('  (Инструменты ещё не загружены или сервер не ответил на tools/list.)');
@@ -433,6 +448,18 @@ export function buildMcpPromptSection(
         );
       }
     }
+  }
+  if (options?.allowRuleLearning && anyAutoLearn) {
+    lines.push('');
+    lines.push(
+      'Дообучение по конкретным MCP (фиксируй проверенные источники правды, рабочие приёмы, ошибки/ограничения и замечания пользователя для конкретного MCP-сервера):',
+    );
+    lines.push(
+      '- mcp_rule_upsert: {"server": "id или имя MCP", "rule_id": "опц. id существующего правила для обновления", "kind": "truth|practice|workflow|avoid", "title": "краткий заголовок", "content": "точное переиспользуемое правило", "tool": "опц. имя MCP-инструмента"} — добавить новое или обновить существующее правило для MCP',
+    );
+    lines.push(
+      '- mcp_rule_delete: {"server": "id или имя MCP", "rule_id": "id правила"} — удалить устаревшее или опровергнутое правило MCP',
+    );
   }
   return lines.join('\n');
 }

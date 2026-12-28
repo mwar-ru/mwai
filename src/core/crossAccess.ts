@@ -380,6 +380,7 @@ export function evaluateRemoteRepoAccess(params: {
     if (
       tool === 'git_ci_status' ||
       tool === 'git_ci_wait' ||
+      tool === 'git_ci_rerun_failed' ||
       tool === 'github_repo_find' ||
       tool === 'github_repo_manage' ||
       tool === 'git_push'

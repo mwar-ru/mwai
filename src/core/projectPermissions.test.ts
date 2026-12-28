@@ -147,3 +147,59 @@ test('evaluateAgentToolPermission allows workspace_list_projects and honors gith
   assert.equal(manageRead.decision, 'allow');
 });
 
+test('ciRerunFailedJobs allows rerunning failed GitHub Actions jobs even in watch mode, but stays blocked in plan mode', () => {
+  const defaultPerms = createDefaultProjectPermissions(false);
+  assert.equal(defaultPerms.ciRerunFailedJobs, 'ask');
+
+  const watchAllow = evaluateAgentToolPermission({
+    toolName: 'git_ci_rerun_failed',
+    args: { run_id: 52349962269 },
+    permissions: { ...defaultPerms, ciRerunFailedJobs: 'allow' },
+    policy: 'watch',
+  });
+  assert.equal(watchAllow.decision, 'allow');
+  assert.equal(watchAllow.capability, 'ciRerunFailedJobs');
+
+  const watchManageAllow = evaluateAgentToolPermission({
+    toolName: 'github_repo_manage',
+    args: { action: 'rerun_failed_jobs', run_id: 52349962269 },
+    permissions: { ...defaultPerms, ciRerunFailedJobs: 'allow' },
+    policy: 'watch',
+  });
+  assert.equal(watchManageAllow.decision, 'allow');
+  assert.equal(watchManageAllow.capability, 'ciRerunFailedJobs');
+
+  const watchAsk = evaluateAgentToolPermission({
+    toolName: 'git_ci_rerun_failed',
+    args: { run_id: 52349962269 },
+    permissions: { ...defaultPerms, ciRerunFailedJobs: 'ask' },
+    policy: 'watch',
+  });
+  assert.equal(watchAsk.decision, 'ask');
+
+  const watchDeny = evaluateAgentToolPermission({
+    toolName: 'git_ci_rerun_failed',
+    args: { run_id: 52349962269 },
+    permissions: { ...defaultPerms, ciRerunFailedJobs: 'deny' },
+    policy: 'watch',
+  });
+  assert.equal(watchDeny.decision, 'deny');
+
+  const planBlocked = evaluateAgentToolPermission({
+    toolName: 'git_ci_rerun_failed',
+    args: { run_id: 52349962269 },
+    permissions: applyProjectPermissionPreset('full_control'),
+    policy: 'plan',
+  });
+  assert.equal(planBlocked.decision, 'deny');
+
+  const buildAllow = evaluateAgentToolPermission({
+    toolName: 'git_ci_rerun_failed',
+    args: { run_id: 52349962269 },
+    permissions: { ...defaultPerms, ciRerunFailedJobs: 'allow' },
+    policy: 'build',
+  });
+  assert.equal(buildAllow.decision, 'allow');
+});
+
+

@@ -34,6 +34,7 @@ export function createDefaultProjectPermissions(
   return {
     githubRead: 'allow',
     githubWrite: trustedAutoRelease ? 'allow' : 'ask',
+    ciRerunFailedJobs: trustedAutoRelease ? 'allow' : 'ask',
     gitLocalWrite: trustedAutoRelease ? 'allow' : 'ask',
     localBuildAndTest: 'ask',
     shellCommands: 'ask',
@@ -48,6 +49,7 @@ export function applyProjectPermissionPreset(
     return {
       githubRead: 'allow',
       githubWrite: 'deny',
+      ciRerunFailedJobs: 'deny',
       gitLocalWrite: 'deny',
       localBuildAndTest: 'deny',
       shellCommands: 'deny',
@@ -58,6 +60,7 @@ export function applyProjectPermissionPreset(
     return {
       githubRead: 'allow',
       githubWrite: 'allow',
+      ciRerunFailedJobs: 'allow',
       gitLocalWrite: 'allow',
       localBuildAndTest: 'allow',
       shellCommands: 'allow',
@@ -76,6 +79,7 @@ export function normalizeProjectPermissions(
   return {
     githubRead: sanitizeLevel(raw.githubRead, base.githubRead),
     githubWrite: sanitizeLevel(raw.githubWrite, base.githubWrite),
+    ciRerunFailedJobs: sanitizeLevel(raw.ciRerunFailedJobs, base.ciRerunFailedJobs),
     gitLocalWrite: sanitizeLevel(raw.gitLocalWrite, base.gitLocalWrite),
     localBuildAndTest: sanitizeLevel(raw.localBuildAndTest, base.localBuildAndTest),
     shellCommands: sanitizeLevel(raw.shellCommands, base.shellCommands),
@@ -96,6 +100,7 @@ export function detectProjectPermissionPreset(
     if (
       perms.githubRead === target.githubRead &&
       perms.githubWrite === target.githubWrite &&
+      perms.ciRerunFailedJobs === target.ciRerunFailedJobs &&
       perms.gitLocalWrite === target.gitLocalWrite &&
       perms.localBuildAndTest === target.localBuildAndTest &&
       perms.shellCommands === target.shellCommands &&
@@ -168,6 +173,7 @@ const GITHUB_MANAGE_WRITE_ACTIONS = new Set([
 export const PERMISSION_CAPABILITY_LABELS: Record<ProjectPermissionCapability, string> = {
   githubRead: 'Чтение GitHub / Git-сервиса',
   githubWrite: 'Запись и создание на GitHub',
+  ciRerunFailedJobs: 'Перезапуск упавших джоб CI (в т.ч. Watch)',
   gitLocalWrite: 'Локальные операции Git',
   localBuildAndTest: 'Локальные тесты, билды и релизы',
   shellCommands: 'Команды терминала (shell)',
@@ -177,6 +183,8 @@ export const PERMISSION_CAPABILITY_LABELS: Record<ProjectPermissionCapability, s
 export const PERMISSION_CAPABILITY_HINTS: Record<ProjectPermissionCapability, string> = {
   githubRead: 'Поиск репо, список коммитов, веток, тегов, релизов, PR, Issues и CI-статусов',
   githubWrite: 'git push, создание репозиториев, PR, Issues и релизов (удаление репо всегда запрещено)',
+  ciRerunFailedJobs:
+    'Перезапуск упавших джоб GitHub Actions (например, если не нашёлся hosted-раннер) — при «Авто» работает по кругу даже в режиме Watch до успеха или реальной ошибки',
   gitLocalWrite: 'git init, commit, tag, branch, checkout, remote, restore и pull',
   localBuildAndTest: 'npm/cargo/pytest/gradle тесты, линтеры, сборки и локальные релизные скрипты',
   shellCommands: 'Выполнение произвольных команд в терминале проекта',
@@ -262,6 +270,47 @@ export function evaluateAgentToolPermission(params: {
       severity: 'amber',
       title: 'Разрешено настройками проекта',
       reason: 'Чтение данных GitHub разрешено.',
+    };
+  }
+
+  // Restart failed GitHub Actions jobs — special permission that works EVEN in Watch mode!
+  if (
+    tool === 'git_ci_rerun_failed' ||
+    (tool === 'github_repo_manage' &&
+      String(args.action ?? '').trim().toLowerCase() === 'rerun_failed_jobs')
+  ) {
+    if (params.policy === 'plan') {
+      return {
+        decision: 'deny',
+        capability: 'ciRerunFailedJobs',
+        severity: 'amber',
+        title: 'Заблокировано режимом plan',
+        reason: 'Режим plan (только планирование) не перезапускает джобы GitHub Actions.',
+      };
+    }
+    const level = perms.ciRerunFailedJobs;
+    return {
+      decision: level,
+      capability: 'ciRerunFailedJobs',
+      severity: 'amber',
+      title:
+        level === 'deny'
+          ? 'Перезапуск упавших джоб CI запрещён настройками проекта'
+          : level === 'ask'
+            ? 'Подтверждение перезапуска упавших джоб GitHub Actions'
+            : 'Перезапуск упавших джоб CI разрешён автономно',
+      reason:
+        level === 'deny'
+          ? 'В настройках проекта установлен запрет на перезапуск упавших джоб GitHub Actions.'
+          : level === 'ask'
+            ? 'Перезапуск упавших джоб GitHub Actions требует подтверждения пользователя.'
+            : params.policy === 'watch'
+              ? 'Особое право проекта разрешает перезапуск упавших джоб GitHub Actions даже в режиме Watch.'
+              : 'Перезапуск упавших джоб GitHub Actions разрешён автономно.',
+      workaroundHint:
+        level === 'deny'
+          ? 'Не перезапускай джобу — сообщи пользователю ссылку на запуск GitHub Actions для ручного Re-run failed jobs.'
+          : undefined,
     };
   }
 
@@ -453,6 +502,7 @@ export function formatProjectPermissionsForPrompt(params: {
     `Права и уровни автономности проекта «${params.projectName}»:`,
     `- Чтение GitHub/Git-сервиса: ${levelBadgeRu(perms.githubRead)}`,
     `- Запись/создание на GitHub (push, создание репо, PR/Issues/релизы; удаление репо ВСЕГДА запрещено): ${levelBadgeRu(perms.githubWrite)}`,
+    `- Перезапуск упавших джоб GitHub Actions (git_ci_rerun_failed, работает даже в Watch при «АВТОНОМНО»): ${levelBadgeRu(perms.ciRerunFailedJobs)}`,
     `- Локальный Git (init, commit, tag, branch, remote): ${levelBadgeRu(perms.gitLocalWrite)}`,
     `- Локальные тесты, линтеры, билды и локальные релизы: ${levelBadgeRu(perms.localBuildAndTest)}`,
     `- Произвольные команды терминала: ${levelBadgeRu(perms.shellCommands)}`,

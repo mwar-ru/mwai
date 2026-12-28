@@ -5,6 +5,8 @@ export const CI_WAIT_MIN_INITIAL_DELAY_MS = 4500;
 export const CI_WAIT_MAX_INITIAL_DELAY_MS = 30_000;
 export const CI_WAIT_CLOCK_SKEW_BUFFER_MS = 5000;
 export const CI_WAIT_STALE_RUN_GRACE_MS = 90_000;
+export const CI_AUTO_RERUN_MAX_ATTEMPTS = 8;
+export const CI_AUTO_RERUN_COOLDOWN_MS = 45_000;
 
 export interface ProjectCiWatch {
   id: string;
@@ -26,6 +28,8 @@ export interface ProjectCiWatch {
   model?: string;
   minCreatedAtMs?: number;
   expectedHeadSha?: string;
+  autoRerunAttempts?: number;
+  lastAutoRerunAt?: number;
 }
 
 export function isPushShellCommand(command?: string | null): boolean {
@@ -204,6 +208,127 @@ export function parseCiToolOutcome(summary: string, output: string, toolStatus?:
     };
   }
   return { phase: 'unknown', runId, branch, webUrl, statusLabel: 'Неизвестно' };
+}
+
+export interface TransientCiRunnerFailureResult {
+  isTransientRunnerFailure: boolean;
+  reason?: string;
+  matchedJobs: string[];
+  matchedPatterns: string[];
+}
+
+const TRANSIENT_CI_RUNNER_PATTERNS: Array<{ id: string; re: RegExp; label: string }> = [
+  {
+    id: 'runner_not_acquired_hosted',
+    re: /The job was not acquired by Runner of type hosted/i,
+    label: 'GitHub Actions не смог выделить hosted-раннер',
+  },
+  {
+    id: 'runner_not_acquired',
+    re: /was not acquired by Runner(?:\s+of\s+type\s+\w+)?/i,
+    label: 'Джоба не была получена раннером',
+  },
+  {
+    id: 'runner_lost_comm',
+    re: /The (?:hosted|self-hosted) runner:[^\n]*lost communication with the server/i,
+    label: 'Потеряна связь с раннером GitHub Actions',
+  },
+  {
+    id: 'runner_shutdown_signal',
+    re: /The runner has received a shutdown signal/i,
+    label: 'Раннер получил сигнал завершения (shutdown signal)',
+  },
+  {
+    id: 'runner_waiting_timeout',
+    re: /(?:timed out waiting for a runner|waiting for a runner to pick up this job)/i,
+    label: 'Таймаут ожидания свободного раннера',
+  },
+  {
+    id: 'runner_infra_provision',
+    re: /(?:unable to acquire|failed to acquire|could not acquire)\s+(?:a\s+)?(?:hosted\s+)?runner/i,
+    label: 'Сбой выделения раннера',
+  },
+];
+
+const REAL_CI_BUILD_ERROR_RE =
+  /(?:^|\n)\s*(?:error\[E\d+\]|error TS\d+|npm ERR!|ERR_PNPM_|SyntaxError:|ReferenceError:|TypeError:|AssertionError|FAILED\s+tests\/|FAIL\s+\S+|cargo:\s+error|rustc\b.*\berror\b|Traceback \(most recent call last\)|Process completed with exit code [1-9]\d*|Exited with code [1-9]\d*|Compilation failed|Build failed)/im;
+
+/**
+ * Detects whether a failed GitHub Actions CI run failed *exclusively* due to a transient
+ * runner acquisition / infrastructure issue (e.g. "The job was not acquired by Runner of type hosted
+ * even after multiple attempts"), rather than a real code/build/test failure.
+ *
+ * When multiple jobs failed and at least one failed for a non-runner reason, returns false so we
+ * stop auto-retrying and report the real error to the user/agent.
+ */
+export function detectTransientCiRunnerFailure(
+  output: string,
+  summary = '',
+): TransientCiRunnerFailureResult {
+  const combined = `${summary}\n${output}`.trim();
+  if (!combined) {
+    return { isTransientRunnerFailure: false, matchedJobs: [], matchedPatterns: [] };
+  }
+
+  const globalMatches = TRANSIENT_CI_RUNNER_PATTERNS.filter((p) => p.re.test(combined));
+  if (globalMatches.length === 0) {
+    return { isTransientRunnerFailure: false, matchedJobs: [], matchedPatterns: [] };
+  }
+
+  // Split individual failed job blocks when Rust git_ci_status renders "Упавшие джобы:"
+  const failedJobsIdx = output.search(/Упавшие джобы:/i);
+  if (failedJobsIdx >= 0) {
+    const afterHeader = output.slice(failedJobsIdx);
+    const jobBlockMatches = [...afterHeader.matchAll(/(?:^|\n)\s*✗\s+Джоба\s+«([^»]+)»[^\n]*/g)];
+    if (jobBlockMatches.length > 0) {
+      const matchedJobs: string[] = [];
+      for (let i = 0; i < jobBlockMatches.length; i += 1) {
+        const start = jobBlockMatches[i].index ?? 0;
+        const end =
+          i + 1 < jobBlockMatches.length
+            ? (jobBlockMatches[i + 1].index ?? afterHeader.length)
+            : afterHeader.length;
+        const block = afterHeader.slice(start, end);
+        const jobName = (jobBlockMatches[i][1] ?? '').trim() || `job-${i + 1}`;
+        const hasTransientInJob = TRANSIENT_CI_RUNNER_PATTERNS.some((p) => p.re.test(block));
+        const hasRealStepError =
+          REAL_CI_BUILD_ERROR_RE.test(block) ||
+          (/Упавшие шаги:/i.test(block) && !/Set up job|Complete job/i.test(block));
+        if (!hasTransientInJob || hasRealStepError) {
+          return {
+            isTransientRunnerFailure: false,
+            reason: `Джоба «${jobName}» упала с реальной ошибкой сборки/шага — авто-перезапуск не применяется.`,
+            matchedJobs: [],
+            matchedPatterns: [],
+          };
+        }
+        matchedJobs.push(jobName);
+      }
+      return {
+        isTransientRunnerFailure: true,
+        reason: globalMatches[0].label,
+        matchedJobs,
+        matchedPatterns: globalMatches.map((m) => m.id),
+      };
+    }
+  }
+
+  // Fallback when output has no structured "Упавшие джобы:" sections
+  if (REAL_CI_BUILD_ERROR_RE.test(output)) {
+    return {
+      isTransientRunnerFailure: false,
+      reason: 'В логах обнаружена реальная ошибка сборки/тестов — авто-перезапуск не применяется.',
+      matchedJobs: [],
+      matchedPatterns: [],
+    };
+  }
+
+  return {
+    isTransientRunnerFailure: true,
+    reason: globalMatches[0].label,
+    matchedJobs: [],
+    matchedPatterns: globalMatches.map((m) => m.id),
+  };
 }
 
 export function buildCiResumePrompt(params: {

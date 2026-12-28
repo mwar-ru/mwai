@@ -198,6 +198,11 @@ export function buildAgentToolsSpec(params: {
           `Режим Watch (Слежение и база знаний проекта):`,
           `- watch_update_digest: {"overview": "архитектура/факты", "recent_changes": "новые изменения", "alerts": "риски/ошибки CI", "ci_status": "статус CI", "file": "OVERVIEW.md"} — обновить структурированную .md-сводку проекта в папке знаний (не изменяя сам проект)`,
           `- watch_emit_trigger: {"kind": "watch_alert|ci_failed|ci_passed", "title": "краткий заголовок", "summary": "суть события", "details_md": "опциональная .md-выжимка для вложения в Telegram"} — отправить триггер-уведомление пользователю`,
+          ...(permissions?.ciRerunFailedJobs === 'allow'
+            ? [
+                `- git_ci_rerun_failed: {"repo": "owner/name (опц.)", "run_id": 0, "branch": "main (опц.)"} — РАЗРЕШЕНО даже в Watch: перезапустить упавшие джобы GitHub Actions (например, если hosted-раннер не нашёлся: "The job was not acquired by Runner of type hosted")`,
+              ]
+            : []),
         ]
       : [];
 
@@ -293,9 +298,10 @@ export function buildAgentToolsSpec(params: {
       : [
           `- github_repo_create: {"name": "имя_репозитория", "owner": "опц.", "description": "...", "private": true, "auto_init": false, "init_local_git": true, "link_origin": true} — создать репозиторий на GitHub (только если пользователь явно инициировал работу на GitHub или попросил создать репозиторий; не создавай раньше времени!)`,
         ]),
-    `- github_repo_manage: {"action": "repo_info|list_commits|list_branches|list_tags|list_releases|list_issues|get_issue|list_pulls|get_pull|list_workflows|list_runs|create_issue|update_issue|comment_issue|create_pull|comment_pull|create_release|update_repo", "repo": "owner/repo (опц.)", ...} — полноценная работа с данными и объектами GitHub-репозитория (кроме удаления репозитория; чужие репо без права записи — только чтение)`,
+    `- github_repo_manage: {"action": "repo_info|list_commits|list_branches|list_tags|list_releases|list_issues|get_issue|list_pulls|get_pull|list_workflows|list_runs|rerun_failed_jobs|create_issue|update_issue|comment_issue|create_pull|comment_pull|create_release|update_repo", "repo": "owner/repo (опц.)", ...} — полноценная работа с данными и объектами GitHub-репозитория (кроме удаления репозитория; чужие репо без права записи — только чтение)`,
     `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5, "run_id": 0, "branch": "main"} — проверить текущий статус CI (GitHub / GitLab / Gitea / Bitbucket)`,
     `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — фоновая задача ожидания CI (автоматически выдерживает короткую паузу после push и отсеивает старые запуски, ставит задачу на паузу, освобождает слот и продолжает сразу после завершения CI)`,
+    `- git_ci_rerun_failed: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main (опц.)"} — перезапустить упавшие джобы запуска GitHub Actions (полезно, если не нашёлся hosted-раннер; подчиняется праву «Перезапуск упавших джоб CI» и работает даже в Watch при «Авто»)`,
     ``,
     `Команды, веб и память:`,
     shellLine,
@@ -343,6 +349,7 @@ export function buildAgentSystemPrompt(params: {
   crossAccess?: CrossProjectAccessConfig;
   allProjects?: ProjectSession[];
   gitTokenConfigured?: boolean;
+  projectGitTargetsSummary?: string;
   autoSelfLearn?: boolean;
   agentsMdContent?: string;
   plan?: ProjectTaskPlan | null;
@@ -375,6 +382,7 @@ export function buildAgentSystemPrompt(params: {
     crossAccess,
     allProjects = [],
     gitTokenConfigured,
+    projectGitTargetsSummary,
     autoSelfLearn = true,
     agentsMdContent,
     plan,
@@ -448,6 +456,7 @@ export function buildAgentSystemPrompt(params: {
       allProjects,
       gitTokenConfigured,
     }),
+    projectGitTargetsSummary?.trim() ? projectGitTargetsSummary.trim() : '',
   ]
     .filter(Boolean)
     .join('\n\n');

@@ -17,6 +17,12 @@ import type {
   TriggerEventKind,
 } from '../types/mwai';
 import { resolveSlashCommandAgentAccess } from './mcpSlash';
+import { mergeMcpRulesThreeWay, normalizeMcpRules } from './mcpRules';
+import {
+  formatGitConnectionDisplayName,
+  mergePortableGitConnections,
+  stripGitConnectionTokens,
+} from './gitConnections';
 import { compareSemver } from './updater';
 import { normalizeWatchAiAnalysisConfig } from './watchKnowledge';
 
@@ -591,6 +597,10 @@ export function buildPortableProjectsList(
       name: proj.name,
       description: proj.description,
       remoteRepo: proj.remoteRepo,
+      ...(proj.gitConnectionId ? { gitConnectionId: proj.gitConnectionId } : {}),
+      ...(proj.extraRemoteTargets && proj.extraRemoteTargets.length > 0
+        ? { extraRemoteTargets: proj.extraRemoteTargets.map((t) => ({ ...t })) }
+        : {}),
       policy: exportedPolicy,
       trustedAutoRelease: proj.trustedAutoRelease,
       permissions: proj.permissions ? { ...proj.permissions } : undefined,
@@ -736,6 +746,11 @@ export function mergePortableProjects(
       description: entry.description ?? existing?.description,
       rootPath: resolvedRootPath,
       remoteRepo: entry.remoteRepo ?? existing?.remoteRepo,
+      gitConnectionId: entry.gitConnectionId ?? existing?.gitConnectionId,
+      extraRemoteTargets:
+        entry.extraRemoteTargets !== undefined
+          ? entry.extraRemoteTargets
+          : existing?.extraRemoteTargets,
       gitBranch: existing?.gitBranch ?? 'main',
       gitDirOverride: resolvedGitDir,
       platformPaths:
@@ -868,9 +883,11 @@ export function computePortableSettingsDiff(
     ps.gitAuthorName !== ns.gitAuthorName ||
     ps.gitAuthorEmail !== ns.gitAuthorEmail ||
     ps.gitService !== ns.gitService ||
-    ps.gitServiceUrl !== ns.gitServiceUrl
+    ps.gitServiceUrl !== ns.gitServiceUrl ||
+    stableJson(stripGitConnectionTokens(ps.gitConnections)) !==
+      stableJson(stripGitConnectionTokens(ns.gitConnections))
   ) {
-    changes.push('Профиль Git');
+    changes.push('Профиль Git и подключения');
   }
   const stripTgSecrets = (s: Partial<SettingsState>) => ({
     telegram: s.telegramConfig
@@ -1154,6 +1171,9 @@ export function stripSecretsFromSettings(
 ): Partial<SettingsState> {
   const copy: Partial<SettingsState> = { ...settings };
   delete copy.gitServiceToken;
+  if (Array.isArray(copy.gitConnections)) {
+    copy.gitConnections = stripGitConnectionTokens(copy.gitConnections);
+  }
   delete copy.settingsSyncFilePath;
   delete copy.settingsSyncEnabled;
   delete copy.settingsSyncLastSyncedAt;
@@ -1327,10 +1347,15 @@ export function mergeSyncedProviders(
 }
 
 export function stripSecretsFromMcp(servers: McpServerConfig[]): McpServerConfig[] {
-  return servers.map((s) => ({
-    ...s,
-    authToken: undefined,
-  }));
+  return servers.map((s) => {
+    const rules = Array.isArray(s.rules) ? normalizeMcpRules(s.rules) : [];
+    return {
+      ...s,
+      authToken: undefined,
+      ...(s.autoLearn !== undefined ? { autoLearn: s.autoLearn } : {}),
+      ...(rules.length > 0 ? { rules } : { rules: undefined }),
+    };
+  });
 }
 
 export function buildPortableSettingsJson(input: {
@@ -1656,6 +1681,16 @@ export function parseAndMergePortableSettings(
     ...(mergedTelegram ? { telegramConfig: mergedTelegram } : {}),
     ...(mergedChannels ? { notificationChannels: mergedChannels } : {}),
     gitServiceToken: current.settings.gitServiceToken,
+    ...(Array.isArray(incomingSettings.gitConnections) && incomingSettings.gitConnections.length > 0
+      ? {
+          gitConnections: mergePortableGitConnections(
+            incomingSettings.gitConnections,
+            current.settings.gitConnections,
+          ),
+        }
+      : current.settings.gitConnections
+        ? { gitConnections: current.settings.gitConnections }
+        : {}),
     settingsSyncEnabled: current.settings.settingsSyncEnabled,
     settingsSyncFilePath: current.settings.settingsSyncFilePath,
     settingsSyncLastSyncedAt: new Date().toISOString(),
@@ -1707,13 +1742,17 @@ export function parseAndMergePortableSettings(
     }
   }
   const mergedMcp = Array.isArray(obj.mcpServers)
-    ? obj.mcpServers.map((s) => ({
-        ...s,
-        authToken:
-          localMcpTokenById.get(s.id) ??
-          localMcpTokenByTarget.get(`${s.transport}:${(s.target || '').trim().toLowerCase()}`) ??
-          undefined,
-      }))
+    ? obj.mcpServers.map((s) => {
+        const rules = Array.isArray(s.rules) ? normalizeMcpRules(s.rules) : [];
+        return {
+          ...s,
+          ...(rules.length > 0 ? { rules } : { rules: undefined }),
+          authToken:
+            localMcpTokenById.get(s.id) ??
+            localMcpTokenByTarget.get(`${s.transport}:${(s.target || '').trim().toLowerCase()}`) ??
+            undefined,
+        };
+      })
     : current.mcpServers;
 
   const mergedCommands = Array.isArray(obj.slashCommands) && obj.slashCommands.length > 0
@@ -1740,6 +1779,11 @@ export function parseAndMergePortableSettings(
   delete sanitizedIncomingSettings.minimizeToTray;
   delete sanitizedIncomingSettings.autostartEnabled;
   delete sanitizedIncomingSettings.gitServiceToken;
+  if (Array.isArray(sanitizedIncomingSettings.gitConnections)) {
+    sanitizedIncomingSettings.gitConnections = stripGitConnectionTokens(
+      sanitizedIncomingSettings.gitConnections,
+    );
+  }
   delete sanitizedIncomingSettings.settingsSyncFilePath;
   delete sanitizedIncomingSettings.settingsSyncEnabled;
   delete sanitizedIncomingSettings.settingsSyncLastSyncedAt;
@@ -2138,6 +2182,7 @@ function extractSectionValue(
         gitAuthorEmail: s.gitAuthorEmail ?? '',
         gitService: s.gitService ?? 'github',
         gitServiceUrl: s.gitServiceUrl ?? '',
+        gitConnections: stripGitConnectionTokens(s.gitConnections),
       };
     case 'prompts':
       return s.promptTemplates ?? null;
@@ -2498,6 +2543,13 @@ export function buildConflictSectionDiffs(input: {
       pushFieldDiff('gitAuthorEmail', 'Email автора Git', ls.gitAuthorEmail ?? '', is.gitAuthorEmail ?? '');
       pushFieldDiff('gitService', 'Git-хостинг', ls.gitService ?? 'github', is.gitService ?? 'github');
       pushFieldDiff('gitServiceUrl', 'URL Git-сервиса', ls.gitServiceUrl ?? '', is.gitServiceUrl ?? '');
+      const localConns = stripGitConnectionTokens(ls.gitConnections)
+        .map((c) => `${formatGitConnectionDisplayName(c)}${c.isDefault ? ' ★' : ''}`)
+        .join(', ');
+      const incomingConns = stripGitConnectionTokens(is.gitConnections)
+        .map((c) => `${formatGitConnectionDisplayName(c)}${c.isDefault ? ' ★' : ''}`)
+        .join(', ');
+      pushFieldDiff('gitConnections', 'Подключения Git', localConns, incomingConns);
       break;
     }
     case 'prompts': {
@@ -2656,12 +2708,14 @@ export function buildConflictSectionDiffs(input: {
             incomingValue: `${isrv.transport}: ${isrv.target}`,
           });
         } else if (lsrv && isrv && stableJson(normMcp(lsrv)) !== stableJson(normMcp(isrv))) {
+          const lRulesCount = Array.isArray(lsrv.rules) ? lsrv.rules.length : 0;
+          const iRulesCount = Array.isArray(isrv.rules) ? isrv.rules.length : 0;
           diffs.push({
             key: k,
             label: `MCP «${isrv.name || lsrv.name}»`,
             kind: 'changed',
-            localValue: `${lsrv.enabled ? 'вкл' : 'выкл'} · ${lsrv.target}`,
-            incomingValue: `${isrv.enabled ? 'вкл' : 'выкл'} · ${isrv.target}`,
+            localValue: `${lsrv.enabled ? 'вкл' : 'выкл'} · ${lsrv.target}${lRulesCount > 0 ? ` · правил: ${lRulesCount}` : ''}`,
+            incomingValue: `${isrv.enabled ? 'вкл' : 'выкл'} · ${isrv.target}${iRulesCount > 0 ? ` · правил: ${iRulesCount}` : ''}`,
           });
         }
       }
@@ -2997,6 +3051,7 @@ export function resolveSyncConflictSelections(input: {
       gitAuthorEmail: ls.gitAuthorEmail,
       gitService: ls.gitService,
       gitServiceUrl: ls.gitServiceUrl,
+      gitConnections: ls.gitConnections,
     });
   }
   if (pick('prompts') === 'local') {
@@ -3689,6 +3744,39 @@ export function threeWayMergePortablePayloads(input: {
     localItems: stripSecretsFromMcp(input.localPayload.mcpServers ?? []),
     incomingItems: stripSecretsFromMcp(input.incomingPayload.mcpServers ?? []),
     getKey: (s) => s.id || `${s.transport}:${(s.target || '').trim().toLowerCase()}`,
+    autoResolveConflict: ({ base, local, incoming }) => {
+      if (!local || !incoming) return { handled: false };
+      const stripMeta = (s: McpServerConfig) => ({ ...s, authToken: undefined, rules: undefined });
+      const lMeta = stableJson(stripMeta(local));
+      const iMeta = stableJson(stripMeta(incoming));
+      const bMeta = base ? stableJson(stripMeta(base)) : null;
+
+      let chosenMeta: McpServerConfig | null = null;
+      if (lMeta === iMeta) {
+        chosenMeta = defaultNewerChoice === 'incoming' ? incoming : local;
+      } else if (bMeta !== null && lMeta === bMeta) {
+        chosenMeta = incoming;
+      } else if (bMeta !== null && iMeta === bMeta) {
+        chosenMeta = local;
+      }
+      if (!chosenMeta) return { handled: false };
+
+      const mergedRules = mergeMcpRulesThreeWay({
+        baseRules: base ? normalizeMcpRules(base.rules) : null,
+        localRules: normalizeMcpRules(local.rules),
+        incomingRules: normalizeMcpRules(incoming.rules),
+        defaultNewerChoice,
+      });
+      if (mergedRules.hasConflict) return { handled: false };
+
+      return {
+        handled: true,
+        resolved: {
+          ...chosenMeta,
+          ...(mergedRules.rules.length > 0 ? { rules: mergedRules.rules } : { rules: undefined }),
+        },
+      };
+    },
   });
   if (mergedMcp.hasConflict) {
     pushConflictItem('mcp');

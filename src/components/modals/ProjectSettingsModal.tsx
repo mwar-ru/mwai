@@ -13,12 +13,14 @@ import {
   Layers,
   Lock,
   Play,
+  Plus,
   PlusCircle,
   RefreshCw,
   Save,
   Search,
   ShieldCheck,
   Square,
+  Trash2,
   Unlock,
   X,
 } from 'lucide-react';
@@ -28,6 +30,16 @@ import {
   normalizeRemoteRepoKey,
   normalizeRemoteRepoSlug,
 } from '../../core/crossAccess';
+import {
+  buildRemoteRepoPlaceholder,
+  buildRemoteRepoWebUrlForConnection,
+  ensureGitConnections,
+  formatGitConnectionDisplayName,
+  getDefaultGitConnection,
+  getGitServiceMeta,
+  normalizeProjectExtraRemoteTargets,
+  resolveGitConnectionById,
+} from '../../core/gitConnections';
 import { flattenProjectFilePaths } from '../../core/gitignore';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type { RustGitSyncStatus } from '../../core/persistence';
@@ -51,9 +63,11 @@ import type {
   CrossAccessMode,
   CrossProjectAccessConfig,
   CrossProjectScope,
+  GitServiceConnection,
   PermissionDecisionLevel,
   ProjectAccessPermissions,
   ProjectPermissionPreset,
+  ProjectRemoteTarget,
   ProjectSandboxConfig,
   ProjectSession,
   ProjectWatchConfig,
@@ -85,6 +99,7 @@ interface ProjectSettingsModalProps {
   project: ProjectSession | null;
   initialSection?: 'general' | 'watch' | 'sandbox';
   allProjects?: ProjectSession[];
+  gitConnections?: GitServiceConnection[];
   sandboxProbe?: SandboxProbeResult | null;
   sandboxStatus?: SandboxSessionStatus | null;
   sandboxBusy?: boolean;
@@ -100,6 +115,8 @@ interface ProjectSettingsModalProps {
       rootPath: string;
       gitDirOverride?: string;
       remoteRepo?: string;
+      gitConnectionId?: string;
+      extraRemoteTargets?: ProjectRemoteTarget[];
       policy: AgentPolicy;
       trustedAutoRelease: boolean;
       permissions: ProjectAccessPermissions;
@@ -111,6 +128,7 @@ interface ProjectSettingsModalProps {
   onListRemoteUserRepos?: (opts?: {
     query?: string;
     limit?: number;
+    connectionId?: string;
   }) => Promise<RemoteGitRepoSummary[]>;
   onOpenFolderInExplorer?: (project: ProjectSession) => void;
   onOpenExternalUrl?: (url: string) => void;
@@ -130,6 +148,7 @@ interface ProjectSettingsModalProps {
   onFindGitHubRepo?: (params: {
     repoName: string;
     owner?: string;
+    connectionId?: string;
   }) => Promise<GitHubRepoSummaryResult | null>;
   onCreateGitHubRepo?: (params: {
     repoName: string;
@@ -137,12 +156,14 @@ interface ProjectSettingsModalProps {
     isPrivate: boolean;
     rootPath?: string;
     gitDirOverride?: string;
+    connectionId?: string;
   }) => Promise<GitHubRepoSummaryResult>;
 }
 
 const CAPABILITY_ORDER: ProjectPermissionCapability[] = [
   'githubRead',
   'githubWrite',
+  'ciRerunFailedJobs',
   'gitLocalWrite',
   'localBuildAndTest',
   'shellCommands',
@@ -210,6 +231,7 @@ export function ProjectSettingsModal({
   project,
   initialSection = 'general',
   allProjects = [],
+  gitConnections: gitConnectionsProp,
   sandboxProbe = null,
   sandboxStatus = null,
   sandboxBusy = false,
@@ -232,6 +254,8 @@ export function ProjectSettingsModal({
   const [rootPath, setRootPath] = useState('');
   const [gitDirOverride, setGitDirOverride] = useState('');
   const [remoteRepo, setRemoteRepo] = useState('');
+  const [gitConnectionId, setGitConnectionId] = useState('');
+  const [extraRemoteTargets, setExtraRemoteTargets] = useState<ProjectRemoteTarget[]>([]);
   const [policy, setPolicy] = useState<AgentPolicy>('auto');
   const [trustedAutoRelease, setTrustedAutoRelease] = useState(false);
   const [permissions, setPermissions] = useState<ProjectAccessPermissions>(() =>
@@ -286,6 +310,12 @@ export function ProjectSettingsModal({
     setRootPath(project.rootPath ?? '');
     setGitDirOverride(project.gitDirOverride ?? '');
     setRemoteRepo(project.remoteRepo ?? '');
+    setGitConnectionId(project.gitConnectionId ?? '');
+    setExtraRemoteTargets(
+      Array.isArray(project.extraRemoteTargets)
+        ? project.extraRemoteTargets.map((t) => ({ ...t }))
+        : [],
+    );
     setPolicy(project.policy);
     const normalizedPerms = normalizeProjectPermissions(
       project.permissions,
@@ -445,12 +475,28 @@ export function ProjectSettingsModal({
     setManualRemoteRepoInput('');
   };
 
+  const normalizedConnections = ensureGitConnections({ gitConnections: gitConnectionsProp });
+  const defaultConnection = getDefaultGitConnection({ gitConnections: normalizedConnections });
+  const selectedConnection = resolveGitConnectionById(gitConnectionId, {
+    gitConnections: normalizedConnections,
+  });
+  const selectedServiceMeta = getGitServiceMeta(selectedConnection.service);
+  const remoteRepoPlaceholder = buildRemoteRepoPlaceholder({
+    connection: selectedConnection,
+    projectName: name,
+    includeLocalHint: true,
+  });
+  const manualRemotePlaceholder = `${selectedConnection.owner || 'owner'}/repo или URL`;
+
   const handleLoadUserRemoteRepos = async () => {
     if (!onListRemoteUserRepos) return;
     setRemoteReposBusy(true);
     setRemoteReposError(null);
     try {
-      const list = await onListRemoteUserRepos({ limit: 80 });
+      const list = await onListRemoteUserRepos({
+        limit: 80,
+        connectionId: selectedConnection.id,
+      });
       setAvailableRemoteRepos(list);
       if (list.length === 0) {
         setRemoteReposError('Репозитории по токену не найдены или список пуст.');
@@ -462,7 +508,9 @@ export function ProjectSettingsModal({
     }
   };
 
-  const remoteUrl = buildRemoteRepoUrl(remoteRepo);
+  const remoteUrl =
+    buildRemoteRepoWebUrlForConnection(remoteRepo, selectedConnection) ??
+    buildRemoteRepoUrl(remoteRepo);
   const activePreset = detectProjectPermissionPreset(permissions);
 
   const handleApplyPreset = (preset: Exclude<ProjectPermissionPreset, 'custom'>) => {
@@ -520,7 +568,11 @@ export function ProjectSettingsModal({
     setGithubBusy('find');
     setGithubFeedback(null);
     try {
-      const found = await onFindGitHubRepo({ repoName: query });
+      const found = await onFindGitHubRepo({
+        repoName: query,
+        owner: selectedConnection.owner || undefined,
+        connectionId: selectedConnection.id,
+      });
       if (found) {
         setRemoteRepo(found.full_name);
         setGithubFeedback({
@@ -530,7 +582,7 @@ export function ProjectSettingsModal({
       } else {
         setGithubFeedback({
           kind: 'info',
-          text: `Точного совпадения «${query}» на GitHub не найдено. Можно создать новый репозиторий кнопкой «Создать на GitHub».`,
+          text: `Точного совпадения «${query}» на ${selectedServiceMeta.shortLabel} не найдено. Можно создать новый репозиторий кнопкой «Создать на ${selectedServiceMeta.shortLabel}».`,
         });
       }
     } catch (err) {
@@ -549,7 +601,7 @@ export function ProjectSettingsModal({
     if (!repoName) {
       setGithubFeedback({
         kind: 'error',
-        text: 'Укажите название проекта для создания репозитория на GitHub.',
+        text: `Укажите название проекта для создания репозитория на ${selectedServiceMeta.shortLabel}.`,
       });
       return;
     }
@@ -562,6 +614,7 @@ export function ProjectSettingsModal({
         isPrivate: githubPrivate,
         rootPath: rootPath.trim() || undefined,
         gitDirOverride: gitDirOverride.trim() || undefined,
+        connectionId: selectedConnection.id,
       });
       setRemoteRepo(created.full_name);
       setGithubFeedback({
@@ -636,6 +689,16 @@ export function ProjectSettingsModal({
         remoteRepo: remoteRepo.trim()
           ? normalizeRemoteRepoInput(remoteRepo) || remoteRepo.trim()
           : undefined,
+        gitConnectionId: gitConnectionId.trim() || undefined,
+        extraRemoteTargets: normalizeProjectExtraRemoteTargets(
+          extraRemoteTargets.map((t) => ({
+            ...t,
+            remoteRepo: t.remoteRepo.trim()
+              ? normalizeRemoteRepoInput(t.remoteRepo) || t.remoteRepo.trim()
+              : '',
+          })),
+          selectedConnection.id,
+        ),
         policy,
         trustedAutoRelease,
         permissions: { ...permissions },
@@ -811,45 +874,72 @@ export function ProjectSettingsModal({
             />
 
             <div className="space-y-2">
-              <label
-                htmlFor="proj-settings-remote"
-                className="block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300"
-              >
-                Удалённый репозиторий (GitHub / GitLab / Gitea)
-              </label>
-              <div className="flex items-stretch gap-1.5">
-                <div className="relative flex-1">
-                  <Globe className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                  <input
-                    id="proj-settings-remote"
-                    data-testid="project-settings-remote-repo"
-                    type="text"
-                    value={remoteRepo}
-                    onChange={(e) => setRemoteRepo(e.target.value)}
-                    placeholder="owner/repo или оставьте пустым для локальной работы"
-                    className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-8 pr-2.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                  />
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                <div className="sm:col-span-5 space-y-1">
+                  <span className="block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300">
+                    Git-сервис проекта
+                  </span>
+                  <div data-testid="project-git-connection-select">
+                    <AnimatedSelect<string>
+                      value={gitConnectionId || ''}
+                      onChange={(next) => setGitConnectionId(next)}
+                      ariaLabel="Выбор Git-сервиса для проекта"
+                      size="sm"
+                      options={[
+                        {
+                          value: '',
+                          label: `По умолчанию · ${formatGitConnectionDisplayName(defaultConnection)}`,
+                        },
+                        ...normalizedConnections.map((c) => ({
+                          value: c.id,
+                          label: `${formatGitConnectionDisplayName(c)}${c.isDefault ? ' ★' : ''}`,
+                        })),
+                      ]}
+                    />
+                  </div>
                 </div>
-                {remoteRepo.trim() && (
-                  <button
-                    type="button"
-                    onClick={() => handleCopy('remote', remoteRepo)}
-                    title="Скопировать адрес репозитория"
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                <div className="sm:col-span-7 space-y-1">
+                  <label
+                    htmlFor="proj-settings-remote"
+                    className="block text-[0.6875rem] font-medium text-slate-700 dark:text-slate-300"
                   >
-                    <Copy className="h-3.5 w-3.5" />
-                  </button>
-                )}
-                {remoteUrl && onOpenExternalUrl && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenExternalUrl(remoteUrl)}
-                    title={`Открыть ${remoteUrl}`}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                  >
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </button>
-                )}
+                    Удалённый репозиторий ({selectedServiceMeta.shortLabel})
+                  </label>
+                  <div className="flex items-stretch gap-1.5">
+                    <div className="relative flex-1">
+                      <Globe className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+                      <input
+                        id="proj-settings-remote"
+                        data-testid="project-settings-remote-repo"
+                        type="text"
+                        value={remoteRepo}
+                        onChange={(e) => setRemoteRepo(e.target.value)}
+                        placeholder={remoteRepoPlaceholder}
+                        className="w-full rounded-lg border border-slate-300 bg-white py-2 pl-8 pr-2.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                      />
+                    </div>
+                    {remoteRepo.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('remote', remoteRepo)}
+                        title="Скопировать адрес репозитория"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                    {remoteUrl && onOpenExternalUrl && (
+                      <button
+                        type="button"
+                        onClick={() => onOpenExternalUrl(remoteUrl)}
+                        title={`Открыть ${remoteUrl}`}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                      >
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
 
               {(onFindGitHubRepo || onCreateGitHubRepo) && (
@@ -863,7 +953,7 @@ export function ProjectSettingsModal({
                       className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                     >
                       <Search className="h-3 w-3" />
-                      {githubBusy === 'find' ? 'Поиск…' : 'Найти на GitHub'}
+                      {githubBusy === 'find' ? 'Поиск…' : `Найти на ${selectedServiceMeta.shortLabel}`}
                     </button>
                   )}
                   {onCreateGitHubRepo && (
@@ -876,13 +966,13 @@ export function ProjectSettingsModal({
                         className="inline-flex items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 py-1 text-[0.6875rem] font-medium text-sky-700 hover:bg-sky-500/20 disabled:opacity-50 dark:border-sky-400/40 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
                       >
                         <PlusCircle className="h-3 w-3" />
-                        {githubBusy === 'create' ? 'Создание…' : 'Создать на GitHub'}
+                        {githubBusy === 'create' ? 'Создание…' : `Создать на ${selectedServiceMeta.shortLabel}`}
                       </button>
                       <button
                         type="button"
                         data-testid="project-github-visibility-toggle"
                         onClick={() => setGithubPrivate((v) => !v)}
-                        title="Видимость при создании нового репозитория на GitHub"
+                        title="Видимость при создании нового репозитория"
                         className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[0.65625rem] text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:bg-slate-800"
                       >
                         {githubPrivate ? (
@@ -914,6 +1004,164 @@ export function ProjectSettingsModal({
                   {githubFeedback.text}
                 </div>
               )}
+
+              {/* Optional extra Git services / mirrors for multi-platform publishing */}
+              <div
+                data-testid="project-extra-remotes"
+                className="space-y-1.5 rounded-lg border border-slate-200/80 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[0.6875rem] font-medium text-slate-700 dark:text-slate-200">
+                      Дополнительные Git-сервисы / зеркала ({extraRemoteTargets.length})
+                    </div>
+                    <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                      {normalizedConnections.length > 1
+                        ? 'Можно привязать несколько подключённых сервисов к одному проекту (например, GitHub + GitLab).'
+                        : 'Подключите ещё один Git-сервис в настройках приложения, чтобы публиковать проект сразу на несколько платформ.'}
+                    </div>
+                  </div>
+                  {normalizedConnections.length > 1 && (
+                    <button
+                      type="button"
+                      data-testid="project-add-extra-remote-btn"
+                      onClick={() => {
+                        const used = new Set([
+                          selectedConnection.id,
+                          ...extraRemoteTargets.map((t) => t.connectionId),
+                        ]);
+                        const nextConn =
+                          normalizedConnections.find((c) => !used.has(c.id)) ??
+                          normalizedConnections.find((c) => c.id !== selectedConnection.id) ??
+                          normalizedConnections[0];
+                        const meta = getGitServiceMeta(nextConn.service);
+                        setExtraRemoteTargets((prev) => [
+                          ...prev,
+                          {
+                            connectionId: nextConn.id,
+                            remoteRepo: '',
+                            remoteName: meta.defaultRemoteName,
+                          },
+                        ]);
+                      }}
+                      className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[0.65625rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                    >
+                      <Plus className="h-3 w-3" />
+                      Добавить сервис
+                    </button>
+                  )}
+                </div>
+
+                {extraRemoteTargets.length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    {extraRemoteTargets.map((target, idx) => {
+                      const targetConn = resolveGitConnectionById(target.connectionId, {
+                        gitConnections: normalizedConnections,
+                      });
+                      const targetPlaceholder = buildRemoteRepoPlaceholder({
+                        connection: targetConn,
+                        projectName: name,
+                      });
+                      const targetWebUrl = buildRemoteRepoWebUrlForConnection(
+                        target.remoteRepo,
+                        targetConn,
+                      );
+                      return (
+                        <div
+                          key={`${target.connectionId}-${idx}`}
+                          data-testid={`project-extra-remote-row-${idx}`}
+                          className="grid grid-cols-1 gap-1.5 rounded-md border border-slate-200 bg-slate-50/70 p-2 sm:grid-cols-12 dark:border-slate-800 dark:bg-slate-900/50"
+                        >
+                          <div className="sm:col-span-4">
+                            <AnimatedSelect<string>
+                              value={target.connectionId}
+                              onChange={(nextId) => {
+                                const nextConn = resolveGitConnectionById(nextId, {
+                                  gitConnections: normalizedConnections,
+                                });
+                                setExtraRemoteTargets((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx
+                                      ? {
+                                          ...row,
+                                          connectionId: nextId,
+                                          remoteName:
+                                            row.remoteName ||
+                                            getGitServiceMeta(nextConn.service).defaultRemoteName,
+                                        }
+                                      : row,
+                                  ),
+                                );
+                              }}
+                              ariaLabel="Дополнительный Git-сервис"
+                              size="sm"
+                              options={normalizedConnections.map((c) => ({
+                                value: c.id,
+                                label: formatGitConnectionDisplayName(c),
+                              }))}
+                            />
+                          </div>
+                          <div className="sm:col-span-5">
+                            <input
+                              type="text"
+                              value={target.remoteRepo}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setExtraRemoteTargets((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, remoteRepo: val } : row,
+                                  ),
+                                );
+                              }}
+                              placeholder={targetPlaceholder}
+                              data-testid={`project-extra-remote-repo-${idx}`}
+                              className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 font-mono text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                          </div>
+                          <div className="sm:col-span-3 flex items-center gap-1">
+                            <input
+                              type="text"
+                              value={target.remoteName ?? ''}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setExtraRemoteTargets((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, remoteName: val } : row,
+                                  ),
+                                );
+                              }}
+                              placeholder="remote (gitlab)"
+                              title="Имя git remote (например: gitlab, gitea, mirror)"
+                              className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2 py-1.5 font-mono text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                            {targetWebUrl && onOpenExternalUrl && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenExternalUrl(targetWebUrl)}
+                                title={`Открыть ${targetWebUrl}`}
+                                className="rounded-md border border-slate-300 bg-white p-1.5 text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              data-testid={`project-extra-remote-remove-${idx}`}
+                              onClick={() =>
+                                setExtraRemoteTargets((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                              title="Удалить дополнительный сервис"
+                              className="rounded-md border border-rose-500/35 bg-rose-500/10 p-1.5 text-rose-600 hover:bg-rose-500/20 dark:text-rose-300"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             </div>
 
             {rootPath.trim() && (onInspectGitSync || onSyncGitPull) && (
@@ -1471,7 +1719,7 @@ export function ProjectSettingsModal({
                               handleAddManualRemoteRepo();
                             }
                           }}
-                          placeholder="owner/repo или URL"
+                          placeholder={manualRemotePlaceholder}
                           className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                         />
                         <button

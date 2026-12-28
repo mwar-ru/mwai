@@ -5,6 +5,7 @@ import {
   buildWatchCiNotificationMarkdown,
   CI_WAIT_MIN_INITIAL_DELAY_MS,
   CI_WAIT_POST_PUSH_GRACE_MS,
+  detectTransientCiRunnerFailure,
   isCiRunFresh,
   isNoFreshRunCiOutput,
   isPushShellCommand,
@@ -224,3 +225,44 @@ test('buildWatchCiNotificationMarkdown renders linked project name, CI run link,
   });
   assert.equal((deduped.match(/Открыть репозиторий/g) || []).length, 0);
 });
+
+test('detectTransientCiRunnerFailure detects hosted runner acquisition errors and rejects real or mixed build failures', () => {
+  const hostedRunnerOutage = [
+    '[CI_STATE:failure]',
+    'Упавшие джобы:',
+    '  ✗ Джоба «desktop-macos» (#161916776193) [cancelled]',
+    '    https://github.com/mwar-ru/mwTasky/actions/runs/52349962269/job/161916776193',
+    '    [failure] .github:1: The job was not acquired by Runner of type hosted even after multiple attempts',
+    '    (Лог джобы #161916776193 недоступен: HTTP 404 Not Found; проверьте право actions:read у токена)',
+  ].join('\n');
+
+  const transientRes = detectTransientCiRunnerFailure(
+    hostedRunnerOutage,
+    'CI (mwar-ru/mwTasky): #52349962269 — failure',
+  );
+  assert.equal(transientRes.isTransientRunnerFailure, true);
+  assert.deepEqual(transientRes.matchedJobs, ['desktop-macos']);
+  assert.ok(transientRes.matchedPatterns.length > 0);
+
+  const mixedRun = [
+    hostedRunnerOutage,
+    '  ✗ Джоба «desktop-windows» (#161916776194) [failure]',
+    '    Упавшие шаги: Build Tauri app',
+    '    error[E0425]: cannot find value `missing_var` in this scope',
+  ].join('\n');
+
+  const mixedRes = detectTransientCiRunnerFailure(mixedRun, 'CI failure');
+  assert.equal(mixedRes.isTransientRunnerFailure, false);
+
+  const realBuildFailure = [
+    '[CI_STATE:failure]',
+    'Упавшие джобы:',
+    '  ✗ Джоба «typecheck» (#161916776195) [failure]',
+    '    Упавшие шаги: npm run lint',
+    '    src/App.tsx(12,5): error TS2322: Type string is not assignable to type number.',
+  ].join('\n');
+
+  const realRes = detectTransientCiRunnerFailure(realBuildFailure, 'CI failure');
+  assert.equal(realRes.isTransientRunnerFailure, false);
+});
+

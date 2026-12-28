@@ -220,6 +220,8 @@ export interface ProjectAccessPermissions {
   githubRead: PermissionDecisionLevel;
   /** Create repo on GitHub (never delete!), push, create issues/PRs/releases, edit metadata. */
   githubWrite: PermissionDecisionLevel;
+  /** Restart failed GitHub Actions jobs (e.g. hosted runner unavailable) — works even in Watch mode when set to allow. */
+  ciRerunFailedJobs: PermissionDecisionLevel;
   /** Local git mutations: git init, commit, tag, branch, checkout, remote. */
   gitLocalWrite: PermissionDecisionLevel;
   /** Local test suites, linters, builds, and local release scripts. */
@@ -526,11 +528,33 @@ export interface PlanModeSwitchPrompt {
   reason?: string;
 }
 
+export interface GitServiceConnection {
+  id: string;
+  service: GitServiceKind;
+  url: string;
+  /** Authenticated username / owner (auto-detected on verify or manually specified). */
+  owner?: string;
+  /** Optional custom label (defaults to Service/Owner). */
+  label?: string;
+  /** Device-local Personal Access Token — never exported or synced. */
+  token?: string;
+  isDefault?: boolean;
+  verifiedAt?: string;
+}
+
+export interface ProjectRemoteTarget {
+  connectionId: string;
+  remoteRepo: string;
+  remoteName?: string;
+}
+
 export interface PortableProjectSyncEntry {
   id: string;
   name: string;
   description?: string;
   remoteRepo?: string;
+  gitConnectionId?: string;
+  extraRemoteTargets?: ProjectRemoteTarget[];
   policy: AgentPolicy;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
@@ -548,6 +572,10 @@ export interface ProjectSession {
   description?: string;
   rootPath: string;
   remoteRepo?: string;
+  /** Primary Git service connection ID (defaults to the active/migrated default connection in settings). */
+  gitConnectionId?: string;
+  /** Optional additional Git service targets / mirrors for multi-platform publishing. */
+  extraRemoteTargets?: ProjectRemoteTarget[];
   gitBranch: string;
   gitDirOverride?: string;
   platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
@@ -588,6 +616,22 @@ export interface ActiveRequestSlot {
   startedAt: number;
 }
 
+export type McpRuleKind = 'truth' | 'practice' | 'avoid' | 'workflow';
+
+export interface McpRuleItem {
+  id: string;
+  title: string;
+  content: string;
+  kind: McpRuleKind;
+  source: 'auto' | 'manual';
+  enabled: boolean;
+  pinned?: boolean;
+  toolName?: string;
+  hitCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface McpServerConfig {
   id: string;
   name: string;
@@ -596,6 +640,8 @@ export interface McpServerConfig {
   enabled: boolean;
   learnedNotes?: string;
   authToken?: string;
+  autoLearn?: boolean;
+  rules?: McpRuleItem[];
 }
 
 export type SlashCommandExecutionMode = 'background' | 'terminal';
@@ -761,6 +807,8 @@ export interface SettingsState {
   gitService?: GitServiceKind;
   gitServiceUrl?: string;
   gitServiceToken?: string;
+  /** Multiple configured Git hosting connections (Service / Owner + device-local token). */
+  gitConnections?: GitServiceConnection[];
   settingsSyncEnabled?: boolean;
   settingsSyncFilePath?: string;
   settingsSyncLastSyncedAt?: string;

@@ -16,12 +16,18 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  McpRuleItem,
+  McpRuleKind,
+  McpServerConfig,
   PromptTemplateKey,
   PromptTemplatesConfig,
   SelfLearningCategory,
   SelfLearningRule,
   SelfLearningScope,
 } from '../../types/mwai';
+import type { McpProbeResult } from '../../core/mcpSlash';
+import { normalizeMcpRules } from '../../core/mcpRules';
+import { McpRulesEditor } from './McpRulesEditor';
 import {
   acknowledgePromptDefaultUpdate,
   isPromptDefaultUpdatedSinceEdit,
@@ -55,6 +61,26 @@ interface PromptMemoryPanelProps {
   }) => void;
   onUpdateRule: (ruleId: string, patch: Partial<SelfLearningRule>) => void;
   onDeleteRule: (ruleId: string) => void;
+  mcpServers?: McpServerConfig[];
+  mcpProbes?: Record<string, McpProbeResult>;
+  onToggleMcpAutoLearn?: (mcpId: string, enabled: boolean) => void;
+  onAddMcpRule?: (
+    mcpId: string,
+    input: {
+      title: string;
+      content: string;
+      kind: McpRuleKind;
+      toolName?: string;
+      pinned?: boolean;
+      source?: 'auto' | 'manual';
+    },
+  ) => void;
+  onUpdateMcpRule?: (
+    mcpId: string,
+    ruleId: string,
+    patch: Partial<Pick<McpRuleItem, 'title' | 'content' | 'kind' | 'enabled' | 'pinned' | 'toolName'>>,
+  ) => void;
+  onDeleteMcpRule?: (mcpId: string, ruleId: string) => void;
   resetKey?: string;
 }
 
@@ -77,9 +103,16 @@ export function PromptMemoryPanel({
   onAddRule,
   onUpdateRule,
   onDeleteRule,
+  mcpServers = [],
+  mcpProbes = {},
+  onToggleMcpAutoLearn,
+  onAddMcpRule,
+  onUpdateMcpRule,
+  onDeleteMcpRule,
   resetKey,
 }: PromptMemoryPanelProps) {
-  const [subTab, setSubTab] = useState<'templates' | 'memory'>('templates');
+  const [subTab, setSubTab] = useState<'templates' | 'memory' | 'mcp_rules'>('templates');
+  const [selectedMcpId, setSelectedMcpId] = useState<string>(() => mcpServers[0]?.id ?? '');
   const [templateKind, setTemplateKind] = useState<'agent' | 'chat' | 'protocol'>('agent');
   const [selectedProtocolKey, setSelectedProtocolKey] =
     useState<PromptTemplateKey>('toolFormatHeader');
@@ -95,6 +128,15 @@ export function PromptMemoryPanel({
   const [newRuleText, setNewRuleText] = useState('');
   const [editingRuleId, setEditingRuleId] = useState<string | null>(null);
   const [editingRuleDraft, setEditingRuleDraft] = useState('');
+
+  const totalMcpRulesCount = useMemo(
+    () => mcpServers.reduce((acc, s) => acc + normalizeMcpRules(s.rules).length, 0),
+    [mcpServers],
+  );
+  const selectedMcpServer = useMemo(
+    () => mcpServers.find((s) => s.id === selectedMcpId) ?? mcpServers[0] ?? null,
+    [mcpServers, selectedMcpId],
+  );
 
   const activeBaseKey: PromptTemplateKey =
     templateKind === 'chat' ? 'chatBaseTemplate' : 'agentBaseTemplate';
@@ -246,6 +288,23 @@ export function PromptMemoryPanel({
             <Brain className="h-3.5 w-3.5" />
             Самообучение ({selfLearningRules.filter((r) => r.enabled).length})
           </button>
+          {onAddMcpRule && onUpdateMcpRule && onDeleteMcpRule && onToggleMcpAutoLearn && (
+            <button
+              type="button"
+              role="tab"
+              aria-selected={subTab === 'mcp_rules'}
+              data-testid="prompt-tab-mcp-rules"
+              onClick={() => setSubTab('mcp_rules')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                subTab === 'mcp_rules'
+                  ? 'mwai-accent-soft shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+              }`}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+              Правила MCP ({totalMcpRulesCount})
+            </button>
+          )}
         </div>
 
         <label className="inline-flex items-center gap-2 text-[0.71875rem] text-slate-700 dark:text-slate-300">
@@ -881,6 +940,77 @@ export function PromptMemoryPanel({
           </form>
         </div>
       )}
+
+      {subTab === 'mcp_rules' &&
+        onAddMcpRule &&
+        onUpdateMcpRule &&
+        onDeleteMcpRule &&
+        onToggleMcpAutoLearn && (
+          <div
+            data-testid="prompt-mcp-rules-view"
+            className="grid grid-cols-1 gap-3 lg:grid-cols-[240px_minmax(0,1fr)] items-start"
+          >
+            <div className="space-y-1.5 rounded-xl border border-slate-200 bg-white/75 p-2.5 dark:border-slate-800 dark:bg-slate-900/55">
+              <div className="px-1 text-[0.6875rem] font-semibold text-slate-700 dark:text-slate-200">
+                MCP-серверы ({mcpServers.length})
+              </div>
+              {mcpServers.length === 0 ? (
+                <div className="px-1 py-2 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                  MCP-серверы пока не добавлены. Настройте их в разделе «Инструменты».
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  {mcpServers.map((srv) => {
+                    const rulesCount = normalizeMcpRules(srv.rules).length;
+                    const active = selectedMcpServer?.id === srv.id;
+                    return (
+                      <button
+                        key={srv.id}
+                        type="button"
+                        data-testid={`prompt-mcp-select-${srv.id}`}
+                        onClick={() => setSelectedMcpId(srv.id)}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                          active
+                            ? 'mwai-accent-soft'
+                            : 'border-transparent hover:bg-slate-100 dark:hover:bg-slate-800/70'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-slate-900 dark:text-slate-100">
+                            {srv.name}
+                          </div>
+                          <div className="truncate font-mono text-[0.625rem] text-slate-500 dark:text-slate-400">
+                            {srv.enabled ? 'Включён' : 'Выключен'}
+                          </div>
+                        </div>
+                        <span className="shrink-0 rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[0.625rem] text-slate-700 dark:bg-slate-800 dark:text-slate-300 tabular-nums">
+                          {rulesCount}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            <div className="min-w-0">
+              {selectedMcpServer ? (
+                <McpRulesEditor
+                  server={selectedMcpServer}
+                  tools={mcpProbes[selectedMcpServer.id]?.tools ?? []}
+                  onToggleAutoLearn={onToggleMcpAutoLearn}
+                  onAddRule={onAddMcpRule}
+                  onUpdateRule={onUpdateMcpRule}
+                  onDeleteRule={onDeleteMcpRule}
+                />
+              ) : (
+                <div className="rounded-xl border border-dashed border-slate-300 p-5 text-center text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                  Выберите MCP-сервер слева, чтобы просматривать и редактировать его правила.
+                </div>
+              )}
+            </div>
+          </div>
+        )}
     </div>
   );
 }

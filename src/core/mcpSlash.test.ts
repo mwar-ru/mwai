@@ -372,10 +372,36 @@ test('buildMcpPromptSection includes parameter hints, description label, and cal
     },
     { includeCallFormat: true },
   );
-  assert.match(section, /Описание и правила использования: MCP облачного таск-менеджера Команды F5/);
+  assert.match(section, /Базовое описание: MCP облачного таск-менеджера Команды F5/);
   assert.match(section, /<tool_call>/);
   assert.match(section, /mcp::tasky::list_tasks \{ project_id\*: string, limit: number \}/);
   assert.match(section, /НЕ утверждай, что у тебя нет доступа/);
+
+  const withRules = buildMcpPromptSection(
+    [
+      {
+        ...srv,
+        rules: [
+          {
+            id: 'r-1',
+            title: 'Порядок проверки',
+            content: 'Сначала проверяй project_id через список проектов',
+            kind: 'workflow',
+            source: 'manual',
+            enabled: true,
+            pinned: true,
+            createdAt: '2026-12-28T10:00:00.000Z',
+            updatedAt: '2026-12-28T10:00:00.000Z',
+          },
+        ],
+      },
+    ],
+    {},
+    { includeCallFormat: true, allowRuleLearning: true },
+  );
+  assert.match(withRules, /Правила работы и источники правды/);
+  assert.match(withRules, /Порядок проверки/);
+  assert.match(withRules, /mcp_rule_upsert/);
 });
 
 test('queryLikelyTargetsMcp detects Russian task queries and server name/notes matches', () => {

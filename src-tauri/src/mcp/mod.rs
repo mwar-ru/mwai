@@ -23,6 +23,10 @@ pub struct McpServerConfig {
     pub learned_notes: Option<String>,
     #[serde(default, alias = "token", alias = "api_key")]
     pub auth_token: Option<String>,
+    #[serde(default)]
+    pub auto_learn: Option<bool>,
+    #[serde(default)]
+    pub rules: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -597,6 +601,8 @@ pub fn default_mcp_servers() -> Vec<McpServerConfig> {
             enabled: false,
             learned_notes: Some("Пример внешнего HTTP/SSE MCP-сервера для поиска по локальной документации (не встроен в mwai — требует запущенного сервера на порту 8787).".to_string()),
             auth_token: None,
+            auto_learn: Some(true),
+            rules: Vec::new(),
         },
         McpServerConfig {
             id: "mcp-2".to_string(),
@@ -607,6 +613,8 @@ pub fn default_mcp_servers() -> Vec<McpServerConfig> {
             enabled: false,
             learned_notes: Some("Пример внешнего stdio MCP-сервера для анализа файлов (не встроен в mwai — работает на ПК и требует установленный Node.js / npx).".to_string()),
             auth_token: None,
+            auto_learn: Some(true),
+            rules: Vec::new(),
         },
     ]
 }

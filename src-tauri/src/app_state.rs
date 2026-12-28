@@ -141,6 +141,10 @@ pub struct ProjectEntry {
     #[serde(default)]
     pub remote_repo: Option<String>,
     #[serde(default)]
+    pub git_connection_id: Option<String>,
+    #[serde(default)]
+    pub extra_remote_targets: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
     pub description: Option<String>,
     pub git_dir_override: Option<String>,
     pub policy: AgentPolicy,
@@ -549,6 +553,7 @@ impl AppState {
         Ok(chat)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn add_project(
         &mut self,
         name: String,
@@ -557,6 +562,8 @@ impl AppState {
         remote_repo: Option<String>,
         initial_policy: Option<AgentPolicy>,
         cross_access: Option<serde_json::Value>,
+        git_connection_id: Option<String>,
+        extra_remote_targets: Option<Vec<serde_json::Value>>,
     ) -> Result<ProjectEntry, String> {
         let trimmed_root = root_path.trim().to_string();
         let trimmed_remote = remote_repo
@@ -616,6 +623,10 @@ impl AppState {
             name: clean_name,
             root_path: trimmed_root,
             remote_repo: trimmed_remote,
+            git_connection_id: git_connection_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            extra_remote_targets: extra_remote_targets.filter(|v| !v.is_empty()),
             description: None,
             git_dir_override: git_dir_override.filter(|s| !s.trim().is_empty()),
             policy,
@@ -640,6 +651,8 @@ impl AppState {
         description: Option<String>,
         policy: Option<AgentPolicy>,
         cross_access: Option<serde_json::Value>,
+        git_connection_id: Option<String>,
+        extra_remote_targets: Option<Vec<serde_json::Value>>,
     ) -> Result<ProjectEntry, String> {
         let existing_idx = self.projects.iter().position(|p| p.id == project_id);
         let idx = match existing_idx {
@@ -667,6 +680,14 @@ impl AppState {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string),
+                    git_connection_id: git_connection_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    extra_remote_targets: extra_remote_targets
+                        .clone()
+                        .filter(|v| !v.is_empty()),
                     description: description
                         .as_deref()
                         .map(str::trim)
@@ -731,6 +752,21 @@ impl AppState {
         }
         if let Some(ca) = cross_access {
             proj.cross_access = Some(ca);
+        }
+        if let Some(cid) = git_connection_id {
+            let trimmed = cid.trim().to_string();
+            proj.git_connection_id = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+        if let Some(targets) = extra_remote_targets {
+            proj.extra_remote_targets = if targets.is_empty() {
+                None
+            } else {
+                Some(targets)
+            };
         }
         let cloned = proj.clone();
         self.save_projects()?;

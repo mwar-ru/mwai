@@ -72,6 +72,8 @@ export interface RustProjectEntry {
   root_path: string;
   git_dir_override: string | null;
   remote_repo?: string | null;
+  git_connection_id?: string | null;
+  extra_remote_targets?: import('../types/mwai').ProjectRemoteTarget[] | null;
   description?: string | null;
   policy: AgentPolicy;
   has_agents_md: boolean;
@@ -403,6 +405,11 @@ export function mapRustProjectToUi(rust: RustProjectEntry): ProjectSession {
     description: rust.description ?? undefined,
     rootPath: rust.root_path,
     remoteRepo: rust.remote_repo ?? undefined,
+    gitConnectionId: rust.git_connection_id ?? undefined,
+    extraRemoteTargets:
+      Array.isArray(rust.extra_remote_targets) && rust.extra_remote_targets.length > 0
+        ? rust.extra_remote_targets
+        : undefined,
     gitBranch: 'main',
     gitDirOverride: rust.git_dir_override ?? undefined,
     policy: rust.policy || (hasRoot ? 'auto' : 'watch'),
@@ -440,6 +447,8 @@ export function mergeProjectsOnHydration(
       ...remote,
       description: remote.description ?? localMatch.description,
       remoteRepo: remote.remoteRepo ?? localMatch.remoteRepo,
+      gitConnectionId: remote.gitConnectionId ?? localMatch.gitConnectionId,
+      extraRemoteTargets: remote.extraRemoteTargets ?? localMatch.extraRemoteTargets,
       portablePolicy: remote.portablePolicy ?? localMatch.portablePolicy,
       remoteWatchDevices: localMatch.remoteWatchDevices ?? remote.remoteWatchDevices,
       platformPaths: remote.platformPaths ?? localMatch.platformPaths,

@@ -204,6 +204,8 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                 name,
                 root_path: path_str.to_string(),
                 remote_repo: None,
+                git_connection_id: None,
+                extra_remote_targets: None,
                 description: None,
                 git_dir_override: item
                     .get("git_dir")
@@ -263,6 +265,12 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                     .or_else(|| item.get("api_key"))
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string),
+                auto_learn: item.get("auto_learn").and_then(|v| v.as_bool()),
+                rules: item
+                    .get("rules")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default(),
             });
             report.mcp_servers_imported += 1;
         }

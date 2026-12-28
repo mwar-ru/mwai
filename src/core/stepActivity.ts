@@ -128,6 +128,11 @@ export function describeSingleToolCall(tc: ToolCallTrace): string {
   if (name === 'git_ci_status' || name === 'git_ci_wait') {
     return running ? 'Модель проверяет статус сборки CI' : 'Модель проверила статус сборки CI';
   }
+  if (name === 'git_ci_rerun_failed') {
+    return running
+      ? 'Модель перезапускает упавшие джобы GitHub Actions'
+      : 'Модель перезапустила упавшие джобы GitHub Actions';
+  }
   if (name.startsWith('git_') || name.startsWith('github_repo_')) {
     return running ? `Модель работает с Git/GitHub (${name})` : `Модель выполнила ${name}`;
   }
@@ -156,6 +161,19 @@ export function describeSingleToolCall(tc: ToolCallTrace): string {
       : running
         ? 'Модель выполняет веб-поиск'
         : 'Модель выполнила веб-поиск';
+  }
+  if (name === 'mcp_rule_upsert') {
+    const title = shortValue(args.title ?? args.content ?? args.rule, 42);
+    return title
+      ? running
+        ? `Модель сохраняет правило MCP «${title}»`
+        : `Модель сохранила правило MCP «${title}»`
+      : running
+        ? 'Модель обновляет правила работы с MCP'
+        : 'Модель обновила правила работы с MCP';
+  }
+  if (name === 'mcp_rule_delete') {
+    return running ? 'Модель удаляет устаревшее правило MCP' : 'Модель удалила устаревшее правило MCP';
   }
   if (name.startsWith('mcp__') || name.startsWith('mcp::')) {
     const shortMcp = name.startsWith('mcp::')

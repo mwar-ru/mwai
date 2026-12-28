@@ -75,6 +75,9 @@ pub fn is_tool_mutating_for_cross_guard(tool_name: &str, args: &Value) -> bool {
             .to_ascii_lowercase();
         return action != "list";
     }
+    if tool == "git_ci_rerun_failed" {
+        return true;
+    }
     if tool == "github_repo_manage" {
         let action = arg_str(args, &["action"])
             .unwrap_or("repo_info")
@@ -89,6 +92,7 @@ pub fn is_tool_mutating_for_cross_guard(tool_name: &str, args: &Value) -> bool {
                 | "comment_pull"
                 | "create_release"
                 | "update_repo"
+                | "rerun_failed_jobs"
         );
     }
     false
@@ -1355,7 +1359,7 @@ pub fn execute_project_tool_with_options(
             status: "error".to_string(),
             tool_name: other.to_string(),
             summary: format!("Неизвестный инструмент: {other}"),
-            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, project_delete_directory, project_generate_svg, project_generate_image, project_generate_icon, project_generate_audio, git_status, git_diff, git_log, git_repo_stats, git_init, git_remote, git_branch, git_pull, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, git_ci_wait, github_repo_find, github_repo_create, github_repo_manage, project_run_command, web_search".to_string(),
+            output: "Доступные инструменты: project_list_files, project_glob, project_read_file, project_grep, project_search_text, project_write_file, project_edit_file, project_multi_edit, project_delete_file, project_delete_directory, project_generate_svg, project_generate_image, project_generate_icon, project_generate_audio, git_status, git_diff, git_log, git_repo_stats, git_init, git_remote, git_branch, git_pull, git_commit, git_tag, git_push, git_restore, git_repair_state, git_ci_status, git_ci_wait, git_ci_rerun_failed, github_repo_find, github_repo_create, github_repo_manage, project_run_command, web_search".to_string(),
         },
     }
 }
@@ -2858,6 +2862,7 @@ pub async fn execute_project_tool_async_full(
     if normalized == "github_repo_find"
         || normalized == "github_repo_create"
         || normalized == "github_repo_manage"
+        || normalized == "git_ci_rerun_failed"
     {
         return execute_github_repo_tool(
             root_path,
@@ -4826,11 +4831,15 @@ async fn execute_github_repo_tool(
                 },
             }
         }
-        "github_repo_manage" => {
-            let action = arg_str(args, &["action"])
-                .unwrap_or("repo_info")
-                .trim()
-                .to_ascii_lowercase();
+        "github_repo_manage" | "git_ci_rerun_failed" => {
+            let action = if tool_name == "git_ci_rerun_failed" {
+                "rerun_failed_jobs".to_string()
+            } else {
+                arg_str(args, &["action"])
+                    .unwrap_or("repo_info")
+                    .trim()
+                    .to_ascii_lowercase()
+            };
 
             // Hard invariant: repository deletion is NEVER allowed
             if action.contains("delete") && (action.contains("repo") || action == "delete") {
@@ -4842,32 +4851,53 @@ async fn execute_github_repo_tool(
                 };
             }
 
-            let is_write = matches!(
-                action.as_str(),
-                "create_issue"
-                    | "update_issue"
-                    | "comment_issue"
-                    | "create_pull"
-                    | "comment_pull"
-                    | "create_release"
-                    | "update_repo"
-            );
+            let is_rerun_failed = action == "rerun_failed_jobs";
+            let is_write = is_rerun_failed
+                || matches!(
+                    action.as_str(),
+                    "create_issue"
+                        | "update_issue"
+                        | "comment_issue"
+                        | "create_pull"
+                        | "comment_pull"
+                        | "create_release"
+                        | "update_repo"
+                );
 
-            if is_write && (policy == AgentPolicy::Plan || policy == AgentPolicy::Watch) {
-                return AgentToolExecutionResult {
-                    status: "blocked".to_string(),
-                    tool_name: tool_name.to_string(),
-                    summary: format!("Действие GitHub «{action}» запрещено в режиме Plan/Watch"),
-                    output: "Переключите политику агента в Auto или Build.".to_string(),
-                };
-            }
-            if is_write && !write_approved {
-                return AgentToolExecutionResult {
-                    status: "blocked".to_string(),
-                    tool_name: tool_name.to_string(),
-                    summary: format!("Требуется подтверждение пользователя для GitHub «{action}»"),
-                    output: "Разрешите действие в баннере подтверждения или включите «Запись в GitHub» в настройках проекта.".to_string(),
-                };
+            if is_rerun_failed {
+                if policy == AgentPolicy::Plan {
+                    return AgentToolExecutionResult {
+                        status: "blocked".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: "Перезапуск упавших джоб CI запрещён в режиме Plan".to_string(),
+                        output: "Переключите режим проекта в Auto, Build или Watch с включённым правом «Перезапуск упавших джоб CI».".to_string(),
+                    };
+                }
+                if !write_approved {
+                    return AgentToolExecutionResult {
+                        status: "blocked".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: "Требуется разрешение на перезапуск упавших джоб GitHub Actions".to_string(),
+                        output: "Включите «Перезапуск упавших джоб CI (в т.ч. Watch)» в настройках проекта или подтвердите действие.".to_string(),
+                    };
+                }
+            } else {
+                if is_write && (policy == AgentPolicy::Plan || policy == AgentPolicy::Watch) {
+                    return AgentToolExecutionResult {
+                        status: "blocked".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: format!("Действие GitHub «{action}» запрещено в режиме Plan/Watch"),
+                        output: "Переключите политику агента в Auto или Build.".to_string(),
+                    };
+                }
+                if is_write && !write_approved {
+                    return AgentToolExecutionResult {
+                        status: "blocked".to_string(),
+                        tool_name: tool_name.to_string(),
+                        summary: format!("Требуется подтверждение пользователя для GitHub «{action}»"),
+                        output: "Разрешите действие в баннере подтверждения или включите «Запись в GitHub» в настройках проекта.".to_string(),
+                    };
+                }
             }
 
             let remote_origin = project::run_git_args(root_path, git_dir_override, &["remote", "get-url", "origin"])
@@ -5700,11 +5730,133 @@ async fn execute_github_repo_tool(
                     )
                     .await
                 }
+                "rerun_failed_jobs" => {
+                    let explicit_run_id = args
+                        .get("run_id")
+                        .and_then(|v| {
+                            v.as_u64()
+                                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                        })
+                        .filter(|id| *id > 0);
+                    let branch_filter = arg_str(args, &["branch"])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let resolved_run_id: Option<u64> = if let Some(id) = explicit_run_id {
+                        Some(id)
+                    } else {
+                        let mut runs_url = format!("{api_base}/repos/{slug}/actions/runs?per_page=10");
+                        if let Some(br) = branch_filter {
+                            runs_url.push_str(&format!("&branch={br}"));
+                        }
+                        match apply_headers(client.get(&runs_url))
+                            .header("X-GitHub-Api-Version", "2022-11-28")
+                            .send()
+                            .await
+                        {
+                            Ok(r) if r.status().is_success() => {
+                                let json: Value = r.json().await.unwrap_or_default();
+                                json.get("workflow_runs")
+                                    .and_then(|v| v.as_array())
+                                    .and_then(|arr| {
+                                        arr.iter().find_map(|run| {
+                                            let conclusion = run
+                                                .get("conclusion")
+                                                .and_then(|c| c.as_str())
+                                                .unwrap_or("")
+                                                .to_ascii_lowercase();
+                                            if matches!(
+                                                conclusion.as_str(),
+                                                "failure"
+                                                    | "cancelled"
+                                                    | "timed_out"
+                                                    | "startup_failure"
+                                                    | "action_required"
+                                            ) {
+                                                run.get("id").and_then(|id| id.as_u64())
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    })
+                            }
+                            Ok(r) => {
+                                return AgentToolExecutionResult {
+                                    status: "error".to_string(),
+                                    tool_name: tool_name.to_string(),
+                                    summary: format!(
+                                        "Не удалось получить список запусков CI для {slug}: HTTP {}",
+                                        r.status()
+                                    ),
+                                    output: truncate_output(r.text().await.unwrap_or_default(), 600),
+                                };
+                            }
+                            Err(e) => {
+                                return AgentToolExecutionResult {
+                                    status: "error".to_string(),
+                                    tool_name: tool_name.to_string(),
+                                    summary: format!("Сетевая ошибка поиска запуска CI для {slug}"),
+                                    output: e.to_string(),
+                                };
+                            }
+                        }
+                    };
+
+                    let Some(run_id) = resolved_run_id else {
+                        return AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("Упавший запуск GitHub Actions в {slug} не найден"),
+                            output: "Передайте явный run_id или убедитесь, что последний запуск действительно завершился с ошибкой/отменой.".to_string(),
+                        };
+                    };
+
+                    let rerun_url =
+                        format!("{api_base}/repos/{slug}/actions/runs/{run_id}/rerun-failed-jobs");
+                    match apply_headers(client.post(&rerun_url))
+                        .header("X-GitHub-Api-Version", "2022-11-28")
+                        .send()
+                        .await
+                    {
+                        Ok(r) if r.status().is_success() => {
+                            let web_url = format!("https://github.com/{slug}/actions/runs/{run_id}");
+                            AgentToolExecutionResult {
+                                status: "ok".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Перезапущены упавшие джобы CI #{run_id} ({slug})"),
+                                output: format!(
+                                    "GitHub Actions принял запрос на перезапуск упавших джоб запуска #{run_id} в репозитории {slug}.\nСсылка: {web_url}"
+                                ),
+                            }
+                        }
+                        Ok(r) => {
+                            let status = r.status();
+                            let body = truncate_output(r.text().await.unwrap_or_default(), 600);
+                            let hint = if status.as_u16() == 403 || status.as_u16() == 404 {
+                                "\nПроверьте, что у токена GitHub выдано право actions:write (или scope workflow/repo) и запуск ещё можно перезапустить."
+                            } else {
+                                ""
+                            };
+                            AgentToolExecutionResult {
+                                status: "error".to_string(),
+                                tool_name: tool_name.to_string(),
+                                summary: format!("Ошибка перезапуска джоб #{run_id}: HTTP {status}"),
+                                output: format!("{body}{hint}"),
+                            }
+                        }
+                        Err(e) => AgentToolExecutionResult {
+                            status: "error".to_string(),
+                            tool_name: tool_name.to_string(),
+                            summary: format!("Сетевая ошибка перезапуска джоб #{run_id}"),
+                            output: e.to_string(),
+                        },
+                    }
+                }
                 other => AgentToolExecutionResult {
                     status: "error".to_string(),
                     tool_name: tool_name.to_string(),
                     summary: format!("Неизвестное действие github_repo_manage: {other}"),
-                    output: "Допустимые действия: repo_info, list_commits, list_branches, list_tags, list_releases, list_issues, get_issue, list_pulls, get_pull, list_workflows, list_runs, list_user_repos, list_files, read_file, search_code, create_issue, update_issue, comment_issue, create_pull, comment_pull, create_release, update_repo (удаление репозиториев запрещено).".to_string(),
+                    output: "Допустимые действия: repo_info, list_commits, list_branches, list_tags, list_releases, list_issues, get_issue, list_pulls, get_pull, list_workflows, list_runs, rerun_failed_jobs, list_user_repos, list_files, read_file, search_code, create_issue, update_issue, comment_issue, create_pull, comment_pull, create_release, update_repo (удаление репозиториев запрещено).".to_string(),
                 },
             }
         }

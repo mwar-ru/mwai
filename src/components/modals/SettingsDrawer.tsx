@@ -175,14 +175,24 @@ import { AnimatedSelect, type AnimatedSelectOption } from '../ui/AnimatedSelect'
 import { AutoGrowTextarea } from '../ui/AutoGrowTextarea';
 import { DeferredNumberInput } from '../ui/DeferredNumberInput';
 import { PathPickerInput } from '../ui/PathPickerInput';
+import { GitConnectionsManager } from './GitConnectionsManager';
+import { McpRulesEditor } from './McpRulesEditor';
 import { McpToolsInspector } from './McpToolsInspector';
 import { PromptMemoryPanel } from './PromptMemoryPanel';
 import { WatchTelegramSettingsPanel } from './WatchTelegramSettingsPanel';
+import {
+  ensureGitConnections,
+  extractOwnerFromGitVerifySummary,
+  getDefaultGitConnection,
+  syncLegacyGitFieldsFromConnections,
+} from '../../core/gitConnections';
 import type { TelegramHookLogEntry, TelegramUserContact } from '../../core/triggersTelegram';
 import { useSafeBackdropClose } from '../../core/modalBackdrop';
 import type {
   BubbleSurfaceMode,
   GitServiceKind,
+  McpRuleItem,
+  McpRuleKind,
   McpServerConfig,
   ModelCapabilityRecord,
   ModelModality,
@@ -343,6 +353,24 @@ interface SettingsDrawerProps {
   onUpdateMcp: (mcpId: string, patch: Partial<McpServerConfig>) => void;
   onDeleteMcp: (mcpId: string) => void;
   onProbeMcp: (mcpId: string) => Promise<McpProbeResult>;
+  onToggleMcpAutoLearn: (mcpId: string, enabled: boolean) => void;
+  onAddMcpRule: (
+    mcpId: string,
+    input: {
+      title: string;
+      content: string;
+      kind: McpRuleKind;
+      toolName?: string;
+      pinned?: boolean;
+      source?: 'auto' | 'manual';
+    },
+  ) => void;
+  onUpdateMcpRule: (
+    mcpId: string,
+    ruleId: string,
+    patch: Partial<Pick<McpRuleItem, 'title' | 'content' | 'kind' | 'enabled' | 'pinned' | 'toolName'>>,
+  ) => void;
+  onDeleteMcpRule: (mcpId: string, ruleId: string) => void;
   onAddSlashCommand: (cmd: SlashCommandConfig) => void;
   onUpdateSlashCommand: (originalCommand: string, next: SlashCommandConfig) => void;
   onDeleteSlashCommand: (commandName: string) => void;
@@ -400,7 +428,13 @@ interface SettingsDrawerProps {
     service?: string,
     serviceUrl?: string,
     serviceToken?: string,
-  ) => Promise<{ ok: boolean; summary: string }>;
+  ) => Promise<{ ok: boolean; summary: string; owner?: string }>;
+  onVerifyGitConnection?: (conn: {
+    id?: string;
+    service: GitServiceKind;
+    url: string;
+    token: string;
+  }) => Promise<{ ok: boolean; owner?: string; summary: string }>;
 }
 
 const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
@@ -411,6 +445,7 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   gitService: 'Git-сервис',
   gitServiceUrl: 'URL Git-сервиса',
   gitServiceToken: 'Токен доступа Git',
+  gitConnections: 'Подключения Git',
   unlimitedAgentSteps: 'Лимит шагов агента',
   maxAgentSteps: 'Лимит шагов агента',
   allowLocalShellTool: 'Локальная команда агента',
@@ -545,6 +580,10 @@ export function SettingsDrawer({
   onUpdateMcp: onUpdateMcpProp,
   onDeleteMcp: onDeleteMcpProp,
   onProbeMcp,
+  onToggleMcpAutoLearn,
+  onAddMcpRule,
+  onUpdateMcpRule,
+  onDeleteMcpRule,
   onAddSlashCommand: onAddSlashCommandProp,
   onUpdateSlashCommand: onUpdateSlashCommandProp,
   onDeleteSlashCommand: onDeleteSlashCommandProp,
@@ -582,6 +621,7 @@ export function SettingsDrawer({
   onOpenPathAliasSetup,
   missingPathAliasCount = 0,
   onApplyGitIdentity,
+  onVerifyGitConnection,
 }: SettingsDrawerProps) {
   const [internalSection, setInternalSection] = useState<SettingsSection>(initialSection);
   const section = activeSection ?? internalSection;
@@ -868,6 +908,7 @@ export function SettingsDrawer({
 
   // MCP inline edit state
   const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
+  const [expandedMcpRulesId, setExpandedMcpRulesId] = useState<string | null>(null);
   const [editMcpName, setEditMcpName] = useState('');
   const [editMcpTransport, setEditMcpTransport] = useState<'http_sse' | 'stdio'>('http_sse');
   const [editMcpTarget, setEditMcpTarget] = useState('');
@@ -3309,6 +3350,12 @@ export function SettingsDrawer({
               onAddRule={onAddSelfLearningRule}
               onUpdateRule={onUpdateSelfLearningRule}
               onDeleteRule={onDeleteSelfLearningRule}
+              mcpServers={mcpServers}
+              mcpProbes={mcpProbes}
+              onToggleMcpAutoLearn={onToggleMcpAutoLearn}
+              onAddMcpRule={onAddMcpRule}
+              onUpdateMcpRule={onUpdateMcpRule}
+              onDeleteMcpRule={onDeleteMcpRule}
               resetKey={section}
             />
           )}
@@ -3642,8 +3689,8 @@ export function SettingsDrawer({
                             maxHeightPx={160}
                             value={editMcpNotes}
                             onChange={(e) => setEditMcpNotes(e.target.value)}
-                            placeholder="Назначение / подсказка агенту (опционально)"
-                            aria-label="Редактировать заметку MCP"
+                            placeholder="Краткое базовое описание (опционально — подробные правила настраиваются в «Правила и дообучение»)"
+                            aria-label="Редактировать базовое описание MCP"
                             className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                           />
                           {editMcpError && (
@@ -3694,6 +3741,20 @@ export function SettingsDrawer({
                                 </div>
                               </div>
                               <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  data-testid={`mcp-rules-toggle-${mcp.id}`}
+                                  onClick={() =>
+                                    setExpandedMcpRulesId((prev) => (prev === mcp.id ? null : mcp.id))
+                                  }
+                                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[0.6875rem] font-medium whitespace-nowrap transition-colors ${
+                                    expandedMcpRulesId === mcp.id
+                                      ? 'mwai-accent-soft'
+                                      : 'border-slate-300 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800'
+                                  }`}
+                                >
+                                  Правила ({(mcp.rules ?? []).length})
+                                </button>
                                 <button
                                   type="button"
                                   disabled={isProbing}
@@ -3752,6 +3813,18 @@ export function SettingsDrawer({
                               </div>
                             )}
                           </div>
+
+                          {expandedMcpRulesId === mcp.id && (
+                            <McpRulesEditor
+                              server={mcp}
+                              tools={probe?.tools ?? []}
+                              onToggleAutoLearn={onToggleMcpAutoLearn}
+                              onAddRule={onAddMcpRule}
+                              onUpdateRule={onUpdateMcpRule}
+                              onDeleteRule={onDeleteMcpRule}
+                              compact
+                            />
+                          )}
 
                           {probe && (
                             <div
@@ -4743,76 +4816,6 @@ export function SettingsDrawer({
                       />
                     </label>
                   </div>
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <div className="space-y-1">
-                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                        Git-сервис
-                      </span>
-                      <AnimatedSelect<GitServiceKind>
-                        value={settings.gitService ?? 'github'}
-                        onChange={(next) => {
-                          const preset = GIT_SERVICE_PRESETS.find((p) => p.id === next);
-                          onUpdateSettings({
-                            gitService: next,
-                            gitServiceUrl: preset?.defaultUrl || settings.gitServiceUrl || '',
-                          });
-                        }}
-                        ariaLabel="Выбор Git-сервиса"
-                        size="sm"
-                        options={GIT_SERVICE_PRESETS.map((p) => ({
-                          value: p.id,
-                          label: p.label,
-                        }))}
-                      />
-                    </div>
-                    <label className="space-y-1">
-                      <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                        Адрес сервиса (URL)
-                      </span>
-                      <input
-                        type="url"
-                        value={settings.gitServiceUrl ?? ''}
-                        onChange={(e) => onUpdateSettings({ gitServiceUrl: e.target.value })}
-                        placeholder={
-                          GIT_SERVICE_PRESETS.find((p) => p.id === (settings.gitService ?? 'github'))
-                            ?.defaultUrl || 'https://github.com'
-                        }
-                        aria-label="URL Git-сервиса"
-                        data-testid="input-git-service-url"
-                        className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                      />
-                    </label>
-                  </div>
-                  <div className="space-y-1">
-                    <span className="block text-[0.6875rem] text-slate-600 dark:text-slate-400">
-                      Токен доступа ({GIT_SERVICE_PRESETS.find((p) => p.id === (settings.gitService ?? 'github'))?.tokenHint || 'Personal Access Token'})
-                    </span>
-                    <div className="relative">
-                      <KeyRound className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-                      <input
-                        type={showGitToken ? 'text' : 'password'}
-                        value={settings.gitServiceToken ?? ''}
-                        onChange={(e) => onUpdateSettings({ gitServiceToken: e.target.value })}
-                        placeholder="ghp_… / glpat-… (хранится локально)"
-                        aria-label="Токен доступа Git-сервиса"
-                        data-testid="input-git-service-token"
-                        autoComplete="off"
-                        className="w-full rounded-lg border border-slate-300 bg-white py-1.5 pl-8 pr-9 font-mono text-xs dark:border-slate-700 dark:bg-slate-900"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowGitToken((v) => !v)}
-                        aria-label={showGitToken ? 'Скрыть Git-токен' : 'Показать Git-токен'}
-                        className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                      >
-                        {showGitToken ? (
-                          <EyeOff className="h-3.5 w-3.5" />
-                        ) : (
-                          <Eye className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -4822,13 +4825,28 @@ export function SettingsDrawer({
                         setGitIdentityBusy(true);
                         setGitIdentityNotice(null);
                         try {
+                          const defaultConn = getDefaultGitConnection(settings);
                           const res = await onApplyGitIdentity(
                             settings.gitAuthorName ?? '',
                             settings.gitAuthorEmail ?? '',
-                            settings.gitService ?? 'github',
-                            settings.gitServiceUrl ?? '',
-                            settings.gitServiceToken ?? '',
+                            defaultConn.service,
+                            defaultConn.url,
+                            defaultConn.token ?? '',
                           );
+                          const detectedOwner =
+                            res.owner || extractOwnerFromGitVerifySummary(res.summary);
+                          if (res.ok && detectedOwner) {
+                            const updatedList = ensureGitConnections(settings).map((c) =>
+                              c.id === defaultConn.id
+                                ? {
+                                    ...c,
+                                    owner: detectedOwner,
+                                    verifiedAt: new Date().toISOString(),
+                                  }
+                                : c,
+                            );
+                            onUpdateSettings(syncLegacyGitFieldsFromConnections(updatedList));
+                          }
                           setGitIdentityNotice({ ok: res.ok, text: res.summary });
                           pushSaveFeedback(
                             res.ok ? 'saved' : 'error',
@@ -4842,7 +4860,7 @@ export function SettingsDrawer({
                       className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                     >
                       <CheckCircle2 className="h-3.5 w-3.5" />
-                      {gitIdentityBusy ? 'Проверяю подключение…' : 'Применить и проверить подключение'}
+                      {gitIdentityBusy ? 'Применяю…' : 'Применить git config и проверить основной'}
                     </button>
                   </div>
                   {gitIdentityNotice && (
@@ -4856,6 +4874,31 @@ export function SettingsDrawer({
                       {gitIdentityNotice.text}
                     </div>
                   )}
+
+                  <div className="border-t border-slate-200 pt-3 dark:border-slate-800">
+                    <GitConnectionsManager
+                      settings={settings}
+                      onUpdateSettings={onUpdateSettings}
+                      onVerifyConnection={async (conn) => {
+                        if (onVerifyGitConnection) {
+                          return onVerifyGitConnection(conn);
+                        }
+                        const res = await onApplyGitIdentity(
+                          settings.gitAuthorName ?? '',
+                          settings.gitAuthorEmail ?? '',
+                          conn.service,
+                          conn.url,
+                          conn.token,
+                        );
+                        return {
+                          ok: res.ok,
+                          owner: res.owner || extractOwnerFromGitVerifySummary(res.summary) || undefined,
+                          summary: res.summary,
+                        };
+                      }}
+                      onNotify={pushSaveFeedback}
+                    />
+                  </div>
                 </div>
               </div>
             </div>

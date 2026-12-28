@@ -99,6 +99,17 @@ import {
 } from './core/splitLayout';
 import type { GitExternalPreviewRequest, GitHistoryCommit } from './core/gitHistory';
 import {
+  ensureGitConnections,
+  extractOwnerFromGitVerifySummary,
+  formatProjectGitTargetsForPrompt,
+  getDefaultGitConnection,
+  probeGitConnectionOwnerViaFetch,
+  resolveGitConnectionById,
+  resolveProjectGitConnection,
+  sanitizeGitOwner,
+  syncLegacyGitFieldsFromConnections,
+} from './core/gitConnections';
+import {
   buildHtmlDemoGenerationPrompt,
   buildSimulatedProjectPreviewHtml,
   collectSampleProjectPaths,
@@ -130,8 +141,11 @@ import type {
   AutonomousPlanCountdown,
   ChatSession,
   CrossProjectAccessConfig,
+  GitServiceKind,
   GodotImportReport,
   KeepAwakeMode,
+  McpRuleItem,
+  McpRuleKind,
   McpServerConfig,
   MessageItem,
   ModelCapabilityRecord,
@@ -188,7 +202,10 @@ import { stripToolCallMarkup } from './core/parser';
 import {
   buildCiResumePrompt,
   buildWatchCiNotificationMarkdown,
+  CI_AUTO_RERUN_COOLDOWN_MS,
+  CI_AUTO_RERUN_MAX_ATTEMPTS,
   CI_WAIT_STALE_RUN_GRACE_MS,
+  detectTransientCiRunnerFailure,
   isNoFreshRunCiOutput,
   isPushShellCommand,
   parseCiToolOutcome,
@@ -681,6 +698,17 @@ import {
   simulatePreviewWebSearch,
   type WebSearchResponse,
 } from './core/attachmentsSearch';
+import {
+  buildMcpReflectionPrompt,
+  deleteMcpRule,
+  isMcpAutoLearnEnabled,
+  normalizeMcpRuleKind,
+  normalizeMcpRules,
+  parseMcpReflectionActions,
+  resolveMcpServerByRef,
+  updateMcpRule,
+  upsertMcpRule,
+} from './core/mcpRules';
 import { dispatchDesktopNotification, playUiSound } from './core/soundEffects';
 
 interface RustMcpServerConfig {
@@ -691,6 +719,8 @@ interface RustMcpServerConfig {
   enabled: boolean;
   learned_notes?: string | null;
   auth_token?: string | null;
+  auto_learn?: boolean | null;
+  rules?: McpRuleItem[] | null;
 }
 
 interface RustSlashCommandDef {
@@ -1593,6 +1623,9 @@ export default function App() {
     })(),
   );
   const watchRateLimitUntilRef = useRef<Map<string, number>>(new Map());
+  const ciAutoRerunStateRef = useRef<
+    Map<string, { runKey: string; attempts: number; lastRerunAt: number }>
+  >(new Map());
   const telegramPollOffsetRef = useRef<number | null>(null);
   const relayPollOffsetRef = useRef<number | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -4067,17 +4100,128 @@ export default function App() {
     settingsSection,
   ]);
 
+  const getProjectGitAuth = (
+    proj?: Pick<ProjectSession, 'gitConnectionId' | 'remoteRepo'> | null,
+    overrideConnectionId?: string,
+  ) => {
+    const conn = overrideConnectionId
+      ? resolveGitConnectionById(overrideConnectionId, settingsRef.current)
+      : resolveProjectGitConnection(proj, settingsRef.current);
+    return {
+      connection: conn,
+      gitService: conn.service || 'github',
+      gitServiceUrl: conn.url || null,
+      gitServiceToken: conn.token || null,
+    };
+  };
+
+  const handleVerifyGitConnection = async (conn: {
+    id?: string;
+    service: GitServiceKind;
+    url: string;
+    token: string;
+  }): Promise<{ ok: boolean; owner?: string; summary: string }> => {
+    const token = conn.token.trim();
+    if (!token) {
+      return { ok: false, summary: 'Укажите токен доступа для проверки подключения.' };
+    }
+    if (isTauriRuntime()) {
+      try {
+        const res = await invokeBackend<{
+          ok: boolean;
+          service: string;
+          url: string;
+          owner?: string | null;
+          summary: string;
+        }>('verify_git_connection', {
+          gitService: conn.service,
+          gitServiceUrl: conn.url || null,
+          gitServiceToken: token,
+        });
+        if (res) {
+          const cleanOwner = sanitizeGitOwner(res.owner) || extractOwnerFromGitVerifySummary(res.summary) || undefined;
+          appendLog('info', 'git::identity', res.summary);
+          return { ok: Boolean(res.ok), owner: cleanOwner, summary: res.summary };
+        }
+      } catch (err) {
+        const msg = formatError(err, 'Ошибка проверки подключения к Git-сервису');
+        appendLog('error', 'git::identity', msg);
+        return { ok: false, summary: msg };
+      }
+    }
+    return probeGitConnectionOwnerViaFetch({
+      service: conn.service,
+      url: conn.url,
+      token,
+    });
+  };
+
+  // Quietly resolve authenticated Owner login for any Git connection that has a token but no saved owner yet
+  // (for example, right after upgrading from <= v0.8.12 with an existing PAT).
+  const autoProbedGitConnKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (isTauriRuntime() && !hydratedFromDiskRef.current) return;
+    const conns = ensureGitConnections(settings);
+    const pending = conns.filter((c) => {
+      if (!c.token?.trim() || sanitizeGitOwner(c.owner)) return false;
+      const probeKey = `${c.id}:${c.service}:${c.url}:${c.token.slice(-6)}`;
+      return !autoProbedGitConnKeysRef.current.has(probeKey);
+    });
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const conn of pending) {
+        if (cancelled) break;
+        const probeKey = `${conn.id}:${conn.service}:${conn.url}:${conn.token!.slice(-6)}`;
+        autoProbedGitConnKeysRef.current.add(probeKey);
+        const res = await handleVerifyGitConnection({
+          id: conn.id,
+          service: conn.service,
+          url: conn.url,
+          token: conn.token!,
+        });
+        if (cancelled || !res.ok || !res.owner) continue;
+        setSettings((prev) => {
+          const currentList = ensureGitConnections(prev);
+          const nextList = currentList.map((item) =>
+            item.id === conn.id && !sanitizeGitOwner(item.owner)
+              ? { ...item, owner: res.owner, verifiedAt: new Date().toISOString() }
+              : item,
+          );
+          return {
+            ...prev,
+            ...syncLegacyGitFieldsFromConnections(nextList),
+          };
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [settings.gitConnections, settings.gitServiceToken, settings.gitService, settings.gitServiceUrl]);
+
   const handleApplyGitIdentity = async (
     authorName: string,
     authorEmail: string,
     service?: string,
     serviceUrl?: string,
     serviceToken?: string,
-  ): Promise<{ ok: boolean; summary: string }> => {
+  ): Promise<{ ok: boolean; summary: string; owner?: string }> => {
     if (!authorName.trim() && !authorEmail.trim() && !(serviceToken || '').trim()) {
       return { ok: false, summary: 'Укажите имя, email автора Git или токен сервиса.' };
     }
+    const defaultConn = getDefaultGitConnection(settings);
     if (!isTauriRuntime()) {
+      if ((serviceToken || '').trim()) {
+        const probe = await probeGitConnectionOwnerViaFetch({
+          service: (service as GitServiceKind) || defaultConn.service,
+          url: serviceUrl ?? defaultConn.url,
+          token: serviceToken,
+        });
+        return probe;
+      }
       return {
         ok: false,
         summary:
@@ -4091,13 +4235,14 @@ export default function App() {
           gitDirOverride: activeProject?.gitDirOverride || null,
           authorName,
           authorEmail,
-          gitService: service || settings.gitService || 'github',
-          gitServiceUrl: serviceUrl ?? settings.gitServiceUrl ?? null,
-          gitServiceToken: serviceToken ?? settings.gitServiceToken ?? null,
+          gitService: service || defaultConn.service || 'github',
+          gitServiceUrl: serviceUrl ?? defaultConn.url ?? null,
+          gitServiceToken: serviceToken ?? defaultConn.token ?? null,
         })) ?? 'Параметры Git применены и проверены';
+      const owner = extractOwnerFromGitVerifySummary(msg) || undefined;
       showToast(msg);
       appendLog('info', 'git::identity', msg);
-      return { ok: true, summary: msg };
+      return { ok: true, summary: msg, owner };
     } catch (err) {
       const msg = formatError(err, 'Ошибка применения или проверки подключения Git');
       appendLog('error', 'git::identity', msg);
@@ -4114,6 +4259,8 @@ export default function App() {
           rootPath: p.rootPath,
           gitDirOverride: p.gitDirOverride || '',
           remoteRepo: p.remoteRepo || '',
+          gitConnectionId: p.gitConnectionId || '',
+          extraRemoteTargets: p.extraRemoteTargets ?? [],
           description: p.description || '',
           policy: p.policy === 'watch' ? (p.portablePolicy ?? 'auto') : p.policy,
           trustedAutoRelease: Boolean(p.trustedAutoRelease),
@@ -4199,6 +4346,7 @@ export default function App() {
     settings.gitAuthorName,
     settings.gitService,
     settings.gitServiceUrl,
+    settings.gitConnections,
     settings.gradientEnabled,
     settings.maxAgentSteps,
     settings.modelContextOverrides,
@@ -4256,6 +4404,7 @@ export default function App() {
     settings.gitAuthorName,
     settings.gitService,
     settings.gitServiceUrl,
+    settings.gitConnections,
     settings.gradientEnabled,
     settings.maxAgentSteps,
     settings.modelContextOverrides,
@@ -5252,6 +5401,8 @@ export default function App() {
               enabled: m.enabled,
               learnedNotes: m.learned_notes || undefined,
               authToken: m.auth_token || undefined,
+              autoLearn: m.auto_learn !== false,
+              rules: normalizeMcpRules(m.rules),
             }));
             setMcpServers(loadedMcpServers);
             mcpServersRef.current = loadedMcpServers;
@@ -7461,7 +7612,261 @@ export default function App() {
     enabled: srv.enabled,
     learned_notes: srv.learnedNotes || null,
     auth_token: srv.authToken || null,
+    auto_learn: srv.autoLearn !== false,
+    rules: normalizeMcpRules(srv.rules),
   });
+
+  const mutateMcpServerRules = (
+    serverId: string,
+    updater: (srv: McpServerConfig) => McpServerConfig,
+  ): McpServerConfig | undefined => {
+    let updatedServer: McpServerConfig | undefined;
+    setMcpServers((prev) => {
+      const next = prev.map((srv) => {
+        if (srv.id !== serverId) return srv;
+        const mutated = updater(srv);
+        updatedServer = mutated;
+        return mutated;
+      });
+      mcpServersRef.current = next;
+      return next;
+    });
+    if (updatedServer && isTauriRuntime()) {
+      void invokeBackend('upsert_mcp_server', { server: mapUiMcpToRust(updatedServer) }).catch((err) => {
+        appendLog('warn', 'mcp::rules', formatError(err, 'Не удалось сохранить правила MCP'));
+      });
+    }
+    return updatedServer;
+  };
+
+  const handleToggleMcpAutoLearn = (mcpId: string, enabled: boolean) => {
+    mutateMcpServerRules(mcpId, (srv) => ({ ...srv, autoLearn: enabled }));
+    showToast(enabled ? 'Самообучение MCP включено' : 'Самообучение MCP приостановлено');
+  };
+
+  const handleAddMcpRule = (
+    mcpId: string,
+    input: {
+      title: string;
+      content: string;
+      kind: McpRuleKind;
+      toolName?: string;
+      pinned?: boolean;
+      source?: 'auto' | 'manual';
+    },
+  ) => {
+    let addedTitle = '';
+    mutateMcpServerRules(mcpId, (srv) => {
+      const res = upsertMcpRule(srv.rules ?? [], {
+        title: input.title,
+        content: input.content,
+        kind: input.kind,
+        toolName: input.toolName,
+        pinned: input.pinned,
+        source: input.source ?? 'manual',
+      });
+      if (res.rule) addedTitle = res.rule.title;
+      return { ...srv, rules: res.rules };
+    });
+    if (addedTitle) {
+      showToast(`Правило MCP сохранено: ${addedTitle}`);
+    }
+  };
+
+  const handleUpdateMcpRule = (
+    mcpId: string,
+    ruleId: string,
+    patch: Partial<Pick<McpRuleItem, 'title' | 'content' | 'kind' | 'enabled' | 'pinned' | 'toolName'>>,
+  ) => {
+    mutateMcpServerRules(mcpId, (srv) => ({
+      ...srv,
+      rules: updateMcpRule(srv.rules ?? [], ruleId, patch).rules,
+    }));
+  };
+
+  const handleDeleteMcpRule = (mcpId: string, ruleId: string) => {
+    mutateMcpServerRules(mcpId, (srv) => ({
+      ...srv,
+      rules: deleteMcpRule(srv.rules ?? [], ruleId).rules,
+    }));
+    showToast('Правило MCP удалено');
+  };
+
+  const executeMcpRuleToolCall = (
+    toolName: 'mcp_rule_upsert' | 'mcp_rule_delete',
+    args: Record<string, unknown>,
+  ): AgentToolExecutionResult => {
+    if (!(settingsRef.current.autoSelfLearn ?? true)) {
+      return {
+        status: 'blocked',
+        tool_name: toolName,
+        summary: 'Самообучение отключено в настройках',
+        output: 'Опция «Авто-самообучение» выключена в настройках mwai.',
+      };
+    }
+    const serverRef = String(args.server ?? args.server_id ?? args.mcp ?? args.server_name ?? '').trim();
+    const targetSrv = resolveMcpServerByRef(mcpServersRef.current, serverRef);
+    if (!targetSrv) {
+      const available = mcpServersRef.current
+        .filter((s) => s.enabled)
+        .map((s) => `${s.id} (${s.name})`)
+        .join(', ');
+      return {
+        status: 'error',
+        tool_name: toolName,
+        summary: `MCP-сервер «${serverRef || 'не указан'}» не найден`,
+        output: `Укажите server (ID или название). Активные серверы: ${available || 'нет'}.`,
+      };
+    }
+    if (!isMcpAutoLearnEnabled(targetSrv)) {
+      return {
+        status: 'blocked',
+        tool_name: toolName,
+        summary: `Дообучение отключено для MCP «${targetSrv.name}»`,
+        output: `В настройках MCP «${targetSrv.name}» выключено автоматическое дообучение.`,
+      };
+    }
+    if (toolName === 'mcp_rule_delete') {
+      const ruleId = String(args.rule_id ?? args.id ?? '').trim();
+      const ruleTitle = String(args.title ?? '').trim().toLowerCase();
+      const existingRules = normalizeMcpRules(targetSrv.rules);
+      const targetRule = existingRules.find(
+        (r) =>
+          (ruleId && r.id === ruleId) ||
+          (ruleTitle && r.title.trim().toLowerCase() === ruleTitle),
+      );
+      if (!targetRule) {
+        return {
+          status: 'error',
+          tool_name: toolName,
+          summary: `Правило MCP не найдено (${ruleId || ruleTitle || 'пусто'})`,
+          output: 'Укажите точный rule_id из блока правил этого MCP-сервера.',
+        };
+      }
+      mutateMcpServerRules(targetSrv.id, (srv) => ({
+        ...srv,
+        rules: deleteMcpRule(srv.rules ?? [], targetRule.id).rules,
+      }));
+      appendLog(
+        'info',
+        'mcp::rules',
+        `Агент удалил правило MCP «${targetSrv.name}»: ${targetRule.title} (${targetRule.id})`,
+      );
+      return {
+        status: 'ok',
+        tool_name: toolName,
+        summary: `Удалено правило MCP «${targetSrv.name}»: ${targetRule.title}`,
+        output: `Правило [${targetRule.id}] «${targetRule.title}» удалено из MCP «${targetSrv.name}».`,
+      };
+    }
+
+    const title = String(args.title ?? '').trim();
+    const content = String(args.content ?? args.rule ?? args.text ?? '').trim();
+    if (!content) {
+      return {
+        status: 'error',
+        tool_name: toolName,
+        summary: 'Пустой текст правила MCP',
+        output: 'Передайте непустое поле content (и короткий title).',
+      };
+    }
+    const kind = normalizeMcpRuleKind(args.kind ?? args.category);
+    const ruleId = String(args.rule_id ?? args.id ?? '').trim() || undefined;
+    const toolNameArg = String(args.tool_name ?? args.tool ?? '').trim() || undefined;
+    let savedRule: McpRuleItem | null = null;
+    let wasUpdated = false;
+    mutateMcpServerRules(targetSrv.id, (srv) => {
+      const res = upsertMcpRule(srv.rules ?? [], {
+        id: ruleId,
+        title: title || content.slice(0, 64),
+        content,
+        kind,
+        toolName: toolNameArg,
+        source: 'auto',
+      });
+      savedRule = res.rule;
+      wasUpdated = res.action === 'updated';
+      return { ...srv, rules: res.rules };
+    });
+    const finalRule = savedRule as McpRuleItem | null;
+    if (!finalRule) {
+      return {
+        status: 'error',
+        tool_name: toolName,
+        summary: 'Не удалось сохранить правило MCP',
+        output: 'Проверьте параметры title и content.',
+      };
+    }
+    appendLog(
+      'info',
+      'mcp::rules',
+      `MCP «${targetSrv.name}»: ${wasUpdated ? 'обновлено' : 'добавлено'} правило [${finalRule.kind}] «${finalRule.title}»`,
+    );
+    return {
+      status: 'ok',
+      tool_name: toolName,
+      summary: `${wasUpdated ? 'Обновлено' : 'Добавлено'} правило MCP «${targetSrv.name}»: ${finalRule.title}`,
+      output: `Сохранено правило [${finalRule.id}] (${finalRule.kind}) для MCP «${targetSrv.name}»: ${finalRule.title} — ${finalRule.content}`,
+    };
+  };
+
+  const runMcpPostRunReflection = (params: {
+    outcomesByServer: Map<string, string[]>;
+    userQuery: string;
+    finalAnswer: string;
+    provider: ProviderConfig;
+    modelId: string;
+  }) => {
+    if (!(settingsRef.current.autoSelfLearn ?? true)) return;
+    if (params.outcomesByServer.size === 0) return;
+    void (async () => {
+      for (const [serverId, outcomes] of params.outcomesByServer.entries()) {
+        if (outcomes.length === 0) continue;
+        const srv = mcpServersRef.current.find((s) => s.id === serverId);
+        if (!srv || !isMcpAutoLearnEnabled(srv)) continue;
+        const prompt = buildMcpReflectionPrompt({
+          servers: [srv],
+          userRequest: params.userQuery,
+          mcpCallOutcomes: outcomes,
+          finalAnswer: params.finalAnswer,
+        });
+        const raw = await runQuickLlmTextCompletion(prompt, params.provider, params.modelId, 16000);
+        if (!raw) continue;
+        const actions = parseMcpReflectionActions(raw, [srv.id]);
+        if (actions.length === 0) continue;
+        let changedCount = 0;
+        mutateMcpServerRules(srv.id, (cur) => {
+          let nextRules = normalizeMcpRules(cur.rules);
+          for (const act of actions) {
+            if (act.action === 'delete' && act.ruleId) {
+              const delRes = deleteMcpRule(nextRules, act.ruleId);
+              nextRules = delRes.rules;
+              if (delRes.deleted) changedCount += 1;
+            } else if (act.action === 'upsert' && act.content) {
+              const res = upsertMcpRule(nextRules, {
+                id: act.ruleId,
+                title: act.title || act.content.slice(0, 64),
+                content: act.content,
+                kind: act.kind ?? 'practice',
+                toolName: act.toolName,
+                source: 'auto',
+              });
+              nextRules = res.rules;
+              if (res.rule) changedCount += 1;
+            }
+          }
+          return { ...cur, rules: nextRules };
+        });
+        if (changedCount > 0) {
+          appendLog(
+            'info',
+            'mcp::rules',
+            `Авто-рефлексия MCP «${srv.name}»: обновлено правил (${changedCount})`,
+          );
+        }
+      }
+    })();
+  };
 
   const persistSlashCommandsToRust = (nextCommands: SlashCommandConfig[]) => {
     if (!isTauriRuntime()) return;
@@ -7895,6 +8300,8 @@ export default function App() {
           enabled: m.enabled,
           learnedNotes: m.learned_notes || undefined,
           authToken: m.auth_token || localTokens.get(m.id) || undefined,
+          autoLearn: m.auto_learn !== false,
+          rules: normalizeMcpRules(m.rules),
         }));
       });
     }
@@ -8064,6 +8471,8 @@ export default function App() {
           enabled: m.enabled,
           learnedNotes: m.learned_notes || undefined,
           authToken: m.auth_token || undefined,
+          autoLearn: m.auto_learn !== false,
+          rules: normalizeMcpRules(m.rules),
         }));
         setMcpServers(loadedMcp);
         mcpServersRef.current = loadedMcp;
@@ -9559,7 +9968,9 @@ export default function App() {
       sandboxImage: activeSandboxForPrompt?.image ?? undefined,
       officeDocumentToolsEnabled: curSettings.officeDocumentToolsEnabled !== false,
       webSearchEnabled: curSettings.webSearchEnabled,
-      mcpPromptSection: buildMcpPromptSection(mcpServersRef.current, toolsByServer),
+      mcpPromptSection: buildMcpPromptSection(mcpServersRef.current, toolsByServer, {
+        allowRuleLearning: curSettings.autoSelfLearn ?? true,
+      }),
       customCommandsPromptSection: buildCustomCommandsPromptSection(slashCommands),
       baseTemplate: curSettings.promptTemplates?.agentBaseTemplate,
       toolFormatHeader: curSettings.promptTemplates?.toolFormatHeader,
@@ -9571,7 +9982,8 @@ export default function App() {
       permissions: effectivePerms,
       crossAccess: proj.crossAccess,
       allProjects: projectsRef.current,
-      gitTokenConfigured: Boolean(curSettings.gitServiceToken?.trim()),
+      gitTokenConfigured: Boolean(resolveProjectGitConnection(proj, curSettings).token?.trim()),
+      projectGitTargetsSummary: formatProjectGitTargetsForPrompt(proj, curSettings),
       autoSelfLearn: curSettings.autoSelfLearn ?? true,
       currentDate: runtimeCtx.currentDate,
       currentDateTime: runtimeCtx.currentDateTime,
@@ -9634,6 +10046,7 @@ export default function App() {
       ? resolveLocalPlanScopeId(targetProject.plan)
       : null;
     const runToolOutcomes: string[] = [];
+    const runMcpOutcomesByServer = new Map<string, string[]>();
     const runErrorsAndGuardrails: string[] = [];
     const readOnlyCache = new Map<string, AgentToolExecutionResult>();
     const effectiveCtxLength = resolveEffectiveContextLength({
@@ -10732,6 +11145,7 @@ export default function App() {
         'github_repo_manage',
         'git_ci_status',
         'git_ci_wait',
+        'git_ci_rerun_failed',
         'git_push',
       ]);
       if (isTauriRuntime()) {
@@ -10867,9 +11281,14 @@ export default function App() {
                   shellApproved: false,
                   trustedAutoRelease: Boolean(execTargetProj.trustedAutoRelease),
                   crossProjectReadOnly: crossReadOnlyEnforced,
-                  gitService: settingsRef.current.gitService || 'github',
-                  gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                  gitServiceToken: settingsRef.current.gitServiceToken || null,
+                  ...(() => {
+                    const g = getProjectGitAuth(execTargetProj);
+                    return {
+                      gitService: g.gitService,
+                      gitServiceUrl: g.gitServiceUrl,
+                      gitServiceToken: g.gitServiceToken,
+                    };
+                  })(),
                 });
                 if (res) {
                   prefetchedReadOnly.set(idx, res);
@@ -11087,6 +11506,10 @@ export default function App() {
             }
           }
         }
+        // 2.2 Per-MCP structured rules learning (mcp_rule_upsert, mcp_rule_delete)
+        else if (tc.name === 'mcp_rule_upsert' || tc.name === 'mcp_rule_delete') {
+          execResult = executeMcpRuleToolCall(tc.name, tc.args ?? {});
+        }
         // 2.5 Cross-project workspace listing
         else if (tc.name === 'workspace_list_projects') {
           execResult = executeWorkspaceListProjectsTool({
@@ -11213,9 +11636,14 @@ export default function App() {
                       Boolean(shellTargetProj.trustedAutoRelease) ||
                       targetPerms.githubWrite === 'allow',
                     crossProjectReadOnly: crossShellEval.readOnlyEnforced,
-                    gitService: settingsRef.current.gitService || 'github',
-                    gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                    gitServiceToken: settingsRef.current.gitServiceToken || null,
+                    ...(() => {
+                      const g = getProjectGitAuth(shellTargetProj);
+                      return {
+                        gitService: g.gitService,
+                        gitServiceUrl: g.gitServiceUrl,
+                        gitServiceToken: g.gitServiceToken,
+                      };
+                    })(),
                   });
                   execResult = res || {
                     status: 'error',
@@ -11360,9 +11788,14 @@ export default function App() {
                     Boolean(slashTargetProj.trustedAutoRelease) ||
                     targetPerms.githubWrite === 'allow',
                   crossProjectReadOnly: crossSlashEval.readOnlyEnforced,
-                  gitService: settingsRef.current.gitService || 'github',
-                  gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                  gitServiceToken: settingsRef.current.gitServiceToken || null,
+                  ...(() => {
+                    const g = getProjectGitAuth(slashTargetProj);
+                    return {
+                      gitService: g.gitService,
+                      gitServiceUrl: g.gitServiceUrl,
+                      gitServiceToken: g.gitServiceToken,
+                    };
+                  })(),
                 });
                 execResult = res
                   ? {
@@ -11515,6 +11948,11 @@ export default function App() {
                 output: formatError(err, 'unknown MCP error'),
               };
             }
+            const mcpList = runMcpOutcomesByServer.get(mcpParsed.serverId) ?? [];
+            mcpList.push(
+              `${mcpParsed.mcpToolName}(${JSON.stringify(tc.args ?? {}).slice(0, 140)}) -> ${execResult.status}: ${execResult.summary} | ${execResult.output.slice(0, 220)}`,
+            );
+            runMcpOutcomesByServer.set(mcpParsed.serverId, mcpList);
           } else {
             const isRemoteOnlyTool = REMOTE_ONLY_TOOL_NAMES.has(tc.name);
             const isRemoteOrGithubTool = REMOTE_OR_GITHUB_TOOL_NAMES.has(tc.name);
@@ -11610,6 +12048,7 @@ export default function App() {
               const effectiveArgs =
                 (tc.name === 'git_ci_status' ||
                   tc.name === 'git_ci_wait' ||
+                  tc.name === 'git_ci_rerun_failed' ||
                   tc.name === 'github_repo_manage') &&
                 rawExecRepo
                   ? { ...tc.args, repo: normalizeRemoteRepoInput(rawExecRepo) }
@@ -11874,9 +12313,14 @@ export default function App() {
                         toolName: tc.name,
                         args: invocationArgs,
                         currentProject: curProj,
-                        gitService: settingsRef.current.gitService || 'github',
-                        gitServiceUrl: settingsRef.current.gitServiceUrl || undefined,
-                        gitServiceToken: settingsRef.current.gitServiceToken || undefined,
+                        ...(() => {
+                          const g = getProjectGitAuth(execTargetProj);
+                          return {
+                            gitService: g.gitService,
+                            gitServiceUrl: g.gitServiceUrl || undefined,
+                            gitServiceToken: g.gitServiceToken || undefined,
+                          };
+                        })(),
                       });
                     } else {
                       execResult = executePreviewCrossProjectTool({
@@ -11907,11 +12351,25 @@ export default function App() {
                         trustedAutoRelease:
                           Boolean(execTargetProj.trustedAutoRelease) ||
                           projectPerms.githubWrite === 'allow' ||
-                          projectPerms.gitLocalWrite === 'allow',
-                        crossProjectReadOnly: crossReadOnlyEnforced,
-                        gitService: settingsRef.current.gitService || 'github',
-                        gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                        gitServiceToken: settingsRef.current.gitServiceToken || null,
+                          projectPerms.gitLocalWrite === 'allow' ||
+                          projectPerms.ciRerunFailedJobs === 'allow',
+                        crossProjectReadOnly:
+                          !resolvedIsCrossProject &&
+                          (tc.name === 'git_ci_rerun_failed' ||
+                            (tc.name === 'github_repo_manage' &&
+                              String(invocationArgs?.action ?? '').trim().toLowerCase() ===
+                                'rerun_failed_jobs')) &&
+                          permEval.decision === 'allow'
+                            ? false
+                            : crossReadOnlyEnforced,
+                        ...(() => {
+                          const g = getProjectGitAuth(execTargetProj);
+                          return {
+                            gitService: g.gitService,
+                            gitServiceUrl: g.gitServiceUrl,
+                            gitServiceToken: g.gitServiceToken,
+                          };
+                        })(),
                       });
                       execResult = res || {
                         status: 'error',
@@ -12040,10 +12498,11 @@ export default function App() {
               const ciTitle = isSuccess
                 ? `Сборка CI${parsedCi.runId ? ` #${parsedCi.runId}` : ''} прошла успешно (${projSnap.policy.toUpperCase()})`
                 : `Сборка CI${parsedCi.runId ? ` #${parsedCi.runId}` : ''} упала (${projSnap.policy.toUpperCase()})`;
+              const projGitConn = resolveProjectGitConnection(projSnap, settingsRef.current);
               const ciRepoUrl = resolveProjectRepoWebUrl({
                 remoteRepo: projSnap.remoteRepo,
-                gitService: settingsRef.current.gitService,
-                gitServiceUrl: settingsRef.current.gitServiceUrl,
+                gitService: projGitConn.service,
+                gitServiceUrl: projGitConn.url,
                 ciRunUrl: parsedCi.webUrl,
                 ciSummaryText: `${ciTitle} ${execResult.summary}`,
               });
@@ -12465,6 +12924,21 @@ export default function App() {
       })();
     }
 
+    if (completedCleanly && runMcpOutcomesByServer.size > 0) {
+      const finalProj = projectsRef.current.find((p) => p.id === scopeId) || targetProject;
+      const lastUserPrompt =
+        finalProj.plan?.goal ||
+        [...finalProj.messages].reverse().find((m) => m.role === 'user' && !m.isSystemTrigger)?.content ||
+        'Работа с MCP';
+      runMcpPostRunReflection({
+        outcomesByServer: runMcpOutcomesByServer,
+        userQuery: lastUserPrompt,
+        finalAnswer: lastVisibleAnswer,
+        provider,
+        modelId,
+      });
+    }
+
     if (!stoppedByUser && !hadFatalError && !completedCleanly) {
       setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: true }));
       setAgentPauseReasonByProject((prev) => ({ ...prev, [scopeId]: 'step_limit' }));
@@ -12553,6 +13027,132 @@ export default function App() {
     showToast('Фоновое ожидание CI отменено');
   };
 
+  const tryAutoRerunTransientCiFailure = async (params: {
+    project: ProjectSession;
+    runId?: number;
+    branch?: string;
+    ciSummary: string;
+    ciOutput: string;
+    source: 'watch' | 'ci_watch';
+  }): Promise<{ restarted: boolean; attempt: number; reason: string; summary: string }> => {
+    const perms = normalizeProjectPermissions(
+      params.project.permissions,
+      params.project.trustedAutoRelease,
+    );
+    if (perms.ciRerunFailedJobs !== 'allow') {
+      return { restarted: false, attempt: 0, reason: '', summary: '' };
+    }
+    const transient = detectTransientCiRunnerFailure(params.ciOutput, params.ciSummary);
+    if (!transient.isTransientRunnerFailure) {
+      return { restarted: false, attempt: 0, reason: transient.reason || '', summary: '' };
+    }
+    const runKey = `${params.runId ?? 'latest'}::${params.branch ?? params.project.gitBranch ?? ''}`;
+    const prev = ciAutoRerunStateRef.current.get(params.project.id);
+    const sameRun = prev && prev.runKey === runKey;
+    const prevAttempts = sameRun ? prev.attempts : 0;
+    const now = Date.now();
+    if (sameRun && now - prev.lastRerunAt < CI_AUTO_RERUN_COOLDOWN_MS) {
+      return {
+        restarted: true,
+        attempt: prevAttempts,
+        reason: transient.reason || 'Ожидание перезапущенного раннера',
+        summary: `Ожидание перезапущенных джоб CI (${prevAttempts}/${CI_AUTO_RERUN_MAX_ATTEMPTS})`,
+      };
+    }
+    if (prevAttempts >= CI_AUTO_RERUN_MAX_ATTEMPTS) {
+      appendLog(
+        'warn',
+        params.source === 'watch' ? 'agent::watch' : 'agent::ci_watch',
+        `Достигнут лимит авто-перезапусков CI (${CI_AUTO_RERUN_MAX_ATTEMPTS}) для ${params.project.name} — передаю ошибку пользователю`,
+      );
+      return {
+        restarted: false,
+        attempt: prevAttempts,
+        reason: `Исчерпан лимит авто-перезапусков (${CI_AUTO_RERUN_MAX_ATTEMPTS})`,
+        summary: '',
+      };
+    }
+    if (!isTauriRuntime()) {
+      return { restarted: false, attempt: prevAttempts, reason: '', summary: '' };
+    }
+    try {
+      const rerunRes = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+        projectId: params.project.id,
+        policy: params.project.policy,
+        toolName: 'git_ci_rerun_failed',
+        args: {
+          ...(params.project.remoteRepo
+            ? { repo: normalizeRemoteRepoInput(params.project.remoteRepo) }
+            : {}),
+          ...(typeof params.runId === 'number' && params.runId > 0 ? { run_id: params.runId } : {}),
+          ...(params.branch ? { branch: params.branch } : {}),
+        },
+        allowLocalShell: false,
+        shellApproved: true,
+        trustedAutoRelease: true,
+        crossProjectReadOnly: false,
+        ...(() => {
+          const g = getProjectGitAuth(params.project);
+          return {
+            gitService: g.gitService,
+            gitServiceUrl: g.gitServiceUrl,
+            gitServiceToken: g.gitServiceToken,
+          };
+        })(),
+      });
+      if (rerunRes && rerunRes.status === 'ok') {
+        const nextAttempt = prevAttempts + 1;
+        ciAutoRerunStateRef.current.set(params.project.id, {
+          runKey,
+          attempts: nextAttempt,
+          lastRerunAt: now,
+        });
+        const jobsHint =
+          transient.matchedJobs.length > 0 ? ` (${transient.matchedJobs.join(', ')})` : '';
+        const reason = transient.reason || 'Сбой выделения hosted-раннера GitHub Actions';
+        const infoSummary = `Авто-перезапуск упавших джоб${params.runId ? ` #${params.runId}` : ''}${jobsHint} · попытка ${nextAttempt}/${CI_AUTO_RERUN_MAX_ATTEMPTS}`;
+        appendLog(
+          'info',
+          params.source === 'watch' ? 'agent::watch' : 'agent::ci_watch',
+          `[${params.project.name}] ${infoSummary} (${reason})`,
+        );
+        if (settingsRef.current.watchPostToChat ?? true) {
+          updateMessagesForScope('agent', params.project.id, (prevMsgs) => [
+            ...prevMsgs,
+            {
+              id: `ci-auto-rerun-${Date.now()}`,
+              role: 'assistant',
+              isSystemTrigger: true,
+              systemTriggerSummary: `🔄 ${infoSummary}`,
+              content: `**Авто-перезапуск CI [${params.project.name}]**: ${reason}${jobsHint}.\n\n${rerunRes.output}\n\n_Продолжаю отслеживать запуск (${nextAttempt}/${CI_AUTO_RERUN_MAX_ATTEMPTS}) до зелёной сборки или реальной ошибки._`,
+              createdAt: nowIsoTimestamp(),
+              inContext: false,
+              temporaryContext: false,
+            },
+          ]);
+        }
+        return {
+          restarted: true,
+          attempt: nextAttempt,
+          reason,
+          summary: infoSummary,
+        };
+      }
+      appendLog(
+        'warn',
+        params.source === 'watch' ? 'agent::watch' : 'agent::ci_watch',
+        `Не удалось автоматически перезапустить упавшие джобы CI для ${params.project.name}: ${rerunRes?.summary || 'пустой ответ'}`,
+      );
+    } catch (err) {
+      appendLog(
+        'warn',
+        params.source === 'watch' ? 'agent::watch' : 'agent::ci_watch',
+        formatError(err, 'Ошибка авто-перезапуска упавших джоб CI'),
+      );
+    }
+    return { restarted: false, attempt: prevAttempts, reason: '', summary: '' };
+  };
+
   const pollCiWatchForProject = async (projectId: string, manual = false) => {
     if (ciPollingInFlightRef.current.has(projectId)) return;
     const targetProject = projectsRef.current.find((p) => p.id === projectId);
@@ -12582,9 +13182,14 @@ export default function App() {
           allowLocalShell: false,
           shellApproved: false,
           trustedAutoRelease: Boolean(targetProject.trustedAutoRelease),
-          gitService: settingsRef.current.gitService || 'github',
-          gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-          gitServiceToken: settingsRef.current.gitServiceToken || null,
+          ...(() => {
+            const g = getProjectGitAuth(targetProject);
+            return {
+              gitService: g.gitService,
+              gitServiceUrl: g.gitServiceUrl,
+              gitServiceToken: g.gitServiceToken,
+            };
+          })(),
         });
       }
 
@@ -12684,6 +13289,48 @@ export default function App() {
         return;
       }
 
+      // If CI failed exclusively due to a transient GitHub hosted-runner error and project allows
+      // auto-rerunning failed CI jobs, trigger rerun and keep polling in a loop!
+      if (parsed.phase === 'failure') {
+        const autoRerun = await tryAutoRerunTransientCiFailure({
+          project: targetProject,
+          runId: parsed.runId ?? watch.runId,
+          branch: parsed.branch ?? watch.branch,
+          ciSummary: res.summary,
+          ciOutput: res.output,
+          source: 'ci_watch',
+        });
+        if (autoRerun.restarted) {
+          setProjects((prev) =>
+            prev.map((p) =>
+              p.id === projectId && p.ciWatch
+                ? {
+                    ...p,
+                    ciWatch: {
+                      ...p.ciWatch,
+                      runId: parsed.runId ?? p.ciWatch.runId,
+                      branch: parsed.branch ?? p.ciWatch.branch,
+                      webUrl: parsed.webUrl ?? p.ciWatch.webUrl,
+                      phase: 'pending',
+                      statusText: `Авто-перезапуск джоб (${autoRerun.attempt}/${CI_AUTO_RERUN_MAX_ATTEMPTS})`,
+                      pollCount: p.ciWatch.pollCount + 1,
+                      autoRerunAttempts: autoRerun.attempt,
+                      lastAutoRerunAt: Date.now(),
+                      lastCheckedAt: Date.now() + 15_000,
+                      lastSummary: autoRerun.summary,
+                      lastOutput: res.output.slice(0, 4000),
+                    },
+                  }
+                : p,
+            ),
+          );
+          if (manual) {
+            showToast(autoRerun.summary);
+          }
+          return;
+        }
+      }
+
       // CI finished (success or failure)! Check if provider slot is free to resume agent.
       const provider =
         providersRef.current.find((p) => p.id === (watch.providerId || selectedProviderId)) ||
@@ -12727,10 +13374,11 @@ export default function App() {
         ? `Сборка CI${watch.runId ? ` #${watch.runId}` : ''} прошла успешно`
         : `Сборка CI${watch.runId ? ` #${watch.runId}` : ''} упала`;
       const ciWebUrl = parsed.webUrl ?? watch.webUrl;
+      const targetGitConn = resolveProjectGitConnection(targetProject, settingsRef.current);
       const ciRepoUrl = resolveProjectRepoWebUrl({
         remoteRepo: targetProject.remoteRepo,
-        gitService: settingsRef.current.gitService,
-        gitServiceUrl: settingsRef.current.gitServiceUrl,
+        gitService: targetGitConn.service,
+        gitServiceUrl: targetGitConn.url,
         ciRunUrl: ciWebUrl,
         ciSummaryText: `${ciTitle} ${res.summary}`,
       });
@@ -13068,9 +13716,14 @@ export default function App() {
           remoteRepo: proj.remoteRepo?.trim()
             ? normalizeRemoteRepoInput(proj.remoteRepo)
             : null,
-          gitService: settingsRef.current.gitService || 'github',
-          gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-          gitServiceToken: settingsRef.current.gitServiceToken || null,
+          ...(() => {
+            const g = getProjectGitAuth(proj);
+            return {
+              gitService: g.gitService,
+              gitServiceUrl: g.gitServiceUrl,
+              gitServiceToken: g.gitServiceToken,
+            };
+          })(),
         },
       );
       if (!res || !res.tagName?.trim() || res.draft) return null;
@@ -13106,12 +13759,13 @@ export default function App() {
     const targetProj = payload.projectId
       ? projectsRef.current.find((p) => p.id === payload.projectId) ?? null
       : null;
+    const targetGitConn = resolveProjectGitConnection(targetProj, settingsRef.current);
     const resolvedRepoUrl =
       payload.repoUrl?.trim() ||
       resolveProjectRepoWebUrl({
         remoteRepo: targetProj?.remoteRepo,
-        gitService: settingsRef.current.gitService,
-        gitServiceUrl: settingsRef.current.gitServiceUrl,
+        gitService: targetGitConn.service,
+        gitServiceUrl: targetGitConn.url,
         ciRunUrl: payload.url,
         ciSummaryText: `${payload.title} ${payload.summary}`,
       });
@@ -13421,10 +14075,11 @@ export default function App() {
     channel: NotificationChannelConfig,
   ): Promise<string> => {
     const deviceName = getClientDeviceLabel();
+    const activeGitConn = resolveProjectGitConnection(activeProject, settingsRef.current);
     const sampleRepoUrl = resolveProjectRepoWebUrl({
       remoteRepo: activeProject.remoteRepo,
-      gitService: settingsRef.current.gitService,
-      gitServiceUrl: settingsRef.current.gitServiceUrl,
+      gitService: activeGitConn.service,
+      gitServiceUrl: activeGitConn.url,
       ciRunUrl: activeProject.ciWatch?.webUrl,
     });
     const samplePayload: TriggerEventPayload = {
@@ -13588,10 +14243,11 @@ export default function App() {
     if (!chatId) throw new Error('Укажите ID пользователя или чата Telegram.');
 
     const deviceName = getClientDeviceLabel();
+    const activeGitConn = resolveProjectGitConnection(activeProject, settingsRef.current);
     const sampleRepoUrl = resolveProjectRepoWebUrl({
       remoteRepo: activeProject.remoteRepo,
-      gitService: settingsRef.current.gitService,
-      gitServiceUrl: settingsRef.current.gitServiceUrl,
+      gitService: activeGitConn.service,
+      gitServiceUrl: activeGitConn.url,
       ciRunUrl: activeProject.ciWatch?.webUrl,
     });
     const samplePayload: TriggerEventPayload = {
@@ -13738,9 +14394,14 @@ export default function App() {
               allowLocalShell: false,
               shellApproved: false,
               trustedAutoRelease: false,
-              gitService: settingsRef.current.gitService || 'github',
-              gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-              gitServiceToken: settingsRef.current.gitServiceToken || null,
+              ...(() => {
+                const g = getProjectGitAuth(proj);
+                return {
+                  gitService: g.gitService,
+                  gitServiceUrl: g.gitServiceUrl,
+                  gitServiceToken: g.gitServiceToken,
+                };
+              })(),
             });
             if (gitRes?.summary) {
               gitSummary = `${gitRes.summary}\n${gitRes.output.slice(0, 800)}`.trim();
@@ -13768,9 +14429,14 @@ export default function App() {
                 allowLocalShell: false,
                 shellApproved: false,
                 trustedAutoRelease: false,
-                gitService: settingsRef.current.gitService || 'github',
-                gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                gitServiceToken: settingsRef.current.gitServiceToken || null,
+                ...(() => {
+                  const g = getProjectGitAuth(proj);
+                  return {
+                    gitService: g.gitService,
+                    gitServiceUrl: g.gitServiceUrl,
+                    gitServiceToken: g.gitServiceToken,
+                  };
+                })(),
               });
               if (ciRes && ciRes.status !== 'blocked') {
                 const parsed = parseCiToolOutcome(ciRes.summary, ciRes.output, ciRes.status);
@@ -13787,17 +14453,32 @@ export default function App() {
                     : '';
                 ciSummary = `${parsed.statusLabel} — ${ciRes.summary}${refHint}`;
                 if (parsed.phase === 'failure') {
-                  hasAlert = true;
-                  ciAlertKey = String(parsed.runId || ciRes.summary);
-                  alertsText = `Обнаружен сбой CI: ${ciRes.summary}\n\n${ciRes.output.slice(0, 12000)}`;
-                  ciErrorDigestMd = buildCiFailureDigestMarkdown({
-                    projectName: proj.name,
-                    summary: ciRes.summary,
-                    rawOutput: ciRes.output,
+                  const autoRerun = await tryAutoRerunTransientCiFailure({
+                    project: proj,
                     runId: parsed.runId,
                     branch: parsed.branch ?? proj.gitBranch,
-                    webUrl: parsed.webUrl,
+                    ciSummary: ciRes.summary,
+                    ciOutput: ciRes.output,
+                    source: 'watch',
                   });
+                  if (autoRerun.restarted) {
+                    ciPhase = 'pending';
+                    hasAlert = false;
+                    ciSummary = `Авто-перезапуск упавших джоб CI (${autoRerun.attempt}/${CI_AUTO_RERUN_MAX_ATTEMPTS}) — ${autoRerun.reason}`;
+                    alertsText = `Временный сбой раннера GitHub Actions (${autoRerun.reason}) — упавшие джобы автоматически перезапущены (${autoRerun.attempt}/${CI_AUTO_RERUN_MAX_ATTEMPTS}). Продолжаю следить до результата.`;
+                  } else {
+                    hasAlert = true;
+                    ciAlertKey = String(parsed.runId || ciRes.summary);
+                    alertsText = `Обнаружен сбой CI: ${ciRes.summary}\n\n${ciRes.output.slice(0, 12000)}`;
+                    ciErrorDigestMd = buildCiFailureDigestMarkdown({
+                      projectName: proj.name,
+                      summary: ciRes.summary,
+                      rawOutput: ciRes.output,
+                      runId: parsed.runId,
+                      branch: parsed.branch ?? proj.gitBranch,
+                      webUrl: parsed.webUrl,
+                    });
+                  }
                 } else if (parsed.phase === 'error') {
                   alertsText = `Не удалось проверить CI (это НЕ падение сборки): ${ciRes.summary}\n\n${ciRes.output.slice(0, 2000)}`;
                   if (parsed.isRateLimited) {
@@ -13805,6 +14486,7 @@ export default function App() {
                   }
                 } else if (parsed.phase === 'success') {
                   watchRateLimitUntilRef.current.delete(proj.id);
+                  ciAutoRerunStateRef.current.delete(proj.id);
                 }
               }
             } catch (ciErr) {
@@ -13856,12 +14538,16 @@ export default function App() {
         }
       }
 
-      const ciCheckFailed = !hasAlert && alertsText !== 'Критических сбоев не обнаружено.';
+      const ciAutoRerunTriggered = !hasAlert && ciSummary.startsWith('Авто-перезапуск упавших джоб CI');
+      const ciCheckFailed =
+        !hasAlert && !ciAutoRerunTriggered && alertsText !== 'Критических сбоев не обнаружено.';
       const summaryLine = hasAlert
         ? `Сбой CI: ${ciSummary.slice(0, 120)} (${formatTime()})`
-        : ciCheckFailed
-          ? `Ошибка проверки: ${ciSummary.slice(0, 120)} (${formatTime()})`
-          : `OK · ${ciSummary.slice(0, 90)} (${formatTime()})`;
+        : ciAutoRerunTriggered
+          ? `🔄 ${ciSummary.slice(0, 110)} (${formatTime()})`
+          : ciCheckFailed
+            ? `Ошибка проверки: ${ciSummary.slice(0, 120)} (${formatTime()})`
+            : `OK · ${ciSummary.slice(0, 90)} (${formatTime()})`;
 
       setProjects((prev) =>
         prev.map((p) => {
@@ -13903,10 +14589,11 @@ export default function App() {
         }
       };
 
+      const watchGitConn = resolveProjectGitConnection(proj, settingsRef.current);
       const ciRepoUrl = resolveProjectRepoWebUrl({
         remoteRepo: proj.remoteRepo,
-        gitService: settingsRef.current.gitService,
-        gitServiceUrl: settingsRef.current.gitServiceUrl,
+        gitService: watchGitConn.service,
+        gitServiceUrl: watchGitConn.url,
         ciRunUrl: ciAlertUrl,
         ciSummaryText: ciSummary,
       });
@@ -15548,9 +16235,14 @@ export default function App() {
                       allowLocalShell: false,
                       shellApproved: false,
                       trustedAutoRelease: false,
-                      gitService: settingsRef.current.gitService || 'github',
-                      gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-                      gitServiceToken: settingsRef.current.gitServiceToken || null,
+                      ...(() => {
+                        const g = getProjectGitAuth(curProj);
+                        return {
+                          gitService: g.gitService,
+                          gitServiceUrl: g.gitServiceUrl,
+                          gitServiceToken: g.gitServiceToken,
+                        };
+                      })(),
                     });
                     if (ciRes?.summary) {
                       const parsedCi = parseCiToolOutcome(ciRes.summary, ciRes.output, ciRes.status);
@@ -16354,6 +17046,7 @@ export default function App() {
           const curSettings = settingsRef.current;
           const mcpSection = buildMcpPromptSection(mcpServersRef.current, toolsByServer, {
             includeCallFormat: true,
+            allowRuleLearning: curSettings.autoSelfLearn ?? true,
           });
           const chatToolsParts: string[] = [];
           if (curSettings.webSearchEnabled) {
@@ -16550,6 +17243,7 @@ export default function App() {
           let chatLoopBreaksUsed = 0;
           let chatStreamingReasoningLoopStopped = false;
           const chatSupervisorHistory: SupervisorHistoryEntry[] = [];
+          const chatMcpOutcomesByServer = new Map<string, string[]>();
           try {
           for (let step = 0; step < MAX_CHAT_TOOL_STEPS; step++) {
             chatStreamingReasoningLoopStopped = false;
@@ -17076,6 +17770,15 @@ export default function App() {
                 'Ответ модели готов',
                 settingsRef.current.notificationsEnabled,
               );
+              if (chatMcpOutcomesByServer.size > 0) {
+                runMcpPostRunReflection({
+                  outcomesByServer: chatMcpOutcomesByServer,
+                  userQuery: effectiveText,
+                  finalAnswer: finalText,
+                  provider,
+                  modelId: effectiveModel,
+                });
+              }
               break;
             }
 
@@ -17165,6 +17868,13 @@ export default function App() {
                     output: formatError(err, 'unknown MCP error'),
                   };
                 }
+                const mcpList = chatMcpOutcomesByServer.get(mcpParsed.serverId) ?? [];
+                mcpList.push(
+                  `${mcpParsed.mcpToolName}(${JSON.stringify(tc.args ?? {}).slice(0, 140)}) -> ${execResult.status}: ${execResult.summary} | ${execResult.output.slice(0, 220)}`,
+                );
+                chatMcpOutcomesByServer.set(mcpParsed.serverId, mcpList);
+              } else if (tc.name === 'mcp_rule_upsert' || tc.name === 'mcp_rule_delete') {
+                execResult = executeMcpRuleToolCall(tc.name, tc.args ?? {});
               } else if (tc.name === 'web_search') {
                 const query = String(tc.args?.query || effectiveText || '').trim();
                 if (!query) {
@@ -18319,9 +19029,14 @@ export default function App() {
             shellApproved: true,
             trustedAutoRelease: true,
             crossProjectReadOnly: crossReadOnly,
-            gitService: settingsRef.current.gitService || 'github',
-            gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-            gitServiceToken: settingsRef.current.gitServiceToken || null,
+            ...(() => {
+              const g = getProjectGitAuth(curProj);
+              return {
+                gitService: g.gitService,
+                gitServiceUrl: g.gitServiceUrl,
+                gitServiceToken: g.gitServiceToken,
+              };
+            })(),
           });
           const summary = res?.summary || `Инструмент ${approvedTool.name} выполнен`;
           const output = res?.output || '';
@@ -18953,10 +19668,12 @@ export default function App() {
   const handleListRemoteUserRepos = async (opts?: {
     query?: string;
     limit?: number;
+    connectionId?: string;
   }): Promise<RemoteGitRepoSummary[]> => {
-    const svc = settingsRef.current.gitService || 'github';
-    const svcUrl = settingsRef.current.gitServiceUrl || undefined;
-    const tok = settingsRef.current.gitServiceToken || undefined;
+    const conn = resolveGitConnectionById(opts?.connectionId, settingsRef.current);
+    const svc = conn.service || 'github';
+    const svcUrl = conn.url || undefined;
+    const tok = conn.token || undefined;
     if (isTauriRuntime()) {
       const res = await invokeBackend<RemoteGitRepoSummary[]>('list_user_git_repos', {
         gitService: svc,
@@ -18981,6 +19698,7 @@ export default function App() {
     rootPath: string;
     gitDirOverride?: string;
     remoteRepo?: string;
+    gitConnectionId?: string;
     initialPolicy?: AgentPolicy;
     crossAccess?: CrossProjectAccessConfig;
   }) => {
@@ -18998,6 +19716,8 @@ export default function App() {
             rootPath: data.rootPath,
             gitDirOverride: data.gitDirOverride || null,
             remoteRepo: data.remoteRepo || null,
+            gitConnectionId: data.gitConnectionId || null,
+            extraRemoteTargets: null,
             initialPolicy: resolvedPolicy,
             crossAccess: normCross ?? null,
           });
@@ -19005,6 +19725,7 @@ export default function App() {
           const nextProj: ProjectSession = {
             ...mapRustProjectToUi(created),
             remoteRepo: data.remoteRepo || created.remote_repo || undefined,
+            gitConnectionId: data.gitConnectionId || created.git_connection_id || undefined,
             policy: resolvedPolicy,
             crossAccess: normCross ?? created.cross_access ?? undefined,
             watchConfig: createDefaultWatchConfig(),
@@ -19038,6 +19759,7 @@ export default function App() {
       name: data.name,
       rootPath: data.rootPath,
       remoteRepo: data.remoteRepo,
+      gitConnectionId: data.gitConnectionId,
       gitBranch: 'main',
       gitDirOverride: data.gitDirOverride,
       policy: resolvedPolicy,
@@ -20334,6 +21056,7 @@ export default function App() {
         open={projectPickerOpen}
         onClose={() => setProjectPickerOpen(false)}
         allProjects={projects}
+        gitConnections={ensureGitConnections(settings)}
         onListRemoteUserRepos={handleListRemoteUserRepos}
         onCreateProject={handleCreateProject}
       />
@@ -20342,6 +21065,7 @@ export default function App() {
         project={editingProject}
         initialSection={editingProjectSection}
         allProjects={projects}
+        gitConnections={ensureGitConnections(settings)}
         sandboxProbe={sandboxProbe}
         sandboxStatus={editingProject ? (sandboxStatusByProject[editingProject.id] ?? null) : null}
         sandboxBusy={editingProject ? Boolean(sandboxBusyByProject[editingProject.id]) : false}
@@ -20414,20 +21138,23 @@ export default function App() {
           showToast(res.message);
           return res;
         }}
-        onFindGitHubRepo={async ({ repoName, owner }) => {
+        onFindGitHubRepo={async ({ repoName, owner, connectionId }) => {
+          const g = getProjectGitAuth(editingProject, connectionId);
           if (!isTauriRuntime()) {
-            const clean = repoName.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
-            const fullName = clean.includes('/') ? clean : `mwar-ru/${clean}`;
+            const defaultOwner = owner || g.connection.owner || 'owner';
+            const clean = repoName.trim().replace(/^https?:\/\/[^/]+\//i, '').replace(/\.git$/i, '');
+            const fullName = clean.includes('/') ? clean : `${defaultOwner}/${clean}`;
+            const baseHost = (g.gitServiceUrl || 'https://github.com').replace(/\/+$/, '');
             return {
               full_name: fullName,
               name: fullName.split('/')[1] || clean,
-              owner: fullName.split('/')[0] || 'mwar-ru',
-              html_url: `https://github.com/${fullName}`,
-              clone_url: `https://github.com/${fullName}.git`,
-              ssh_url: `git@github.com:${fullName}.git`,
+              owner: fullName.split('/')[0] || defaultOwner,
+              html_url: `${baseHost}/${fullName}`,
+              clone_url: `${baseHost}/${fullName}.git`,
+              ssh_url: `git@${baseHost.replace(/^https?:\/\//i, '')}:${fullName}.git`,
               private: true,
               default_branch: 'main',
-              description: 'Предпросмотр GitHub API (в десктопе выполняется реальный запрос к GitHub)',
+              description: 'Предпросмотр API (в десктопе выполняется реальный запрос к Git-сервису)',
               open_issues_count: 0,
               stargazers_count: 0,
               forks_count: 0,
@@ -20437,24 +21164,34 @@ export default function App() {
             'github_find_repo_for_project',
             {
               repoName,
-              owner: owner ?? null,
-              gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-              gitServiceToken: settingsRef.current.gitServiceToken || null,
+              owner: owner ?? g.connection.owner ?? null,
+              gitServiceUrl: g.gitServiceUrl,
+              gitServiceToken: g.gitServiceToken,
             },
           );
           return res ?? null;
         }}
-        onCreateGitHubRepo={async ({ repoName, description, isPrivate, rootPath, gitDirOverride }) => {
+        onCreateGitHubRepo={async ({
+          repoName,
+          description,
+          isPrivate,
+          rootPath,
+          gitDirOverride,
+          connectionId,
+        }) => {
+          const g = getProjectGitAuth(editingProject, connectionId);
           if (!isTauriRuntime()) {
-            const clean = repoName.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '');
-            const fullName = clean.includes('/') ? clean : `mwar-ru/${clean}`;
+            const defaultOwner = g.connection.owner || 'owner';
+            const clean = repoName.trim().replace(/^https?:\/\/[^/]+\//i, '').replace(/\.git$/i, '');
+            const fullName = clean.includes('/') ? clean : `${defaultOwner}/${clean}`;
+            const baseHost = (g.gitServiceUrl || 'https://github.com').replace(/\/+$/, '');
             return {
               full_name: fullName,
               name: fullName.split('/')[1] || clean,
-              owner: fullName.split('/')[0] || 'mwar-ru',
-              html_url: `https://github.com/${fullName}`,
-              clone_url: `https://github.com/${fullName}.git`,
-              ssh_url: `git@github.com:${fullName}.git`,
+              owner: fullName.split('/')[0] || defaultOwner,
+              html_url: `${baseHost}/${fullName}`,
+              clone_url: `${baseHost}/${fullName}.git`,
+              ssh_url: `git@${baseHost.replace(/^https?:\/\//i, '')}:${fullName}.git`,
               private: isPrivate,
               default_branch: 'main',
               description: description ?? '',
@@ -20474,12 +21211,12 @@ export default function App() {
               rootPath: rootPath ?? null,
               gitDirOverride: gitDirOverride ?? null,
               linkLocalOrigin: true,
-              gitServiceUrl: settingsRef.current.gitServiceUrl || null,
-              gitServiceToken: settingsRef.current.gitServiceToken || null,
+              gitServiceUrl: g.gitServiceUrl,
+              gitServiceToken: g.gitServiceToken,
             },
           );
-          if (!res) throw new Error('Не удалось создать репозиторий на GitHub');
-          showToast(`Репозиторий ${res.full_name} создан на GitHub`);
+          if (!res) throw new Error('Не удалось создать репозиторий');
+          showToast(`Репозиторий ${res.full_name} создан`);
           return res;
         }}
         onSave={async (projectId, rawPatch) => {
@@ -20542,6 +21279,11 @@ export default function App() {
                 rootPath: patch.rootPath,
                 gitDirOverride: patch.gitDirOverride,
                 remoteRepo: patch.remoteRepo,
+                gitConnectionId: patch.gitConnectionId,
+                extraRemoteTargets:
+                  patch.extraRemoteTargets && patch.extraRemoteTargets.length > 0
+                    ? patch.extraRemoteTargets
+                    : undefined,
                 policy: patch.policy,
                 portablePolicy: nextPortablePolicy,
                 plan: nextPlan,
@@ -20568,6 +21310,8 @@ export default function App() {
                 rootPath: patch.rootPath,
                 gitDirOverride: patch.gitDirOverride ?? null,
                 remoteRepo: patch.remoteRepo ?? null,
+                gitConnectionId: patch.gitConnectionId ?? '',
+                extraRemoteTargets: patch.extraRemoteTargets ?? [],
                 policy: patch.policy,
                 crossAccess: patch.crossAccess ?? null,
               });
@@ -20729,6 +21473,10 @@ export default function App() {
         onUpdateMcp={handleUpdateMcp}
         onDeleteMcp={handleDeleteMcp}
         onProbeMcp={handleProbeMcp}
+        onToggleMcpAutoLearn={handleToggleMcpAutoLearn}
+        onAddMcpRule={handleAddMcpRule}
+        onUpdateMcpRule={handleUpdateMcpRule}
+        onDeleteMcpRule={handleDeleteMcpRule}
         onAddSlashCommand={handleAddSlashCommand}
         onUpdateSlashCommand={handleUpdateSlashCommand}
         onDeleteSlashCommand={handleDeleteSlashCommand}
@@ -20780,6 +21528,7 @@ export default function App() {
         onSyncSettingsWrite={handleSyncSettingsWrite}
         onSyncSettingsRead={handleSyncSettingsRead}
         onApplyGitIdentity={handleApplyGitIdentity}
+        onVerifyGitConnection={handleVerifyGitConnection}
         onTestTelegramTrigger={handleTestTelegramTrigger}
       />
 
