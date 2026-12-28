@@ -12,6 +12,7 @@ import {
   normalizeCrossAccessConfig,
   resolveTargetProjectFromArgs,
 } from './crossAccess';
+import { executePreviewCrossProjectTool, shouldGlobIncludeDirs } from './crossAccessRuntime';
 
 function makeProject(overrides: Partial<ProjectSession>): ProjectSession {
   return {
@@ -274,4 +275,79 @@ test('listAccessibleCrossProjects and formatCrossAccessForPrompt summarize scope
   assert.match(prompt, /ТОЛЬКО ЧТЕНИЕ/);
   assert.match(prompt, /mwTasky/);
   assert.match(prompt, /remote_repo_read_file/);
+});
+
+test('project_list_files and project_glob expose empty directories cleanly', () => {
+  const proj = makeProject({
+    id: 'p-dirs',
+    name: 'PyProj',
+    files: [
+      {
+        path: 'PyScripts',
+        name: 'PyScripts',
+        kind: 'dir',
+        children: [
+          {
+            path: 'PyScripts/Private',
+            name: 'Private',
+            kind: 'dir',
+            children: [
+              { path: 'PyScripts/Private/EmptyDir', name: 'EmptyDir', kind: 'dir', children: [] },
+              { path: 'PyScripts/Private/run.py', name: 'run.py', kind: 'file', content: 'print(1)' },
+            ],
+          },
+        ],
+      },
+    ],
+  });
+
+  const listedSubdir = executePreviewCrossProjectTool({
+    targetProject: proj,
+    toolName: 'project_list_files',
+    args: { path: 'PyScripts/Private' },
+  });
+  assert.equal(listedSubdir.status, 'ok');
+  assert.match(listedSubdir.output, /\[dir\] PyScripts\/Private\/EmptyDir/);
+  assert.match(listedSubdir.output, /\[file\] PyScripts\/Private\/run\.py/);
+
+  const listedEmpty = executePreviewCrossProjectTool({
+    targetProject: proj,
+    toolName: 'project_list_files',
+    args: { path: 'PyScripts/Private/EmptyDir' },
+  });
+  assert.equal(listedEmpty.status, 'ok');
+  assert.match(listedEmpty.output, /существует, но пуст/);
+
+  const globAll = executePreviewCrossProjectTool({
+    targetProject: proj,
+    toolName: 'project_glob',
+    args: { pattern: 'PyScripts/Private/*' },
+  });
+  assert.equal(globAll.status, 'ok');
+  assert.deepEqual(globAll.output.split('\n'), [
+    'PyScripts/Private/EmptyDir/',
+    'PyScripts/Private/run.py',
+  ]);
+
+  const globTrailingSlash = executePreviewCrossProjectTool({
+    targetProject: proj,
+    toolName: 'project_glob',
+    args: { pattern: 'PyScripts/Private/' },
+  });
+  assert.deepEqual(globTrailingSlash.output.split('\n'), [
+    'PyScripts/Private/EmptyDir/',
+    'PyScripts/Private/run.py',
+  ]);
+
+  const globPyOnly = executePreviewCrossProjectTool({
+    targetProject: proj,
+    toolName: 'project_glob',
+    args: { pattern: 'PyScripts/Private/*.py' },
+  });
+  assert.deepEqual(globPyOnly.output.split('\n'), ['PyScripts/Private/run.py']);
+
+  assert.equal(shouldGlobIncludeDirs('PyScripts/Private/*'), true);
+  assert.equal(shouldGlobIncludeDirs('PyScripts/Private/*.py'), false);
+  assert.equal(shouldGlobIncludeDirs('PyScripts/Private/*.py', true), true);
+  assert.equal(shouldGlobIncludeDirs('PyScripts/Private/*', false), false);
 });

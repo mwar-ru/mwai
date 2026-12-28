@@ -142,6 +142,7 @@ import type {
   PlatformKind,
   PortableProjectSyncEntry,
   PreviewServerStatus,
+  ProjectFileNode,
   ProjectSandboxConfig,
   ProjectSession,
   ProjectTaskPlan,
@@ -296,6 +297,25 @@ import {
   isVerificationToolCall,
   type SupervisorHistoryEntry,
 } from './core/agentSupervisor';
+import {
+  appendManualFileOp,
+  applyTreeCopy,
+  applyTreeCreateDir,
+  applyTreeCreateFile,
+  applyTreeDelete,
+  applyTreeRenameOrMove,
+  collectAllTreePaths,
+  computeUniqueCopyPath,
+  formatManualFileOpsContext,
+  getParentDirPath,
+  isDescendantOrSamePath,
+  joinRelPath,
+  loadManualFileOpsMap,
+  normalizeRelPath,
+  saveManualFileOpsMap,
+  type FileTreeClipboardItem,
+  type ManualFileOperationEntry,
+} from './core/manualFileOps';
 import {
   buildCompactionSummaryPrompt,
   estimateConversationTokens,
@@ -1155,6 +1175,58 @@ export default function App() {
   const [queuePositionByScope, setQueuePositionByScope] = useState<Record<string, number>>({});
   const scopeQueueAbortRef = useRef<Map<string, { runId?: number; ac: AbortController }>>(new Map());
   const [focusPlanQuestionnaireNonce, setFocusPlanQuestionnaireNonce] = useState(0);
+  const [fileTreeClipboard, setFileTreeClipboard] = useState<FileTreeClipboardItem | null>(null);
+  const [manualFileOpsByProject, setManualFileOpsByProject] = useState<
+    Record<string, ManualFileOperationEntry[]>
+  >(() => loadManualFileOpsMap());
+  const manualFileOpsByProjectRef = useRef<Record<string, ManualFileOperationEntry[]>>(
+    manualFileOpsByProject,
+  );
+  useEffect(() => {
+    manualFileOpsByProjectRef.current = manualFileOpsByProject;
+    saveManualFileOpsMap(manualFileOpsByProject);
+  }, [manualFileOpsByProject]);
+
+  const recordManualFileOp = (
+    projectId: string,
+    op: Omit<ManualFileOperationEntry, 'id' | 'timestamp'>,
+  ) => {
+    if (!projectId) return;
+    setManualFileOpsByProject((prev) => {
+      const next = {
+        ...prev,
+        [projectId]: appendManualFileOp(prev[projectId] ?? [], {
+          ...op,
+          timestamp: formatFullTime(),
+        }),
+      };
+      manualFileOpsByProjectRef.current = next;
+      return next;
+    });
+  };
+
+  const consumeManualFileOps = (projectId: string): ManualFileOperationEntry[] => {
+    const pending = manualFileOpsByProjectRef.current[projectId] ?? [];
+    if (pending.length === 0) return [];
+    setManualFileOpsByProject((prev) => {
+      if (!(projectId in prev) || prev[projectId].length === 0) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      manualFileOpsByProjectRef.current = next;
+      return next;
+    });
+    return pending;
+  };
+
+  const clearManualFileOps = (projectId: string) => {
+    setManualFileOpsByProject((prev) => {
+      if (!(projectId in prev)) return prev;
+      const next = { ...prev };
+      delete next[projectId];
+      manualFileOpsByProjectRef.current = next;
+      return next;
+    });
+  };
 
   const setScopeQueuePosition = (st: AppMode, sid: string, pos: number) => {
     const key = getScopeRunKey(st, sid);
@@ -9754,6 +9826,28 @@ export default function App() {
         conversation.push({ role: 'user', content: directive });
       }
 
+      // Inject any pending manual file/folder tree operations before calling the LLM
+      const pendingManualOps = consumeManualFileOps(scopeId);
+      if (pendingManualOps.length > 0) {
+        const manualOpsDirective = formatManualFileOpsContext(pendingManualOps);
+        if (manualOpsDirective) {
+          updateMessagesForScope(scopeType, scopeId, (prev) => [
+            ...prev,
+            {
+              id: `sys-mfo-${Date.now()}-${stepIdx}`,
+              role: 'user',
+              isSystemTrigger: true,
+              systemTriggerSummary: `📁 Ручные изменения в дереве файлов (${pendingManualOps.length})`,
+              content: manualOpsDirective,
+              createdAt: nowIsoTimestamp(),
+              inContext: true,
+              temporaryContext: false,
+            },
+          ]);
+          conversation.push({ role: 'user', content: manualOpsDirective });
+        }
+      }
+
       // Refresh system prompt message at index 0 with latest plan & learned rules
       const freshProj = projectsRef.current.find((p) => p.id === scopeId) || latestProj;
       const refreshedSysPrompt = buildFreshAgentSystemPrompt(freshProj);
@@ -16326,6 +16420,10 @@ export default function App() {
                       .map((f) => f.path || f.name)
                       .join(', ')}`
                   : '',
+                (() => {
+                  const ops = consumeManualFileOps(linkedChatProject.id);
+                  return ops.length > 0 ? formatManualFileOpsContext(ops) : '';
+                })(),
               ]
                 .filter(Boolean)
                 .join('\n')
@@ -18558,6 +18656,231 @@ export default function App() {
     }));
   };
 
+  const handleCreateProjectFile = async (
+    projectId: string,
+    relativePath: string,
+    content = '',
+  ): Promise<boolean | string> => {
+    const clean = normalizeRelPath(relativePath);
+    try {
+      if (isTauriRuntime()) {
+        await invokeBackend('write_project_file', {
+          projectId,
+          relativePath: clean,
+          content,
+        });
+        void hydrateProjectDetails(projectId);
+      } else {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId ? { ...p, files: applyTreeCreateFile(p.files, clean, content) } : p,
+          ),
+        );
+      }
+      recordManualFileOp(projectId, {
+        kind: 'create_file',
+        path: clean,
+        itemKind: 'file',
+      });
+      showToast(`Создан файл: ${clean}`);
+      return true;
+    } catch (err) {
+      return formatError(err, 'Не удалось создать файл');
+    }
+  };
+
+  const handleCreateProjectDir = async (
+    projectId: string,
+    relativePath: string,
+  ): Promise<boolean | string> => {
+    const clean = normalizeRelPath(relativePath);
+    try {
+      if (isTauriRuntime()) {
+        await invokeBackend('create_project_directory', {
+          projectId,
+          relativePath: clean,
+        });
+        void hydrateProjectDetails(projectId);
+      } else {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId ? { ...p, files: applyTreeCreateDir(p.files, clean) } : p,
+          ),
+        );
+      }
+      recordManualFileOp(projectId, {
+        kind: 'create_dir',
+        path: clean,
+        itemKind: 'dir',
+      });
+      showToast(`Создана папка: ${clean}`);
+      return true;
+    } catch (err) {
+      return formatError(err, 'Не удалось создать папку');
+    }
+  };
+
+  const handleRenameProjectEntry = async (
+    projectId: string,
+    fromPath: string,
+    toPath: string,
+  ): Promise<boolean | string> => {
+    const fromClean = normalizeRelPath(fromPath);
+    const toClean = normalizeRelPath(toPath);
+    const proj = projectsRef.current.find((p) => p.id === projectId);
+    const isDir = (() => {
+      if (!proj) return false;
+      const walk = (nodes: ProjectFileNode[]): 'file' | 'dir' | null => {
+        for (const n of nodes) {
+          if (normalizeRelPath(n.path) === fromClean) return n.kind;
+          if (n.kind === 'dir' && n.children) {
+            const found = walk(n.children);
+            if (found) return found;
+          }
+        }
+        return null;
+      };
+      return walk(proj.files) === 'dir';
+    })();
+    try {
+      if (isTauriRuntime()) {
+        await invokeBackend('rename_project_entry', {
+          projectId,
+          fromRelativePath: fromClean,
+          toRelativePath: toClean,
+        });
+        void hydrateProjectDetails(projectId);
+      } else {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId
+              ? { ...p, files: applyTreeRenameOrMove(p.files, fromClean, toClean) }
+              : p,
+          ),
+        );
+      }
+      const sameParent = getParentDirPath(fromClean) === getParentDirPath(toClean);
+      recordManualFileOp(projectId, {
+        kind: sameParent ? 'rename' : 'move',
+        path: fromClean,
+        targetPath: toClean,
+        itemKind: isDir ? 'dir' : 'file',
+      });
+      showToast(`${sameParent ? 'Переименовано' : 'Перемещено'}: ${toClean}`);
+      return true;
+    } catch (err) {
+      return formatError(err, 'Не удалось переименовать или переместить');
+    }
+  };
+
+  const handleDeleteProjectEntry = async (
+    projectId: string,
+    relativePath: string,
+    kind: 'file' | 'dir',
+  ): Promise<boolean | string> => {
+    const clean = normalizeRelPath(relativePath);
+    try {
+      if (isTauriRuntime()) {
+        if (kind === 'dir') {
+          await invokeBackend('delete_project_directory', {
+            projectId,
+            relativePath: clean,
+            allowRecursive: true,
+          });
+        } else {
+          await invokeBackend('delete_project_file', {
+            projectId,
+            relativePath: clean,
+          });
+        }
+        void hydrateProjectDetails(projectId);
+      } else {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId ? { ...p, files: applyTreeDelete(p.files, clean) } : p,
+          ),
+        );
+      }
+      recordManualFileOp(projectId, {
+        kind: kind === 'dir' ? 'delete_dir' : 'delete_file',
+        path: clean,
+        itemKind: kind,
+      });
+      showToast(`Удалено: ${clean}`);
+      return true;
+    } catch (err) {
+      return formatError(err, 'Не удалось удалить');
+    }
+  };
+
+  const handlePasteProjectEntry = async (
+    projectId: string,
+    targetDir: string,
+    clipboard: FileTreeClipboardItem,
+  ): Promise<{ ok: boolean; newPath?: string }> => {
+    if (clipboard.projectId !== projectId) {
+      showToast('Копирование и перенос пока работают внутри одного проекта');
+      return { ok: false };
+    }
+    const proj = projectsRef.current.find((p) => p.id === projectId);
+    if (!proj) return { ok: false };
+    const cleanTargetDir = normalizeRelPath(targetDir);
+    const existing = collectAllTreePaths(proj.files);
+    if (
+      clipboard.kind === 'dir' &&
+      cleanTargetDir &&
+      isDescendantOrSamePath(clipboard.path, cleanTargetDir)
+    ) {
+      showToast('Нельзя вставить папку внутрь самой себя');
+      return { ok: false };
+    }
+    const desiredPath = joinRelPath(cleanTargetDir, clipboard.name);
+    if (clipboard.mode === 'cut') {
+      if (normalizeRelPath(clipboard.path) === desiredPath) {
+        return { ok: true, newPath: desiredPath };
+      }
+      if (existing.has(desiredPath)) {
+        showToast(`«${desiredPath}» уже существует`);
+        return { ok: false };
+      }
+      const res = await handleRenameProjectEntry(projectId, clipboard.path, desiredPath);
+      if (res !== true) {
+        showToast(typeof res === 'string' ? res : 'Не удалось переместить');
+        return { ok: false };
+      }
+      return { ok: true, newPath: desiredPath };
+    }
+
+    const destPath = computeUniqueCopyPath(cleanTargetDir, clipboard.name, clipboard.kind, existing);
+    try {
+      if (isTauriRuntime()) {
+        await invokeBackend('copy_project_entry', {
+          projectId,
+          fromRelativePath: clipboard.path,
+          toRelativePath: destPath,
+        });
+        void hydrateProjectDetails(projectId);
+      } else {
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === projectId ? { ...p, files: applyTreeCopy(p.files, clipboard.path, destPath) } : p,
+          ),
+        );
+      }
+      recordManualFileOp(projectId, {
+        kind: 'copy',
+        path: clipboard.path,
+        targetPath: destPath,
+        itemKind: clipboard.kind,
+      });
+      showToast(`Скопировано: ${destPath}`);
+      return { ok: true, newPath: destPath };
+    } catch (err) {
+      showToast(formatError(err, 'Не удалось скопировать'));
+      return { ok: false };
+    }
+  };
+
   const handleDeleteProject = (projectId: string) => {
     if (projects.length <= 1) {
       showToast('Нельзя удалить единственный проект');
@@ -19561,6 +19884,29 @@ export default function App() {
                         void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
                         showToast('Дерево файлов обновлено');
                       }}
+                      fileTreeClipboard={fileTreeClipboard}
+                      onChangeFileTreeClipboard={setFileTreeClipboard}
+                      pendingManualFileOpsCount={(manualFileOpsByProject[activeProject.id] ?? []).length}
+                      pendingManualFileOpsSummary={formatManualFileOpsContext(
+                        manualFileOpsByProject[activeProject.id] ?? [],
+                      )}
+                      onClearPendingManualFileOps={() => {
+                        clearManualFileOps(activeProject.id);
+                        showToast('Список ручных изменений очищен');
+                      }}
+                      onCreateProjectFile={(rel, content) =>
+                        handleCreateProjectFile(activeProject.id, rel, content)
+                      }
+                      onCreateProjectDir={(rel) => handleCreateProjectDir(activeProject.id, rel)}
+                      onRenameProjectEntry={(from, to) =>
+                        handleRenameProjectEntry(activeProject.id, from, to)
+                      }
+                      onDeleteProjectEntry={(rel, kind) =>
+                        handleDeleteProjectEntry(activeProject.id, rel, kind)
+                      }
+                      onPasteProjectEntry={(targetDir, clip) =>
+                        handlePasteProjectEntry(activeProject.id, targetDir, clip)
+                      }
                       onAddPlanComment={handleAddPlanComment}
                       onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
                       onUpdatePlanSubStepStatus={handleUpdatePlanSubStepStatus}
@@ -19899,6 +20245,29 @@ export default function App() {
                       void hydrateProjectDetails(activeProject.id, { notifyOnError: true });
                       showToast('Дерево файлов обновлено');
                     }}
+                    fileTreeClipboard={fileTreeClipboard}
+                    onChangeFileTreeClipboard={setFileTreeClipboard}
+                    pendingManualFileOpsCount={(manualFileOpsByProject[activeProject.id] ?? []).length}
+                    pendingManualFileOpsSummary={formatManualFileOpsContext(
+                      manualFileOpsByProject[activeProject.id] ?? [],
+                    )}
+                    onClearPendingManualFileOps={() => {
+                      clearManualFileOps(activeProject.id);
+                      showToast('Список ручных изменений очищен');
+                    }}
+                    onCreateProjectFile={(rel, content) =>
+                      handleCreateProjectFile(activeProject.id, rel, content)
+                    }
+                    onCreateProjectDir={(rel) => handleCreateProjectDir(activeProject.id, rel)}
+                    onRenameProjectEntry={(from, to) =>
+                      handleRenameProjectEntry(activeProject.id, from, to)
+                    }
+                    onDeleteProjectEntry={(rel, kind) =>
+                      handleDeleteProjectEntry(activeProject.id, rel, kind)
+                    }
+                    onPasteProjectEntry={(targetDir, clip) =>
+                      handlePasteProjectEntry(activeProject.id, targetDir, clip)
+                    }
                     onAddPlanComment={handleAddPlanComment}
                     onUpdatePlanStepStatus={handleUpdatePlanStepStatus}
                     onUpdatePlanSubStepStatus={handleUpdatePlanSubStepStatus}

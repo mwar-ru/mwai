@@ -166,29 +166,54 @@ pub fn execute_project_tool_with_options(
     }
 
     match normalized {
-        "project_list_files" => match project::list_project_files_for_agent_sandboxed(root_path, 350) {
-            Ok(entries) => {
-                let count = entries.len();
-                let preview = entries
-                    .iter()
-                    .take(220)
-                    .map(|e| format!("{} {}", if e.kind == "dir" { "[dir]" } else { "[file]" }, e.path))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                AgentToolExecutionResult {
-                    status: "ok".to_string(),
-                    tool_name: normalized.to_string(),
-                    summary: format!("Получено записей проекта: {count}"),
-                    output: truncate_output(preview, 8000),
+        "project_list_files" => {
+            let subdir = arg_str(args, &["path", "relative_path", "dir", "directory"])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && s != "." && s != "/");
+            let list_res = match subdir.as_deref() {
+                Some(dir) => project::list_project_files_in_dir_for_agent_sandboxed(root_path, dir, 500),
+                None => project::list_project_files_for_agent_sandboxed(root_path, 1000),
+            };
+            match list_res {
+                Ok(entries) => {
+                    let count = entries.len();
+                    let preview_limit = 300usize;
+                    let body = if count == 0 {
+                        match subdir.as_deref() {
+                            Some(dir) => format!("Каталог «{dir}» существует, но пуст."),
+                            None => "(каталог проекта пуст)".to_string(),
+                        }
+                    } else {
+                        let mut lines: Vec<String> = entries
+                            .iter()
+                            .take(preview_limit)
+                            .map(|e| format!("{} {}", if e.kind == "dir" { "[dir]" } else { "[file]" }, e.path))
+                            .collect();
+                        if count > preview_limit {
+                            lines.push(format!(
+                                "... показаны первые {preview_limit} из {count}; укажите {{\"path\": \"подпапка\"}} для просмотра конкретного каталога."
+                            ));
+                        }
+                        lines.join("\n")
+                    };
+                    AgentToolExecutionResult {
+                        status: "ok".to_string(),
+                        tool_name: normalized.to_string(),
+                        summary: match subdir.as_deref() {
+                            Some(dir) => format!("Каталог «{dir}»: записей {count}"),
+                            None => format!("Получено записей проекта: {count}"),
+                        },
+                        output: truncate_output(body, 10000),
+                    }
                 }
+                Err(err) => AgentToolExecutionResult {
+                    status: "error".to_string(),
+                    tool_name: normalized.to_string(),
+                    summary: "Ошибка чтения списка файлов".to_string(),
+                    output: err,
+                },
             }
-            Err(err) => AgentToolExecutionResult {
-                status: "error".to_string(),
-                tool_name: normalized.to_string(),
-                summary: "Ошибка чтения списка файлов".to_string(),
-                output: err,
-            },
-        },
+        }
         "project_glob" => {
             let Some(pattern) = arg_str(args, &["pattern", "glob"]) else {
                 return AgentToolExecutionResult {
@@ -203,11 +228,12 @@ pub fn execute_project_tool_with_options(
                 .and_then(|v| v.as_u64())
                 .map(|n| n as usize)
                 .unwrap_or(100);
-            match project::glob_project_files_sandboxed(root_path, pattern, max_results) {
+            let include_dirs = args.get("include_dirs").and_then(|v| v.as_bool());
+            match project::glob_project_entries_sandboxed(root_path, pattern, max_results, include_dirs) {
                 Ok(matches) => {
                     let count = matches.len();
                     let body = if matches.is_empty() {
-                        format!("Файлов по шаблону «{pattern}» не найдено.")
+                        format!("Совпадений по шаблону «{pattern}» не найдено.")
                     } else {
                         matches.join("\n")
                     };

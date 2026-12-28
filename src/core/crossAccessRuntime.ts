@@ -38,6 +38,15 @@ function globToRegExp(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`, 'i');
 }
 
+export function shouldGlobIncludeDirs(pattern: string, includeDirs?: boolean): boolean {
+  if (typeof includeDirs === 'boolean') return includeDirs;
+  const norm = pattern.trim().replace(/\\/g, '/');
+  if (norm.endsWith('/')) return true;
+  const last = norm.split('/').pop() ?? norm;
+  if (!last || last === '*' || last === '**') return true;
+  return !last.includes('.');
+}
+
 export function executeWorkspaceListProjectsTool(params: {
   currentProject: ProjectSession;
   allProjects: ProjectSession[];
@@ -81,31 +90,73 @@ export function executePreviewCrossProjectTool(params: {
   const fileNodes = nodes.filter((n) => n.kind === 'file');
 
   if (tool === 'project_list_files') {
-    const out =
-      nodes.length > 0
-        ? nodes
-            .slice(0, 220)
-            .map((n) => `${n.kind === 'dir' ? '[dir]' : '[file]'} ${n.path}`)
-            .join('\n')
-        : '(список файлов пуст)';
+    const rawSubdir = String(args.path ?? args.relative_path ?? args.dir ?? args.directory ?? '')
+      .trim()
+      .replace(/\\/g, '/')
+      .replace(/^\/+|\/+$/g, '');
+    const hasSubdir = Boolean(rawSubdir && rawSubdir !== '.');
+    let scopedNodes = nodes;
+    if (hasSubdir) {
+      const lowerPrefix = `${rawSubdir.toLowerCase()}/`;
+      const exactDir = nodes.find(
+        (n) => n.kind === 'dir' && n.path.replace(/\\/g, '/').toLowerCase() === rawSubdir.toLowerCase(),
+      );
+      scopedNodes = nodes.filter((n) => n.path.replace(/\\/g, '/').toLowerCase().startsWith(lowerPrefix));
+      if (!exactDir && scopedNodes.length === 0) {
+        return {
+          status: 'error',
+          tool_name: tool,
+          summary: `Каталог «${rawSubdir}» не найден в «${params.targetProject.name}»`,
+          output: `Каталог «${rawSubdir}» отсутствует в индексе проекта.`,
+        };
+      }
+      if (exactDir && scopedNodes.length === 0) {
+        return {
+          status: 'ok',
+          tool_name: tool,
+          summary: `Каталог «${rawSubdir}» в «${params.targetProject.name}»: пусто`,
+          output: `Каталог «${rawSubdir}» существует, но пуст.`,
+        };
+      }
+    }
+    const previewLimit = 300;
+    const lines = scopedNodes
+      .slice(0, previewLimit)
+      .map((n) => `${n.kind === 'dir' ? '[dir]' : '[file]'} ${n.path}`);
+    if (scopedNodes.length > previewLimit) {
+      lines.push(
+        `... показаны первые ${previewLimit} из ${scopedNodes.length}; укажите {"path": "подпапка"} для просмотра конкретного каталога.`,
+      );
+    }
+    const out = lines.length > 0 ? lines.join('\n') : '(список файлов пуст)';
     return {
       status: 'ok',
       tool_name: tool,
-      summary: `Проект «${params.targetProject.name}»: ${nodes.length} записей`,
+      summary: hasSubdir
+        ? `Каталог «${rawSubdir}» в «${params.targetProject.name}»: ${scopedNodes.length} записей`
+        : `Проект «${params.targetProject.name}»: ${scopedNodes.length} записей`,
       output: out,
     };
   }
 
   if (tool === 'project_glob') {
-    const pattern = String(args.pattern ?? args.glob ?? '**/*').trim() || '**/*';
-    const maxResults = Math.max(1, Math.min(200, Number(args.max_results ?? 100) || 100));
-    const rx = globToRegExp(pattern);
-    const hits = fileNodes.filter((f) => rx.test(f.path)).slice(0, maxResults);
+    const rawPattern = String(args.pattern ?? args.glob ?? '**/*').trim().replace(/\\/g, '/') || '**/*';
+    const maxResults = Math.max(1, Math.min(300, Number(args.max_results ?? 100) || 100));
+    const includeDirs = typeof args.include_dirs === 'boolean' ? args.include_dirs : undefined;
+    const showDirs = shouldGlobIncludeDirs(rawPattern, includeDirs);
+    const dirNorm = rawPattern.endsWith('/') ? `${rawPattern}*` : rawPattern;
+    const effective = dirNorm.includes('/') || dirNorm.startsWith('**') ? dirNorm : `**/${dirNorm}`;
+    const rx = globToRegExp(effective);
+    const candidates = showDirs ? nodes : fileNodes;
+    const hits = candidates
+      .filter((n) => rx.test(n.path.replace(/\\/g, '/')))
+      .slice(0, maxResults)
+      .map((n) => (n.kind === 'dir' ? `${n.path.replace(/\\/g, '/')}/` : n.path));
     return {
       status: 'ok',
       tool_name: tool,
-      summary: `Glob «${pattern}» в «${params.targetProject.name}»: найдено ${hits.length}`,
-      output: hits.length > 0 ? hits.map((h) => h.path).join('\n') : 'Совпадений не найдено.',
+      summary: `Glob «${rawPattern}» в «${params.targetProject.name}»: найдено ${hits.length}`,
+      output: hits.length > 0 ? hits.join('\n') : 'Совпадений не найдено.',
     };
   }
 

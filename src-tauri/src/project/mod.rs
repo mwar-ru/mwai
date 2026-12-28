@@ -275,6 +275,84 @@ pub fn list_project_files_for_agent_sandboxed(
     list_project_files_sandboxed_internal(root_path, max_entries, false, true)
 }
 
+pub fn list_project_files_in_dir_for_agent_sandboxed(
+    root_path: &str,
+    subdir: &str,
+    max_entries: usize,
+) -> Result<Vec<ProjectFileEntry>, String> {
+    let trimmed = subdir
+        .trim()
+        .replace('\\', "/");
+    let trimmed = trimmed.trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        return list_project_files_for_agent_sandboxed(root_path, max_entries);
+    }
+    let clean = validate_non_git_relative_path(trimmed)?;
+    let root = Path::new(root_path);
+    if !root.is_dir() {
+        return Err(format!("Папка проекта не найдена: {root_path}"));
+    }
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Не удалось открыть папку проекта: {e}"))?;
+    let target = resolve_sandboxed_path(root, &clean)?;
+    if !target.exists() {
+        return Err(format!("Каталог «{clean}» не найден"));
+    }
+    if !target.is_dir() {
+        return Err(format!("Путь «{clean}» является файлом, а не каталогом"));
+    }
+    if !target.starts_with(&canonical_root) {
+        return Err(format!("Путь выходит за пределы проекта: {subdir}"));
+    }
+
+    let gitignore_rules = load_gitignore_rules(&canonical_root);
+    let mut out = Vec::new();
+    let walker = WalkDir::new(&target)
+        .min_depth(1)
+        .max_depth(6)
+        .into_iter()
+        .filter_entry(|entry| {
+            let name = entry.file_name().to_string_lossy();
+            if entry.file_type().is_dir() && SKIPPED_DIRS.iter().any(|s| *s == name) {
+                return false;
+            }
+            if let Ok(rel_p) = entry.path().strip_prefix(&canonical_root) {
+                let rel = rel_p.to_string_lossy().replace('\\', "/");
+                if !is_mwai_preview_rel_path(&rel)
+                    && is_rel_path_gitignored(&rel, entry.file_type().is_dir(), &gitignore_rules)
+                {
+                    return false;
+                }
+            }
+            true
+        });
+
+    for entry in walker.flatten() {
+        if out.len() >= max_entries.max(50) {
+            break;
+        }
+        let rel = match entry.path().strip_prefix(&canonical_root) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        let kind = if entry.file_type().is_dir() { "dir" } else { "file" };
+        let size_bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        out.push(ProjectFileEntry {
+            path: rel,
+            name: entry.file_name().to_string_lossy().into_owned(),
+            kind: kind.to_string(),
+            size_bytes,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        let dir_ord = (b.kind == "dir").cmp(&(a.kind == "dir"));
+        dir_ord.then_with(|| a.path.to_lowercase().cmp(&b.path.to_lowercase()))
+    });
+    Ok(out)
+}
+
 fn list_project_files_sandboxed_internal(
     root_path: &str,
     max_entries: usize,
@@ -457,6 +535,114 @@ pub fn edit_project_file_sandboxed(
     Ok(format!("Обновлён файл {relative_path} (1 замена)"))
 }
 
+fn is_transient_windows_lock(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(5) | Some(32))
+}
+
+#[allow(clippy::permissions_set_readonly_false)]
+fn clear_readonly_flag(path: &Path) {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let mut perms = meta.permissions();
+        if perms.readonly() {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+fn clear_readonly_recursive(dir: &Path) {
+    let entries: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+        Err(_) => {
+            clear_readonly_flag(dir);
+            return;
+        }
+    };
+    for child in entries {
+        if child
+            .file_name()
+            .map(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&child) {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                clear_readonly_recursive(&child);
+            } else {
+                clear_readonly_flag(&child);
+            }
+        }
+    }
+    clear_readonly_flag(dir);
+}
+
+fn remove_file_with_retry(path: &Path) -> std::io::Result<()> {
+    let delays_ms = [0u64, 50, 120, 250];
+    let mut cleared = false;
+    let mut last_err = None;
+    for delay in delays_ms {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        match fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_windows_lock(&err) => {
+                if !cleared {
+                    clear_readonly_flag(path);
+                    cleared = true;
+                }
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")
+    }))
+}
+
+fn remove_dir_with_retry(path: &Path, recursive: bool) -> std::io::Result<()> {
+    let delays_ms = [0u64, 50, 120, 250];
+    let mut cleared = false;
+    let mut last_err = None;
+    for delay in delays_ms {
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
+        let res = if recursive {
+            fs::remove_dir_all(path)
+        } else {
+            fs::remove_dir(path)
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_windows_lock(&err) => {
+                if !cleared {
+                    if recursive {
+                        clear_readonly_recursive(path);
+                    } else {
+                        clear_readonly_flag(path);
+                    }
+                    cleared = true;
+                }
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied")
+    }))
+}
+
 pub fn delete_project_file_sandboxed(root_path: &str, relative_path: &str) -> Result<(), String> {
     let target = resolve_sandboxed_path(Path::new(root_path), relative_path)?;
     let meta = fs::metadata(&target).map_err(|e| format!("Файл не найден: {e}"))?;
@@ -466,7 +652,7 @@ pub fn delete_project_file_sandboxed(root_path: &str, relative_path: &str) -> Re
                 .to_string(),
         );
     }
-    fs::remove_file(&target).map_err(|e| format!("Ошибка удаления файла: {e}"))
+    remove_file_with_retry(&target).map_err(|e| format!("Ошибка удаления файла: {e}"))
 }
 
 /// Safely removes a directory inside the project root.
@@ -526,12 +712,19 @@ pub fn delete_project_directory_sandboxed(
         return Err(format!("Путь выходит за пределы проекта: {relative_path}"));
     }
 
-    let mut entries = fs::read_dir(&target)
-        .map_err(|e| format!("Не удалось прочитать каталог {trimmed}: {e}"))?;
-    let is_empty = entries.next().is_none();
+    // Explicitly close the ReadDir handle before removing the directory:
+    // on Windows an open ReadDir handle causes remove_dir to fail with ERROR_ACCESS_DENIED (os error 5).
+    let is_empty = {
+        let mut entries = fs::read_dir(&target)
+            .map_err(|e| format!("Не удалось прочитать каталог {trimmed}: {e}"))?;
+        let empty = entries.next().is_none();
+        drop(entries);
+        empty
+    };
 
     if is_empty {
-        fs::remove_dir(&target).map_err(|e| format!("Ошибка удаления пустого каталога: {e}"))?;
+        remove_dir_with_retry(&target, false)
+            .map_err(|e| format!("Ошибка удаления пустого каталога: {e}"))?;
         return Ok(format!("Удалён пустой каталог {trimmed}"));
     }
 
@@ -541,8 +734,163 @@ pub fn delete_project_directory_sandboxed(
         ));
     }
 
-    fs::remove_dir_all(&target).map_err(|e| format!("Ошибка рекурсивного удаления каталога: {e}"))?;
+    remove_dir_with_retry(&target, true)
+        .map_err(|e| format!("Ошибка рекурсивного удаления каталога: {e}"))?;
     Ok(format!("Рекурсивно удалён каталог {trimmed}"))
+}
+
+fn validate_non_git_relative_path(relative_path: &str) -> Result<String, String> {
+    let trimmed = relative_path
+        .trim()
+        .trim_start_matches(['/', '\\'])
+        .trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed == "." {
+        return Err("Относительный путь не должен быть пустым или указывать на корень проекта".to_string());
+    }
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!("Путь выходит за пределы проекта: {relative_path}"));
+            }
+            std::path::Component::Normal(seg) => {
+                if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err("Операции со служебным каталогом .git запрещены".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(trimmed.replace('\\', "/"))
+}
+
+/// Safely creates a directory (including missing parent directories) inside the project root.
+pub fn create_project_directory_sandboxed(
+    root_path: &str,
+    relative_path: &str,
+) -> Result<(), String> {
+    let clean = validate_non_git_relative_path(relative_path)?;
+    let target = resolve_sandboxed_path(Path::new(root_path), &clean)?;
+    if target.exists() {
+        return if target.is_dir() {
+            Err(format!("Папка «{clean}» уже существует"))
+        } else {
+            Err(format!("По пути «{clean}» уже существует файл"))
+        };
+    }
+    fs::create_dir_all(&target).map_err(|e| format!("Ошибка создания папки «{clean}»: {e}"))
+}
+
+/// Safely renames or moves a file or directory strictly inside the project root.
+pub fn rename_project_entry_sandboxed(
+    root_path: &str,
+    from_relative_path: &str,
+    to_relative_path: &str,
+) -> Result<(), String> {
+    let from_clean = validate_non_git_relative_path(from_relative_path)?;
+    let to_clean = validate_non_git_relative_path(to_relative_path)?;
+    if from_clean == to_clean {
+        return Ok(());
+    }
+    let root = Path::new(root_path);
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Не удалось открыть папку проекта: {e}"))?;
+    let from_raw = canonical_root.join(&from_clean);
+    let sym_meta = fs::symlink_metadata(&from_raw)
+        .map_err(|e| format!("Исходный файл или папка не найдены: {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("Переименование или перенос символических ссылок запрещены".to_string());
+    }
+    let from_target = resolve_sandboxed_path(root, &from_clean)?;
+    let to_target = resolve_sandboxed_path(root, &to_clean)?;
+    if from_target == canonical_root || to_target == canonical_root {
+        return Err("Операция с корневой папкой проекта запрещена".to_string());
+    }
+    if sym_meta.is_dir() && to_target.starts_with(&from_target) {
+        return Err("Нельзя переместить папку внутрь самой себя".to_string());
+    }
+    if to_target.exists() {
+        let same_ci_file = from_clean.eq_ignore_ascii_case(&to_clean);
+        if !same_ci_file {
+            return Err(format!("Целевой путь «{to_clean}» уже существует"));
+        }
+    }
+    if let Some(parent) = to_target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать родительскую папку: {e}"))?;
+    }
+    fs::rename(&from_target, &to_target)
+        .map_err(|e| format!("Ошибка переименования/перемещения: {e}"))
+}
+
+fn copy_dir_recursive_safe(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("Не удалось создать папку назначения: {e}"))?;
+    let entries = fs::read_dir(src).map_err(|e| format!("Ошибка чтения папки источника: {e}"))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("Ошибка чтения элемента папки: {e}"))?;
+        let file_name = entry.file_name();
+        if file_name.to_string_lossy().eq_ignore_ascii_case(".git") {
+            continue;
+        }
+        let src_child = entry.path();
+        let dst_child = dst.join(&file_name);
+        let meta = fs::symlink_metadata(&src_child)
+            .map_err(|e| format!("Не удалось прочитать метаданные: {e}"))?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir_recursive_safe(&src_child, &dst_child)?;
+        } else if meta.is_file() {
+            fs::copy(&src_child, &dst_child)
+                .map_err(|e| format!("Ошибка копирования файла: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Safely copies a file or directory (recursively) strictly inside the project root.
+pub fn copy_project_entry_sandboxed(
+    root_path: &str,
+    from_relative_path: &str,
+    to_relative_path: &str,
+) -> Result<(), String> {
+    let from_clean = validate_non_git_relative_path(from_relative_path)?;
+    let to_clean = validate_non_git_relative_path(to_relative_path)?;
+    let root = Path::new(root_path);
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Не удалось открыть папку проекта: {e}"))?;
+    let from_raw = canonical_root.join(&from_clean);
+    let sym_meta = fs::symlink_metadata(&from_raw)
+        .map_err(|e| format!("Исходный файл или папка не найдены: {e}"))?;
+    if sym_meta.file_type().is_symlink() {
+        return Err("Копирование символических ссылок запрещено".to_string());
+    }
+    let from_target = resolve_sandboxed_path(root, &from_clean)?;
+    let to_target = resolve_sandboxed_path(root, &to_clean)?;
+    if from_target == canonical_root || to_target == canonical_root {
+        return Err("Операция с корневой папкой проекта запрещена".to_string());
+    }
+    if sym_meta.is_dir() && to_target.starts_with(&from_target) {
+        return Err("Нельзя скопировать папку внутрь самой себя".to_string());
+    }
+    if to_target.exists() {
+        return Err(format!("Целевой путь «{to_clean}» уже существует"));
+    }
+    if let Some(parent) = to_target.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Не удалось создать родительскую папку: {e}"))?;
+    }
+    if sym_meta.is_dir() {
+        copy_dir_recursive_safe(&from_target, &to_target)
+    } else {
+        fs::copy(&from_target, &to_target)
+            .map(|_| ())
+            .map_err(|e| format!("Ошибка копирования файла: {e}"))
+    }
 }
 
 pub fn search_project_text_sandboxed(
@@ -777,30 +1125,88 @@ fn glob_to_regex(pattern: &str) -> Result<Regex, String> {
     Regex::new(&re).map_err(|e| format!("Некорректный glob-шаблон «{pattern}»: {e}"))
 }
 
+fn glob_pattern_targets_dirs(pattern: &str) -> bool {
+    let norm = pattern.trim().replace('\\', "/");
+    if norm.ends_with('/') {
+        return true;
+    }
+    let last = norm.rsplit('/').next().unwrap_or(&norm);
+    if last.is_empty() || last == "*" || last == "**" {
+        return true;
+    }
+    !last.contains('.')
+}
+
+fn extract_static_glob_prefix(pattern: &str) -> Option<String> {
+    let norm = pattern.trim().replace('\\', "/");
+    let segments: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.len() <= 1 {
+        return None;
+    }
+    let mut prefix = Vec::new();
+    for seg in &segments {
+        if seg.contains('*') || seg.contains('?') || seg.contains('[') || seg.contains(']') {
+            break;
+        }
+        prefix.push(*seg);
+    }
+    if prefix.is_empty() || prefix.len() >= segments.len() {
+        None
+    } else {
+        Some(prefix.join("/"))
+    }
+}
+
 pub fn glob_project_files_sandboxed(
     root_path: &str,
     pattern: &str,
     max_results: usize,
 ) -> Result<Vec<String>, String> {
-    let normalized = pattern.trim();
+    glob_project_entries_sandboxed(root_path, pattern, max_results, None)
+}
+
+pub fn glob_project_entries_sandboxed(
+    root_path: &str,
+    pattern: &str,
+    max_results: usize,
+    include_dirs: Option<bool>,
+) -> Result<Vec<String>, String> {
+    let normalized = pattern.trim().replace('\\', "/");
     if normalized.is_empty() {
         return Err("Параметр pattern не должен быть пустым".to_string());
     }
-    let effective = if normalized.contains('/') || normalized.starts_with("**") {
-        normalized.to_string()
+    let show_dirs = include_dirs.unwrap_or_else(|| glob_pattern_targets_dirs(&normalized));
+    let dir_normalized = if normalized.ends_with('/') {
+        format!("{normalized}*")
     } else {
-        format!("**/{normalized}")
+        normalized.clone()
+    };
+    let effective = if dir_normalized.contains('/') || dir_normalized.starts_with("**") {
+        dir_normalized
+    } else {
+        format!("**/{dir_normalized}")
     };
     let re = glob_to_regex(&effective)?;
-    let entries = list_project_files_for_agent_sandboxed(root_path, 3000)?;
+    let entries = match extract_static_glob_prefix(&effective) {
+        Some(prefix) => match list_project_files_in_dir_for_agent_sandboxed(root_path, &prefix, 3000)
+        {
+            Ok(list) => list,
+            Err(_) => list_project_files_for_agent_sandboxed(root_path, 3000)?,
+        },
+        None => list_project_files_for_agent_sandboxed(root_path, 3000)?,
+    };
     let limit = max_results.clamp(1, 300);
     let mut out = Vec::new();
     for entry in entries {
-        if entry.kind != "file" {
+        if entry.kind == "dir" && !show_dirs {
             continue;
         }
         if re.is_match(&entry.path) {
-            out.push(entry.path);
+            if entry.kind == "dir" {
+                out.push(format!("{}/", entry.path));
+            } else {
+                out.push(entry.path);
+            }
             if out.len() >= limit {
                 break;
             }

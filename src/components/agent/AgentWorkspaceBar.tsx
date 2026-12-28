@@ -13,6 +13,7 @@ import {
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
+  ClipboardPaste,
   Code2,
   Columns2,
   Copy,
@@ -20,9 +21,11 @@ import {
   Eye,
   EyeOff,
   FileCode2,
+  FilePlus,
   FileText,
   Folder,
   FolderOpen,
+  FolderPlus,
   FolderTree,
   GitCommitHorizontal,
   Globe,
@@ -40,12 +43,14 @@ import {
   MoreHorizontal,
   MoveLeft,
   MoveRight,
+  Pencil,
   Pin,
   Play,
   Plus,
   RefreshCw,
   RotateCcw,
   Rows2,
+  Scissors,
   Search,
   ShieldAlert,
   Sparkles,
@@ -131,6 +136,16 @@ import {
   saveProjectFileTreeState,
   toggleExpandedDirPath,
 } from '../../core/fileTreeState';
+import {
+  findTreeNode,
+  flattenVisibleTreePaths,
+  getBaseName,
+  getParentDirPath,
+  joinRelPath,
+  validateEntryName,
+  validateRelativeCreationPath,
+  type FileTreeClipboardItem,
+} from '../../core/manualFileOps';
 import {
   DEFAULT_PANE_DISPLAY_PREFS,
   DEFAULT_PANE_FONT_SIZE_PX,
@@ -992,6 +1007,19 @@ interface AgentSidePanelProps {
   onRevealProjectPathInExplorer?: (relativePath: string) => void;
   onMentionProjectPath?: (relativePath: string) => void;
   onRefreshProjectFiles?: () => void;
+  fileTreeClipboard?: FileTreeClipboardItem | null;
+  onChangeFileTreeClipboard?: (item: FileTreeClipboardItem | null) => void;
+  pendingManualFileOpsCount?: number;
+  pendingManualFileOpsSummary?: string;
+  onClearPendingManualFileOps?: () => void;
+  onCreateProjectFile?: (relativePath: string, content?: string) => Promise<boolean | string | void>;
+  onCreateProjectDir?: (relativePath: string) => Promise<boolean | string | void>;
+  onRenameProjectEntry?: (fromPath: string, toPath: string) => Promise<boolean | string | void>;
+  onDeleteProjectEntry?: (relativePath: string, kind: 'file' | 'dir') => Promise<boolean | string | void>;
+  onPasteProjectEntry?: (
+    targetDir: string,
+    clipboard: FileTreeClipboardItem,
+  ) => Promise<{ ok: boolean; newPath?: string } | void>;
   onAddPlanComment?: (text: string, stepId?: string) => void;
   onUpdatePlanStepStatus?: (stepId: string, status: PlanStepStatus) => void;
   onUpdatePlanSubStepStatus?: (stepId: string, subStepId: string, status: PlanStepStatus) => void;
@@ -1052,8 +1080,11 @@ function FileTreeItem({
   node,
   depth,
   selectedPath,
+  focusedPath,
+  clipboard,
   expandedDirs,
   onToggleDir,
+  onFocusNode,
   projectRootPath,
   desktop,
   bindContextMenu,
@@ -1064,13 +1095,22 @@ function FileTreeItem({
   onRevealInExplorer,
   onMentionPath,
   onRefreshTree,
+  onRequestCreate,
+  onRequestRename,
+  onRequestDelete,
+  onCopyEntry,
+  onCutEntry,
+  onPasteIntoDir,
   forceOpen = false,
 }: {
   node: ProjectFileNode;
   depth: number;
   selectedPath: string | null;
+  focusedPath: string | null;
+  clipboard: FileTreeClipboardItem | null;
   expandedDirs: ReadonlySet<string>;
   onToggleDir: (dirPath: string) => void;
+  onFocusNode: (node: ProjectFileNode) => void;
   projectRootPath: string;
   desktop: boolean;
   bindContextMenu: ReturnType<typeof useContextMenuBinder>;
@@ -1081,11 +1121,20 @@ function FileTreeItem({
   onRevealInExplorer?: (relativePath: string) => void;
   onMentionPath?: (relativePath: string) => void;
   onRefreshTree?: () => void;
+  onRequestCreate?: (kind: 'file' | 'dir', targetDir: string) => void;
+  onRequestRename?: (node: ProjectFileNode) => void;
+  onRequestDelete?: (node: ProjectFileNode) => void;
+  onCopyEntry?: (node: ProjectFileNode) => void;
+  onCutEntry?: (node: ProjectFileNode) => void;
+  onPasteIntoDir?: (targetDir: string) => void;
   forceOpen?: boolean;
 }) {
   const normalizedPath = normalizeTreePath(node.path);
   const isExpanded = forceOpen || expandedDirs.has(normalizedPath);
   const fullPath = joinDisplayPath(projectRootPath, node.path);
+  const isCut =
+    Boolean(clipboard && clipboard.mode === 'cut' && normalizeTreePath(clipboard.path) === normalizedPath);
+  const isFocused = focusedPath !== null && normalizeTreePath(focusedPath) === normalizedPath;
 
   if (node.kind === 'dir') {
     const folderMenu = bindContextMenu(() => {
@@ -1097,11 +1146,74 @@ function FileTreeItem({
           onSelect: () => onToggleDir(node.path),
         },
       ];
+      if (onRequestCreate) {
+        items.push(
+          {
+            id: 'dir-new-file',
+            label: 'Новый файл здесь…',
+            icon: <FilePlus className="h-3.5 w-3.5" />,
+            dividerBefore: true,
+            onSelect: () => onRequestCreate('file', node.path),
+          },
+          {
+            id: 'dir-new-folder',
+            label: 'Новая подпапка…',
+            icon: <FolderPlus className="h-3.5 w-3.5" />,
+            onSelect: () => onRequestCreate('dir', node.path),
+          },
+        );
+      }
+      if (clipboard && onPasteIntoDir) {
+        items.push({
+          id: 'dir-paste',
+          label: `Вставить сюда «${clipboard.name}»`,
+          icon: <ClipboardPaste className="h-3.5 w-3.5" />,
+          onSelect: () => onPasteIntoDir(node.path),
+        });
+      }
+      if (onCutEntry || onCopyEntry || onRequestRename || onRequestDelete) {
+        if (onCutEntry) {
+          items.push({
+            id: 'dir-cut',
+            label: 'Вырезать (Ctrl+X)',
+            icon: <Scissors className="h-3.5 w-3.5" />,
+            dividerBefore: true,
+            onSelect: () => onCutEntry(node),
+          });
+        }
+        if (onCopyEntry) {
+          items.push({
+            id: 'dir-copy',
+            label: 'Копировать (Ctrl+C)',
+            icon: <Copy className="h-3.5 w-3.5" />,
+            dividerBefore: !onCutEntry,
+            onSelect: () => onCopyEntry(node),
+          });
+        }
+        if (onRequestRename) {
+          items.push({
+            id: 'dir-rename',
+            label: 'Переименовать (F2)',
+            icon: <Pencil className="h-3.5 w-3.5" />,
+            onSelect: () => onRequestRename(node),
+          });
+        }
+        if (onRequestDelete) {
+          items.push({
+            id: 'dir-delete',
+            label: 'Удалить папку… (Del)',
+            icon: <Trash2 className="h-3.5 w-3.5" />,
+            danger: true,
+            onSelect: () => onRequestDelete(node),
+          });
+        }
+      }
       if (desktop && onOpenInSystem) {
         items.push({
           id: 'dir-open-os',
           label: 'Открыть папку в проводнике',
           icon: <FolderOpen className="h-3.5 w-3.5" />,
+          dividerBefore: true,
           onSelect: () => onOpenInSystem(node.path),
         });
       }
@@ -1110,7 +1222,7 @@ function FileTreeItem({
           id: 'dir-copy-rel',
           label: 'Скопировать относительный путь',
           icon: <Copy className="h-3.5 w-3.5" />,
-          dividerBefore: true,
+          dividerBefore: !(desktop && onOpenInSystem),
           onSelect: () => {
             navigator.clipboard?.writeText(node.path).catch(() => {});
           },
@@ -1149,15 +1261,26 @@ function FileTreeItem({
         <button
           type="button"
           data-testid={`file-tree-node-${node.path}`}
+          data-tree-path={normalizedPath}
           data-expanded={isExpanded ? 'true' : 'false'}
           aria-expanded={isExpanded}
-          onClick={() => onToggleDir(node.path)}
+          onClick={() => {
+            onFocusNode(node);
+            onToggleDir(node.path);
+          }}
+          onFocus={() => onFocusNode(node)}
           {...folderMenu}
           style={{ paddingLeft: `${depth * 12 + 8}px` }}
-          className="flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/60"
+          className={`flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs transition-opacity ${
+            isCut ? 'opacity-55 italic' : ''
+          } ${
+            isFocused
+              ? 'bg-slate-200/90 text-slate-900 ring-1 ring-inset ring-sky-500/45 dark:bg-slate-800 dark:text-slate-100'
+              : 'text-slate-700 hover:bg-slate-200/70 dark:text-slate-300 dark:hover:bg-slate-800/60'
+          }`}
         >
-          {isExpanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-          <Folder className="h-3.5 w-3.5 text-amber-500" />
+          {isExpanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+          <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
           <span className="truncate font-medium">{node.name}</span>
         </button>
         {isExpanded &&
@@ -1167,8 +1290,11 @@ function FileTreeItem({
               node={child}
               depth={depth + 1}
               selectedPath={selectedPath}
+              focusedPath={focusedPath}
+              clipboard={clipboard}
               expandedDirs={expandedDirs}
               onToggleDir={onToggleDir}
+              onFocusNode={onFocusNode}
               projectRootPath={projectRootPath}
               desktop={desktop}
               bindContextMenu={bindContextMenu}
@@ -1179,6 +1305,12 @@ function FileTreeItem({
               onRevealInExplorer={onRevealInExplorer}
               onMentionPath={onMentionPath}
               onRefreshTree={onRefreshTree}
+              onRequestCreate={onRequestCreate}
+              onRequestRename={onRequestRename}
+              onRequestDelete={onRequestDelete}
+              onCopyEntry={onCopyEntry}
+              onCutEntry={onCutEntry}
+              onPasteIntoDir={onPasteIntoDir}
               forceOpen={forceOpen}
             />
           ))}
@@ -1188,6 +1320,7 @@ function FileTreeItem({
 
   const active = selectedPath === node.path;
   const assetKind = classifyProjectAsset(node.name).kind;
+  const parentDir = getParentDirPath(node.path);
   const fileMenu = bindContextMenu(() => {
     const items: ContextMenuItem[] = [
       {
@@ -1197,11 +1330,74 @@ function FileTreeItem({
         onSelect: () => (onDoubleClickFile ?? onSelect)(node),
       },
     ];
+    if (onRequestCreate) {
+      items.push(
+        {
+          id: 'file-new-sibling',
+          label: 'Новый файл рядом…',
+          icon: <FilePlus className="h-3.5 w-3.5" />,
+          dividerBefore: true,
+          onSelect: () => onRequestCreate('file', parentDir),
+        },
+        {
+          id: 'file-new-folder-sibling',
+          label: 'Новая папка рядом…',
+          icon: <FolderPlus className="h-3.5 w-3.5" />,
+          onSelect: () => onRequestCreate('dir', parentDir),
+        },
+      );
+    }
+    if (clipboard && onPasteIntoDir) {
+      items.push({
+        id: 'file-paste-sibling',
+        label: `Вставить рядом «${clipboard.name}»`,
+        icon: <ClipboardPaste className="h-3.5 w-3.5" />,
+        onSelect: () => onPasteIntoDir(parentDir),
+      });
+    }
+    if (onCutEntry || onCopyEntry || onRequestRename || onRequestDelete) {
+      if (onCutEntry) {
+        items.push({
+          id: 'file-cut',
+          label: 'Вырезать (Ctrl+X)',
+          icon: <Scissors className="h-3.5 w-3.5" />,
+          dividerBefore: true,
+          onSelect: () => onCutEntry(node),
+        });
+      }
+      if (onCopyEntry) {
+        items.push({
+          id: 'file-copy',
+          label: 'Копировать (Ctrl+C)',
+          icon: <Copy className="h-3.5 w-3.5" />,
+          dividerBefore: !onCutEntry,
+          onSelect: () => onCopyEntry(node),
+        });
+      }
+      if (onRequestRename) {
+        items.push({
+          id: 'file-rename',
+          label: 'Переименовать (F2)',
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          onSelect: () => onRequestRename(node),
+        });
+      }
+      if (onRequestDelete) {
+        items.push({
+          id: 'file-delete',
+          label: 'Удалить файл… (Del)',
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          onSelect: () => onRequestDelete(node),
+        });
+      }
+    }
     if (onOpenGitPreview) {
       items.push({
         id: 'file-preview-git',
         label: 'История Git файла (в превью)',
         icon: <GitCommitHorizontal className="h-3.5 w-3.5" />,
+        dividerBefore: true,
         onSelect: () => onOpenGitPreview(node),
       });
     }
@@ -1255,14 +1451,23 @@ function FileTreeItem({
     <button
       type="button"
       data-testid={`file-tree-node-${node.path}`}
-      onClick={() => onSelect(node)}
+      data-tree-path={normalizedPath}
+      onClick={() => {
+        onFocusNode(node);
+        onSelect(node);
+      }}
+      onFocus={() => onFocusNode(node)}
       onDoubleClick={onDoubleClickFile ? () => onDoubleClickFile(node) : undefined}
       {...fileMenu}
       style={{ paddingLeft: `${depth * 12 + 22}px` }}
-      className={`flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs ${
+      className={`flex w-full items-center gap-1.5 rounded py-1 pr-2 text-left text-xs transition-opacity ${
+        isCut ? 'opacity-55 italic' : ''
+      } ${
         active
           ? 'mwai-accent-soft font-medium'
-          : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800/60'
+          : isFocused
+            ? 'bg-slate-200/80 text-slate-900 ring-1 ring-inset ring-sky-500/45 dark:bg-slate-800/80 dark:text-slate-100'
+            : 'text-slate-600 hover:bg-slate-200/70 dark:text-slate-400 dark:hover:bg-slate-800/60'
       }`}
     >
       {assetKind === 'image' || assetKind === 'svg' ? (
@@ -1329,6 +1534,16 @@ export function AgentSidePanel({
   onRevealProjectPathInExplorer,
   onMentionProjectPath,
   onRefreshProjectFiles,
+  fileTreeClipboard = null,
+  onChangeFileTreeClipboard,
+  pendingManualFileOpsCount = 0,
+  pendingManualFileOpsSummary,
+  onClearPendingManualFileOps,
+  onCreateProjectFile,
+  onCreateProjectDir,
+  onRenameProjectEntry,
+  onDeleteProjectEntry,
+  onPasteProjectEntry,
   onAddPlanComment,
   onUpdatePlanStepStatus,
   onUpdatePlanSubStepStatus,
@@ -1403,6 +1618,22 @@ export function AgentSidePanel({
   const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
   const [svgImgError, setSvgImgError] = useState(false);
   const [loadingFile, setLoadingFile] = useState(false);
+  const [focusedTreePath, setFocusedTreePath] = useState<string | null>(null);
+  const [localTreeClipboard, setLocalTreeClipboard] = useState<FileTreeClipboardItem | null>(null);
+  const activeTreeClipboard = onChangeFileTreeClipboard ? fileTreeClipboard : localTreeClipboard;
+  const setActiveTreeClipboard = (next: FileTreeClipboardItem | null) => {
+    if (onChangeFileTreeClipboard) onChangeFileTreeClipboard(next);
+    else setLocalTreeClipboard(next);
+  };
+  const [treeDialog, setTreeDialog] = useState<
+    | { kind: 'create_file'; targetDir: string; value: string; error: string | null; busy: boolean }
+    | { kind: 'create_dir'; targetDir: string; value: string; error: string | null; busy: boolean }
+    | { kind: 'rename'; node: ProjectFileNode; value: string; error: string | null; busy: boolean }
+    | { kind: 'delete'; node: ProjectFileNode; error: string | null; busy: boolean }
+    | null
+  >(null);
+  const treeDialogInputRef = useRef<HTMLInputElement | null>(null);
+  const treePaneRef = useRef<HTMLDivElement | null>(null);
   const [fileError, setFileError] = useState<string | null>(null);
   const [localFilesLayoutMode, setLocalFilesLayoutMode] = useState<FilesPanelLayoutMode>(filesLayoutMode);
   const activeFilesLayoutMode = onChangeFilesLayoutMode ? filesLayoutMode : localFilesLayoutMode;
@@ -1916,6 +2147,380 @@ export function AgentSidePanel({
       selectedFilePath: selectedFile?.path ?? null,
     });
   };
+
+  const canMutateTree = Boolean(
+    onCreateProjectFile || onCreateProjectDir || onRenameProjectEntry || onDeleteProjectEntry || onPasteProjectEntry,
+  );
+
+  // Sync selectedFile if it was deleted/renamed outside AgentSidePanel
+  useEffect(() => {
+    if (!selectedFile) return;
+    if (!findTreeNode(project.files, selectedFile.path)) {
+      setSelectedFile(null);
+      setLoadedPreview(null);
+    }
+  }, [project.files, selectedFile]);
+
+  // Auto-focus input inside tree create/rename dialog (select filename stem on rename)
+  useEffect(() => {
+    if (!treeDialog || treeDialog.kind === 'delete') return;
+    const id = window.setTimeout(() => {
+      const el = treeDialogInputRef.current;
+      if (!el) return;
+      el.focus();
+      if (treeDialog.kind === 'rename') {
+        const val = el.value;
+        const dotIdx = treeDialog.node.kind === 'file' ? val.lastIndexOf('.') : -1;
+        el.setSelectionRange(0, dotIdx > 0 ? dotIdx : val.length);
+      }
+    }, 15);
+    return () => window.clearTimeout(id);
+  }, [treeDialog?.kind]);
+
+  const ensureDirExpanded = (dirPath: string) => {
+    const norm = normalizeTreePath(dirPath);
+    if (!norm) return;
+    const parts = norm.split('/');
+    const ancestors: string[] = [];
+    let acc = '';
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      ancestors.push(acc);
+    }
+    setExpandedDirs((prev) => {
+      const nextSet = new Set(prev);
+      let changed = false;
+      for (const a of ancestors) {
+        if (!nextSet.has(a)) {
+          nextSet.add(a);
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      const next = Array.from(nextSet);
+      saveProjectFileTreeState(fileTreeProjectKey, {
+        expandedDirs: next,
+        selectedFilePath: selectedFile?.path ?? null,
+      });
+      return next;
+    });
+  };
+
+  const resolveActiveTreeTargetDir = (): string => {
+    const refPath = focusedTreePath || selectedFile?.path || '';
+    if (!refPath) return '';
+    const node = findTreeNode(project.files, refPath);
+    if (!node) return '';
+    return node.kind === 'dir' ? normalizeTreePath(node.path) : getParentDirPath(node.path);
+  };
+
+  const handleRequestTreeCreate = (kind: 'file' | 'dir', targetDir: string) => {
+    setTreeDialog({
+      kind: kind === 'file' ? 'create_file' : 'create_dir',
+      targetDir: normalizeTreePath(targetDir),
+      value: '',
+      error: null,
+      busy: false,
+    });
+  };
+
+  const handleRequestTreeRename = (node: ProjectFileNode) => {
+    setTreeDialog({
+      kind: 'rename',
+      node,
+      value: node.name,
+      error: null,
+      busy: false,
+    });
+  };
+
+  const handleRequestTreeDelete = (node: ProjectFileNode) => {
+    setTreeDialog({
+      kind: 'delete',
+      node,
+      error: null,
+      busy: false,
+    });
+  };
+
+  const handleCopyTreeEntry = (node: ProjectFileNode) => {
+    setActiveTreeClipboard({
+      mode: 'copy',
+      path: normalizeTreePath(node.path),
+      name: node.name,
+      kind: node.kind,
+      projectId: project.id,
+    });
+  };
+
+  const handleCutTreeEntry = (node: ProjectFileNode) => {
+    setActiveTreeClipboard({
+      mode: 'cut',
+      path: normalizeTreePath(node.path),
+      name: node.name,
+      kind: node.kind,
+      projectId: project.id,
+    });
+  };
+
+  const handlePasteTreeIntoDir = async (targetDir: string) => {
+    if (!activeTreeClipboard || !onPasteProjectEntry) return;
+    const normTarget = normalizeTreePath(targetDir);
+    const res = await onPasteProjectEntry(normTarget, activeTreeClipboard);
+    if (res && res.ok) {
+      if (normTarget) ensureDirExpanded(normTarget);
+      if (res.newPath) setFocusedTreePath(res.newPath);
+      if (activeTreeClipboard.mode === 'cut') {
+        setActiveTreeClipboard(null);
+      }
+    }
+  };
+
+  const handleSubmitTreeDialog = async () => {
+    if (!treeDialog || treeDialog.busy) return;
+    if (treeDialog.kind === 'create_file' || treeDialog.kind === 'create_dir') {
+      const check = validateRelativeCreationPath(treeDialog.value);
+      if (!check.ok) {
+        setTreeDialog({ ...treeDialog, error: check.error });
+        return;
+      }
+      const targetPath = joinRelPath(treeDialog.targetDir, check.path);
+      if (findTreeNode(project.files, targetPath)) {
+        setTreeDialog({ ...treeDialog, error: `«${targetPath}» уже существует.` });
+        return;
+      }
+      setTreeDialog({ ...treeDialog, busy: true, error: null });
+      const res =
+        treeDialog.kind === 'create_file'
+          ? await onCreateProjectFile?.(targetPath, '')
+          : await onCreateProjectDir?.(targetPath);
+      if (typeof res === 'string') {
+        setTreeDialog({ ...treeDialog, busy: false, error: res });
+        return;
+      }
+      if (res === false) {
+        setTreeDialog({ ...treeDialog, busy: false, error: 'Не удалось выполнить операцию.' });
+        return;
+      }
+      if (treeDialog.targetDir) ensureDirExpanded(treeDialog.targetDir);
+      if (treeDialog.kind === 'create_dir') ensureDirExpanded(targetPath);
+      setFocusedTreePath(targetPath);
+      setTreeDialog(null);
+      if (treeDialog.kind === 'create_file') {
+        const createdNode: ProjectFileNode = {
+          path: targetPath,
+          name: getBaseName(targetPath),
+          kind: 'file',
+          content: '',
+          sizeBytes: 0,
+        };
+        setPreviewMode('file');
+        setPreviewGitCommitHash(null);
+        setSelectedFile(createdNode);
+        setLoadedPreview(normalizeAssetPreviewFromRaw(targetPath, '', 0));
+      }
+      return;
+    }
+
+    if (treeDialog.kind === 'rename') {
+      const check = validateEntryName(treeDialog.value);
+      if (!check.ok) {
+        setTreeDialog({ ...treeDialog, error: check.error });
+        return;
+      }
+      const fromPath = normalizeTreePath(treeDialog.node.path);
+      const toPath = joinRelPath(getParentDirPath(fromPath), check.name);
+      if (fromPath === toPath) {
+        setTreeDialog(null);
+        return;
+      }
+      if (fromPath.toLowerCase() !== toPath.toLowerCase() && findTreeNode(project.files, toPath)) {
+        setTreeDialog({ ...treeDialog, error: `«${check.name}» уже существует в этой папке.` });
+        return;
+      }
+      setTreeDialog({ ...treeDialog, busy: true, error: null });
+      const res = await onRenameProjectEntry?.(fromPath, toPath);
+      if (typeof res === 'string') {
+        setTreeDialog({ ...treeDialog, busy: false, error: res });
+        return;
+      }
+      if (res === false) {
+        setTreeDialog({ ...treeDialog, busy: false, error: 'Не удалось переименовать.' });
+        return;
+      }
+      setFocusedTreePath(toPath);
+      if (selectedFile && normalizeTreePath(selectedFile.path) === fromPath) {
+        setSelectedFile({
+          ...selectedFile,
+          path: toPath,
+          name: check.name,
+        });
+      }
+      setTreeDialog(null);
+      return;
+    }
+
+    if (treeDialog.kind === 'delete') {
+      setTreeDialog({ ...treeDialog, busy: true, error: null });
+      const res = await onDeleteProjectEntry?.(treeDialog.node.path, treeDialog.node.kind);
+      if (typeof res === 'string') {
+        setTreeDialog({ ...treeDialog, busy: false, error: res });
+        return;
+      }
+      if (res === false) {
+        setTreeDialog({ ...treeDialog, busy: false, error: 'Не удалось удалить.' });
+        return;
+      }
+      if (
+        selectedFile &&
+        (normalizeTreePath(selectedFile.path) === normalizeTreePath(treeDialog.node.path) ||
+          (treeDialog.node.kind === 'dir' &&
+            normalizeTreePath(selectedFile.path).startsWith(`${normalizeTreePath(treeDialog.node.path)}/`)))
+      ) {
+        setSelectedFile(null);
+        setLoadedPreview(null);
+      }
+      setFocusedTreePath(null);
+      setTreeDialog(null);
+    }
+  };
+
+  const handleTreePaneKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+    ) {
+      return;
+    }
+    const visible = flattenVisibleTreePaths(
+      filteredFileTree.nodes,
+      expandedDirsSet,
+      hasFileTreeQuery,
+    );
+    const currentIdx = focusedTreePath
+      ? visible.findIndex((item) => item.path === normalizeTreePath(focusedTreePath))
+      : -1;
+    const focusPathInDom = (pathToFocus: string) => {
+      setFocusedTreePath(pathToFocus);
+      const btns = treePaneRef.current?.querySelectorAll<HTMLButtonElement>('[data-tree-path]');
+      if (!btns) return;
+      for (const btn of btns) {
+        if (btn.dataset.treePath === pathToFocus) {
+          btn.focus();
+          break;
+        }
+      }
+    };
+
+    if (e.key === 'ArrowDown' && visible.length > 0) {
+      e.preventDefault();
+      const nextIdx = currentIdx < visible.length - 1 ? currentIdx + 1 : 0;
+      focusPathInDom(visible[nextIdx].path);
+      return;
+    }
+    if (e.key === 'ArrowUp' && visible.length > 0) {
+      e.preventDefault();
+      const nextIdx = currentIdx > 0 ? currentIdx - 1 : visible.length - 1;
+      focusPathInDom(visible[nextIdx].path);
+      return;
+    }
+    if (e.key === 'Escape' && activeTreeClipboard) {
+      e.preventDefault();
+      setActiveTreeClipboard(null);
+      return;
+    }
+
+    const activeNode =
+      focusedTreePath ? findTreeNode(project.files, focusedTreePath) : selectedFile;
+    if (e.key === 'ArrowRight' && activeNode?.kind === 'dir') {
+      e.preventDefault();
+      const norm = normalizeTreePath(activeNode.path);
+      if (!expandedDirsSet.has(norm)) {
+        handleToggleDir(activeNode.path);
+      } else if (activeNode.children?.length) {
+        focusPathInDom(normalizeTreePath(activeNode.children[0].path));
+      }
+      return;
+    }
+    if (e.key === 'ArrowLeft' && activeNode) {
+      e.preventDefault();
+      const norm = normalizeTreePath(activeNode.path);
+      if (activeNode.kind === 'dir' && expandedDirsSet.has(norm)) {
+        handleToggleDir(activeNode.path);
+      } else {
+        const parent = getParentDirPath(norm);
+        if (parent) focusPathInDom(parent);
+      }
+      return;
+    }
+    if (e.key === 'F2' && activeNode && onRenameProjectEntry) {
+      e.preventDefault();
+      handleRequestTreeRename(activeNode);
+      return;
+    }
+    if (e.key === 'Delete' && activeNode && onDeleteProjectEntry) {
+      e.preventDefault();
+      handleRequestTreeDelete(activeNode);
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && !e.shiftKey) {
+      const key = e.key.toLowerCase();
+      if (key === 'c' && activeNode && onPasteProjectEntry) {
+        e.preventDefault();
+        handleCopyTreeEntry(activeNode);
+        return;
+      }
+      if (key === 'x' && activeNode && onPasteProjectEntry) {
+        e.preventDefault();
+        handleCutTreeEntry(activeNode);
+        return;
+      }
+      if (key === 'v' && activeTreeClipboard && onPasteProjectEntry) {
+        e.preventDefault();
+        void handlePasteTreeIntoDir(resolveActiveTreeTargetDir());
+        return;
+      }
+    }
+  };
+
+  const emptyTreeAreaMenu = bindContextMenu(() => {
+    const items: ContextMenuItem[] = [];
+    if (onCreateProjectFile) {
+      items.push({
+        id: 'tree-root-new-file',
+        label: 'Новый файл в корне…',
+        icon: <FilePlus className="h-3.5 w-3.5" />,
+        onSelect: () => handleRequestTreeCreate('file', ''),
+      });
+    }
+    if (onCreateProjectDir) {
+      items.push({
+        id: 'tree-root-new-folder',
+        label: 'Новая папка в корне…',
+        icon: <FolderPlus className="h-3.5 w-3.5" />,
+        onSelect: () => handleRequestTreeCreate('dir', ''),
+      });
+    }
+    if (activeTreeClipboard && onPasteProjectEntry) {
+      items.push({
+        id: 'tree-root-paste',
+        label: `Вставить в корень «${activeTreeClipboard.name}»`,
+        icon: <ClipboardPaste className="h-3.5 w-3.5" />,
+        onSelect: () => void handlePasteTreeIntoDir(''),
+      });
+    }
+    if (onRefreshProjectFiles) {
+      items.push({
+        id: 'tree-root-refresh',
+        label: 'Обновить дерево файлов',
+        icon: <RefreshCw className="h-3.5 w-3.5" />,
+        dividerBefore: items.length > 0,
+        onSelect: () => onRefreshProjectFiles(),
+      });
+    }
+    return { title: project.name || 'Файлы проекта', items };
+  });
 
   // Restore per-project expanded folders & selected file whenever switching projects
   const lastTreeProjectKeyRef = useRef<string>(fileTreeProjectKey);
@@ -3927,8 +4532,15 @@ export function AgentSidePanel({
             >
               {showTreePane && (
                 <div
+                  ref={treePaneRef}
                   data-testid="files-tree-pane"
                   data-search-zone="files"
+                  tabIndex={0}
+                  onKeyDown={handleTreePaneKeyDown}
+                  onContextMenu={(e) => {
+                    if ((e.target as HTMLElement | null)?.closest('[data-tree-path]')) return;
+                    emptyTreeAreaMenu.onContextMenu?.(e);
+                  }}
                   style={
                     isHorizontalFiles
                       ? { flex: `0 0 ${splitPct}%` }
@@ -3938,12 +4550,105 @@ export function AgentSidePanel({
                   }
                   className={
                     isHorizontalFiles
-                      ? 'min-w-[96px] h-full overflow-y-auto p-1.5'
+                      ? 'min-w-[96px] h-full overflow-y-auto p-1.5 outline-none'
                       : resolvedFilesLayout === 'tree'
-                        ? 'flex-1 h-full overflow-y-auto p-1.5'
-                        : 'min-h-[68px] overflow-y-auto p-1.5'
+                        ? 'flex-1 h-full overflow-y-auto p-1.5 outline-none'
+                        : 'min-h-[68px] overflow-y-auto p-1.5 outline-none'
                   }
                 >
+                  {canMutateTree && (
+                    <div
+                      data-testid="file-tree-actions-bar"
+                      className="sticky top-0 z-10 -mx-1.5 -mt-1.5 mb-1.5 flex flex-wrap items-center justify-between gap-1 border-b border-slate-200/80 bg-white/95 px-1.5 py-1 backdrop-blur-sm dark:border-slate-800/80 dark:bg-slate-950/95"
+                    >
+                      <div className="flex items-center gap-0.5">
+                        {onCreateProjectFile && (
+                          <button
+                            type="button"
+                            data-testid="file-tree-new-file-btn"
+                            onClick={() => handleRequestTreeCreate('file', resolveActiveTreeTargetDir())}
+                            title={
+                              resolveActiveTreeTargetDir()
+                                ? `Новый файл в «${resolveActiveTreeTargetDir()}»`
+                                : 'Новый файл в корне проекта'
+                            }
+                            aria-label="Создать новый файл"
+                            className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[0.6875rem] text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                          >
+                            <FilePlus className="h-3.5 w-3.5" />
+                            <span className="hidden sm:inline">Файл</span>
+                          </button>
+                        )}
+                        {onCreateProjectDir && (
+                          <button
+                            type="button"
+                            data-testid="file-tree-new-folder-btn"
+                            onClick={() => handleRequestTreeCreate('dir', resolveActiveTreeTargetDir())}
+                            title={
+                              resolveActiveTreeTargetDir()
+                                ? `Новая папка в «${resolveActiveTreeTargetDir()}»`
+                                : 'Новая папка в корне проекта'
+                            }
+                            aria-label="Создать новую папку"
+                            className="inline-flex h-6 items-center gap-1 rounded px-1.5 text-[0.6875rem] text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                          >
+                            <FolderPlus className="h-3.5 w-3.5" />
+                            <span className="hidden sm:inline">Папка</span>
+                          </button>
+                        )}
+                        {activeTreeClipboard && onPasteProjectEntry && (
+                          <div
+                            data-testid="file-tree-clipboard-chip"
+                            className="ml-0.5 inline-flex h-6 max-w-[140px] items-center gap-0.5 rounded border border-sky-500/35 bg-sky-500/10 px-1 text-[0.65625rem] text-sky-800 dark:text-sky-200"
+                          >
+                            <button
+                              type="button"
+                              data-testid="file-tree-paste-btn"
+                              onClick={() => void handlePasteTreeIntoDir(resolveActiveTreeTargetDir())}
+                              title={`${activeTreeClipboard.mode === 'cut' ? 'Переместить' : 'Вставить копию'} «${activeTreeClipboard.name}» (Ctrl+V)`}
+                              className="inline-flex min-w-0 items-center gap-1 hover:underline"
+                            >
+                              <ClipboardPaste className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{activeTreeClipboard.name}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setActiveTreeClipboard(null)}
+                              aria-label="Отменить буфер обмена дерева файлов"
+                              title="Отменить (Esc)"
+                              className="shrink-0 rounded p-0.5 hover:bg-sky-500/20"
+                            >
+                              <X className="h-2.5 w-2.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {pendingManualFileOpsCount > 0 && (
+                          <button
+                            type="button"
+                            data-testid="file-tree-pending-ops-badge"
+                            onClick={() => onClearPendingManualFileOps?.()}
+                            title={`${pendingManualFileOpsSummary || 'Ручные изменения будут переданы модели в следующем запросе'}\nНажмите, чтобы очистить список.`}
+                            className="inline-flex h-5 items-center gap-1 rounded border border-amber-500/40 bg-amber-500/15 px-1.5 text-[0.625rem] font-medium text-amber-800 hover:bg-amber-500/25 dark:text-amber-200"
+                          >
+                            <span>+{pendingManualFileOpsCount} изм.</span>
+                          </button>
+                        )}
+                        {onRefreshProjectFiles && (
+                          <button
+                            type="button"
+                            onClick={onRefreshProjectFiles}
+                            aria-label="Обновить дерево файлов"
+                            title="Обновить дерево файлов"
+                            className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
                   {isFileTreeSearchOpen && (
                     <div
                       data-testid="file-tree-search-bar"
@@ -4028,18 +4733,23 @@ export function AgentSidePanel({
                         node={node}
                         depth={0}
                         selectedPath={selectedFile?.path || null}
+                        focusedPath={focusedTreePath}
+                        clipboard={activeTreeClipboard}
                         expandedDirs={expandedDirsSet}
                         onToggleDir={handleToggleDir}
+                        onFocusNode={(n) => setFocusedTreePath(n.path)}
                         projectRootPath={project.rootPath}
                         desktop={desktop}
                         bindContextMenu={bindContextMenu}
                         onSelect={(n) => {
+                          setFocusedTreePath(n.path);
                           setPreviewMode('file');
                           setPreviewGitCommitHash(null);
                           void handleSelectFile(n, { openPreview: !isSinglePaneFilesMode });
                           onActivePreviewChange?.(n.path, null);
                         }}
                         onDoubleClickFile={(n) => {
+                          setFocusedTreePath(n.path);
                           setPreviewMode('file');
                           setPreviewGitCommitHash(null);
                           void handleSelectFile(n, { openPreview: true });
@@ -4050,9 +4760,132 @@ export function AgentSidePanel({
                         onRevealInExplorer={onRevealProjectPathInExplorer}
                         onMentionPath={onMentionProjectPath}
                         onRefreshTree={onRefreshProjectFiles}
+                        onRequestCreate={onCreateProjectFile || onCreateProjectDir ? handleRequestTreeCreate : undefined}
+                        onRequestRename={onRenameProjectEntry ? handleRequestTreeRename : undefined}
+                        onRequestDelete={onDeleteProjectEntry ? handleRequestTreeDelete : undefined}
+                        onCopyEntry={onPasteProjectEntry ? handleCopyTreeEntry : undefined}
+                        onCutEntry={onPasteProjectEntry ? handleCutTreeEntry : undefined}
+                        onPasteIntoDir={onPasteProjectEntry ? (dir) => void handlePasteTreeIntoDir(dir) : undefined}
                         forceOpen={hasFileTreeQuery}
                       />
                     ))
+                  )}
+                  {treeDialog && (
+                    <div
+                      role="dialog"
+                      aria-modal="true"
+                      data-testid="file-tree-dialog"
+                      className="fixed inset-0 z-[120] flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[1px]"
+                      onClick={(e) => {
+                        if (e.target === e.currentTarget && !treeDialog.busy) setTreeDialog(null);
+                      }}
+                    >
+                      <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-4 shadow-2xl dark:border-slate-700 dark:bg-slate-900">
+                        <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                          {treeDialog.kind === 'create_file'
+                            ? 'Новый файл'
+                            : treeDialog.kind === 'create_dir'
+                              ? 'Новая папка'
+                              : treeDialog.kind === 'rename'
+                                ? treeDialog.node.kind === 'dir'
+                                  ? 'Переименовать папку'
+                                  : 'Переименовать файл'
+                                : treeDialog.node.kind === 'dir'
+                                  ? 'Удалить папку?'
+                                  : 'Удалить файл?'}
+                        </h3>
+                        {(treeDialog.kind === 'create_file' || treeDialog.kind === 'create_dir') && (
+                          <p className="mt-1 text-[0.6875rem] text-slate-500 dark:text-slate-400">
+                            Папка назначения:{' '}
+                            <span className="font-mono text-slate-700 dark:text-slate-300">
+                              {treeDialog.targetDir || '/ (корень проекта)'}
+                            </span>
+                          </p>
+                        )}
+                        {treeDialog.kind === 'delete' ? (
+                          <p className="mt-2 text-xs text-slate-600 dark:text-slate-300">
+                            {treeDialog.node.kind === 'dir' ? (
+                              <>
+                                Папка <span className="font-mono font-medium">{treeDialog.node.path}</span> и всё её содержимое будут удалены с диска.
+                              </>
+                            ) : (
+                              <>
+                                Файл <span className="font-mono font-medium">{treeDialog.node.path}</span> будет удалён с диска.
+                              </>
+                            )}
+                          </p>
+                        ) : (
+                          <div className="mt-3">
+                            <input
+                              ref={treeDialogInputRef}
+                              type="text"
+                              data-testid="file-tree-dialog-input"
+                              value={treeDialog.value}
+                              onChange={(e) =>
+                                setTreeDialog({ ...treeDialog, value: e.target.value, error: null })
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  void handleSubmitTreeDialog();
+                                } else if (e.key === 'Escape' && !treeDialog.busy) {
+                                  e.preventDefault();
+                                  setTreeDialog(null);
+                                }
+                              }}
+                              placeholder={
+                                treeDialog.kind === 'create_file'
+                                  ? 'Например: notes.txt или src/helper.ts'
+                                  : treeDialog.kind === 'create_dir'
+                                    ? 'Например: docs или src/utils'
+                                    : 'Новое имя'
+                              }
+                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                            />
+                            {treeDialog.kind === 'create_file' && (
+                              <p className="mt-1 text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                                Укажите имя вместе с расширением (текстовый файл).
+                              </p>
+                            )}
+                          </div>
+                        )}
+                        {treeDialog.error && (
+                          <p
+                            data-testid="file-tree-dialog-error"
+                            className="mt-2 text-[0.6875rem] text-rose-600 dark:text-rose-400"
+                          >
+                            {treeDialog.error}
+                          </p>
+                        )}
+                        <div className="mt-4 flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            disabled={treeDialog.busy}
+                            onClick={() => setTreeDialog(null)}
+                            className="rounded-lg border border-slate-300 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                          >
+                            Отмена
+                          </button>
+                          <button
+                            type="button"
+                            data-testid="file-tree-dialog-submit"
+                            disabled={treeDialog.busy}
+                            onClick={() => void handleSubmitTreeDialog()}
+                            className={`rounded-lg px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60 ${
+                              treeDialog.kind === 'delete'
+                                ? 'bg-rose-600 hover:bg-rose-500'
+                                : 'bg-sky-600 hover:bg-sky-500'
+                            }`}
+                          >
+                            {treeDialog.kind === 'create_file' || treeDialog.kind === 'create_dir'
+                              ? 'Создать'
+                              : treeDialog.kind === 'rename'
+                                ? 'Переименовать'
+                                : 'Удалить'}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
                   )}
                 </div>
               )}

@@ -1161,6 +1161,103 @@ async fn write_project_file(
 }
 
 #[tauri::command]
+async fn create_project_directory(
+    state: State<'_, SharedState>,
+    project_id: String,
+    relative_path: String,
+) -> Result<(), String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::create_project_directory_sandboxed(&root_path, &relative_path)
+}
+
+#[tauri::command]
+async fn delete_project_file(
+    state: State<'_, SharedState>,
+    project_id: String,
+    relative_path: String,
+) -> Result<(), String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::delete_project_file_sandboxed(&root_path, &relative_path)
+}
+
+#[tauri::command]
+async fn delete_project_directory(
+    state: State<'_, SharedState>,
+    project_id: String,
+    relative_path: String,
+    allow_recursive: Option<bool>,
+) -> Result<String, String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::delete_project_directory_sandboxed(
+        &root_path,
+        &relative_path,
+        allow_recursive.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+async fn rename_project_entry(
+    state: State<'_, SharedState>,
+    project_id: String,
+    from_relative_path: String,
+    to_relative_path: String,
+) -> Result<(), String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::rename_project_entry_sandboxed(&root_path, &from_relative_path, &to_relative_path)
+}
+
+#[tauri::command]
+async fn copy_project_entry(
+    state: State<'_, SharedState>,
+    project_id: String,
+    from_relative_path: String,
+    to_relative_path: String,
+) -> Result<(), String> {
+    let root_path = {
+        let guard = state.read().await;
+        guard
+            .projects
+            .iter()
+            .find(|p| p.id == project_id)
+            .map(|p| p.root_path.clone())
+            .ok_or_else(|| format!("Project not found: {project_id}"))?
+    };
+    project::copy_project_entry_sandboxed(&root_path, &from_relative_path, &to_relative_path)
+}
+
+#[tauri::command]
 async fn read_project_binary_file(
     state: State<'_, SharedState>,
     project_id: String,
@@ -3801,6 +3898,11 @@ pub fn run() {
             read_project_binary_file,
             write_project_file,
             write_project_binary_file,
+            create_project_directory,
+            delete_project_file,
+            delete_project_directory,
+            rename_project_entry,
+            copy_project_entry,
             search_project_text,
             execute_agent_tool,
             get_project_agents_md,

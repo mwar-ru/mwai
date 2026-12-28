@@ -227,8 +227,8 @@ export function buildAgentToolsSpec(params: {
     ``,
     `Файлы и поиск кода (опционально можно указать "project": "имя_или_id" для чтения другого проекта mwai):`,
     `- workspace_list_projects: {} — список проектов mwai, их веток, привязанных репо и доступного уровня (read / read_write)`,
-    `- project_list_files: {"project": "опц."} — получить список файлов и папок проекта`,
-    `- project_glob: {"pattern": "**/*.ts", "max_results": 100, "project": "опц."} — найти файлы по glob-маске`,
+    `- project_list_files: {"path": "опц. подпапка", "project": "опц."} — получить список файлов и папок (включая пустые)`,
+    `- project_glob: {"pattern": "**/*.ts", "include_dirs": "опц. bool", "max_results": 100, "project": "опц."} — найти файлы и папки (для масок без расширения вроде "dir/*" папки возвращаются с "/")`,
     `- project_read_file: {"path": "относительный/путь", "offset": 1, "limit": 200, "project": "опц."} — прочитать файл (или диапазон строк с нумерацией)`,
     ...(officeDocumentToolsEnabled
       ? [
