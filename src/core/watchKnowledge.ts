@@ -1,5 +1,6 @@
 import type {
   AgentPolicy,
+  MessageItem,
   ModelCapabilityRecord,
   ProjectSession,
   ProjectTaskPlan,
@@ -1116,4 +1117,53 @@ export function readKnowledgeDocLocalMirror(
   } catch {
     return null;
   }
+}
+
+const WATCH_UNCHANGED_NOTE_RE = /\n\n_🔄 Проверено вручную в [^\n]+ — статус без изменений\._$/;
+
+export function updateWatchMessageInPlace(params: {
+  messages: MessageItem[];
+  kindPrefix: 'watch-alert-' | 'watch-pending-' | 'watch-ok-';
+  ciSummary: string;
+  checkedTimeLabel: string;
+  updatedAtIso: string;
+}): { updated: boolean; updatedMessageId?: string; messages: MessageItem[] } {
+  const { messages, kindPrefix, ciSummary, checkedTimeLabel, updatedAtIso } = params;
+  let targetIdx = -1;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const m = messages[i];
+    if (m.isSystemTrigger && m.id.startsWith(kindPrefix) && !m.id.includes('-ai-')) {
+      targetIdx = i;
+      break;
+    }
+  }
+  if (targetIdx < 0) {
+    return { updated: false, messages };
+  }
+  const existing = messages[targetIdx];
+  const baseLabel =
+    kindPrefix === 'watch-alert-'
+      ? 'Watch: сбой CI всё ещё актуален'
+      : kindPrefix === 'watch-pending-'
+        ? 'Watch: CI всё ещё выполняется'
+        : 'Watch: сборка всё ещё успешна';
+  const nextSummary = `${baseLabel} (${checkedTimeLabel}) — ${ciSummary}`;
+  const noteLine = `\n\n_🔄 Проверено вручную в ${checkedTimeLabel} — статус без изменений._`;
+  const cleanContent = WATCH_UNCHANGED_NOTE_RE.test(existing.content)
+    ? existing.content.replace(WATCH_UNCHANGED_NOTE_RE, noteLine)
+    : `${existing.content}${noteLine}`;
+  const updatedMsg: MessageItem = {
+    ...existing,
+    createdAt: updatedAtIso,
+    updatedPulseAt: updatedAtIso,
+    systemTriggerSummary: nextSummary,
+    content: cleanContent,
+  };
+  const nextMessages = messages.slice();
+  nextMessages[targetIdx] = updatedMsg;
+  return {
+    updated: true,
+    updatedMessageId: existing.id,
+    messages: nextMessages,
+  };
 }

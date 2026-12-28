@@ -550,6 +550,7 @@ import {
   saveKnowledgeDocLocalMirror,
   saveRecentLocalTextUsages,
   shouldRunWatchAiAnalysis,
+  updateWatchMessageInPlace,
   waitForWatchAiProviderSlot,
   type LocalProviderRunningSnapshot,
   type RecentLocalTextUsage,
@@ -616,6 +617,7 @@ import {
 import {
   assessShellCommand,
   filterPsReadLineNoise,
+  resolveLocalShellToolMode,
   simulatePreviewShellCommand,
 } from './core/shellGuard';
 import {
@@ -640,10 +642,12 @@ import {
 import {
   buildCustomCommandsPromptSection,
   buildMcpPromptSection,
+  evaluateAgentSlashCommand,
   parseMcpAgentToolName,
   parseReasoningEffortArg,
   queryLikelyTargetsMcp,
   resolveCustomSlashCommand,
+  resolveSlashCommandAgentAccess,
   simulatePreviewMcpProbe,
   type McpCallResult,
   type McpProbeResult,
@@ -673,6 +677,7 @@ interface RustSlashCommandDef {
   category: 'builtin' | 'custom';
   run_on_startup: boolean;
   agent_available?: boolean;
+  agent_access_mode?: 'off' | 'ask' | 'always' | null;
   execution_mode?: 'background' | 'terminal';
   script?: string | null;
 }
@@ -4111,6 +4116,7 @@ export default function App() {
     settings.accentIntensity,
     settings.autoCompactThresholdPct,
     settings.allowLocalShellTool,
+    settings.localShellToolMode,
     settings.bubbleOpacity,
     settings.bubbleSurfaceMode,
     settings.chatsFolder,
@@ -4167,6 +4173,7 @@ export default function App() {
     settings.accentIntensity,
     settings.autoCompactThresholdPct,
     settings.allowLocalShellTool,
+    settings.localShellToolMode,
     settings.bubbleOpacity,
     settings.bubbleSurfaceMode,
     settings.chatsFolder,
@@ -5176,15 +5183,26 @@ export default function App() {
             mcpServersRef.current = loadedMcpServers;
           }
           if (!cancelled && Array.isArray(snap?.slash_commands) && snap.slash_commands.length > 0) {
-            const loadedCommands: SlashCommandConfig[] = snap.slash_commands.map((c) => ({
-              command: c.command,
-              description: c.description,
-              category: c.category,
-              runOnStartup: c.run_on_startup,
-              agentAvailable: Boolean(c.agent_available),
-              executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
-              script: c.script || undefined,
-            }));
+            const loadedCommands: SlashCommandConfig[] = snap.slash_commands.map((c) => {
+              const agentAccessMode =
+                c.agent_access_mode === 'off' ||
+                c.agent_access_mode === 'ask' ||
+                c.agent_access_mode === 'always'
+                  ? c.agent_access_mode
+                  : c.agent_available
+                    ? 'always'
+                    : 'off';
+              return {
+                command: c.command,
+                description: c.description,
+                category: c.category,
+                runOnStartup: c.run_on_startup,
+                agentAvailable: agentAccessMode !== 'off',
+                agentAccessMode,
+                executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
+                script: c.script || undefined,
+              };
+            });
             slashCommandsRef.current = loadedCommands;
             setSlashCommands(loadedCommands);
           }
@@ -7373,15 +7391,19 @@ export default function App() {
 
   const persistSlashCommandsToRust = (nextCommands: SlashCommandConfig[]) => {
     if (!isTauriRuntime()) return;
-    const payload: RustSlashCommandDef[] = nextCommands.map((c) => ({
-      command: c.command,
-      description: c.description,
-      category: c.category,
-      run_on_startup: Boolean(c.runOnStartup),
-      agent_available: Boolean(c.agentAvailable),
-      execution_mode: c.executionMode === 'terminal' ? 'terminal' : 'background',
-      script: c.script || null,
-    }));
+    const payload: RustSlashCommandDef[] = nextCommands.map((c) => {
+      const accessMode = resolveSlashCommandAgentAccess(c);
+      return {
+        command: c.command,
+        description: c.description,
+        category: c.category,
+        run_on_startup: Boolean(c.runOnStartup),
+        agent_available: accessMode !== 'off',
+        agent_access_mode: accessMode,
+        execution_mode: c.executionMode === 'terminal' ? 'terminal' : 'background',
+        script: c.script || null,
+      };
+    });
     void invokeBackend('save_slash_commands', { commands: payload }).catch((err) => {
       appendLog('warn', 'slash', formatError(err, 'Не удалось сохранить слэш-команды'));
     });
@@ -7805,15 +7827,26 @@ export default function App() {
 
     if (Array.isArray(snap.slash_commands) && snap.slash_commands.length > 0) {
       setSlashCommands(
-        snap.slash_commands.map((c) => ({
-          command: c.command,
-          description: c.description,
-          category: c.category,
-          runOnStartup: c.run_on_startup,
-          agentAvailable: Boolean(c.agent_available),
-          executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
-          script: c.script || undefined,
-        })),
+        snap.slash_commands.map((c) => {
+          const agentAccessMode =
+            c.agent_access_mode === 'off' ||
+            c.agent_access_mode === 'ask' ||
+            c.agent_access_mode === 'always'
+              ? c.agent_access_mode
+              : c.agent_available
+                ? 'always'
+                : 'off';
+          return {
+            command: c.command,
+            description: c.description,
+            category: c.category,
+            runOnStartup: c.run_on_startup,
+            agentAvailable: agentAccessMode !== 'off',
+            agentAccessMode,
+            executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
+            script: c.script || undefined,
+          };
+        }),
       );
     }
 
@@ -7963,15 +7996,26 @@ export default function App() {
       }
       if (Array.isArray(snap.slash_commands) && snap.slash_commands.length > 0) {
         setSlashCommands(
-          snap.slash_commands.map((c) => ({
-            command: c.command,
-            description: c.description,
-            category: c.category,
-            runOnStartup: c.run_on_startup,
-            agentAvailable: Boolean(c.agent_available),
-            executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
-            script: c.script || undefined,
-          })),
+          snap.slash_commands.map((c) => {
+            const agentAccessMode =
+              c.agent_access_mode === 'off' ||
+              c.agent_access_mode === 'ask' ||
+              c.agent_access_mode === 'always'
+                ? c.agent_access_mode
+                : c.agent_available
+                  ? 'always'
+                  : 'off';
+            return {
+              command: c.command,
+              description: c.description,
+              category: c.category,
+              runOnStartup: c.run_on_startup,
+              agentAvailable: agentAccessMode !== 'off',
+              agentAccessMode,
+              executionMode: c.execution_mode === 'terminal' ? 'terminal' : 'background',
+              script: c.script || undefined,
+            };
+          }),
         );
       }
     } catch (err) {
@@ -9395,6 +9439,12 @@ export default function App() {
       if (probe.ok) toolsByServer[sid] = probe.tools;
     }
     const curSettings = settingsRef.current;
+    const configuredShellMode = resolveLocalShellToolMode(curSettings);
+    const activeSandboxForPrompt = sandboxStatusRef.current[proj.id];
+    const effectiveShellMode =
+      Boolean(activeSandboxForPrompt?.running) && configuredShellMode === 'off'
+        ? 'auto'
+        : configuredShellMode;
     const runtimeCtx = buildRuntimeContextSummary({
       platform: curSettings.platform,
       isTauri: isTauriRuntime(),
@@ -9403,7 +9453,8 @@ export default function App() {
       mode: 'agent',
       appVersion: currentVersion,
       webSearchEnabled: curSettings.webSearchEnabled,
-      allowLocalShellTool: curSettings.allowLocalShellTool,
+      allowLocalShellTool: effectiveShellMode !== 'off',
+      localShellToolMode: effectiveShellMode,
       mcpServers: mcpServersRef.current,
       toolsByServer,
       activeProjectName: proj.name,
@@ -9421,15 +9472,14 @@ export default function App() {
       proj.permissions,
       proj.trustedAutoRelease,
     );
-    const activeSandboxForPrompt = sandboxStatusRef.current[proj.id];
     return buildAgentSystemPrompt({
       projectName: proj.name,
       rootPath: proj.rootPath,
       remoteRepo: proj.remoteRepo,
       policy: proj.policy,
       filesSummary,
-      allowLocalShellTool:
-        curSettings.allowLocalShellTool || Boolean(activeSandboxForPrompt?.running),
+      allowLocalShellTool: effectiveShellMode !== 'off',
+      localShellToolMode: effectiveShellMode,
       allowRecursiveDirDelete: Boolean(curSettings.allowRecursiveDirDelete),
       sandboxActive: Boolean(activeSandboxForPrompt?.running),
       sandboxImage: activeSandboxForPrompt?.image ?? undefined,
@@ -10343,7 +10393,7 @@ export default function App() {
           localPlanScopeId: lockedLocalPlanScopeId,
           history: supervisorHistory,
           allowLocalShellTool:
-            settingsRef.current.allowLocalShellTool ||
+            resolveLocalShellToolMode(settingsRef.current) !== 'off' ||
             Boolean(sandboxStatusRef.current[scopeId]?.running),
           nudgesUsed: consecutiveNoToolNudges,
           maxNudges: 6,
@@ -10716,7 +10766,7 @@ export default function App() {
                   policy: prefetchProj.policy,
                   toolName: tcItem.name,
                   args: effectiveArgs,
-                  allowLocalShell: settingsRef.current.allowLocalShellTool,
+                  allowLocalShell: resolveLocalShellToolMode(settingsRef.current) !== 'off',
                   allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
                   shellApproved: false,
                   trustedAutoRelease: Boolean(execTargetProj.trustedAutoRelease),
@@ -10983,11 +11033,14 @@ export default function App() {
                 shellTargetProj.permissions,
                 shellTargetProj.trustedAutoRelease,
               );
+              const configuredShellMode = resolveLocalShellToolMode(settingsRef.current);
+              const sandboxRunning = Boolean(sandboxStatusRef.current[shellTargetProj.id]?.running);
+              const effectiveShellMode =
+                sandboxRunning && configuredShellMode === 'off' ? 'auto' : configuredShellMode;
               const assessment = assessShellCommand(rawCmd, {
                 policy: curProj.policy,
-                allowLocalShellTool:
-                  settingsRef.current.allowLocalShellTool ||
-                  Boolean(sandboxStatusRef.current[shellTargetProj.id]?.running),
+                allowLocalShellTool: effectiveShellMode !== 'off',
+                localShellToolMode: effectiveShellMode,
                 source: 'agent',
                 permissions: targetPerms,
               });
@@ -11085,6 +11138,158 @@ export default function App() {
                     output: formatError(err, 'unknown error'),
                   };
                 }
+              }
+            }
+          }
+        }
+        // 3a. User custom slash commands (either always-on tool or shell-equivalent with approval)
+        else if (tc.name === 'project_run_slash_command') {
+          const resolvedSlashProj = resolveTargetProjectFromArgs({
+            args: tc.args,
+            currentProject: curProj,
+            allProjects: projectsRef.current,
+          });
+          if (!resolvedSlashProj.targetProject) {
+            execResult = {
+              status: 'error',
+              tool_name: tc.name,
+              summary: 'Целевой проект не найден',
+              output: resolvedSlashProj.error ?? 'Проект не найден.',
+            };
+          } else {
+            const slashTargetProj = resolvedSlashProj.targetProject;
+            const crossSlashEval = evaluateCrossProjectToolAccess({
+              currentProject: curProj,
+              targetProject: slashTargetProj,
+              toolName: 'project_run_command',
+              args: tc.args,
+            });
+            const targetPerms = normalizeProjectPermissions(
+              slashTargetProj.permissions,
+              slashTargetProj.trustedAutoRelease,
+            );
+            const configuredShellMode = resolveLocalShellToolMode(settingsRef.current);
+            const sandboxRunning = Boolean(sandboxStatusRef.current[slashTargetProj.id]?.running);
+            const effectiveShellMode =
+              sandboxRunning && configuredShellMode === 'off' ? 'auto' : configuredShellMode;
+            const rawSlashCmd = String(tc.args.command ?? tc.args.name ?? '');
+            const rawSlashArgs = String(tc.args.args ?? tc.args.arguments ?? '');
+            const slashEval = evaluateAgentSlashCommand({
+              rawCommand: rawSlashCmd,
+              rawArgs: rawSlashArgs,
+              commands: slashCommandsRef.current,
+              policy: curProj.policy,
+              localShellToolMode: effectiveShellMode,
+              permissions: targetPerms,
+              readOnlyCrossProject: !crossSlashEval.allowed || crossSlashEval.readOnlyEnforced,
+            });
+
+            if (slashEval.decision === 'allow_prompt') {
+              execResult = {
+                status: 'ok',
+                tool_name: tc.name,
+                summary: `Шаблон команды ${slashEval.command}`,
+                output: slashEval.prompt,
+              };
+            } else if (slashEval.decision === 'block') {
+              execResult = {
+                status: 'blocked',
+                tool_name: tc.name,
+                summary: slashEval.title,
+                output: slashEval.workaroundHint
+                  ? `${slashEval.reason}\n${slashEval.workaroundHint}`
+                  : slashEval.reason,
+              };
+            } else if (slashEval.decision === 'approval') {
+              const apprId = `appr-${Date.now()}-${tIdx}`;
+              const targetSuffix = resolvedSlashProj.isCrossProject
+                ? ` [${slashTargetProj.name}]`
+                : '';
+              setProjects((prev) =>
+                prev.map((p) =>
+                  p.id === curProj.id
+                    ? {
+                        ...p,
+                        approvals: [
+                          ...p.approvals,
+                          {
+                            id: apprId,
+                            title: `${slashEval.title}${targetSuffix}`,
+                            command: slashEval.script,
+                            reason: slashEval.reason,
+                            severity: slashEval.severity,
+                            status: 'pending',
+                            toolCall: {
+                              name: 'project_run_command',
+                              args: resolvedSlashProj.isCrossProject
+                                ? { command: slashEval.script, project_id: slashTargetProj.id }
+                                : { command: slashEval.script },
+                            },
+                          },
+                        ],
+                      }
+                    : p,
+                ),
+              );
+              execResult = {
+                status: 'blocked',
+                tool_name: tc.name,
+                summary: `Ожидается подтверждение пользователя (${slashEval.command}${targetSuffix})`,
+                output: `Команда ${slashEval.command} (\`${slashEval.script}\`) отправлена в баннер подтверждения. Дождитесь одобрения пользователя.`,
+              };
+              playUiSound('approval_needed', settingsRef.current.soundsEnabled);
+              dispatchDesktopNotification(
+                'mwai · Требуется подтверждение',
+                `${slashEval.command}: ${slashEval.script}`,
+                settingsRef.current.notificationsEnabled,
+              );
+              void dispatchTriggerEvent({
+                kind: 'agent_approval_needed',
+                projectId: curProj.id,
+                projectName: curProj.name,
+                title: slashEval.title,
+                summary: `Команда ожидает подтверждения: ${slashEval.command} → ${slashEval.script}\n${slashEval.reason}`,
+              });
+            } else {
+              try {
+                const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                  projectId: slashTargetProj.id,
+                  policy: curProj.policy,
+                  toolName: 'project_run_command',
+                  args: { command: slashEval.script },
+                  allowLocalShell: true,
+                  allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
+                  shellApproved: true,
+                  trustedAutoRelease:
+                    Boolean(slashTargetProj.trustedAutoRelease) ||
+                    targetPerms.githubWrite === 'allow',
+                  crossProjectReadOnly: crossSlashEval.readOnlyEnforced,
+                  gitService: settingsRef.current.gitService || 'github',
+                  gitServiceUrl: settingsRef.current.gitServiceUrl || null,
+                  gitServiceToken: settingsRef.current.gitServiceToken || null,
+                });
+                execResult = res
+                  ? {
+                      ...res,
+                      tool_name: tc.name,
+                      summary: `${slashEval.command}: ${res.summary}`,
+                    }
+                  : {
+                      status: 'error',
+                      tool_name: tc.name,
+                      summary: `Пустой ответ при выполнении ${slashEval.command}`,
+                      output: '',
+                    };
+                if (execResult.status === 'ok' && isPushShellCommand(slashEval.script)) {
+                  recordRecentGitPush(slashTargetProj.id);
+                }
+              } catch (err) {
+                execResult = {
+                  status: 'error',
+                  tool_name: tc.name,
+                  summary: `Ошибка выполнения ${slashEval.command}`,
+                  output: formatError(err, 'unknown error'),
+                };
               }
             }
           }
@@ -11600,7 +11805,7 @@ export default function App() {
                         policy: curProj.policy,
                         toolName: tc.name,
                         args: invocationArgs,
-                        allowLocalShell: settingsRef.current.allowLocalShellTool,
+                        allowLocalShell: resolveLocalShellToolMode(settingsRef.current) !== 'off',
                         allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
                         shellApproved: true,
                         trustedAutoRelease:
@@ -11666,7 +11871,8 @@ export default function App() {
         } else if (
           (curProj.policy === 'build' || curProj.policy === 'auto') &&
           (hasMutatingFileTool([{ toolName: tc.name, status: execResult.status }]) ||
-            tc.name === 'project_run_command')
+            tc.name === 'project_run_command' ||
+            tc.name === 'project_run_slash_command')
         ) {
           const latestProjForPlan = projectsRef.current.find((p) => p.id === curProj.id);
           if (latestProjForPlan?.plan) {
@@ -13636,10 +13842,54 @@ export default function App() {
           key: nextCiKey,
         });
         persistWatchCiStateMap();
+        const isUnchangedManualFail = manual && hadBaseline && !isNewFailure;
         if (!manual && hadBaseline && isNewFailure) {
           notifyModelOutcome('error', { scopeType: 'agent', scopeId: proj.id });
         }
-        if (manual || (hadBaseline && isNewFailure)) {
+        if (isUnchangedManualFail) {
+          const checkedLabel = formatTime();
+          if (shouldPostToChat) {
+            let wasUpdated = false;
+            updateMessagesForScope('agent', proj.id, (prev) => {
+              const res = updateWatchMessageInPlace({
+                messages: prev,
+                kindPrefix: 'watch-alert-',
+                ciSummary,
+                checkedTimeLabel: checkedLabel,
+                updatedAtIso: nowIsoTimestamp(),
+              });
+              wasUpdated = res.updated;
+              if (res.updated) return res.messages;
+              return [
+                ...prev,
+                {
+                  id: `watch-alert-${Date.now()}`,
+                  role: 'assistant',
+                  isSystemTrigger: true,
+                  systemTriggerSummary: `Watch: сбой CI всё ещё актуален (${checkedLabel}) — ${ciSummary}`,
+                  content: buildWatchCiNotificationMarkdown({
+                    prefixLabel: 'Watch',
+                    projectName: proj.name,
+                    summary: ciSummary,
+                    runUrl: ciAlertUrl,
+                    repoUrl: ciRepoUrl,
+                  }),
+                  createdAt: nowIsoTimestamp(),
+                  updatedPulseAt: nowIsoTimestamp(),
+                  inContext: false,
+                  temporaryContext: false,
+                },
+              ];
+            });
+            showToast(
+              wasUpdated
+                ? `Watch [${proj.name}]: статус без изменений (${checkedLabel})`
+                : `Watch [${proj.name}]: ${ciSummary}`,
+            );
+          } else {
+            showToast(`Watch [${proj.name}]: статус без изменений (${checkedLabel})`);
+          }
+        } else if (manual || (hadBaseline && isNewFailure)) {
           const applyFailOverview = (aiReport: WatchAiReportResult) => {
             const enrichedOverview = renderWatchDigestMarkdown({
               template: settingsRef.current.watchDigestTemplate || DEFAULT_WATCH_DIGEST_TEMPLATE,
@@ -13789,7 +14039,51 @@ export default function App() {
           key: nextCiKey,
         });
         persistWatchCiStateMap();
-        if (manual || (hadBaseline && (hasNewRunId || phaseChanged))) {
+        const isUnchangedManualPending = manual && hadBaseline && !hasNewRunId && !phaseChanged;
+        if (isUnchangedManualPending) {
+          const checkedLabel = formatTime();
+          if (shouldPostToChat) {
+            let wasUpdated = false;
+            updateMessagesForScope('agent', proj.id, (prev) => {
+              const res = updateWatchMessageInPlace({
+                messages: prev,
+                kindPrefix: 'watch-pending-',
+                ciSummary,
+                checkedTimeLabel: checkedLabel,
+                updatedAtIso: nowIsoTimestamp(),
+              });
+              wasUpdated = res.updated;
+              if (res.updated) return res.messages;
+              return [
+                ...prev,
+                {
+                  id: `watch-pending-${Date.now()}`,
+                  role: 'assistant',
+                  isSystemTrigger: true,
+                  systemTriggerSummary: `Watch: CI всё ещё выполняется (${checkedLabel}) — ${ciSummary}`,
+                  content: buildWatchCiNotificationMarkdown({
+                    prefixLabel: 'Watch',
+                    projectName: proj.name,
+                    summary: `запущен новый Actions/CI — ${ciSummary}`,
+                    runUrl: ciAlertUrl,
+                    repoUrl: ciRepoUrl,
+                  }),
+                  createdAt: nowIsoTimestamp(),
+                  updatedPulseAt: nowIsoTimestamp(),
+                  inContext: false,
+                  temporaryContext: false,
+                },
+              ];
+            });
+            showToast(
+              wasUpdated
+                ? `Watch [${proj.name}]: статус без изменений (${checkedLabel})`
+                : `Watch [${proj.name}]: ${ciSummary}`,
+            );
+          } else {
+            showToast(`Watch [${proj.name}]: статус без изменений (${checkedLabel})`);
+          }
+        } else if (manual || (hadBaseline && (hasNewRunId || phaseChanged))) {
           let deferredPendingProvider: string | null = null;
           const aiPendingReport = await runWatchAiAnalysisForEvent({
             project: proj,
@@ -13889,7 +14183,7 @@ export default function App() {
             aiAnalyzed: true,
           });
         }
-        if (manual) {
+        if (manual && !isUnchangedManualPending) {
           showToast(`Watch [${proj.name}]: ${ciSummary}`);
         }
       } else if (!ciCheckFailed && ciPhase === 'success') {
@@ -13902,10 +14196,60 @@ export default function App() {
           key: nextCiKey,
         });
         persistWatchCiStateMap();
+        const isUnchangedManualSuccess =
+          manual &&
+          hadBaseline &&
+          !hasNewRunId &&
+          !phaseChanged &&
+          !recoveredFromFailure &&
+          !hasUnseenRelease;
         if (!manual && isNotableSuccess) {
           notifyModelOutcome('result', { scopeType: 'agent', scopeId: proj.id });
         }
-        if (manual || isNotableSuccess) {
+        if (isUnchangedManualSuccess) {
+          const checkedLabel = formatTime();
+          if (shouldPostToChat) {
+            let wasUpdated = false;
+            updateMessagesForScope('agent', proj.id, (prev) => {
+              const res = updateWatchMessageInPlace({
+                messages: prev,
+                kindPrefix: 'watch-ok-',
+                ciSummary,
+                checkedTimeLabel: checkedLabel,
+                updatedAtIso: nowIsoTimestamp(),
+              });
+              wasUpdated = res.updated;
+              if (res.updated) return res.messages;
+              return [
+                ...prev,
+                {
+                  id: `watch-ok-${Date.now()}`,
+                  role: 'assistant',
+                  isSystemTrigger: true,
+                  systemTriggerSummary: `Watch: сборка всё ещё успешна (${checkedLabel}) — ${ciSummary}`,
+                  content: buildWatchCiNotificationMarkdown({
+                    prefixLabel: 'Watch: сборка успешно завершена',
+                    projectName: proj.name,
+                    summary: ciSummary,
+                    runUrl: ciAlertUrl,
+                    repoUrl: ciRepoUrl,
+                  }),
+                  createdAt: nowIsoTimestamp(),
+                  updatedPulseAt: nowIsoTimestamp(),
+                  inContext: false,
+                  temporaryContext: false,
+                },
+              ];
+            });
+            showToast(
+              wasUpdated
+                ? `Watch [${proj.name}]: статус без изменений (${checkedLabel})`
+                : `Watch [${proj.name}]: ${ciSummary}`,
+            );
+          } else {
+            showToast(`Watch [${proj.name}]: статус без изменений (${checkedLabel})`);
+          }
+        } else if (manual || isNotableSuccess) {
           const title = recoveredFromFailure
             ? 'Watch: сборка восстановлена'
             : 'Watch: сборка успешно завершена';
@@ -14073,7 +14417,7 @@ export default function App() {
             });
           }
         }
-        if (manual) {
+        if (manual && !isUnchangedManualSuccess) {
           showToast(`Watch [${proj.name}]: ${ciSummary}`);
         }
       } else if (!ciCheckFailed) {
@@ -15210,9 +15554,11 @@ export default function App() {
                       true,
                     );
                   } else {
+                    const tgShellMode = resolveLocalShellToolMode(settingsRef.current);
                     const guard = assessShellCommand(resolved.script, {
                       policy: curProj.policy,
-                      allowLocalShellTool: Boolean(settingsRef.current.allowLocalShellTool),
+                      allowLocalShellTool: tgShellMode !== 'off',
+                      localShellToolMode: tgShellMode,
                       source: 'agent',
                     });
                     if (guard.decision !== 'allow') {
@@ -15986,7 +16332,8 @@ export default function App() {
             mode: 'chat',
             appVersion: currentVersion,
             webSearchEnabled: curSettings.webSearchEnabled,
-            allowLocalShellTool: curSettings.allowLocalShellTool,
+            allowLocalShellTool: resolveLocalShellToolMode(curSettings) !== 'off',
+            localShellToolMode: resolveLocalShellToolMode(curSettings),
             mcpServers: mcpServersRef.current,
             toolsByServer,
             ...(linkedChatProject ? { activeProjectName: linkedChatProject.name } : {}),
@@ -16878,7 +17225,8 @@ export default function App() {
         mode: 'chat',
         appVersion: currentVersion,
         webSearchEnabled: settingsRef.current.webSearchEnabled,
-        allowLocalShellTool: settingsRef.current.allowLocalShellTool,
+        allowLocalShellTool: resolveLocalShellToolMode(settingsRef.current) !== 'off',
+        localShellToolMode: resolveLocalShellToolMode(settingsRef.current),
         mcpServers: mcpServersRef.current,
         toolsByServer,
       });
@@ -17747,7 +18095,8 @@ export default function App() {
     const assessment = assessShellCommand(command, {
       policy: activeProject.policy,
       allowLocalShellTool:
-        settings.allowLocalShellTool || Boolean(sandboxStatusRef.current[activeProject.id]?.running),
+        resolveLocalShellToolMode(settings) !== 'off' ||
+        Boolean(sandboxStatusRef.current[activeProject.id]?.running),
       source: 'pty',
     });
 

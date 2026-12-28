@@ -66,6 +66,7 @@ import {
   getMcpExampleInfo,
   normalizeSlashCommandName,
   resolveCustomSlashCommand,
+  resolveSlashCommandAgentAccess,
   validateMcpServerDraft,
   validateSlashCommandDraft,
   type McpProbeResult,
@@ -110,6 +111,7 @@ import {
   type ProviderPreset,
 } from '../../core/providerPresets';
 import { GIT_SERVICE_PRESETS } from '../../core/settingsSync';
+import { resolveLocalShellToolMode } from '../../core/shellGuard';
 import {
   DEFAULT_WATCH_KNOWLEDGE_FOLDER,
   type RecentLocalTextUsage,
@@ -196,6 +198,7 @@ import type {
   SelfLearningScope,
   SettingsState,
   SlashCommandConfig,
+  SlashCommandAgentAccess,
   SlashCommandExecutionMode,
   SystemLogEntry,
   ThemeMode,
@@ -410,6 +413,7 @@ const SETTINGS_PATCH_LABELS: Partial<Record<keyof SettingsState, string>> = {
   unlimitedAgentSteps: 'Лимит шагов агента',
   maxAgentSteps: 'Лимит шагов агента',
   allowLocalShellTool: 'Локальная команда агента',
+  localShellToolMode: 'Режим команд shell агента',
   allowRecursiveDirDelete: 'Рекурсивное удаление папок',
   officeDocumentToolsEnabled: 'Инструменты PDF и офисных документов',
   showGitignoredFiles: 'Файлы .gitignore в дереве',
@@ -877,7 +881,8 @@ export function SettingsDrawer({
   const [newSlashDesc, setNewSlashDesc] = useState('');
   const [newSlashScript, setNewSlashScript] = useState('');
   const [newSlashStartup, setNewSlashStartup] = useState(false);
-  const [newSlashAgentAvailable, setNewSlashAgentAvailable] = useState(true);
+  const [newSlashAgentAccess, setNewSlashAgentAccess] =
+    useState<SlashCommandAgentAccess>('always');
   const [newSlashExecutionMode, setNewSlashExecutionMode] =
     useState<SlashCommandExecutionMode>('background');
   const [newSlashError, setNewSlashError] = useState<string | null>(null);
@@ -889,7 +894,8 @@ export function SettingsDrawer({
   const [editCmdDesc, setEditCmdDesc] = useState('');
   const [editCmdScript, setEditCmdScript] = useState('');
   const [editCmdStartup, setEditCmdStartup] = useState(false);
-  const [editCmdAgentAvailable, setEditCmdAgentAvailable] = useState(false);
+  const [editCmdAgentAccess, setEditCmdAgentAccess] =
+    useState<SlashCommandAgentAccess>('off');
   const [editCmdExecutionMode, setEditCmdExecutionMode] =
     useState<SlashCommandExecutionMode>('background');
   const [editCmdError, setEditCmdError] = useState<string | null>(null);
@@ -924,7 +930,7 @@ export function SettingsDrawer({
         : cmd.script || '',
     );
     setEditCmdStartup(Boolean(cmd.runOnStartup));
-    setEditCmdAgentAvailable(Boolean(cmd.agentAvailable));
+    setEditCmdAgentAccess(resolveSlashCommandAgentAccess(cmd));
     setEditCmdExecutionMode(cmd.executionMode === 'terminal' ? 'terminal' : 'background');
     setEditCmdError(null);
   };
@@ -3366,23 +3372,73 @@ export function SettingsDrawer({
                       </div>
                     </label>
 
-                    <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
-                      <input
-                        type="checkbox"
-                        data-testid="allow-local-shell-toggle"
-                        checked={Boolean(settings.allowLocalShellTool)}
-                        onChange={(e) => onUpdateSettings({ allowLocalShellTool: e.target.checked })}
-                        className="mt-0.5 h-4 w-4 mwai-accent-checkbox"
-                      />
-                      <div>
-                        <div className="font-semibold text-slate-900 dark:text-slate-100">
-                          Локальный shell-инструмент project_run_command (opt-in)
+                    {(() => {
+                      const activeShellMode = resolveLocalShellToolMode(settings);
+                      const shellModeOptions: Array<{
+                        value: 'off' | 'ask' | 'auto';
+                        label: string;
+                      }> = [
+                        { value: 'off', label: 'Отключено' },
+                        { value: 'ask', label: 'С подтверждением' },
+                        { value: 'auto', label: 'Автоматически' },
+                      ];
+                      const shellModeDesc =
+                        activeShellMode === 'off'
+                          ? 'Агент не запускает команды (даже если нет GitHub Actions): максимально пишет код и идёт по плану, а все нужные тесты, сборки и команды с пояснениями выносит в итоговый отчёт.'
+                          : activeShellMode === 'ask'
+                            ? 'Каждая shell-команда предлагается вам на подтверждение перед запуском (запреты проекта сохраняются).'
+                            : 'Безопасные команды внутри проекта выполняются автоматически (опасные операции и запреты проекта всегда защищены).';
+                      return (
+                        <div className="rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
+                          <div className="flex flex-col gap-2">
+                            <div className="min-w-0">
+                              <div className="font-semibold text-slate-900 dark:text-slate-100">
+                                Команды shell агента (project_run_command)
+                              </div>
+                              <div className="mt-0.5 text-[0.6875rem] leading-relaxed text-slate-500 dark:text-slate-400">
+                                {shellModeDesc} Ручной PTY-терминал, ваши /-команды и команды-инструменты («Всегда») доступны всегда.
+                              </div>
+                            </div>
+                            <div
+                              data-testid="local-shell-mode-group"
+                              role="radiogroup"
+                              aria-label="Режим команд shell агента"
+                              className="inline-flex w-fit max-w-full flex-wrap gap-1 rounded-lg border border-slate-300/80 bg-white/80 p-0.5 dark:border-slate-700/80 dark:bg-slate-900/70"
+                            >
+                              {shellModeOptions.map((opt) => {
+                                const selected = activeShellMode === opt.value;
+                                return (
+                                  <button
+                                    key={opt.value}
+                                    type="button"
+                                    role="radio"
+                                    aria-checked={selected}
+                                    data-testid={`local-shell-mode-${opt.value}`}
+                                    onClick={() =>
+                                      onUpdateSettings({
+                                        localShellToolMode: opt.value,
+                                        allowLocalShellTool: opt.value !== 'off',
+                                      })
+                                    }
+                                    className={`rounded-md px-2 py-1 text-[0.6875rem] font-medium whitespace-nowrap transition-colors ${
+                                      selected
+                                        ? opt.value === 'off'
+                                          ? 'bg-slate-800 text-white shadow-sm dark:bg-slate-200 dark:text-slate-900'
+                                          : opt.value === 'ask'
+                                            ? 'bg-amber-600 text-white shadow-sm dark:bg-amber-500 dark:text-slate-950'
+                                            : 'bg-emerald-600 text-white shadow-sm dark:bg-emerald-500 dark:text-slate-950'
+                                        : 'text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                                    }`}
+                                  >
+                                    {opt.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
                         </div>
-                        <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                          По умолчанию выключено в пользу GitHub Actions CI. Ручной PTY-терминал и ваши /-команды доступны всегда.
-                        </div>
-                      </div>
-                    </label>
+                      );
+                    })()}
 
                     <label className="flex items-start gap-2.5 rounded-lg border border-slate-200/80 bg-slate-50/70 p-2.5 dark:border-slate-800 dark:bg-slate-950/40">
                       <input
@@ -3892,7 +3948,8 @@ export function SettingsDrawer({
                                   (editCmdKind === 'shell' ? 'Shell-команда' : 'Пользовательская команда'),
                                 category: 'custom',
                                 runOnStartup: editCmdStartup,
-                                agentAvailable: editCmdAgentAvailable,
+                                agentAvailable: editCmdAgentAccess !== 'off',
+                                agentAccessMode: editCmdAgentAccess,
                                 executionMode:
                                   editCmdKind === 'shell' ? editCmdExecutionMode : 'background',
                                 script: resolvedScript,
@@ -3961,15 +4018,19 @@ export function SettingsDrawer({
                                 />
                                 Автозапуск
                               </label>
-                              <label className="flex items-center gap-1.5">
-                                <input
-                                  type="checkbox"
-                                  checked={editCmdAgentAvailable}
-                                  onChange={(e) => setEditCmdAgentAvailable(e.target.checked)}
-                                  className="h-3.5 w-3.5 mwai-accent-checkbox"
+                              <div className="w-56">
+                                <AnimatedSelect<SlashCommandAgentAccess>
+                                  value={editCmdAgentAccess}
+                                  onChange={setEditCmdAgentAccess}
+                                  ariaLabel="Доступ агента к команде"
+                                  size="sm"
+                                  options={[
+                                    { value: 'always', label: 'Агент: всегда (как инструмент)' },
+                                    { value: 'ask', label: 'Агент: с разрешения (как shell)' },
+                                    { value: 'off', label: 'Агент: только вручную' },
+                                  ]}
                                 />
-                                Доступна агенту
-                              </label>
+                              </div>
                               {editCmdKind === 'shell' && (
                                 <div className="w-48">
                                   <AnimatedSelect<SlashCommandExecutionMode>
@@ -4021,11 +4082,31 @@ export function SettingsDrawer({
                                     пользовательская
                                   </span>
                                 )}
-                                {cmd.category === 'custom' && cmd.agentAvailable && (
-                                  <span className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-sky-700 dark:text-sky-300">
-                                    для агента
-                                  </span>
-                                )}
+                                {cmd.category === 'custom' &&
+                                  (() => {
+                                    const access = resolveSlashCommandAgentAccess(cmd);
+                                    if (access === 'always') {
+                                      return (
+                                        <span
+                                          title="Доступна агенту всегда как инструмент (даже если команды shell отключены)"
+                                          className="rounded bg-sky-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-sky-700 dark:text-sky-300"
+                                        >
+                                          инструмент
+                                        </span>
+                                      );
+                                    }
+                                    if (access === 'ask') {
+                                      return (
+                                        <span
+                                          title="Доступна агенту с разрешения (подчиняется настройке команд shell и правам проекта)"
+                                          className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-amber-700 dark:text-amber-300"
+                                        >
+                                          с разрешения
+                                        </span>
+                                      );
+                                    }
+                                    return null;
+                                  })()}
                                 {cmd.category === 'custom' && cmd.executionMode === 'terminal' && (
                                   <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[0.625rem] font-medium text-violet-700 dark:text-violet-300">
                                     PTY
@@ -4112,7 +4193,8 @@ export function SettingsDrawer({
                         (newSlashKind === 'shell' ? 'Shell-команда' : 'Пользовательская команда'),
                       category: 'custom',
                       runOnStartup: newSlashStartup,
-                      agentAvailable: newSlashAgentAvailable,
+                      agentAvailable: newSlashAgentAccess !== 'off',
+                      agentAccessMode: newSlashAgentAccess,
                       executionMode:
                         newSlashKind === 'shell' ? newSlashExecutionMode : 'background',
                       script: resolvedScript,
@@ -4121,7 +4203,7 @@ export function SettingsDrawer({
                     setNewSlashDesc('');
                     setNewSlashScript('');
                     setNewSlashStartup(false);
-                    setNewSlashAgentAvailable(true);
+                    setNewSlashAgentAccess('always');
                     setNewSlashExecutionMode('background');
                   }}
                   className="space-y-2 rounded-xl border border-dashed border-slate-300 p-3 dark:border-slate-700"
@@ -4197,15 +4279,19 @@ export function SettingsDrawer({
                       />
                       Автозапуск при старте
                     </label>
-                    <label className="flex items-center gap-2 text-[0.71875rem] text-slate-700 dark:text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={newSlashAgentAvailable}
-                        onChange={(e) => setNewSlashAgentAvailable(e.target.checked)}
-                        className="h-4 w-4 mwai-accent-checkbox"
+                    <div className="w-56">
+                      <AnimatedSelect<SlashCommandAgentAccess>
+                        value={newSlashAgentAccess}
+                        onChange={setNewSlashAgentAccess}
+                        ariaLabel="Доступ агента к новой команде"
+                        size="sm"
+                        options={[
+                          { value: 'always', label: 'Агент: всегда (как инструмент)' },
+                          { value: 'ask', label: 'Агент: с разрешения (как shell)' },
+                          { value: 'off', label: 'Агент: только вручную' },
+                        ]}
                       />
-                      Доступна агенту
-                    </label>
+                    </div>
                     {newSlashKind === 'shell' && (
                       <div className="w-48">
                         <AnimatedSelect<SlashCommandExecutionMode>

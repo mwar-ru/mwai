@@ -1,4 +1,4 @@
-import type { AgentPolicy, ProjectAccessPermissions, ProjectSession } from '../types/mwai';
+import type { AgentPolicy, LocalShellToolMode, ProjectAccessPermissions, ProjectSession } from '../types/mwai';
 import {
   classifyShellCommandCapability,
   isForbiddenRepoDeletionCommand,
@@ -6,6 +6,20 @@ import {
 } from './projectPermissions';
 
 export type ShellDecision = 'allow' | 'approval' | 'block';
+
+export function resolveLocalShellToolMode(
+  settings?: {
+    allowLocalShellTool?: boolean;
+    localShellToolMode?: LocalShellToolMode;
+  } | null,
+): LocalShellToolMode {
+  if (!settings) return 'off';
+  const mode = settings.localShellToolMode;
+  if (mode === 'off' || mode === 'ask' || mode === 'auto') {
+    return mode;
+  }
+  return settings.allowLocalShellTool ? 'ask' : 'off';
+}
 
 export interface ShellCommandAssessment {
   decision: ShellDecision;
@@ -192,6 +206,16 @@ const CATASTROPHIC_OS_PATTERNS: Array<{ re: RegExp; reason: string }> = [
   },
 ];
 
+export function isCatastrophicShellCommand(rawCommand: string): { reason: string } | null {
+  const normalized = rawCommand.trim();
+  for (const rule of CATASTROPHIC_OS_PATTERNS) {
+    if (rule.re.test(normalized)) {
+      return { reason: rule.reason };
+    }
+  }
+  return null;
+}
+
 /**
  * Evaluates whether a shell command should run directly, require explicit user approval
  * (RepoBoundaryLock), or be blocked by the active AgentPolicy / project permissions.
@@ -201,6 +225,7 @@ export function assessShellCommand(
   options: {
     policy: AgentPolicy;
     allowLocalShellTool: boolean;
+    localShellToolMode?: LocalShellToolMode;
     source: 'pty' | 'agent';
     permissions?: ProjectAccessPermissions;
   },
@@ -241,6 +266,22 @@ export function assessShellCommand(
       };
     }
 
+    const explicitGlobalMode = options.localShellToolMode;
+
+    // Global "Отключено" always blocks agent shell calls — even without GitHub Actions or if project defaults allow/ask
+    if (explicitGlobalMode === 'off') {
+      return {
+        decision: 'block',
+        severity: 'amber',
+        title: 'Команды shell агента отключены',
+        reason:
+          'В настройках выбран режим «Отключено» для команд shell агента (даже если в проекте нет GitHub Actions).',
+        normalizedCommand,
+        workaroundHint:
+          'Не вызывай project_run_command и не останавливайся ради ручных проверок посреди задачи. Максимально напиши весь код и иди по плану до конца, а все нужные команды (тесты, сборка, линтер и т. п.) вынеси в итоговый отчёт с пояснением, что и для чего выполнить.',
+      };
+    }
+
     // When per-project granular permissions are provided, enforce deny / ask / allow
     if (options.permissions) {
       const perms = options.permissions;
@@ -273,6 +314,49 @@ export function assessShellCommand(
         };
       }
 
+      if (explicitGlobalMode === 'ask') {
+        const isDanger = DANGER_PATTERNS.some((r) => r.re.test(normalizedCommand));
+        return {
+          decision: 'approval',
+          severity: isDanger ? 'danger' : 'amber',
+          title: `Подтверждение команды: ${capLabel}`,
+          reason: 'В настройках выбран режим «С подтверждением» для команд shell агента.',
+          normalizedCommand,
+        };
+      }
+
+      if (explicitGlobalMode === 'auto') {
+        for (const rule of DANGER_PATTERNS) {
+          if (rule.re.test(normalizedCommand)) {
+            return {
+              decision: 'approval',
+              severity: 'danger',
+              title: 'RepoBoundaryLock: опасная команда',
+              reason: rule.reason,
+              normalizedCommand,
+            };
+          }
+        }
+        for (const rule of BOUNDARY_PATTERNS) {
+          if (rule.re.test(normalizedCommand)) {
+            return {
+              decision: 'approval',
+              severity: 'amber',
+              title: 'RepoBoundaryLock: внешний выход за пределы проекта',
+              reason: rule.reason,
+              normalizedCommand,
+            };
+          }
+        }
+        return {
+          decision: 'allow',
+          severity: 'amber',
+          title: `Автоматически разрешено (${capLabel})`,
+          reason: 'В настройках выбран автоматический режим команд shell внутри проекта.',
+          normalizedCommand,
+        };
+      }
+
       if (level === 'ask') {
         const isDanger = DANGER_PATTERNS.some((r) => r.re.test(normalizedCommand));
         return {
@@ -300,7 +384,20 @@ export function assessShellCommand(
         severity: 'amber',
         title: 'Локальный shell отключён',
         reason:
-          'Включите «Локальный shell (opt-in)» в Настройках → Инструменты, чтобы разрешить агенту запуск команд.',
+          'В настройках выбран режим «Отключено» для команд shell агента.',
+        normalizedCommand,
+        workaroundHint:
+          'Не вызывай project_run_command: доведи код и шаги плана до конца, а все нужные команды с пояснениями укажи в итоговом отчёте.',
+      };
+    }
+
+    if (explicitGlobalMode === 'ask') {
+      const isDanger = DANGER_PATTERNS.some((r) => r.re.test(normalizedCommand));
+      return {
+        decision: 'approval',
+        severity: isDanger ? 'danger' : 'amber',
+        title: 'Подтверждение shell-команды агента',
+        reason: 'В настройках выбран режим «С подтверждением» для команд shell агента.',
         normalizedCommand,
       };
     }

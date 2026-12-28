@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {
   buildCustomCommandsPromptSection,
   buildMcpPromptSection,
+  evaluateAgentSlashCommand,
   getMcpExampleInfo,
   normalizeSlashCommandName,
   parseMcpAgentToolName,
   parseReasoningEffortArg,
   queryLikelyTargetsMcp,
   resolveCustomSlashCommand,
+  resolveSlashCommandAgentAccess,
   simulatePreviewMcpProbe,
   validateMcpServerDraft,
   validateSlashCommandDraft,
@@ -127,16 +129,115 @@ test('getMcpExampleInfo explains seeded examples and buildMcpPromptSection never
   assert.ok(!prompt.includes('super-secret-token-123'));
 });
 
-test('buildCustomCommandsPromptSection includes only agentAvailable custom commands', () => {
+test('buildCustomCommandsPromptSection separates always-on tool commands from ask-mode shell commands', () => {
   const cmds: SlashCommandConfig[] = [
     { command: '/git-check', description: 'Статус git', category: 'custom', agentAvailable: true, script: 'sh:git status -sb' },
+    { command: '/deploy-local', description: 'Сборка с подтверждением', category: 'custom', agentAccessMode: 'ask', script: 'sh:npm run build' },
     { command: '/private', description: 'Приватный', category: 'custom', agentAvailable: false, script: 'sh:echo secret' },
     { command: '/help', description: 'Help', category: 'builtin', agentAvailable: true },
   ];
   const section = buildCustomCommandsPromptSection(cmds);
-  assert.match(section, /\/git-check/);
-  assert.match(section, /git status -sb/);
+  assert.match(section, /команды-инструменты/i);
+  assert.match(section, /\/git-check.*project_run_slash_command/);
+  assert.match(section, /shell-команды.*требуют разрешения/i);
+  assert.match(section, /\/deploy-local.*project_run_slash_command/);
   assert.ok(!section.includes('/private'));
+});
+
+test('resolveSlashCommandAgentAccess and evaluateAgentSlashCommand handle always, ask, and off modes', () => {
+  const cmds: SlashCommandConfig[] = [
+    { command: '/status-short', description: 'Быстрый статус', category: 'custom', agentAvailable: true, script: 'sh:git status -sb' },
+    { command: '/run-tests', description: 'Тесты', category: 'custom', agentAccessMode: 'ask', script: 'sh:npm test' },
+    { command: '/manual-only', description: 'Ручная', category: 'custom', agentAccessMode: 'off', script: 'sh:echo hi' },
+    { command: '/wipe', description: 'Опасная', category: 'custom', agentAccessMode: 'always', script: 'sh:rm -rf /' },
+    { command: '/rm-repo', description: 'Запрет', category: 'custom', agentAccessMode: 'always', script: 'sh:gh repo delete foo/bar' },
+    { command: '/review-tpl', description: 'Шаблон', category: 'custom', agentAccessMode: 'always', script: 'Проверь {{args}}' },
+  ];
+
+  assert.equal(resolveSlashCommandAgentAccess(cmds[0]), 'always');
+  assert.equal(resolveSlashCommandAgentAccess(cmds[1]), 'ask');
+  assert.equal(resolveSlashCommandAgentAccess(cmds[2]), 'off');
+
+  // Always-available command runs even when global shell is 'off'
+  const alwaysRes = evaluateAgentSlashCommand({
+    rawCommand: '/status-short',
+    commands: cmds,
+    policy: 'auto',
+    localShellToolMode: 'off',
+  });
+  assert.equal(alwaysRes.decision, 'allow_shell');
+
+  // Ask-mode command is equivalent to shell commands: blocked when global shell is 'off', approval when 'ask', allow when 'auto'
+  const askOff = evaluateAgentSlashCommand({
+    rawCommand: '/run-tests',
+    commands: cmds,
+    policy: 'auto',
+    localShellToolMode: 'off',
+  });
+  assert.equal(askOff.decision, 'block');
+
+  const askConfirm = evaluateAgentSlashCommand({
+    rawCommand: '/run-tests',
+    commands: cmds,
+    policy: 'auto',
+    localShellToolMode: 'ask',
+  });
+  assert.equal(askConfirm.decision, 'approval');
+
+  const askAuto = evaluateAgentSlashCommand({
+    rawCommand: '/run-tests',
+    commands: cmds,
+    policy: 'build',
+    localShellToolMode: 'auto',
+  });
+  assert.equal(askAuto.decision, 'allow_shell');
+
+  // Off command is always blocked
+  const offRes = evaluateAgentSlashCommand({
+    rawCommand: '/manual-only',
+    commands: cmds,
+    policy: 'build',
+    localShellToolMode: 'auto',
+  });
+  assert.equal(offRes.decision, 'block');
+
+  // Safety invariants still hold for 'always' commands
+  const planBlocked = evaluateAgentSlashCommand({
+    rawCommand: '/status-short',
+    commands: cmds,
+    policy: 'plan',
+    localShellToolMode: 'auto',
+  });
+  assert.equal(planBlocked.decision, 'block');
+
+  const repoDelBlocked = evaluateAgentSlashCommand({
+    rawCommand: '/rm-repo',
+    commands: cmds,
+    policy: 'build',
+    localShellToolMode: 'auto',
+  });
+  assert.equal(repoDelBlocked.decision, 'block');
+
+  const catastrophicApproval = evaluateAgentSlashCommand({
+    rawCommand: '/wipe',
+    commands: cmds,
+    policy: 'build',
+    localShellToolMode: 'off',
+  });
+  assert.equal(catastrophicApproval.decision, 'approval');
+
+  // Prompt template returns expanded text
+  const promptRes = evaluateAgentSlashCommand({
+    rawCommand: '/review-tpl',
+    rawArgs: 'авторизацию',
+    commands: cmds,
+    policy: 'plan',
+    localShellToolMode: 'off',
+  });
+  assert.equal(promptRes.decision, 'allow_prompt');
+  if (promptRes.decision === 'allow_prompt') {
+    assert.equal(promptRes.prompt, 'Проверь авторизацию');
+  }
 });
 
 test('buildMcpPromptSection includes parameter hints, description label, and call format when requested', () => {

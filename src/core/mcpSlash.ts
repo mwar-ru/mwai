@@ -1,4 +1,14 @@
-import type { McpServerConfig, ReasoningEffort, SlashCommandConfig } from '../types/mwai';
+import type {
+  AgentPolicy,
+  LocalShellToolMode,
+  McpServerConfig,
+  ProjectAccessPermissions,
+  ReasoningEffort,
+  SlashCommandAgentAccess,
+  SlashCommandConfig,
+} from '../types/mwai';
+import { isForbiddenRepoDeletionCommand } from './projectPermissions';
+import { assessShellCommand, isCatastrophicShellCommand } from './shellGuard';
 
 export interface McpToolInfo {
   name: string;
@@ -316,29 +326,253 @@ export function buildMcpPromptSection(
   return lines.join('\n');
 }
 
+export function resolveSlashCommandAgentAccess(
+  cmd?: Pick<SlashCommandConfig, 'agentAvailable' | 'agentAccessMode'> | null,
+): SlashCommandAgentAccess {
+  if (!cmd) return 'off';
+  const mode = cmd.agentAccessMode;
+  if (mode === 'off' || mode === 'ask' || mode === 'always') {
+    return mode;
+  }
+  return cmd.agentAvailable ? 'always' : 'off';
+}
+
 export function buildCustomCommandsPromptSection(
   commands: SlashCommandConfig[],
 ): string {
-  const available = commands.filter(
-    (c) => c.category === 'custom' && c.agentAvailable && c.script?.trim(),
-  );
-  if (available.length === 0) return '';
+  const alwaysLines: string[] = [];
+  const askLines: string[] = [];
 
-  const lines: string[] = ['Пользовательские команды, доступные агенту:'];
-  for (const cmd of available) {
+  for (const cmd of commands) {
+    if (cmd.category !== 'custom' || !cmd.script?.trim()) continue;
+    const access = resolveSlashCommandAgentAccess(cmd);
+    if (access === 'off') continue;
     const resolved = resolveCustomSlashCommand(cmd.command, commands);
     if (!resolved) continue;
-    if (resolved.kind === 'shell') {
-      lines.push(
-        `- ${cmd.command} (shell): ${cmd.description} — выполняй через project_run_command: \`${resolved.script}\``,
+
+    if (resolved.kind === 'prompt') {
+      const target = access === 'always' ? alwaysLines : askLines;
+      target.push(
+        `- ${cmd.command} (шаблон): ${cmd.description} — инструкция: ${resolved.prompt.slice(0, 160)}`,
+      );
+      continue;
+    }
+
+    if (access === 'always') {
+      alwaysLines.push(
+        `- ${cmd.command} (инструмент): ${cmd.description} — вызывай через project_run_slash_command: {"command": "${cmd.command}", "args": "опц."} (доступен всегда, даже если команды shell отключены)`,
       );
     } else {
-      lines.push(
-        `- ${cmd.command} (шаблон): ${cmd.description} — инструкция: ${resolved.prompt.slice(0, 160)}`,
+      askLines.push(
+        `- ${cmd.command} (shell с разрешения): ${cmd.description} — вызывай через project_run_slash_command: {"command": "${cmd.command}", "args": "опц."} (подчиняется настройке команд shell и правам проекта)`,
       );
     }
   }
-  return lines.length > 1 ? lines.join('\n') : '';
+
+  const sections: string[] = [];
+  if (alwaysLines.length > 0) {
+    sections.push(
+      [
+        'Пользовательские команды-инструменты (доступны агенту ВСЕГДА, даже если общие команды shell отключены):',
+        ...alwaysLines,
+      ].join('\n'),
+    );
+  }
+  if (askLines.length > 0) {
+    sections.push(
+      [
+        'Пользовательские shell-команды (требуют разрешения — приравниваются к командам shell и подчиняются их настройке):',
+        ...askLines,
+      ].join('\n'),
+    );
+  }
+  return sections.join('\n\n');
+}
+
+export type AgentSlashCommandEvaluation =
+  | {
+      decision: 'allow_prompt';
+      command: string;
+      prompt: string;
+      accessMode: SlashCommandAgentAccess;
+    }
+  | {
+      decision: 'allow_shell';
+      command: string;
+      script: string;
+      accessMode: SlashCommandAgentAccess;
+      title: string;
+      reason: string;
+    }
+  | {
+      decision: 'approval';
+      command: string;
+      script: string;
+      accessMode: SlashCommandAgentAccess;
+      severity: 'amber' | 'danger';
+      title: string;
+      reason: string;
+    }
+  | {
+      decision: 'block';
+      command: string;
+      title: string;
+      reason: string;
+      workaroundHint?: string;
+    };
+
+export function evaluateAgentSlashCommand(params: {
+  rawCommand: string;
+  rawArgs?: string;
+  commands: SlashCommandConfig[];
+  policy: AgentPolicy;
+  localShellToolMode: LocalShellToolMode;
+  permissions?: ProjectAccessPermissions;
+  readOnlyCrossProject?: boolean;
+}): AgentSlashCommandEvaluation {
+  const cmdName = normalizeSlashCommandName(params.rawCommand.split(/\s+/)[0] || '');
+  if (!cmdName) {
+    return {
+      decision: 'block',
+      command: '',
+      title: 'Не указано имя команды',
+      reason: 'Укажите пользовательскую /-команду в поле "command".',
+    };
+  }
+  const cmd = params.commands.find(
+    (c) => c.category === 'custom' && c.command.toLowerCase() === cmdName,
+  );
+  if (!cmd) {
+    return {
+      decision: 'block',
+      command: cmdName,
+      title: `Команда ${cmdName} не найдена`,
+      reason: `Пользовательская команда ${cmdName} не добавлена в «Настройки → Инструменты → Слэш-команды».`,
+    };
+  }
+
+  const accessMode = resolveSlashCommandAgentAccess(cmd);
+  if (accessMode === 'off') {
+    return {
+      decision: 'block',
+      command: cmd.command,
+      title: `Команда ${cmd.command} недоступна агенту`,
+      reason: `Для команды ${cmd.command} выбран режим «Только вручную».`,
+    };
+  }
+
+  const argsSuffix = params.rawArgs?.trim() ? ` ${params.rawArgs.trim()}` : '';
+  const resolved = resolveCustomSlashCommand(`${cmd.command}${argsSuffix}`, params.commands);
+  if (!resolved) {
+    return {
+      decision: 'block',
+      command: cmd.command,
+      title: `Команда ${cmd.command} пуста`,
+      reason: `У команды ${cmd.command} не задан скрипт или шаблон промпта.`,
+    };
+  }
+
+  if (resolved.kind === 'prompt') {
+    return {
+      decision: 'allow_prompt',
+      command: cmd.command,
+      prompt: resolved.prompt,
+      accessMode,
+    };
+  }
+
+  if (params.policy === 'plan' || params.policy === 'watch') {
+    const modeName = params.policy === 'watch' ? 'Watch (Слежение)' : 'Plan';
+    return {
+      decision: 'block',
+      command: cmd.command,
+      title: `Заблокировано политикой ${modeName}`,
+      reason: `Режим ${modeName} (только чтение) запрещает выполнение команд агентом.`,
+    };
+  }
+
+  if (params.readOnlyCrossProject) {
+    return {
+      decision: 'block',
+      command: cmd.command,
+      title: 'Выполнение в чужом проекте запрещено',
+      reason: 'Для целевого проекта разрешён только read-only доступ.',
+    };
+  }
+
+  if (isForbiddenRepoDeletionCommand(resolved.script)) {
+    return {
+      decision: 'block',
+      command: cmd.command,
+      title: 'Удаление репозитория запрещено',
+      reason: 'Удаление GitHub/Git-репозиториев жёстко запрещено политикой безопасности mwai.',
+    };
+  }
+
+  const catastrophic = isCatastrophicShellCommand(resolved.script);
+  if (catastrophic) {
+    return {
+      decision: 'approval',
+      command: cmd.command,
+      script: resolved.script,
+      accessMode,
+      severity: 'danger',
+      title: `RepoBoundaryLock: опасная команда (${cmd.command})`,
+      reason: catastrophic.reason,
+    };
+  }
+
+  // Always-available custom command acts as a dedicated built-in tool even when global shell is 'off'
+  if (accessMode === 'always') {
+    return {
+      decision: 'allow_shell',
+      command: cmd.command,
+      script: resolved.script,
+      accessMode,
+      title: `Инструмент ${cmd.command}`,
+      reason: 'Команда отмечена как «Всегда (инструмент)» и доступна агенту независимо от режима shell.',
+    };
+  }
+
+  // 'ask' mode treats the custom command as equivalent to a shell command
+  const assessment = assessShellCommand(resolved.script, {
+    policy: params.policy,
+    allowLocalShellTool: params.localShellToolMode !== 'off',
+    localShellToolMode: params.localShellToolMode,
+    source: 'agent',
+    permissions: params.permissions,
+  });
+
+  if (assessment.decision === 'block') {
+    return {
+      decision: 'block',
+      command: cmd.command,
+      title: `${cmd.command}: ${assessment.title}`,
+      reason: assessment.reason,
+      workaroundHint: assessment.workaroundHint,
+    };
+  }
+
+  if (assessment.decision === 'approval') {
+    return {
+      decision: 'approval',
+      command: cmd.command,
+      script: resolved.script,
+      accessMode,
+      severity: assessment.severity,
+      title: `${cmd.command}: ${assessment.title}`,
+      reason: assessment.reason,
+    };
+  }
+
+  return {
+    decision: 'allow_shell',
+    command: cmd.command,
+    script: resolved.script,
+    accessMode,
+    title: `${cmd.command}: ${assessment.title}`,
+    reason: assessment.reason,
+  };
 }
 
 export function simulatePreviewMcpProbe(server: McpServerConfig): McpProbeResult {

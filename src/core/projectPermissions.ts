@@ -1,5 +1,6 @@
 import type {
   AgentPolicy,
+  LocalShellToolMode,
   PermissionDecisionLevel,
   ProjectAccessPermissions,
   ProjectPermissionPreset,
@@ -439,6 +440,7 @@ export function formatProjectPermissionsForPrompt(params: {
   permissions?: Partial<ProjectAccessPermissions> | null;
   trustedAutoRelease?: boolean;
   githubTokenConfigured?: boolean;
+  localShellToolMode?: LocalShellToolMode;
 }): string {
   const perms = normalizeProjectPermissions(
     params.permissions,
@@ -456,6 +458,20 @@ export function formatProjectPermissionsForPrompt(params: {
     `- Произвольные команды терминала: ${levelBadgeRu(perms.shellCommands)}`,
     `- Установка пакетов и зависимостей на устройство: ${levelBadgeRu(perms.installDependencies)}`,
   ];
+
+  if (params.localShellToolMode === 'off') {
+    lines.push(
+      `- ГЛОБАЛЬНЫЙ РЕЖИМ SHELL: ОТКЛЮЧЕНО (перекрывает права проекта, даже если в проекте нет GitHub Actions). НЕ вызывай project_run_command: максимально напиши весь код и доведи задачи по плану до конца, а все требуемые проверки, тесты, сборки и команды с пояснением «что и для чего» вынеси в итоговый отчёт.`,
+    );
+  } else if (params.localShellToolMode === 'ask') {
+    lines.push(
+      `- ГЛОБАЛЬНЫЙ РЕЖИМ SHELL: С ПОДТВЕРЖДЕНИЕМ — каждая запускаемая shell-команда (project_run_command) предлагается пользователю на одобрение.`,
+    );
+  } else if (params.localShellToolMode === 'auto') {
+    lines.push(
+      `- ГЛОБАЛЬНЫЙ РЕЖИМ SHELL: АВТОМАТИЧЕСКИ — безопасные команды внутри проекта выполняются без запроса (при отсутствии запрета в правах проекта).`,
+    );
+  }
 
   if (!params.remoteRepo?.trim() && perms.githubRead !== 'deny') {
     lines.push(

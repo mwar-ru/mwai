@@ -1,6 +1,7 @@
 import type {
   AgentPolicy,
   CrossProjectAccessConfig,
+  LocalShellToolMode,
   ProjectAccessPermissions,
   ProjectSession,
   ProjectTaskPlan,
@@ -115,6 +116,7 @@ export function hasMutatingFileTool(calls: Array<{ toolName: string; status: str
 export function buildAgentToolsSpec(params: {
   policy: AgentPolicy;
   allowLocalShellTool?: boolean;
+  localShellToolMode?: LocalShellToolMode;
   allowRecursiveDirDelete?: boolean;
   sandboxActive?: boolean;
   sandboxImage?: string;
@@ -131,6 +133,7 @@ export function buildAgentToolsSpec(params: {
   const {
     policy,
     allowLocalShellTool,
+    localShellToolMode,
     allowRecursiveDirDelete = false,
     sandboxActive = false,
     sandboxImage,
@@ -147,10 +150,18 @@ export function buildAgentToolsSpec(params: {
   const normalizedCross = normalizeCrossAccessConfig(crossAccess);
 
   const isReadOnly = policy === 'plan' || policy === 'watch';
+  const effectiveShellMode: LocalShellToolMode =
+    sandboxActive && localShellToolMode === 'off'
+      ? 'auto'
+      : (localShellToolMode ?? (allowLocalShellTool ? 'ask' : 'off'));
+  const shellDisabledGlobally = effectiveShellMode === 'off' && !sandboxActive;
   const shellCanBeUsed =
     !isReadOnly &&
+    !shellDisabledGlobally &&
     (sandboxActive ||
       Boolean(allowLocalShellTool) ||
+      localShellToolMode === 'ask' ||
+      localShellToolMode === 'auto' ||
       permissions?.shellCommands !== 'deny' ||
       permissions?.localBuildAndTest !== 'deny' ||
       permissions?.installDependencies !== 'deny');
@@ -158,12 +169,14 @@ export function buildAgentToolsSpec(params: {
   const shellLine = shellCanBeUsed
     ? sandboxActive
       ? `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду ВНУТРИ изолированной эфемерной песочницы (${sandboxImage || 'container'}, /workspace) без засорения основной ОС`
-      : `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду в корне проекта (сборка, тесты, скрипты, установка зависимостей — в соответствии с правами проекта; при режиме «Запрос» пользователь подтвердит команду)`
+      : effectiveShellMode === 'ask'
+        ? `- project_run_command: {"command": "команда", "timeout_secs": 90} — предложить shell-команду в корне проекта (режим «С подтверждением»: пользователь одобрит запуск перед выполнением)`
+        : `- project_run_command: {"command": "команда", "timeout_secs": 90} — выполнить shell-команду в корне проекта автоматически (сборка, тесты, скрипты, установка зависимостей — при отсутствии запретов проекта и опасных паттернов)`
     : policy === 'plan'
       ? `- project_run_command: отключён в режиме PLAN (только планирование — НЕ вызывай shell и НЕ предлагай пользователю выполнять команды вручную; после утверждения плана пользователь переключит режим в Build/Auto)`
       : policy === 'watch'
         ? `- project_run_command: отключён в режиме Watch (только чтение и наблюдение)`
-        : `- project_run_command: отключён правами проекта/настройками (если нужна проверка сборкой/тестами — просто укажи это в отчёте без попыток вызова shell)`;
+        : `- project_run_command: ПОЛНОСТЬЮ ОТКЛЮЧЁН в настройках (режим «Отключено», даже если в проекте нет GitHub Actions). НЕ вызывай shell и НЕ останавливайся посреди работы для ручных проверок: максимально напиши весь код и доведи задачи по плану до конца. Все требуемые тесты, сборки, линтеры и прочие команды явно опиши в ИТОГОВОМ отчёте — приложи точные команды и кратко поясни, что и для чего нужно запустить. (Исключение: пользовательские /-команды с режимом «Всегда как инструмент», если они есть ниже, можно вызывать через project_run_slash_command.)`;
 
   const searchLine = webSearchEnabled
     ? `- web_search: {"query": "поисковый запрос", "max_results": 5} — выполнить живой поиск в интернете`
@@ -319,6 +332,7 @@ export function buildAgentSystemPrompt(params: {
   policy: AgentPolicy;
   filesSummary: string[];
   allowLocalShellTool?: boolean;
+  localShellToolMode?: LocalShellToolMode;
   allowRecursiveDirDelete?: boolean;
   sandboxActive?: boolean;
   sandboxImage?: string;
@@ -350,6 +364,7 @@ export function buildAgentSystemPrompt(params: {
     policy,
     filesSummary,
     allowLocalShellTool,
+    localShellToolMode,
     allowRecursiveDirDelete = false,
     sandboxActive = false,
     sandboxImage,
@@ -382,6 +397,7 @@ export function buildAgentSystemPrompt(params: {
   const toolsSpec = buildAgentToolsSpec({
     policy,
     allowLocalShellTool,
+    localShellToolMode,
     allowRecursiveDirDelete,
     sandboxActive,
     sandboxImage,
@@ -424,6 +440,7 @@ export function buildAgentSystemPrompt(params: {
           permissions,
           trustedAutoRelease,
           githubTokenConfigured: gitTokenConfigured,
+          localShellToolMode: sandboxActive ? undefined : localShellToolMode,
         })
       : '',
     formatCrossAccessForPrompt({

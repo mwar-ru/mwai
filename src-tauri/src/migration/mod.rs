@@ -300,6 +300,11 @@ pub fn import_from_json(state: &mut AppState, raw_json: &str) -> Result<GodotImp
                     .or_else(|| item.get("available_to_agent"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false),
+                agent_access_mode: item
+                    .get("agent_access_mode")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| *s == "off" || *s == "ask" || *s == "always")
+                    .map(ToString::to_string),
                 execution_mode: item
                     .get("execution_mode")
                     .and_then(|v| v.as_str())

@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAgentSystemPrompt,
+  buildAgentToolsSpec,
   clampAgentMaxSteps,
   DEFAULT_MAX_AGENT_STEPS,
   detectTruncatedToolCall,
@@ -207,4 +208,29 @@ test('buildAgentSystemPrompt and isReadOnlyAgentTool include cross-project and t
   assert.match(prompt, /legacy-tool/);
   assert.match(prompt, /ТОЛЬКО ЧТЕНИЕ/);
   assert.match(prompt, /remote_repo_list_user_repos/);
+});
+
+test('localShellToolMode shapes agent prompt for off (code-first + final report), ask, and auto', () => {
+  const offSpec = buildAgentToolsSpec({
+    policy: 'build',
+    allowLocalShellTool: false,
+    localShellToolMode: 'off',
+  });
+  assert.match(offSpec, /ПОЛНОСТЬЮ ОТКЛЮЧЁН/);
+  assert.match(offSpec, /даже если в проекте нет GitHub Actions/i);
+  assert.match(offSpec, /ИТОГОВОМ отчёте/);
+
+  const askSpec = buildAgentToolsSpec({
+    policy: 'build',
+    allowLocalShellTool: true,
+    localShellToolMode: 'ask',
+  });
+  assert.match(askSpec, /С подтверждением/i);
+
+  const autoSpec = buildAgentToolsSpec({
+    policy: 'build',
+    allowLocalShellTool: true,
+    localShellToolMode: 'auto',
+  });
+  assert.match(autoSpec, /автоматически/i);
 });

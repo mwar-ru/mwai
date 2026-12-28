@@ -590,6 +590,7 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
     category: 'custom',
     runOnStartup: true,
     agentAvailable: false,
+    agentAccessMode: 'off',
     script: 'llama-swap --config config.yaml --listen 127.0.0.1:8080',
   },
   {
@@ -598,6 +599,7 @@ export const SEED_SLASH_COMMANDS: SlashCommandConfig[] = [
     category: 'custom',
     runOnStartup: false,
     agentAvailable: true,
+    agentAccessMode: 'always',
     script: 'sh:git status -sb',
   },
 ];
@@ -632,6 +634,7 @@ export const SEED_SETTINGS: SettingsState = {
   minimizeToTray: true,
   autostartEnabled: false,
   allowLocalShellTool: false,
+  localShellToolMode: 'off',
   allowRecursiveDirDelete: false,
   officeDocumentToolsEnabled: true,
   maxAgentSteps: 40,
@@ -674,7 +677,7 @@ export const SEED_LOGS: SystemLogEntry[] = [
     timestamp: '09:38:04',
     level: 'info',
     module: 'core::boot',
-    message: 'mwai v0.8.7 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
+    message: 'mwai v0.8.8 запущен (identifier: mwar.ru.mwai, chats_dir: <AppData>/mwai/chats)',
   },
   {
     id: 'log-2',

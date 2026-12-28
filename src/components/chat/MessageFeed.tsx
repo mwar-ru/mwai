@@ -261,6 +261,47 @@ export function MessageFeed({
     [findOpen, onFindOpenChange],
   );
 
+  const [pulsingMsgIds, setPulsingMsgIds] = useState<Record<string, string>>({});
+  const seenPulseByMsgRef = useRef<Map<string, string>>(new Map());
+  const pulseTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const seen = seenPulseByMsgRef.current;
+    const timers = pulseTimersRef.current;
+    for (const msg of messages) {
+      if (!msg.updatedPulseAt) continue;
+      if (seen.get(msg.id) === msg.updatedPulseAt) continue;
+      seen.set(msg.id, msg.updatedPulseAt);
+      // Skip initial historical messages on mount unless freshly updated within 15s
+      const ageMs = Date.now() - Date.parse(msg.updatedPulseAt);
+      if (Number.isFinite(ageMs) && ageMs > 15_000) continue;
+      const pulseKey = msg.updatedPulseAt;
+      setPulsingMsgIds((prev) => ({ ...prev, [msg.id]: pulseKey }));
+      const prevTimer = timers.get(msg.id);
+      if (prevTimer) window.clearTimeout(prevTimer);
+      timers.set(
+        msg.id,
+        window.setTimeout(() => {
+          setPulsingMsgIds((prev) => {
+            if (prev[msg.id] !== pulseKey) return prev;
+            const next = { ...prev };
+            delete next[msg.id];
+            return next;
+          });
+          timers.delete(msg.id);
+        }, 1750),
+      );
+    }
+  }, [messages]);
+
+  useEffect(() => {
+    const timers = pulseTimersRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+    };
+  }, []);
+
   useEffect(() => {
     if (findOpen) {
       requestAnimationFrame(() => {
@@ -936,13 +977,18 @@ export function MessageFeed({
               if (isActiveMatchMsg) {
                 cardClasses += ' ring-2 ring-sky-500/75';
               }
+              const pulseKey = pulsingMsgIds[msg.id];
+              if (pulseKey) {
+                cardClasses += ' mwai-anim-msg-refresh';
+              }
 
               return (
                 <article
-                  key={msg.id}
+                  key={pulseKey ? `${msg.id}::${pulseKey}` : msg.id}
                   data-feed-msg-index={idx}
                   data-feed-msg-id={msg.id}
                   data-role={isTrigger ? 'trigger' : isUser ? 'user' : 'assistant'}
+                  data-updated-pulse={pulseKey ? 'true' : undefined}
                   className={cardClasses}
                   {...bindContextMenu(() => {
                     const selected = window.getSelection()?.toString().trim() ?? '';

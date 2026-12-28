@@ -145,6 +145,7 @@ export interface MessageItem {
   attachments?: AttachmentItem[];
   sourceDevice?: string;
   interrupted?: boolean;
+  updatedPulseAt?: string;
   activityHint?: string;
   planQuestionnaireCard?: {
     questionnaireId: string;
@@ -209,6 +210,8 @@ export interface ApprovalRequest {
 }
 
 export type PermissionDecisionLevel = 'deny' | 'ask' | 'allow';
+
+export type LocalShellToolMode = 'off' | 'ask' | 'auto';
 
 export type ProjectPermissionPreset = 'restricted' | 'ask_default' | 'full_control' | 'custom';
 
@@ -596,6 +599,7 @@ export interface McpServerConfig {
 }
 
 export type SlashCommandExecutionMode = 'background' | 'terminal';
+export type SlashCommandAgentAccess = 'off' | 'ask' | 'always';
 
 export interface SlashCommandConfig {
   command: string;
@@ -603,6 +607,7 @@ export interface SlashCommandConfig {
   category: 'builtin' | 'custom';
   runOnStartup?: boolean;
   agentAvailable?: boolean;
+  agentAccessMode?: SlashCommandAgentAccess;
   executionMode?: SlashCommandExecutionMode;
   script?: string;
 }
@@ -767,6 +772,8 @@ export interface SettingsState {
   minimizeToTray: boolean;
   autostartEnabled: boolean;
   allowLocalShellTool: boolean;
+  /** Global agent shell mode: off (code-only + commands in final report), ask (confirm each command), auto (automatic inside project root). */
+  localShellToolMode?: LocalShellToolMode;
   /** Allow project_delete_directory to recursively delete non-empty folders (default false: empty directories only). */
   allowRecursiveDirDelete?: boolean;
   officeDocumentToolsEnabled?: boolean;

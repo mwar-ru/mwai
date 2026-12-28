@@ -16,6 +16,7 @@ import type {
   SlashCommandConfig,
   TriggerEventKind,
 } from '../types/mwai';
+import { resolveSlashCommandAgentAccess } from './mcpSlash';
 import { compareSemver } from './updater';
 import { normalizeWatchAiAnalysisConfig } from './watchKnowledge';
 
@@ -884,6 +885,7 @@ export function computePortableSettingsDiff(
   }
   if (
     ps.allowLocalShellTool !== ns.allowLocalShellTool ||
+    ps.localShellToolMode !== ns.localShellToolMode ||
     Boolean(ps.allowRecursiveDirDelete) !== Boolean(ns.allowRecursiveDirDelete) ||
     (ps.officeDocumentToolsEnabled !== false) !== (ns.officeDocumentToolsEnabled !== false) ||
     (ps.showReleaseNotesInFeed !== false) !== (ns.showReleaseNotesInFeed !== false) ||
@@ -2117,6 +2119,7 @@ function extractSectionValue(
         autonomousPlanExecution: Boolean(s.autonomousPlanExecution),
         autonomousPlanDelaySec: s.autonomousPlanDelaySec ?? 60,
         allowLocalShellTool: s.allowLocalShellTool,
+        localShellToolMode: s.localShellToolMode ?? (s.allowLocalShellTool ? 'ask' : 'off'),
         officeDocumentToolsEnabled: s.officeDocumentToolsEnabled !== false,
         autoSelfLearn: s.autoSelfLearn,
         autoCompactThresholdPct: s.autoCompactThresholdPct,
@@ -2382,6 +2385,7 @@ export function buildConflictSectionDiffs(input: {
         ['autonomousPlanExecution', 'Автономное выполнение плана'],
         ['autonomousPlanDelaySec', 'Пауза между этапами плана (сек)'],
         ['allowLocalShellTool', 'Локальный shell'],
+        ['localShellToolMode', 'Режим команд shell агента'],
         ['autoSelfLearn', 'Авто-самообучение'],
         ['autoCompactThresholdPct', 'Порог сжатия (%)'],
         ['webSearchEnabled', 'Веб-поиск'],
@@ -2687,8 +2691,16 @@ export function buildConflictSectionDiffs(input: {
             incomingValue: `${ic.description || 'без описания'}${ic.script ? ` · ${ic.script}` : ''}`,
           });
         } else if (lc && ic && stableJson(lc) !== stableJson(ic)) {
-          const describeCmd = (c: SlashCommandConfig) =>
-            `${c.description || '—'}${c.script ? ` · ${c.script}` : ''} (${c.executionMode || 'background'})`;
+          const describeCmd = (c: SlashCommandConfig) => {
+            const access = resolveSlashCommandAgentAccess(c);
+            const accessLabel =
+              access === 'always'
+                ? 'инструмент всегда'
+                : access === 'ask'
+                  ? 'с разрешения'
+                  : 'вручную';
+            return `${c.description || '—'}${c.script ? ` · ${c.script}` : ''} (${c.executionMode || 'background'}, агент: ${accessLabel})`;
+          };
           diffs.push({
             key: k,
             label: `Команда ${ic.command || lc.command}`,
@@ -2966,6 +2978,7 @@ export function resolveSyncConflictSelections(input: {
       autonomousPlanExecution: ls.autonomousPlanExecution,
       autonomousPlanDelaySec: ls.autonomousPlanDelaySec,
       allowLocalShellTool: ls.allowLocalShellTool,
+      localShellToolMode: ls.localShellToolMode,
       officeDocumentToolsEnabled: ls.officeDocumentToolsEnabled,
       autoSelfLearn: ls.autoSelfLearn,
       autoCompactThresholdPct: ls.autoCompactThresholdPct,

@@ -1,4 +1,4 @@
-import type { AppMode, McpServerConfig, PlatformKind } from '../types/mwai';
+import type { AppMode, LocalShellToolMode, McpServerConfig, PlatformKind } from '../types/mwai';
 import type { McpToolInfo } from './mcpSlash';
 
 export interface RuntimeContextInput {
@@ -11,6 +11,7 @@ export interface RuntimeContextInput {
   appVersion?: string;
   webSearchEnabled: boolean;
   allowLocalShellTool: boolean;
+  localShellToolMode?: LocalShellToolMode;
   mcpServers: McpServerConfig[];
   toolsByServer: Record<string, McpToolInfo[]>;
   activeProjectName?: string;
@@ -104,9 +105,14 @@ export function buildRuntimeContextSummary(
   if (input.platform === 'android') {
     caps.push('локальный shell/PTY: недоступен на Android');
   } else {
-    caps.push(
-      `локальный shell (project_run_command): ${input.allowLocalShellTool ? 'включён' : 'выключен в настройках'}`,
-    );
+    const mode = input.localShellToolMode ?? (input.allowLocalShellTool ? 'ask' : 'off');
+    const modeLabel =
+      mode === 'off'
+        ? 'отключён (только код и команды в итоговом отчёте)'
+        : mode === 'ask'
+          ? 'с подтверждением пользователя'
+          : 'автоматически (в пределах безопасности проекта)';
+    caps.push(`локальный shell (project_run_command): ${modeLabel}`);
   }
 
   const enabledMcp = input.mcpServers.filter((s) => s.enabled);

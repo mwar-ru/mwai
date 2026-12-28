@@ -3,10 +3,12 @@ import assert from 'node:assert/strict';
 import {
   assessShellCommand,
   filterPsReadLineNoise,
+  resolveLocalShellToolMode,
   shouldCollapseShellOutput,
   simulatePreviewShellCommand,
   stripAnsiCodes,
 } from './shellGuard';
+import { applyProjectPermissionPreset } from './projectPermissions';
 import { SEED_PROJECTS } from '../data/seedData';
 
 describe('stripAnsiCodes', () => {
@@ -123,5 +125,81 @@ describe('simulatePreviewShellCommand', () => {
     assert.deepEqual(simulatePreviewShellCommand('pwd', proj).lines, [proj.rootPath]);
     assert.deepEqual(simulatePreviewShellCommand('echo "hello mwai"', proj).lines, ['hello mwai']);
     assert.ok(simulatePreviewShellCommand('ls', proj).lines[0].length > 0);
+  });
+});
+
+describe('localShellToolMode (off / ask / auto)', () => {
+  it('resolves explicit modes and falls back cleanly for legacy boolean configs', () => {
+    assert.equal(resolveLocalShellToolMode({ allowLocalShellTool: false }), 'off');
+    assert.equal(resolveLocalShellToolMode({ allowLocalShellTool: true }), 'ask');
+    assert.equal(
+      resolveLocalShellToolMode({ allowLocalShellTool: true, localShellToolMode: 'auto' }),
+      'auto',
+    );
+    assert.equal(
+      resolveLocalShellToolMode({ allowLocalShellTool: true, localShellToolMode: 'off' }),
+      'off',
+    );
+  });
+
+  it('strictly blocks agent shell in off mode even when project permissions allow everything', () => {
+    const res = assessShellCommand('npm test', {
+      policy: 'build',
+      allowLocalShellTool: true,
+      localShellToolMode: 'off',
+      source: 'agent',
+      permissions: applyProjectPermissionPreset('full_control'),
+    });
+    assert.equal(res.decision, 'block');
+    assert.match(res.workaroundHint ?? '', /итоговый отчёт/i);
+  });
+
+  it('asks confirmation in ask mode even when project permissions are full_control, while respecting project deny', () => {
+    const askRes = assessShellCommand('npm test', {
+      policy: 'build',
+      allowLocalShellTool: true,
+      localShellToolMode: 'ask',
+      source: 'agent',
+      permissions: applyProjectPermissionPreset('full_control'),
+    });
+    assert.equal(askRes.decision, 'approval');
+
+    const denyRes = assessShellCommand('npm test', {
+      policy: 'build',
+      allowLocalShellTool: true,
+      localShellToolMode: 'ask',
+      source: 'agent',
+      permissions: applyProjectPermissionPreset('restricted'),
+    });
+    assert.equal(denyRes.decision, 'block');
+  });
+
+  it('runs safe commands automatically in auto mode while keeping danger/boundary/project deny guards', () => {
+    const allowRes = assessShellCommand('npm test', {
+      policy: 'auto',
+      allowLocalShellTool: true,
+      localShellToolMode: 'auto',
+      source: 'agent',
+      permissions: applyProjectPermissionPreset('ask_default'),
+    });
+    assert.equal(allowRes.decision, 'allow');
+
+    const pushRes = assessShellCommand('git push origin main', {
+      policy: 'build',
+      allowLocalShellTool: true,
+      localShellToolMode: 'auto',
+      source: 'agent',
+      permissions: applyProjectPermissionPreset('ask_default'),
+    });
+    assert.equal(pushRes.decision, 'approval');
+
+    const denyRes = assessShellCommand('npm test', {
+      policy: 'build',
+      allowLocalShellTool: true,
+      localShellToolMode: 'auto',
+      source: 'agent',
+      permissions: applyProjectPermissionPreset('restricted'),
+    });
+    assert.equal(denyRes.decision, 'block');
   });
 });

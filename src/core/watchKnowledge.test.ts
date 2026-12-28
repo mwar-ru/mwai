@@ -553,4 +553,67 @@ test('resolveWatchAiTarget does not hard-skip configured defaultModel or local p
   }
 });
 
+test('updateWatchMessageInPlace updates latest Watch card without duplicating messages or stacking notes', async () => {
+  const { updateWatchMessageInPlace } = await import('./watchKnowledge');
+
+  const initial = [
+    {
+      id: 'watch-pending-100',
+      role: 'assistant' as const,
+      isSystemTrigger: true,
+      systemTriggerSummary: 'Watch: выполняется CI — #52',
+      content: '**Watch [mwTasky]**: запущен новый Actions/CI — #52',
+      createdAt: '2026-12-28T12:10:00.000Z',
+      inContext: false,
+      temporaryContext: false,
+    },
+    {
+      id: 'watch-pending-ai-101',
+      role: 'assistant' as const,
+      isSystemTrigger: true,
+      systemTriggerSummary: 'Watch: отложенные замечания наблюдателя',
+      content: 'AI note',
+      createdAt: '2026-12-28T12:11:00.000Z',
+      inContext: false,
+      temporaryContext: false,
+    },
+  ];
+
+  const first = updateWatchMessageInPlace({
+    messages: initial,
+    kindPrefix: 'watch-pending-',
+    ciSummary: '#52 running',
+    checkedTimeLabel: '12:15',
+    updatedAtIso: '2026-12-28T12:15:00.000Z',
+  });
+  assert.equal(first.updated, true);
+  assert.equal(first.updatedMessageId, 'watch-pending-100');
+  assert.equal(first.messages.length, 2);
+  assert.equal(first.messages[0].updatedPulseAt, '2026-12-28T12:15:00.000Z');
+  assert.match(first.messages[0].systemTriggerSummary ?? '', /12:15/);
+  assert.match(first.messages[0].content, /Проверено вручную в 12:15 — статус без изменений/);
+
+  const second = updateWatchMessageInPlace({
+    messages: first.messages,
+    kindPrefix: 'watch-pending-',
+    ciSummary: '#52 running',
+    checkedTimeLabel: '12:18',
+    updatedAtIso: '2026-12-28T12:18:00.000Z',
+  });
+  assert.equal(second.updated, true);
+  assert.equal(second.messages.length, 2);
+  assert.match(second.messages[0].content, /Проверено вручную в 12:18/);
+  assert.ok(!second.messages[0].content.includes('12:15'));
+  assert.equal((second.messages[0].content.match(/Проверено вручную/g) ?? []).length, 1);
+
+  const missing = updateWatchMessageInPlace({
+    messages: initial,
+    kindPrefix: 'watch-alert-',
+    ciSummary: '#52 failed',
+    checkedTimeLabel: '12:20',
+    updatedAtIso: '2026-12-28T12:20:00.000Z',
+  });
+  assert.equal(missing.updated, false);
+});
+
 

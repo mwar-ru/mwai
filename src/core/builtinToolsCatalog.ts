@@ -1,4 +1,5 @@
 import type { SettingsState } from '../types/mwai';
+import { resolveLocalShellToolMode } from './shellGuard';
 
 export type BuiltinToolAvailability = 'enabled' | 'disabled' | 'policy';
 
@@ -21,13 +22,14 @@ export function buildBuiltinToolsCatalog(
     SettingsState,
     | 'webSearchEnabled'
     | 'allowLocalShellTool'
+    | 'localShellToolMode'
     | 'officeDocumentToolsEnabled'
     | 'autoSelfLearn'
     | 'allowRecursiveDirDelete'
   >,
 ): BuiltinToolGroup[] {
   const officeEnabled = settings.officeDocumentToolsEnabled !== false;
-  const shellEnabled = Boolean(settings.allowLocalShellTool);
+  const shellMode = resolveLocalShellToolMode(settings);
   const webEnabled = Boolean(settings.webSearchEnabled);
   const memoryEnabled = settings.autoSelfLearn !== false;
   const recursiveDirDelete = Boolean(settings.allowRecursiveDirDelete);
@@ -183,15 +185,21 @@ export function buildBuiltinToolsCatalog(
         },
         {
           name: 'project_run_command',
-          description: 'Запуск локальной shell-команды в корне проекта (opt-in).',
-          availability: shellEnabled ? 'policy' : 'disabled',
-          availabilityHint: shellEnabled ? 'по правам проекта' : 'выкл. (opt-in)',
+          description: 'Запуск shell-команды в корне проекта (откл. / с подтверждением / авто).',
+          availability:
+            shellMode === 'off' ? 'disabled' : shellMode === 'auto' ? 'enabled' : 'policy',
+          availabilityHint:
+            shellMode === 'off'
+              ? 'откл. (команды в отчёте)'
+              : shellMode === 'auto'
+                ? 'автоматически'
+                : 'с подтверждением',
         },
         {
           name: 'project_run_slash_command',
-          description: 'Запуск разрешённых пользователем /-команд проекта.',
-          availability: 'policy',
-          availabilityHint: 'если разрешены агенту',
+          description: 'Запуск пользовательских /-команд: «всегда» — как инструмент (даже при откл. shell), «с разрешения» — по настройке команд shell.',
+          availability: 'enabled',
+          availabilityHint: 'всегда / с разрешения',
         },
       ],
     },
