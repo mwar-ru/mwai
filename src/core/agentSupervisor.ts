@@ -1,5 +1,5 @@
 import type { AgentPolicy, ProjectTaskPlan, PromptTemplatesConfig } from '../types/mwai';
-import { summarizePlanProgress } from './agentPlan';
+import { getLocalPlanScopeProgress, summarizePlanProgress } from './agentPlan';
 import { stripThinkBlocks } from './parser';
 import { renderPromptTemplate, resolvePromptTemplate } from './promptMemory';
 
@@ -218,6 +218,7 @@ export function evaluateNoToolResponse(params: {
   reasoning?: string | null;
   policy: AgentPolicy;
   plan?: ProjectTaskPlan | null;
+  localPlanScopeId?: string | null;
   history: SupervisorHistoryEntry[];
   allowLocalShellTool: boolean;
   nudgesUsed: number;
@@ -232,6 +233,7 @@ export function evaluateNoToolResponse(params: {
     reasoning,
     policy,
     plan,
+    localPlanScopeId,
     history,
     allowLocalShellTool,
     nudgesUsed,
@@ -246,10 +248,17 @@ export function evaluateNoToolResponse(params: {
   const anyVerification = history.some((h) => h.hadVerificationCommand);
   const planSummary = summarizePlanProgress(plan);
 
-  if (nudgesUsed >= maxNudges || totalNudgesUsed >= maxTotalNudges) {
+  if (
+    nudgesUsed >= maxNudges ||
+    (Number.isFinite(maxTotalNudges) && totalNudgesUsed >= maxTotalNudges)
+  ) {
     return {
       shouldContinue: false,
       escalatedStop: true,
+      issueLabel:
+        nudgesUsed >= maxNudges
+          ? `пауза супервизора: ${nudgesUsed} шагов подряд без инструментов`
+          : `пауза супервизора: исчерпан бюджет подталкиваний (${totalNudgesUsed}/${maxTotalNudges})`,
     };
   }
 
@@ -308,6 +317,9 @@ export function evaluateNoToolResponse(params: {
   // - If the last step created or refined the plan, stop cleanly and request switching mode.
   // - Only nudge in Plan mode if the agent has open non-blocked steps after research or left an earlier step stuck in_progress
   //   while closing later steps, and ALWAYS use a Plan-specific prompt (never telling it to execute mutations or suggest manual commands).
+  // In Build/Auto mode, strictly scope auto-nudging to the active local plan branch (`localPlanScopeId`)
+  // so finishing a sub-plan (e.g. 1.1.1-1.1.3) stops cleanly instead of auto-running sibling stages (1.2, 2.1, ...).
+  // Moving across stages is handled separately by `Автопереход` (`scheduleAutonomousPlanContinuation`).
   const lastHistoryEntry = history.length > 0 ? history[history.length - 1] : null;
   const lastStepOnlyEditedPlan = Boolean(
     lastHistoryEntry &&
@@ -323,11 +335,17 @@ export function evaluateNoToolResponse(params: {
   );
   const openTopSteps = plan
     ? plan.steps.filter(
-        (s) => s.status === 'pending' || s.status === 'in_progress' || s.status === 'blocked',
+        (s) =>
+          s.status === 'pending' ||
+          s.status === 'in_progress' ||
+          s.status === 'blocked' ||
+          s.status === 'manual_review',
       )
     : [];
   const allOpenStepsBlocked =
     openTopSteps.length > 0 && openTopSteps.every((s) => s.status === 'blocked');
+  const allOpenStepsManualReview =
+    openTopSteps.length > 0 && openTopSteps.every((s) => s.status === 'manual_review');
   const hasLaterDoneWithEarlierOpen = Boolean(
     plan &&
       (() => {
@@ -351,6 +369,9 @@ export function evaluateNoToolResponse(params: {
 
   if (plan && planSummary.openCount > 0) {
     if (policy === 'plan') {
+      if (allOpenStepsManualReview) {
+        return { shouldContinue: false };
+      }
       if (allOpenStepsBlocked || lastStepOnlyEditedPlan || planModeExplainsModeLimit) {
         return {
           shouldContinue: false,
@@ -380,28 +401,48 @@ export function evaluateNoToolResponse(params: {
       return { shouldContinue: false };
     }
 
-    // Build / Auto mode: if all remaining open steps are blocked, allow stopping once the model already explained the blocker
-    if (allOpenStepsBlocked && nudgesUsed >= 1) {
-      return {
-        shouldContinue: false,
-        escalatedStop: true,
-      };
-    }
+    const localScope = getLocalPlanScopeProgress(plan, localPlanScopeId);
+    if (localScope && localScope.openCount > 0) {
+      // Explicit human verification gate (`manual_review`): stop cleanly and wait for user — never nudge past it.
+      if (localScope.allOpenManualReview || localScope.nextOpenIsManualReview) {
+        return {
+          shouldContinue: false,
+        };
+      }
 
-    const openTitles = openTopSteps
-      .slice(0, 4)
-      .map((s) => `${s.id} («${s.title}»)`)
-      .join(', ');
-    return {
-      shouldContinue: true,
-      guardrail: 'unfinished_plan_guard',
-      issueLabel: `незакрытый план (${planSummary.done}/${planSummary.total})`,
-      summary: `⚙️ Система: В плане остались незавершённые шаги (${planSummary.openCount}) — продолжение работы`,
-      nudgePrompt: renderPromptTemplate(
-        resolvePromptTemplate(promptTemplates, 'planGuardPrompt'),
-        { open_steps: openTitles },
-      ),
-    };
+      // Build / Auto mode: if all remaining open steps inside this local branch are blocked, allow stopping once the model already explained the blocker
+      if (localScope.allOpenBlocked && nudgesUsed >= 1) {
+        return {
+          shouldContinue: false,
+          escalatedStop: true,
+        };
+      }
+
+      const nudgeCandidates = localScope.openSteps.filter((s) => s.status !== 'manual_review');
+      if (nudgeCandidates.length > 0) {
+        const openTitles = nudgeCandidates
+          .slice(0, 4)
+          .map((s) => `${s.id} («${s.title}»)`)
+          .join(', ');
+        const isNestedBranch = localScope.scopePath.length > 0;
+        const issueLabel = isNestedBranch
+          ? `незакрытый подплан ${localScope.scopePath} (${localScope.done}/${localScope.total})`
+          : `незакрытый план (${localScope.done}/${localScope.total})`;
+        const summary = isNestedBranch
+          ? `⚙️ Система: В локальном плане ${localScope.scopePath} («${localScope.scopeTitle}») остались незавершённые шаги (${nudgeCandidates.length}) — продолжение работы`
+          : `⚙️ Система: В плане остались незавершённые шаги (${nudgeCandidates.length}) — продолжение работы`;
+        return {
+          shouldContinue: true,
+          guardrail: 'unfinished_plan_guard',
+          issueLabel,
+          summary,
+          nudgePrompt: renderPromptTemplate(
+            resolvePromptTemplate(promptTemplates, 'planGuardPrompt'),
+            { open_steps: openTitles },
+          ),
+        };
+      }
+    }
   }
 
   // Guardrail #4: Self-Check Guard — edited code without running verification when shell is enabled

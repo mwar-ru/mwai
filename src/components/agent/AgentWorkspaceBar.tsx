@@ -2147,6 +2147,7 @@ export function AgentSidePanel({
       (tier) =>
         `${tier.label}: ${tier.done + tier.skipped}/${tier.total} (${tier.percent}%)` +
         (tier.inProgress > 0 ? `, в работе: ${tier.inProgress}` : '') +
+        (tier.manualReview > 0 ? `, ручной контроль: ${tier.manualReview}` : '') +
         (tier.blocked > 0 ? `, блокеров: ${tier.blocked}` : ''),
     )
     .join('\n');
@@ -2158,7 +2159,7 @@ export function AgentSidePanel({
   const showInlineFilesGitignore =
     activeTab === 'files' && Boolean(onToggleShowGitignoredFiles) && panelWidth >= 360;
 
-  const showInlinePlanHistory = activeTab === 'plan' && panelWidth >= 300;
+  const showInlinePlanHistory = activeTab === 'plan' && panelWidth >= 290;
   const showInlinePlanJump =
     activeTab === 'plan' &&
     planViewMode === 'current' &&
@@ -2171,15 +2172,15 @@ export function AgentSidePanel({
     planHeaderState.expandableCount > 0 &&
     panelWidth >= 270;
   const showInlinePlanAutonomous =
-    activeTab === 'plan' && Boolean(onToggleAutonomousPlanExecution) && panelWidth >= 430;
+    activeTab === 'plan' && Boolean(onToggleAutonomousPlanExecution) && panelWidth >= 410;
   const showInlinePlanPercent =
-    activeTab === 'plan' && planHasProgress && planViewMode === 'current' && panelWidth >= 210;
+    activeTab === 'plan' && planHasProgress && planViewMode === 'current' && panelWidth >= 200;
 
   const showInlineArrows =
     activeTab === 'files'
       ? panelWidth >= 440
       : activeTab === 'plan'
-        ? panelWidth >= 470
+        ? panelWidth >= 500
         : panelWidth >= 340;
 
   const hasPlanOverflowItems =
@@ -2344,89 +2345,42 @@ export function AgentSidePanel({
     >
       {/* Single-line compact panel header */}
       <div
-        className="relative flex h-8 min-h-8 shrink-0 flex-nowrap items-center justify-between gap-1 overflow-x-clip border-b border-slate-300/70 px-2 text-[0.71875rem] font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100"
+        className={`relative flex shrink-0 flex-col overflow-x-clip border-b border-slate-300/70 text-[0.71875rem] font-semibold text-slate-800 dark:border-slate-800 dark:text-slate-100`}
         title={planHasProgress ? planProgressTooltip : undefined}
       >
-        {planHasProgress && planLevel1Tier && (
-          <>
-            {/* Subtle full-height Level 1 progress background wash */}
+        <div className="relative flex h-8 min-h-8 flex-nowrap items-center justify-between gap-1 px-2">
+          {planHasProgress && planLevel1Tier && (
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute inset-0 flex overflow-hidden"
+              className="pointer-events-none absolute inset-0 flex overflow-hidden opacity-65"
             >
               {(planLevel1Tier.donePct + planLevel1Tier.skippedPct) > 0 && (
                 <div
                   style={{ width: `${Math.min(100, planLevel1Tier.donePct + planLevel1Tier.skippedPct)}%` }}
-                  className="h-full bg-emerald-500/[0.08] transition-[width] duration-300 dark:bg-emerald-400/[0.11]"
+                  className="h-full bg-gradient-to-t from-emerald-500/[0.11] to-transparent transition-[width] duration-300 dark:from-emerald-400/[0.13]"
                 />
               )}
               {planLevel1Tier.inProgressPct > 0 && (
                 <div
                   style={{ width: `${Math.min(100, planLevel1Tier.inProgressPct)}%` }}
-                  className="h-full bg-sky-500/[0.08] transition-[width] duration-300 dark:bg-sky-400/[0.11]"
+                  className="h-full bg-gradient-to-t from-sky-500/[0.11] to-transparent transition-[width] duration-300 dark:from-sky-400/[0.13]"
+                />
+              )}
+              {planLevel1Tier.manualReviewPct > 0 && (
+                <div
+                  style={{ width: `${Math.min(100, planLevel1Tier.manualReviewPct)}%` }}
+                  className="h-full bg-gradient-to-t from-violet-500/[0.13] to-transparent transition-[width] duration-300 dark:from-violet-400/[0.16]"
                 />
               )}
               {planLevel1Tier.blockedPct > 0 && (
                 <div
                   style={{ width: `${Math.min(100, planLevel1Tier.blockedPct)}%` }}
-                  className="h-full bg-amber-500/[0.10] transition-[width] duration-300 dark:bg-amber-400/[0.13]"
+                  className="h-full bg-gradient-to-t from-amber-500/[0.12] to-transparent transition-[width] duration-300 dark:from-amber-400/[0.14]"
                 />
               )}
             </div>
-            {/* Ultra-thin stacked progress rail (1..3 levels) flush with header bottom border */}
-            <div
-              data-testid="plan-header-progress"
-              data-levels={planProgressLevels.length}
-              data-overall-percent={planProgressSummary.percent}
-              aria-label={`Прогресс плана: ${planProgressTooltip.replace(/\n/g, '; ')}`}
-              className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col gap-[1px]"
-            >
-              {planProgressLevels.map((tier) => {
-                const heightClass =
-                  tier.level === 1 ? 'h-[2px]' : 'h-[1.5px]';
-                const opacityClass =
-                  tier.level === 1
-                    ? 'opacity-95'
-                    : tier.level === 2
-                      ? 'opacity-80'
-                      : 'opacity-65';
-                return (
-                  <div
-                    key={tier.level}
-                    data-testid={`plan-header-progress-level-${tier.level}`}
-                    className={`flex w-full overflow-hidden bg-slate-400/15 dark:bg-slate-600/25 ${heightClass} ${opacityClass}`}
-                  >
-                    {tier.donePct > 0 && (
-                      <div
-                        style={{ width: `${tier.donePct}%` }}
-                        className="h-full bg-emerald-500 transition-[width] duration-300 dark:bg-emerald-400"
-                      />
-                    )}
-                    {tier.inProgressPct > 0 && (
-                      <div
-                        style={{ width: `${tier.inProgressPct}%` }}
-                        className="h-full bg-sky-500 transition-[width] duration-300 dark:bg-sky-400"
-                      />
-                    )}
-                    {tier.blockedPct > 0 && (
-                      <div
-                        style={{ width: `${tier.blockedPct}%` }}
-                        className="h-full bg-amber-500 transition-[width] duration-300 dark:bg-amber-400"
-                      />
-                    )}
-                    {tier.skippedPct > 0 && (
-                      <div
-                        style={{ width: `${tier.skippedPct}%` }}
-                        className="h-full bg-slate-400/75 transition-[width] duration-300 dark:bg-slate-500/75"
-                      />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </>
-        )}
-        <div className="relative z-[1] flex min-w-0 items-center gap-1.5">
+          )}
+          <div className="relative z-[1] flex min-w-0 items-center gap-1.5">
           {onChangePanePanel ? (
             <>
               <button
@@ -2524,41 +2478,42 @@ export function AgentSidePanel({
             </span>
           )}
           {activeTab === 'plan' && showInlinePlanHistory && (
-            <div className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-200/75 p-0.5 text-[0.625rem] font-medium dark:bg-slate-950/75">
-              <button
-                type="button"
-                data-testid="plan-tab-current"
-                aria-pressed={planViewMode === 'current'}
-                onClick={() => setPlanViewMode('current')}
-                title="Текущий план"
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors whitespace-nowrap ${
-                  planViewMode === 'current'
-                    ? 'mwai-accent-soft shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                }`}
-              >
-                <Layers className="h-2.5 w-2.5 shrink-0" />
-                {panelWidth >= 370 && <span>План</span>}
-              </button>
-              <button
-                type="button"
-                data-testid="plan-tab-history"
-                aria-pressed={planViewMode === 'history'}
-                onClick={() => setPlanViewMode('history')}
-                title={`История планов (${planHistoryCount})`}
-                className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition-colors whitespace-nowrap ${
-                  planViewMode === 'history'
-                    ? 'mwai-accent-soft shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
-                }`}
-              >
-                <History className="h-2.5 w-2.5 shrink-0" />
-                {panelWidth >= 370 && <span>История</span>}
-                <span className="font-mono text-[0.59375rem] opacity-75 tabular-nums">
-                  {planHistoryCount}
-                </span>
-              </button>
-            </div>
+            <>
+              <span
+                aria-hidden="true"
+                className="h-3.5 w-px shrink-0 bg-slate-300/80 dark:bg-slate-700/80"
+              />
+              {planViewMode === 'history' ? (
+                <button
+                  type="button"
+                  data-testid="plan-tab-current"
+                  aria-pressed={false}
+                  onClick={() => setPlanViewMode('current')}
+                  title="Вернуться к текущему плану"
+                  className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded px-1.5 text-[0.625rem] font-medium mwai-accent-soft transition-colors hover:opacity-90 whitespace-nowrap"
+                >
+                  <Layers className="h-3 w-3 shrink-0" />
+                  <span>К плану</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="plan-tab-history"
+                  aria-pressed={false}
+                  onClick={() => setPlanViewMode('history')}
+                  title={`История планов (${planHistoryCount})`}
+                  className="inline-flex h-[22px] shrink-0 items-center gap-1 rounded px-1.5 text-[0.625rem] font-medium text-slate-600 transition-colors hover:bg-slate-200/75 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/80 dark:hover:text-slate-100 whitespace-nowrap"
+                >
+                  <History className="h-3 w-3 shrink-0 opacity-80" />
+                  {panelWidth >= 340 && <span>История</span>}
+                  {planHistoryCount > 0 && (
+                    <span className="rounded bg-slate-500/15 px-1 font-mono text-[0.5625rem] leading-[1.3] opacity-85 tabular-nums dark:bg-slate-400/15">
+                      {planHistoryCount}
+                    </span>
+                  )}
+                </button>
+              )}
+            </>
           )}
           {showInlineFilesLayoutDropdown && (
             <div className="relative shrink-0">
@@ -2631,7 +2586,7 @@ export function AgentSidePanel({
                   : 'Прокрутить к текущему шагу и включить автоподскролл'
               }
               aria-label="К текущему шагу"
-              className={`rounded p-1 transition-colors ${
+              className={`inline-flex h-[22px] w-[22px] items-center justify-center rounded transition-colors ${
                 planHeaderState.followActiveStep
                   ? 'mwai-accent-soft'
                   : 'text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
@@ -2648,7 +2603,7 @@ export function AgentSidePanel({
               aria-pressed={planHeaderState.allExpanded}
               title={planHeaderState.allExpanded ? 'Свернуть все шаги' : 'Развернуть все шаги'}
               aria-label={planHeaderState.allExpanded ? 'Свернуть все' : 'Развернуть все'}
-              className="rounded p-1 text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+              className="inline-flex h-[22px] w-[22px] items-center justify-center rounded text-slate-600 transition-colors hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
             >
               {planHeaderState.allExpanded ? (
                 <ChevronsDownUp className="h-3 w-3" />
@@ -2663,15 +2618,19 @@ export function AgentSidePanel({
               data-testid="plan-autonomous-toggle"
               aria-pressed={autonomousPlanExecution}
               onClick={() => onToggleAutonomousPlanExecution(!autonomousPlanExecution)}
-              title={`Автоматически запускать следующий шаг плана через ${formatCountdownDuration(autonomousPlanDelaySec)} после завершения`}
-              className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors whitespace-nowrap ${
+              title={
                 autonomousPlanExecution
-                  ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 dark:border-emerald-400/40 dark:bg-emerald-500/18 dark:text-emerald-300'
-                  : 'border-slate-300/80 bg-white/70 text-slate-600 hover:bg-white dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:text-slate-200'
+                  ? `Автопереход между этапами включён: после завершения текущего локального плана агент перейдёт к следующему этапу через ${formatCountdownDuration(autonomousPlanDelaySec)}.`
+                  : 'Автопереход между этапами выключен: агент доведёт текущий локальный план до конца и остановится. Включите, чтобы сам переходил к следующим этапам глобального плана.'
+              }
+              className={`inline-flex h-[22px] items-center gap-1 rounded border px-1.5 text-[0.625rem] font-medium transition-colors whitespace-nowrap ${
+                autonomousPlanExecution
+                  ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:border-emerald-400/40 dark:bg-emerald-500/18 dark:text-emerald-300 dark:hover:bg-emerald-500/28'
+                  : 'border-slate-300/80 bg-white/70 text-slate-600 hover:bg-white hover:text-slate-900 dark:border-slate-700/80 dark:bg-slate-900/55 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100'
               }`}
             >
               <Timer className="h-2.5 w-2.5 shrink-0" />
-              <span>{autonomousPlanExecution ? 'Авто: вкл' : 'Авто'}</span>
+              <span>{autonomousPlanExecution ? 'Автопереход: вкл' : 'Автопереход'}</span>
             </button>
           )}
           {activeTab === 'files' && (
@@ -3453,7 +3412,7 @@ export function AgentSidePanel({
                       >
                         <span className="inline-flex items-center gap-1.5">
                           <Timer className="h-3 w-3" />
-                          <span>Автовыполнение</span>
+                          <span>Автопереход между этапами</span>
                         </span>
                         {autonomousPlanExecution && <Check className="h-3 w-3" />}
                       </button>
@@ -3474,6 +3433,9 @@ export function AgentSidePanel({
                               )}
                               {tier.inProgressPct > 0 && (
                                 <div style={{ width: `${tier.inProgressPct}%` }} className="h-full bg-sky-500 dark:bg-sky-400" />
+                              )}
+                              {tier.manualReviewPct > 0 && (
+                                <div style={{ width: `${tier.manualReviewPct}%` }} className="h-full bg-violet-500 dark:bg-violet-400" />
                               )}
                               {tier.blockedPct > 0 && (
                                 <div style={{ width: `${tier.blockedPct}%` }} className="h-full bg-amber-500 dark:bg-amber-400" />
@@ -3838,11 +3800,69 @@ export function AgentSidePanel({
             onClick={onClose}
             aria-label="Скрыть панель агента"
             title="Закрыть блок"
-            className="rounded p-1 text-slate-500 hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            className="inline-flex h-[22px] w-[22px] items-center justify-center rounded text-slate-500 transition-colors hover:bg-slate-200/80 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
           >
             <X className="h-3 w-3" />
           </button>
         </div>
+        </div>
+        {planHasProgress && planProgressLevels.length > 0 && (
+          <div
+            data-testid="plan-header-progress"
+            data-levels={planProgressLevels.length}
+            data-overall-percent={planProgressSummary.percent}
+            aria-label={`Прогресс плана: ${planProgressTooltip.replace(/\n/g, '; ')}`}
+            className="pointer-events-none flex w-full flex-col bg-slate-950/10 dark:bg-slate-950/35"
+          >
+            {planProgressLevels.map((tier) => {
+              const heightClass = tier.level === 1 ? 'h-[2px]' : 'h-[1.5px]';
+              const opacityClass =
+                tier.level === 1
+                  ? 'opacity-100'
+                  : tier.level === 2
+                    ? 'opacity-80'
+                    : 'opacity-65';
+              return (
+                <div
+                  key={tier.level}
+                  data-testid={`plan-header-progress-level-${tier.level}`}
+                  className={`flex w-full overflow-hidden bg-slate-400/15 dark:bg-slate-700/35 ${heightClass} ${opacityClass}`}
+                >
+                  {tier.donePct > 0 && (
+                    <div
+                      style={{ width: `${tier.donePct}%` }}
+                      className="h-full bg-emerald-500 transition-[width] duration-300 dark:bg-emerald-400"
+                    />
+                  )}
+                  {tier.inProgressPct > 0 && (
+                    <div
+                      style={{ width: `${tier.inProgressPct}%` }}
+                      className="h-full bg-sky-500 transition-[width] duration-300 dark:bg-sky-400"
+                    />
+                  )}
+                  {tier.manualReviewPct > 0 && (
+                    <div
+                      style={{ width: `${tier.manualReviewPct}%` }}
+                      className="h-full bg-violet-500 transition-[width] duration-300 dark:bg-violet-400"
+                    />
+                  )}
+                  {tier.blockedPct > 0 && (
+                    <div
+                      style={{ width: `${tier.blockedPct}%` }}
+                      className="h-full bg-amber-500 transition-[width] duration-300 dark:bg-amber-400"
+                    />
+                  )}
+                  {tier.skippedPct > 0 && (
+                    <div
+                      style={{ width: `${tier.skippedPct}%` }}
+                      className="h-full bg-slate-400/75 transition-[width] duration-300 dark:bg-slate-500/75"
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {activeTab === 'plan' && (

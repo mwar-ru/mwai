@@ -552,7 +552,14 @@ const ALLOWED_IMPLICIT_PLAN_UPDATE_KEYS = new Set([
   'substeps',
 ]);
 const ALLOWED_IMPLICIT_PLAN_SPLIT_KEYS = new Set(['step_id', 'substeps', 'note']);
-const VALID_PLAN_STEP_STATUSES = new Set(['pending', 'in_progress', 'done', 'skipped', 'blocked']);
+const VALID_PLAN_STEP_STATUSES = new Set([
+  'pending',
+  'in_progress',
+  'done',
+  'skipped',
+  'blocked',
+  'manual_review',
+]);
 
 /**
  * Recovers unambiguous bare payload-only plan tool calls emitted without a `{name, args}` wrapper

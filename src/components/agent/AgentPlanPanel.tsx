@@ -29,6 +29,7 @@ import {
   Timer,
   Trash2,
   User,
+  UserCheck,
 } from 'lucide-react';
 import type {
   PlanQuestionAnswer,
@@ -91,6 +92,7 @@ const NEXT_STATUS_CYCLE: Record<PlanStepStatus, PlanStepStatus> = {
   in_progress: 'done',
   done: 'pending',
   blocked: 'in_progress',
+  manual_review: 'done',
   skipped: 'pending',
 };
 
@@ -109,6 +111,8 @@ function StepStatusIcon({
       return (
         <Loader2 className={`${sizeClass} shrink-0 animate-spin text-sky-600 dark:text-sky-400`} />
       );
+    case 'manual_review':
+      return <UserCheck className={`${sizeClass} shrink-0 text-violet-600 dark:text-violet-400`} />;
     case 'blocked':
       return <AlertCircle className={`${sizeClass} shrink-0 text-amber-600 dark:text-amber-400`} />;
     case 'skipped':
@@ -123,6 +127,7 @@ const STATUS_LABEL: Record<PlanStepStatus, string> = {
   in_progress: 'В работе',
   done: 'Готово',
   blocked: 'Блокер',
+  manual_review: 'Ручной контроль',
   skipped: 'Пропущен',
 };
 
@@ -620,22 +625,22 @@ export function AgentPlanPanel({
             onClick={() => onToggleAutonomousEnabled(!autonomousEnabled)}
             title={
               autonomousEnabled
-                ? `Автономное выполнение включено (${autonomousDelaySec === 0 ? 'без отсрочки' : `пауза ${formatCountdownDuration(autonomousDelaySec)}`}). Нажмите, чтобы выключить.`
-                : 'Автономное выполнение выключено. Нажмите, чтобы агент сам переходил к следующим этапам плана.'
+                ? `Автопереход между этапами включён (${autonomousDelaySec === 0 ? 'без отсрочки' : `пауза ${formatCountdownDuration(autonomousDelaySec)}`}). После локального плана агент перейдёт к следующему этапу.`
+                : 'Автопереход между этапами выключен: агент завершит текущий локальный план и остановится. Нажмите, чтобы сам переходил к следующим этапам.'
             }
             aria-pressed={autonomousEnabled}
             className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.625rem] font-medium whitespace-nowrap transition-colors tabular-nums ${
               autonomousEnabled
-                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-300'
-                : 'border-slate-300/80 bg-white/60 text-slate-500 hover:text-slate-800 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:text-slate-200'
+                ? 'border-emerald-500/45 bg-emerald-500/12 text-emerald-700 hover:bg-emerald-500/20 dark:border-emerald-500/40 dark:text-emerald-300 dark:hover:bg-emerald-500/25'
+                : 'border-slate-300/80 bg-white/60 text-slate-500 hover:bg-white hover:text-slate-800 dark:border-slate-700/80 dark:bg-slate-900/60 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
             }`}
           >
             <Timer className="h-3 w-3" />
             {autonomousEnabled
               ? autonomousDelaySec === 0
-                ? 'Авто: сразу'
-                : `Авто: ${formatCountdownDuration(autonomousDelaySec)}`
-              : 'Авто: выкл'}
+                ? 'Автопереход: сразу'
+                : `Автопереход: ${formatCountdownDuration(autonomousDelaySec)}`
+              : 'Автопереход: выкл'}
           </button>
         )}
       </div>
@@ -1004,6 +1009,13 @@ export function AgentPlanPanel({
               onSelect: () => onUpdateStepStatus(step.id, 'in_progress'),
             },
             {
+              id: 'step-manual-review',
+              label: 'Требуется ручной контроль',
+              icon: <UserCheck className="h-3.5 w-3.5" />,
+              disabled: step.status === 'manual_review',
+              onSelect: () => onUpdateStepStatus(step.id, 'manual_review'),
+            },
+            {
               id: 'step-pending',
               label: 'Вернуть в «Ожидает»',
               icon: <Circle className="h-3.5 w-3.5" />,
@@ -1037,13 +1049,15 @@ export function AgentPlanPanel({
         } ${
           isActiveTarget && isAgentRunning
             ? 'border-sky-500/80 bg-sky-50/75 ring-1 ring-sky-500/25 dark:border-sky-400/70 dark:bg-sky-950/35'
-            : step.status === 'in_progress'
-              ? 'border-sky-400/70 bg-sky-50/55 dark:border-sky-500/50 dark:bg-sky-950/25'
-              : step.status === 'blocked'
-                ? 'border-amber-400/70 bg-amber-50/55 dark:border-amber-500/45 dark:bg-amber-950/25'
-                : depth > 0
-                  ? 'border-slate-300/60 bg-slate-50/60 dark:border-slate-800/80 dark:bg-slate-950/40'
-                  : 'border-slate-300/70 bg-white/55 dark:border-slate-800 dark:bg-slate-900/45'
+            : step.status === 'manual_review'
+              ? 'border-violet-400/75 bg-violet-50/60 dark:border-violet-500/55 dark:bg-violet-950/30'
+              : step.status === 'in_progress'
+                ? 'border-sky-400/70 bg-sky-50/55 dark:border-sky-500/50 dark:bg-sky-950/25'
+                : step.status === 'blocked'
+                  ? 'border-amber-400/70 bg-amber-50/55 dark:border-amber-500/45 dark:bg-amber-950/25'
+                  : depth > 0
+                    ? 'border-slate-300/60 bg-slate-50/60 dark:border-slate-800/80 dark:bg-slate-950/40'
+                    : 'border-slate-300/70 bg-white/55 dark:border-slate-800 dark:bg-slate-900/45'
         }`}
       >
         {/* Compact primary row */}
@@ -1219,6 +1233,30 @@ export function AgentPlanPanel({
               </div>
             </div>
 
+            {step.status === 'manual_review' && (
+              <div
+                data-testid={`plan-step-manual-badge-${step.id}`}
+                className="mt-1 flex flex-wrap items-center gap-1.5"
+              >
+                <span className="inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-500/12 px-1.5 py-0.5 text-[0.59375rem] font-medium text-violet-700 dark:border-violet-400/40 dark:bg-violet-500/20 dark:text-violet-300">
+                  <UserCheck className="h-2.5 w-2.5 shrink-0" />
+                  Требуется ручной контроль пользователя
+                </span>
+                {childCountTotal === 0 && (
+                  <button
+                    type="button"
+                    data-testid={`plan-step-confirm-manual-${step.id}`}
+                    onClick={() => onUpdateStepStatus(step.id, 'done')}
+                    title="Подтвердить ручную проверку и отметить готовым"
+                    className="inline-flex items-center gap-1 rounded border border-emerald-500/45 bg-emerald-500/12 px-1.5 py-0.5 text-[0.59375rem] font-semibold text-emerald-700 transition-colors hover:bg-emerald-500/22 dark:border-emerald-400/40 dark:text-emerald-300"
+                  >
+                    <Check className="h-2.5 w-2.5 shrink-0" />
+                    Проверено
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Expanded details: goal, recursive children, legacy substeps, report, AI note, comments, inline forms */}
             {isExpanded && (
               <div
@@ -1253,7 +1291,9 @@ export function AgentPlanPanel({
                         className={`flex items-start gap-1.5 rounded-md px-1.5 py-1 ${
                           activeNodeId === sub.id && isAgentRunning
                             ? 'bg-sky-500/15 ring-1 ring-sky-500/30'
-                            : 'bg-slate-100/75 dark:bg-slate-950/45'
+                            : sub.status === 'manual_review'
+                              ? 'border border-violet-400/50 bg-violet-50/55 dark:border-violet-500/40 dark:bg-violet-950/25'
+                              : 'bg-slate-100/75 dark:bg-slate-950/45'
                         }`}
                       >
                         <button
@@ -1284,6 +1324,22 @@ export function AgentPlanPanel({
                             </span>
                             {sub.title}
                           </div>
+                          {sub.status === 'manual_review' && (
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                              <span className="inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-500/12 px-1 py-0.5 text-[0.5625rem] font-medium text-violet-700 dark:border-violet-400/40 dark:bg-violet-500/20 dark:text-violet-300">
+                                <UserCheck className="h-2.5 w-2.5 shrink-0" />
+                                Ручной контроль
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onUpdateSubStepStatus?.(step.id, sub.id, 'done')}
+                                className="inline-flex items-center gap-0.5 rounded border border-emerald-500/45 bg-emerald-500/12 px-1 py-0.5 text-[0.5625rem] font-semibold text-emerald-700 hover:bg-emerald-500/22 dark:border-emerald-400/40 dark:text-emerald-300"
+                              >
+                                <Check className="h-2.5 w-2.5 shrink-0" />
+                                Проверено
+                              </button>
+                            </div>
+                          )}
                           {sub.aiNote && (
                             <div className="mt-0.5 text-[0.65625rem] leading-snug text-slate-500 dark:text-slate-400">
                               {sub.aiNote}

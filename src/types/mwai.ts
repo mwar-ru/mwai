@@ -227,7 +227,13 @@ export interface ProjectAccessPermissions {
   installDependencies: PermissionDecisionLevel;
 }
 
-export type PlanStepStatus = 'pending' | 'in_progress' | 'done' | 'blocked' | 'skipped';
+export type PlanStepStatus =
+  | 'pending'
+  | 'in_progress'
+  | 'done'
+  | 'blocked'
+  | 'manual_review'
+  | 'skipped';
 
 export interface PlanComment {
   id: string;

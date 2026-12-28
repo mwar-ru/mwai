@@ -974,7 +974,9 @@ export function formatPlanMarkdown(projectName: string, plan: ProjectTaskPlan | 
         ? '[-]'
         : status === 'blocked'
           ? '[!]'
-          : '[ ]';
+          : status === 'manual_review'
+            ? '[?]'
+            : '[ ]';
 
   const lines: string[] = [
     `# ${plan.title || `План: ${projectName}`}`,

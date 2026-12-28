@@ -84,6 +84,7 @@ interface MessageFeedProps {
   onDeleteMessage: (msgId: string) => void;
   onContinueFromInterrupt: (msgId: string) => void;
   canContinueAgentTask?: boolean;
+  agentPauseReason?: 'step_limit' | 'supervisor';
   onContinueAgentTask?: () => void;
   onReplaceSource?: (filename: string, code: string) => void;
   onOpenExternalUrl?: (url: string) => void;
@@ -179,6 +180,7 @@ export function MessageFeed({
   onDeleteMessage,
   onContinueFromInterrupt,
   canContinueAgentTask = false,
+  agentPauseReason = 'step_limit',
   onContinueAgentTask,
   onReplaceSource,
   onOpenExternalUrl,
@@ -1835,7 +1837,9 @@ export function MessageFeed({
           {!isStreaming && canContinueAgentTask && onContinueAgentTask && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-400/60 bg-amber-100/60 px-4 py-2.5 text-xs dark:border-amber-500/40 dark:bg-amber-950/35 mwai-anim-msg-enter">
               <span className="text-amber-900 dark:text-amber-200">
-                Агент приостановился на лимите шагов. Можно продолжить выполнение с текущего контекста.
+                {agentPauseReason === 'supervisor'
+                  ? 'Агент приостановлен супервизором (защита от цикла без инструментов). Можно продолжить выполнение с текущего контекста.'
+                  : 'Агент приостановился на лимите шагов. Можно продолжить выполнение с текущего контекста.'}
               </span>
               <button
                 type="button"
@@ -1954,7 +1958,7 @@ export function MessageFeed({
                 <Timer className="mt-0.5 h-4 w-4 shrink-0 animate-pulse text-sky-600 dark:text-sky-400" />
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5 font-semibold text-sky-950 dark:text-sky-100">
-                    <span>Автономное продолжение плана</span>
+                    <span>Автопереход к следующему этапу</span>
                     <span
                       data-testid="autonomous-countdown-timer"
                       className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-[0.6875rem] text-sky-800 dark:text-sky-200 tabular-nums"

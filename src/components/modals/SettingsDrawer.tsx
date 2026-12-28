@@ -4293,13 +4293,14 @@ export function SettingsDrawer({
                     <div>
                       <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
                         <Timer className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-                        Автономное выполнение плана
+                        Автопереход между этапами плана
                       </div>
                       <div className="mt-0.5 text-[0.6875rem] text-slate-500 dark:text-slate-400">
-                        Когда включено, после завершения текущего этапа или подплана агент не
-                        останавливается, а запускает следующий этап глобального плана через
-                        заданную паузу (в ленте чата появится таймер с кнопками «Остановить» и
-                        «Продолжить»). По умолчанию выключено.
+                        Текущий локальный подплан (например, 1.1.1–1.1.3) агент всегда доводит до
+                        конца сам, а затем останавливается. Когда включён автопереход, после
+                        завершения этапа запускается следующий этап глобального плана через заданную
+                        паузу (в ленте чата появится таймер с кнопками «Остановить» и «Продолжить»).
+                        По умолчанию выключено.
                       </div>
                     </div>
                     <label className="inline-flex shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-slate-200 bg-white/80 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">

@@ -246,10 +246,13 @@ import {
   deserializeProjectPlanStorage,
   findNextAutonomousPlanStep,
   formatUserCommentDirective,
+  getLocalPlanScopeProgress,
   getUnreadUserPlanComments,
   reconcileStaleLeadingInProgressSteps,
   removePlanFromHistory,
   removePlanStep,
+  resolveLocalPlanScopeId,
+  resolvePlanBranchIdFromRef,
   serializeProjectPlanStorage,
   splitPlanStep,
   submitPlanQuestionnaireAnswers,
@@ -1316,6 +1319,9 @@ export default function App() {
   };
   const [agentLimitReachedByProject, setAgentLimitReachedByProject] = useState<
     Record<string, boolean>
+  >({});
+  const [agentPauseReasonByProject, setAgentPauseReasonByProject] = useState<
+    Record<string, 'step_limit' | 'supervisor'>
   >({});
   const [autonomousCountdownByProject, setAutonomousCountdownByProject] = useState<
     Record<string, AutonomousPlanCountdown>
@@ -4288,6 +4294,7 @@ export default function App() {
   const scheduleAutonomousPlanContinuation = (
     projectId: string,
     explicitPlan?: ProjectTaskPlan | null,
+    completedStageTitle?: string,
   ) => {
     if (!settingsRef.current.autonomousPlanExecution) return;
     const curProj = projectsRef.current.find((p) => p.id === projectId);
@@ -4306,7 +4313,7 @@ export default function App() {
       appendLog(
         'info',
         'agent::plan',
-        `Автономный переход к следующему этапу ${nextAutoStep.pathLabel}: ${nextAutoStep.title} (без отсрочки)`,
+        `Автопереход к следующему этапу ${nextAutoStep.pathLabel}: ${nextAutoStep.title} (без отсрочки)`,
       );
       window.setTimeout(() => {
         launchAutonomousPlanContinuationRef.current(projectId);
@@ -4321,6 +4328,7 @@ export default function App() {
       nextStepId: nextAutoStep.stepId,
       nextStepTitle: nextAutoStep.title,
       nextStepPath: nextAutoStep.pathLabel,
+      ...(completedStageTitle ? { completedStageTitle } : {}),
       totalSec: delaySec,
       remainingSec: delaySec,
       startedAt: Date.now(),
@@ -4332,7 +4340,7 @@ export default function App() {
     appendLog(
       'info',
       'agent::plan',
-      `Запланирован автономный переход к этапу ${nextAutoStep.pathLabel} («${nextAutoStep.title}») через ${delaySec} с`,
+      `Запланирован автопереход к этапу ${nextAutoStep.pathLabel} («${nextAutoStep.title}») через ${delaySec} с`,
     );
   };
 
@@ -4346,8 +4354,8 @@ export default function App() {
     }
     showToast(
       enabled
-        ? 'Автономное выполнение плана включено'
-        : 'Автономное выполнение плана выключено',
+        ? 'Автопереход между этапами плана включён'
+        : 'Автопереход между этапами плана выключен',
     );
   };
 
@@ -9475,6 +9483,12 @@ export default function App() {
     let maxSteps = resolveAgentStepBudget(settingsRef.current.maxAgentSteps, isUnlimited);
 
     setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: false }));
+    setAgentPauseReasonByProject((prev) => {
+      if (!(scopeId in prev)) return prev;
+      const next = { ...prev };
+      delete next[scopeId];
+      return next;
+    });
 
     let truncatedRetries = 0;
     let repetitionRecoveries = 0;
@@ -9491,6 +9505,10 @@ export default function App() {
     let emittedTriggerInRun = false;
     const emittedCiOutcomeKeysInRun = new Set<string>();
     const supervisorHistory: SupervisorHistoryEntry[] = [];
+    let lockedLocalPlanId: string | null = targetProject.plan?.id ?? null;
+    let lockedLocalPlanScopeId: string | null = targetProject.plan
+      ? resolveLocalPlanScopeId(targetProject.plan)
+      : null;
     const runToolOutcomes: string[] = [];
     const runErrorsAndGuardrails: string[] = [];
     const readOnlyCache = new Map<string, AgentToolExecutionResult>();
@@ -10308,12 +10326,21 @@ export default function App() {
 
         const currentProjForGuard =
           projectsRef.current.find((p) => p.id === scopeId) || freshProj;
+        if (currentProjForGuard.plan) {
+          if (currentProjForGuard.plan.id !== lockedLocalPlanId) {
+            lockedLocalPlanId = currentProjForGuard.plan.id;
+            lockedLocalPlanScopeId = resolveLocalPlanScopeId(currentProjForGuard.plan);
+          } else if (!lockedLocalPlanScopeId) {
+            lockedLocalPlanScopeId = resolveLocalPlanScopeId(currentProjForGuard.plan);
+          }
+        }
         const nudge = evaluateNoToolResponse({
           visibleText: cleanVisible,
           rawContent: snap.content,
           reasoning: parsed.thinking || snap.reasoning,
           policy: currentProjForGuard.policy,
           plan: currentProjForGuard.plan,
+          localPlanScopeId: lockedLocalPlanScopeId,
           history: supervisorHistory,
           allowLocalShellTool:
             settingsRef.current.allowLocalShellTool ||
@@ -10321,7 +10348,7 @@ export default function App() {
           nudgesUsed: consecutiveNoToolNudges,
           maxNudges: 6,
           totalNudgesUsed: totalNoToolNudges,
-          maxTotalNudges: 24,
+          maxTotalNudges: isUnlimited ? Number.POSITIVE_INFINITY : 24,
           promptTemplates: settingsRef.current.promptTemplates,
         });
 
@@ -10333,11 +10360,10 @@ export default function App() {
                   thinking: parsed.thinking || m.thinking,
                   rawContent: snap.content || m.rawContent,
                   content: cleanVisible,
-                  interrupted: nudge.escalatedStop ? true : m.interrupted,
                   stepIssueLabel: nudge.shouldContinue
                     ? nudge.issueLabel
                     : nudge.escalatedStop
-                      ? 'пауза супервизора: слишком много шагов без инструментов'
+                      ? nudge.issueLabel || 'пауза супервизора: слишком много шагов без инструментов'
                       : m.stepIssueLabel,
                 }
               : m,
@@ -10415,10 +10441,11 @@ export default function App() {
             continue;
           }
           setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: true }));
+          setAgentPauseReasonByProject((prev) => ({ ...prev, [scopeId]: 'supervisor' }));
           appendLog(
             'warn',
             'agent::supervisor',
-            `Пауза супервизора на шаге ${stepNumber}: исчерпан бюджет подталкиваний без инструментов (${consecutiveNoToolNudges}/${totalNoToolNudges})`,
+            `Пауза супервизора на шаге ${stepNumber}: ${nudge.issueLabel || `подталкиваний без инструментов: ${consecutiveNoToolNudges}/${totalNoToolNudges}`}`,
           );
           showToast('Агент остановлен супервизором — нажмите «Продолжить выполнение» или отправьте уточнение');
           break;
@@ -10485,7 +10512,20 @@ export default function App() {
           });
         }
         if (!hasPendingApprovals) {
-          scheduleAutonomousPlanContinuation(scopeId, finalizedPlanForAutonomous);
+          const completedScope = finalizedPlanForAutonomous
+            ? getLocalPlanScopeProgress(finalizedPlanForAutonomous, lockedLocalPlanScopeId)
+            : null;
+          const completedStageTitle =
+            completedScope &&
+            completedScope.openCount === 0 &&
+            completedScope.scopePath.length > 0
+              ? `${completedScope.scopePath}: ${completedScope.scopeTitle}`
+              : undefined;
+          scheduleAutonomousPlanContinuation(
+            scopeId,
+            finalizedPlanForAutonomous,
+            completedStageTitle,
+          );
         }
         break;
       }
@@ -10801,6 +10841,22 @@ export default function App() {
                 : p;
             projectsRef.current = projectsRef.current.map(applyPlanPatch);
             setProjects((prev) => prev.map(applyPlanPatch));
+            if (archivedPrev || nextPlan.id !== lockedLocalPlanId) {
+              lockedLocalPlanId = nextPlan.id;
+              lockedLocalPlanScopeId = resolveLocalPlanScopeId(nextPlan);
+            } else if (tc.name === 'plan_create' && typeof tc.args.parent_step_id === 'string') {
+              const nestedBranchId = resolvePlanBranchIdFromRef(nextPlan, tc.args.parent_step_id);
+              if (nestedBranchId) {
+                lockedLocalPlanScopeId = nestedBranchId;
+              }
+            } else if (tc.name === 'plan_split_step' && typeof tc.args.step_id === 'string') {
+              const splitBranchId = resolvePlanBranchIdFromRef(nextPlan, tc.args.step_id);
+              if (splitBranchId) {
+                lockedLocalPlanScopeId = splitBranchId;
+              }
+            } else if (!lockedLocalPlanScopeId) {
+              lockedLocalPlanScopeId = resolveLocalPlanScopeId(nextPlan);
+            }
             if (planOutcome.pauseForQuestionnaire && nextPlan.questionnaire) {
               const q = nextPlan.questionnaire;
               pauseRunForQuestionnaire = true;
@@ -12109,6 +12165,7 @@ export default function App() {
 
     if (!stoppedByUser && !hadFatalError && !completedCleanly) {
       setAgentLimitReachedByProject((prev) => ({ ...prev, [scopeId]: true }));
+      setAgentPauseReasonByProject((prev) => ({ ...prev, [scopeId]: 'step_limit' }));
       appendLog(
         'warn',
         'agent::loop',
@@ -12135,6 +12192,12 @@ export default function App() {
       'Продолжай выполнение поставленной задачи с места остановки. Учитывай уже прочитанные файлы, активный план и выполненные шаги из истории выше и доведи задачу до полного завершения.';
 
     setAgentLimitReachedByProject((prev) => ({ ...prev, [targetProject.id]: false }));
+    setAgentPauseReasonByProject((prev) => {
+      if (!(targetProject.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[targetProject.id];
+      return next;
+    });
 
     if (isTauriRuntime()) {
       const agentSystemPrompt = buildFreshAgentSystemPrompt(targetProject);
@@ -18655,6 +18718,7 @@ export default function App() {
                           onDeleteMessage={handleDeleteMessage}
                           onContinueFromInterrupt={handleContinueFromInterrupt}
                           canContinueAgentTask={Boolean(agentLimitReachedByProject[activeProject.id])}
+                          agentPauseReason={agentPauseReasonByProject[activeProject.id]}
                           onContinueAgentTask={handleContinueAgentTask}
                           findOpen={findOpen}
                           findFocusNonce={feedFindFocusNonce}
@@ -18983,6 +19047,7 @@ export default function App() {
                     canContinueAgentTask={
                       mode === 'agent' && Boolean(agentLimitReachedByProject[activeProject.id])
                     }
+                    agentPauseReason={agentPauseReasonByProject[activeProject.id]}
                     onContinueAgentTask={handleContinueAgentTask}
                     findOpen={findOpen}
                     findFocusNonce={feedFindFocusNonce}

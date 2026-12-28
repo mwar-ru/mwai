@@ -18,6 +18,7 @@ export interface PlanProgressSummary {
   done: number;
   inProgress: number;
   blocked: number;
+  manualReview: number;
   pending: number;
   skipped: number;
   openCount: number;
@@ -82,6 +83,7 @@ const VALID_STATUSES = new Set<PlanStepStatus>([
   'in_progress',
   'done',
   'blocked',
+  'manual_review',
   'skipped',
 ]);
 
@@ -90,6 +92,18 @@ export function normalizePlanStatus(raw: unknown): PlanStepStatus {
   if (s === 'completed' || s === 'complete' || s === 'ok') return 'done';
   if (s === 'active' || s === 'working' || s === 'running') return 'in_progress';
   if (s === 'error' || s === 'failed' || s === 'retry') return 'blocked';
+  if (
+    s === 'manual' ||
+    s === 'manual_check' ||
+    s === 'manual-review' ||
+    s === 'human_review' ||
+    s === 'user_review' ||
+    s === 'awaiting_user' ||
+    s === 'needs_review' ||
+    s === 'review'
+  ) {
+    return 'manual_review';
+  }
   if (s === 'cancelled' || s === 'canceled') return 'skipped';
   if (VALID_STATUSES.has(s as PlanStepStatus)) return s as PlanStepStatus;
   return 'pending';
@@ -151,7 +165,13 @@ function deriveParentStatusFromSubsteps(
   if (substeps.some((s) => s.status === 'blocked')) {
     return 'blocked';
   }
-  if (substeps.some((s) => s.status === 'in_progress' || s.status === 'done')) {
+  if (substeps.some((s) => s.status === 'in_progress')) {
+    return 'in_progress';
+  }
+  if (substeps.some((s) => s.status === 'manual_review')) {
+    return 'manual_review';
+  }
+  if (substeps.some((s) => s.status === 'done')) {
     return 'in_progress';
   }
   return 'pending';
@@ -192,7 +212,13 @@ function deriveParentStatusFromChildren(
   if (children.some((s) => s.status === 'blocked')) {
     return 'blocked';
   }
-  if (children.some((s) => s.status === 'in_progress' || s.status === 'done')) {
+  if (children.some((s) => s.status === 'in_progress')) {
+    return 'in_progress';
+  }
+  if (children.some((s) => s.status === 'manual_review')) {
+    return 'manual_review';
+  }
+  if (children.some((s) => s.status === 'done')) {
     return 'in_progress';
   }
   return 'pending';
@@ -1570,6 +1596,7 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
       done: 0,
       inProgress: 0,
       blocked: 0,
+      manualReview: 0,
       pending: 0,
       skipped: 0,
       openCount: 0,
@@ -1584,6 +1611,7 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
   let done = 0;
   let inProgress = 0;
   let blocked = 0;
+  let manualReview = 0;
   let pending = 0;
   let skipped = 0;
   let substepsTotal = 0;
@@ -1616,13 +1644,14 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
     if (s.status === 'done') done += 1;
     else if (s.status === 'in_progress') inProgress += 1;
     else if (s.status === 'blocked') blocked += 1;
+    else if (s.status === 'manual_review') manualReview += 1;
     else if (s.status === 'skipped') skipped += 1;
     else pending += 1;
   }
   walkNested(plan.steps, 1);
 
   const total = plan.steps.length;
-  const openCount = pending + inProgress + blocked;
+  const openCount = pending + inProgress + blocked + manualReview;
   const closed = done + skipped;
   const percent = total > 0 ? Math.round((closed / total) * 100) : 0;
   return {
@@ -1630,6 +1659,7 @@ export function summarizePlanProgress(plan?: ProjectTaskPlan | null): PlanProgre
     done,
     inProgress,
     blocked,
+    manualReview,
     pending,
     skipped,
     openCount,
@@ -1649,12 +1679,14 @@ export interface PlanProgressLevelTier {
   done: number;
   inProgress: number;
   blocked: number;
+  manualReview: number;
   skipped: number;
   pending: number;
   percent: number;
   donePct: number;
   inProgressPct: number;
   blockedPct: number;
+  manualReviewPct: number;
   skippedPct: number;
 }
 
@@ -1679,12 +1711,13 @@ export function summarizePlanProgressByDepth(
     done: number;
     inProgress: number;
     blocked: number;
+    manualReview: number;
     skipped: number;
     pending: number;
   }> = {
-    1: { total: 0, done: 0, inProgress: 0, blocked: 0, skipped: 0, pending: 0 },
-    2: { total: 0, done: 0, inProgress: 0, blocked: 0, skipped: 0, pending: 0 },
-    3: { total: 0, done: 0, inProgress: 0, blocked: 0, skipped: 0, pending: 0 },
+    1: { total: 0, done: 0, inProgress: 0, blocked: 0, manualReview: 0, skipped: 0, pending: 0 },
+    2: { total: 0, done: 0, inProgress: 0, blocked: 0, manualReview: 0, skipped: 0, pending: 0 },
+    3: { total: 0, done: 0, inProgress: 0, blocked: 0, manualReview: 0, skipped: 0, pending: 0 },
   };
 
   const clampLevel = (depth: number): 1 | 2 | 3 => {
@@ -1698,6 +1731,7 @@ export function summarizePlanProgressByDepth(
     if (status === 'done') b.done += 1;
     else if (status === 'in_progress') b.inProgress += 1;
     else if (status === 'blocked') b.blocked += 1;
+    else if (status === 'manual_review') b.manualReview += 1;
     else if (status === 'skipped') b.skipped += 1;
     else b.pending += 1;
   };
@@ -1734,6 +1768,7 @@ export function summarizePlanProgressByDepth(
       donePct: (b.done / b.total) * 100,
       inProgressPct: (b.inProgress / b.total) * 100,
       blockedPct: (b.blocked / b.total) * 100,
+      manualReviewPct: (b.manualReview / b.total) * 100,
       skippedPct: (b.skipped / b.total) * 100,
     });
   }
@@ -1742,6 +1777,7 @@ export function summarizePlanProgressByDepth(
 
 function pickActiveIndex<T extends { status: PlanStepStatus }>(items: T[]): number {
   let idx = items.findIndex((s) => s.status === 'in_progress');
+  if (idx === -1) idx = items.findIndex((s) => s.status === 'manual_review');
   if (idx === -1) idx = items.findIndex((s) => s.status === 'pending');
   if (idx === -1) idx = items.findIndex((s) => s.status === 'blocked');
   return idx;
@@ -1831,6 +1867,7 @@ export function formatPlanForPrompt(plan?: ProjectTaskPlan | null, policy?: Agen
     in_progress: '[~]',
     done: '[x]',
     blocked: '[!]',
+    manual_review: '[? ручной контроль]',
     skipped: '[-]',
   };
   const planKind = plan.isGlobal || hasNestedPlanTree(plan) ? 'Глобальный план (дерево)' : 'Активный план';
@@ -1935,7 +1972,11 @@ export function reconcileStaleLeadingInProgressSteps(
     return { plan: maybeAttachCompletionReports(plan, nowIso), reconciledIds: [] };
   }
   const openSteps = plan.steps.filter(
-    (s) => s.status === 'pending' || s.status === 'in_progress' || s.status === 'blocked',
+    (s) =>
+      s.status === 'pending' ||
+      s.status === 'in_progress' ||
+      s.status === 'blocked' ||
+      s.status === 'manual_review',
   );
   if (openSteps.length === 0) {
     return { plan: maybeAttachCompletionReports(plan, nowIso), reconciledIds: [] };
@@ -2676,7 +2717,7 @@ export function findNextAutonomousPlanStep(
     for (let idx = 0; idx < nodes.length; idx++) {
       const node = nodes[idx];
       if (node.status === 'done' || node.status === 'skipped') continue;
-      if (node.status === 'blocked') return null;
+      if (node.status === 'blocked' || node.status === 'manual_review') return null;
       const nextPath = [...pathParts, String(idx + 1)];
       if (node.children && node.children.length > 0) {
         const nested = search(node.children, [...ancestors, node.title], nextPath, depth + 1);
@@ -2889,4 +2930,228 @@ export function autoAdvancePlanOnWorkActivity(
   return unblockPlanStepsForExecution(plan, { activateFirstPending: true, nowIso });
 }
 
+export const ROOT_LOCAL_PLAN_SCOPE_ID = '__root__';
 
+export interface LocalPlanScopeProgress {
+  scopeId: string;
+  scopeTitle: string;
+  scopePath: string;
+  total: number;
+  done: number;
+  skipped: number;
+  blocked: number;
+  manualReview: number;
+  inProgress: number;
+  openCount: number;
+  openSteps: PlanStep[];
+  allOpenBlocked: boolean;
+  allOpenManualReview: boolean;
+  nextOpenIsManualReview: boolean;
+}
+
+function findStepNodeAndPath(
+  nodes: PlanStep[],
+  ref: string,
+  pathParts: string[] = [],
+): { node: PlanStep; pathLabel: string } | null {
+  const needle = ref.trim();
+  if (!needle) return null;
+  for (let idx = 0; idx < nodes.length; idx++) {
+    const node = nodes[idx];
+    const nextPath = [...pathParts, String(idx + 1)];
+    const pathLabel = nextPath.join('.');
+    if (node.id === needle || pathLabel === needle) {
+      return { node, pathLabel };
+    }
+    if (node.children && node.children.length > 0) {
+      const found = findStepNodeAndPath(node.children, needle, nextPath);
+      if (found) return found;
+    }
+  }
+  return null;
+}
+
+function isOpenPlanStatus(status: PlanStepStatus): boolean {
+  return (
+    status === 'pending' ||
+    status === 'in_progress' ||
+    status === 'blocked' ||
+    status === 'manual_review'
+  );
+}
+
+function isNodeEffectivelyOpen(node: PlanStep): boolean {
+  if (node.children && node.children.length > 0) {
+    return node.children.some(isNodeEffectivelyOpen);
+  }
+  return isOpenPlanStatus(node.status);
+}
+
+/**
+ * Resolves a raw step ID or dotted path (e.g. "step-2" or "1.1") to its canonical PlanStep.id
+ * if that node exists in the plan and currently holds nested children (a local plan branch).
+ */
+export function resolvePlanBranchIdFromRef(
+  plan: ProjectTaskPlan | null | undefined,
+  rawRef: string | null | undefined,
+): string | null {
+  if (!plan || !rawRef) return null;
+  const trimmed = rawRef.trim();
+  if (!trimmed) return null;
+  if (trimmed === ROOT_LOCAL_PLAN_SCOPE_ID) return ROOT_LOCAL_PLAN_SCOPE_ID;
+  const found = findStepNodeAndPath(plan.steps, trimmed);
+  if (found && found.node.children && found.node.children.length > 0) {
+    return found.node.id;
+  }
+  return null;
+}
+
+/**
+ * Finds the deepest enclosing local branch for the currently active (in_progress)
+ * or next open (pending/blocked/manual_review) leaf step in the plan tree.
+ * - For flat plans ([1, 2, 3]), returns ROOT_LOCAL_PLAN_SCOPE_ID.
+ * - For nested plans (1 -> 1.1 -> [1.1.1, 1.1.2, 1.1.3]), returns 1.1's id.
+ */
+export function resolveLocalPlanScopeId(
+  plan?: ProjectTaskPlan | null,
+): string | null {
+  if (!plan || plan.steps.length === 0) return null;
+
+  const findLeafParent = (
+    nodes: PlanStep[],
+    parentScopeId: string,
+    targetStatuses: PlanStepStatus[],
+  ): string | null => {
+    for (const node of nodes) {
+      if (node.status === 'done' || node.status === 'skipped') continue;
+      if (node.children && node.children.length > 0) {
+        const nested = findLeafParent(node.children, node.id, targetStatuses);
+        if (nested) return nested;
+        if (targetStatuses.includes(node.status)) {
+          return parentScopeId;
+        }
+        continue;
+      }
+      if (targetStatuses.includes(node.status)) {
+        return parentScopeId;
+      }
+    }
+    return null;
+  };
+
+  return (
+    findLeafParent(plan.steps, ROOT_LOCAL_PLAN_SCOPE_ID, ['in_progress']) ??
+    findLeafParent(plan.steps, ROOT_LOCAL_PLAN_SCOPE_ID, ['pending', 'blocked', 'manual_review'])
+  );
+}
+
+/**
+ * Summarizes progress strictly inside a single local plan branch (or root for flat plans).
+ * Once all direct/nested children inside `scopeId` are done or skipped, `openCount` is 0
+ * even if sibling branches elsewhere in the global plan remain open.
+ * Also reports whether remaining work is gated on user `manual_review` so PlanGuard
+ * pauses cleanly without nudging.
+ */
+export function getLocalPlanScopeProgress(
+  plan: ProjectTaskPlan | null | undefined,
+  scopeId?: string | null,
+): LocalPlanScopeProgress | null {
+  if (!plan || plan.steps.length === 0) return null;
+
+  let resolvedScopeId = scopeId ?? null;
+  let scopeTitle = plan.title;
+  let scopePath = '';
+  let items: PlanStep[] = plan.steps;
+
+  if (resolvedScopeId && resolvedScopeId !== ROOT_LOCAL_PLAN_SCOPE_ID) {
+    const found = findStepNodeAndPath(plan.steps, resolvedScopeId);
+    if (found && found.node.children && found.node.children.length > 0) {
+      resolvedScopeId = found.node.id;
+      scopeTitle = found.node.title;
+      scopePath = found.pathLabel;
+      items = found.node.children;
+    } else if (found) {
+      resolvedScopeId = found.node.id;
+      scopeTitle = found.node.title;
+      scopePath = found.pathLabel;
+      items = [found.node];
+    } else {
+      resolvedScopeId = resolveLocalPlanScopeId(plan);
+      if (!resolvedScopeId) return null;
+      if (resolvedScopeId !== ROOT_LOCAL_PLAN_SCOPE_ID) {
+        const refound = findStepNodeAndPath(plan.steps, resolvedScopeId);
+        if (refound && refound.node.children && refound.node.children.length > 0) {
+          scopeTitle = refound.node.title;
+          scopePath = refound.pathLabel;
+          items = refound.node.children;
+        }
+      }
+    }
+  } else if (!resolvedScopeId) {
+    resolvedScopeId = resolveLocalPlanScopeId(plan);
+    if (!resolvedScopeId) return null;
+    if (resolvedScopeId !== ROOT_LOCAL_PLAN_SCOPE_ID) {
+      const refound = findStepNodeAndPath(plan.steps, resolvedScopeId);
+      if (refound && refound.node.children && refound.node.children.length > 0) {
+        scopeTitle = refound.node.title;
+        scopePath = refound.pathLabel;
+        items = refound.node.children;
+      }
+    }
+  }
+
+  let done = 0;
+  let skipped = 0;
+  let blocked = 0;
+  let manualReview = 0;
+  let inProgress = 0;
+  const openSteps: PlanStep[] = [];
+
+  for (const item of items) {
+    if (item.children && item.children.length > 0) {
+      if (isNodeEffectivelyOpen(item)) {
+        openSteps.push(item);
+        if (item.status === 'blocked') blocked += 1;
+        else if (item.status === 'manual_review') manualReview += 1;
+        else if (item.status === 'in_progress') inProgress += 1;
+      } else if (item.children.every((c) => c.status === 'skipped')) {
+        skipped += 1;
+      } else {
+        done += 1;
+      }
+    } else if (item.status === 'done') {
+      done += 1;
+    } else if (item.status === 'skipped') {
+      skipped += 1;
+    } else {
+      openSteps.push(item);
+      if (item.status === 'blocked') blocked += 1;
+      else if (item.status === 'manual_review') manualReview += 1;
+      else if (item.status === 'in_progress') inProgress += 1;
+    }
+  }
+
+  const openCount = openSteps.length;
+  const allOpenBlocked = openCount > 0 && openSteps.every((s) => s.status === 'blocked');
+  const allOpenManualReview =
+    openCount > 0 && openSteps.every((s) => s.status === 'manual_review');
+  const nextOpenIsManualReview =
+    openCount > 0 && inProgress === 0 && openSteps[0].status === 'manual_review';
+
+  return {
+    scopeId: resolvedScopeId ?? ROOT_LOCAL_PLAN_SCOPE_ID,
+    scopeTitle,
+    scopePath,
+    total: items.length,
+    done,
+    skipped,
+    blocked,
+    manualReview,
+    inProgress,
+    openCount,
+    openSteps,
+    allOpenBlocked,
+    allOpenManualReview,
+    nextOpenIsManualReview,
+  };
+}

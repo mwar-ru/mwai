@@ -401,6 +401,225 @@ test('Plan mode stops cleanly with requestModeSwitch when remaining steps are bl
   assert.equal(buildBlocked.escalatedStop, true);
 });
 
+test('UnfinishedPlanGuard scopes Build/Auto nudging strictly to the active local plan branch (1.1.1-1.1.3) and stops before 1.2/2.1', async () => {
+  const {
+    findNextAutonomousPlanStep,
+    getLocalPlanScopeProgress,
+    resolveLocalPlanScopeId,
+  } = await import('./agentPlan');
 
+  let plan = createProjectPlan({
+    title: 'Глобальный план',
+    steps: [
+      {
+        title: 'Этап 1',
+        children: [
+          {
+            title: 'Подплан 1.1',
+            children: [
+              { title: 'Шаг 1.1.1', status: 'in_progress' },
+              { title: 'Шаг 1.1.2', status: 'pending' },
+              { title: 'Шаг 1.1.3', status: 'pending' },
+            ],
+          },
+          {
+            title: 'Подплан 1.2',
+            children: [
+              { title: 'Шаг 1.2.1', status: 'pending' },
+              { title: 'Шаг 1.2.2', status: 'pending' },
+            ],
+          },
+        ],
+      },
+      {
+        title: 'Этап 2',
+        children: [{ title: 'Шаг 2.1', status: 'pending' }],
+      },
+    ],
+  });
 
+  const lockedScopeId = resolveLocalPlanScopeId(plan);
+  assert.equal(lockedScopeId, 'step-1.1');
 
+  // While 1.1.1 is done and 1.1.2–1.1.3 remain open, PlanGuard nudges strictly within 1.1
+  plan = updatePlanStep(plan, 'step-1.1.1', { status: 'done' });
+  const midLocalDecision = evaluateNoToolResponse({
+    visibleText: 'Шаг 1.1.1 выполнен.',
+    policy: 'auto',
+    plan,
+    localPlanScopeId: lockedScopeId,
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(midLocalDecision.shouldContinue, true);
+  assert.equal(midLocalDecision.guardrail, 'unfinished_plan_guard');
+  assert.match(midLocalDecision.nudgePrompt ?? '', /step-1\.1\.2/);
+  assert.doesNotMatch(midLocalDecision.nudgePrompt ?? '', /step-1\.2/);
+  assert.doesNotMatch(midLocalDecision.nudgePrompt ?? '', /step-2\.1/);
+
+  // Once 1.1.1–1.1.3 are ALL done, PlanGuard MUST stop cleanly even though 1.2 and 2.1 are open globally
+  plan = updatePlanStep(plan, 'step-1.1.2', { status: 'done' });
+  plan = updatePlanStep(plan, 'step-1.1.3', { status: 'done' });
+  const scopeAfter = getLocalPlanScopeProgress(plan, lockedScopeId);
+  assert.equal(scopeAfter?.openCount, 0);
+  assert.equal(scopeAfter?.scopePath, '1.1');
+
+  const doneLocalDecision = evaluateNoToolResponse({
+    visibleText: 'Подплан 1.1 полностью выполнен.',
+    policy: 'auto',
+    plan,
+    localPlanScopeId: lockedScopeId,
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(doneLocalDecision.shouldContinue, false);
+  assert.equal(doneLocalDecision.escalatedStop, undefined);
+
+  // When Автопереход is enabled, findNextAutonomousPlanStep picks 1.2.1 cleanly
+  const nextAuto = findNextAutonomousPlanStep(plan);
+  assert.equal(nextAuto?.stepId, 'step-1.2.1');
+  assert.equal(nextAuto?.pathLabel, '1.2.1');
+});
+
+test('manual_review status bubbles to parent, updates progress metrics, and pauses PlanGuard and Автопереход cleanly', async () => {
+  const {
+    findNextAutonomousPlanStep,
+    normalizePlanStatus,
+    resolveLocalPlanScopeId,
+    summarizePlanProgress,
+    summarizePlanProgressByDepth,
+  } = await import('./agentPlan');
+
+  assert.equal(normalizePlanStatus('manual'), 'manual_review');
+  assert.equal(normalizePlanStatus('manual_review'), 'manual_review');
+  assert.equal(normalizePlanStatus('human_review'), 'manual_review');
+
+  let plan = createProjectPlan({
+    title: 'Закрытие скрипта',
+    steps: [
+      {
+        title: 'Закрытие get_chatter_channels',
+        children: [
+          { title: 'Автоматическая проверка', status: 'in_progress' },
+          {
+            title: 'Ручная проверка в Windows Terminal',
+            children: [
+              { title: 'interactive_loop двойным кликом', status: 'pending' },
+              { title: 'Сброс секрета при 403', status: 'pending' },
+            ],
+          },
+          { title: 'Статус и вынос', status: 'pending' },
+        ],
+      },
+    ],
+  });
+
+  // Mark 1.2.1 & 1.2.2 as manual_review — parent 1.2 derives manual_review
+  plan = updatePlanStep(plan, 'step-1.2.1', { status: 'manual_review' });
+  plan = updatePlanStep(plan, 'step-1.2.2', { status: 'manual_review' });
+  assert.equal(plan.steps[0].children?.[1].status, 'manual_review');
+
+  // While 1.1 is still in_progress inside branch 1, PlanGuard keeps nudging 1.1
+  const stillWorking11 = evaluateNoToolResponse({
+    visibleText: 'Часть проверок ещё не выполнена.',
+    policy: 'auto',
+    plan,
+    localPlanScopeId: 'step-1',
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(stillWorking11.shouldContinue, true);
+  assert.match(stillWorking11.nudgePrompt ?? '', /step-1\.1/);
+
+  // Once 1.1 is done, next open step in branch 1 is manual_review (1.2) -> PlanGuard AND Автопереход pause cleanly!
+  plan = updatePlanStep(plan, 'step-1.1', { status: 'done' });
+  const gateDecision = evaluateNoToolResponse({
+    visibleText: 'Нужна ручная проверка в Windows Terminal.',
+    policy: 'auto',
+    plan,
+    localPlanScopeId: 'step-1',
+    history: [],
+    allowLocalShellTool: true,
+    nudgesUsed: 0,
+  });
+  assert.equal(gateDecision.shouldContinue, false);
+  assert.equal(gateDecision.escalatedStop, undefined);
+
+  // Locking directly on branch 1.2 also pauses cleanly
+  assert.equal(resolveLocalPlanScopeId(plan), 'step-1.2');
+  const subGateDecision = evaluateNoToolResponse({
+    visibleText: 'Проверьте пункты в Windows Terminal и нажмите «Проверено».',
+    policy: 'build',
+    plan,
+    localPlanScopeId: 'step-1.2',
+    history: [],
+    allowLocalShellTool: false,
+    nudgesUsed: 0,
+  });
+  assert.equal(subGateDecision.shouldContinue, false);
+  assert.equal(subGateDecision.escalatedStop, undefined);
+  assert.equal(findNextAutonomousPlanStep(plan), null);
+
+  // Progress counts manualReview accurately
+  assert.equal(summarizePlanProgress(plan).manualReview, 1);
+  const tiers = summarizePlanProgressByDepth(plan, 3);
+  assert.equal(tiers[1]?.manualReview, 1);
+  assert.equal(tiers[2]?.manualReview, 2);
+});
+
+test('unlimited agent runs ignore cumulative total nudge cap but still stop on consecutive no-tool loops', () => {
+  const plan = createProjectPlan({
+    title: 'Большая миграция',
+    steps: ['High-скрипты', 'Тесты'],
+  });
+
+  // After 243 productive steps with 24 scattered past nudges, step 244 starts with nudgesUsed = 0
+  const unlimitedOk = evaluateNoToolResponse({
+    visibleText: 'Добираю хвосты обоих High-исходников и SDK Http, затем пишу cost_waba.py.',
+    policy: 'build',
+    plan,
+    history: [],
+    allowLocalShellTool: true,
+    nudgesUsed: 0,
+    maxNudges: 6,
+    totalNudgesUsed: 42,
+    maxTotalNudges: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(unlimitedOk.shouldContinue, true);
+  assert.equal(unlimitedOk.escalatedStop, undefined);
+
+  // Consecutive loop guard (6 in a row without a tool call) still pauses cleanly with accurate label
+  const consecutiveStop = evaluateNoToolResponse({
+    visibleText: 'Сейчас продолжу.',
+    policy: 'build',
+    plan,
+    history: [],
+    allowLocalShellTool: true,
+    nudgesUsed: 6,
+    maxNudges: 6,
+    totalNudgesUsed: 48,
+    maxTotalNudges: Number.POSITIVE_INFINITY,
+  });
+  assert.equal(consecutiveStop.shouldContinue, false);
+  assert.equal(consecutiveStop.escalatedStop, true);
+  assert.match(consecutiveStop.issueLabel ?? '', /6 шагов подряд без инструментов/);
+
+  // Finite budget still pauses with budget label
+  const finiteBudgetStop = evaluateNoToolResponse({
+    visibleText: 'Сейчас продолжу.',
+    policy: 'build',
+    plan,
+    history: [],
+    allowLocalShellTool: true,
+    nudgesUsed: 0,
+    maxNudges: 6,
+    totalNudgesUsed: 24,
+    maxTotalNudges: 24,
+  });
+  assert.equal(finiteBudgetStop.shouldContinue, false);
+  assert.equal(finiteBudgetStop.escalatedStop, true);
+  assert.match(finiteBudgetStop.issueLabel ?? '', /исчерпан бюджет подталкиваний \(24\/24\)/);
+});
