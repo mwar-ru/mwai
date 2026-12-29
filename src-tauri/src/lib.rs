@@ -2912,21 +2912,21 @@ async fn convert_document_to_pdf(
             };
             let _ = std::fs::create_dir_all(&out_dir_path);
 
-            let mut candidates: Vec<String> = vec!["soffice".to_string(), "libreoffice".to_string()];
-            #[cfg(target_os = "windows")]
-            {
-                candidates.push(r"C:\Program Files\LibreOffice\program\soffice.exe".to_string());
-                candidates.push(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe".to_string());
-            }
-            #[cfg(target_os = "macos")]
-            {
-                candidates.push("/Applications/LibreOffice.app/Contents/MacOS/soffice".to_string());
-            }
+            let candidates: Vec<&str> = vec![
+                "soffice",
+                "libreoffice",
+                #[cfg(target_os = "windows")]
+                r"C:\Program Files\LibreOffice\program\soffice.exe",
+                #[cfg(target_os = "windows")]
+                r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+                #[cfg(target_os = "macos")]
+                "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+            ];
 
             let mut last_err = String::new();
             let mut converted = false;
             for bin in candidates {
-                let mut cmd = std::process::Command::new(&bin);
+                let mut cmd = std::process::Command::new(bin);
                 #[cfg(target_os = "windows")]
                 {
                     use std::os::windows::process::CommandExt;
