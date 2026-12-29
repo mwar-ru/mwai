@@ -108,11 +108,18 @@ fn arg_str<'a>(args: &'a Value, keys: &[&str]) -> Option<&'a str> {
 }
 
 fn truncate_output(text: String, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
+    // Keep tiny inline error/snippet caps (<= 600 chars) compact, while allowing full tool outputs
+    // (>= 4000 chars) to flow into the frontend ToolOutputBuffer without premature data loss.
+    let effective_max = if max_chars >= 4000 {
+        max_chars.max(160_000)
+    } else {
+        max_chars
+    };
+    if text.chars().count() <= effective_max {
         return text;
     }
-    let head: String = text.chars().take(max_chars).collect();
-    format!("{head}\n… [вывод обрезан до {max_chars} символов]")
+    let head: String = text.chars().take(effective_max).collect();
+    format!("{head}\n… [вывод обрезан до {effective_max} символов]")
 }
 
 /// Dispatches a sandboxed Agent tool call inside the active project root.

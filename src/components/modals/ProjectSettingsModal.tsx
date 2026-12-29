@@ -163,7 +163,6 @@ interface ProjectSettingsModalProps {
 const CAPABILITY_ORDER: ProjectPermissionCapability[] = [
   'githubRead',
   'githubWrite',
-  'ciRerunFailedJobs',
   'gitLocalWrite',
   'localBuildAndTest',
   'shellCommands',
@@ -276,6 +275,7 @@ export function ProjectSettingsModal({
   const [watchReleases, setWatchReleases] = useState(true);
   const [showReleaseNotesInFeed, setShowReleaseNotesInFeed] = useState(true);
   const [mergeReleaseWithCi, setMergeReleaseWithCi] = useState(true);
+  const [watchAutoRerunTransientCi, setWatchAutoRerunTransientCi] = useState(false);
   const [watchAutoDigest, setWatchAutoDigest] = useState(true);
   const [watchCustomFocus, setWatchCustomFocus] = useState('');
   const [sandboxRuntime, setSandboxRuntime] = useState<SandboxRuntimeKind>('auto');
@@ -337,6 +337,7 @@ export function ProjectSettingsModal({
     setWatchReleases(project.watchConfig?.watchReleases ?? true);
     setShowReleaseNotesInFeed(project.watchConfig?.showReleaseNotesInFeed ?? true);
     setMergeReleaseWithCi(project.watchConfig?.mergeReleaseWithCi ?? true);
+    setWatchAutoRerunTransientCi(Boolean(project.watchConfig?.autoRerunTransientCiFailures));
     setWatchAutoDigest(project.watchConfig?.autoUpdateDigest ?? true);
     setWatchCustomFocus(project.watchConfig?.customFocus ?? '');
     const normSandbox = normalizeProjectSandboxConfig(
@@ -712,6 +713,7 @@ export function ProjectSettingsModal({
           watchReleases,
           showReleaseNotesInFeed,
           mergeReleaseWithCi,
+          autoRerunTransientCiFailures: watchAutoRerunTransientCi,
           autoUpdateDigest: watchAutoDigest,
           customFocus: watchCustomFocus.trim() || undefined,
         },
@@ -1943,6 +1945,23 @@ export function ProjectSettingsModal({
                   </span>
                   <span className="block text-[0.625rem] text-slate-500 dark:text-slate-400">
                     Склеивать успех CI с описанием релиза, если этот CI выпустил сборку.
+                  </span>
+                </span>
+              </label>
+              <label className="flex items-start gap-2 sm:col-span-2 border-t border-slate-200/70 pt-2 dark:border-slate-800/80">
+                <input
+                  type="checkbox"
+                  data-testid="project-watch-auto-rerun-transient-ci-toggle"
+                  checked={watchAutoRerunTransientCi}
+                  onChange={(e) => setWatchAutoRerunTransientCi(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 mwai-accent-checkbox"
+                />
+                <span>
+                  <span className="block font-medium text-slate-800 dark:text-slate-200">
+                    Автоперезапуск упавших джоб CI при сбое раннера (только в режиме Watch)
+                  </span>
+                  <span className="block text-[0.625rem] text-slate-500 dark:text-slate-400">
+                    Отдельное исключение только для Watch: никак не влияет на Build и не меняет код. Если GitHub Actions упал или отменился из-за нехватки hosted-раннера (не ошибка кода), Watch перезапускает упавшие джобы по кругу до зелёной сборки/релиза или реальной ошибки.
                   </span>
                 </span>
               </label>

@@ -91,6 +91,22 @@ function inferMimeType(defaultName?: string, extensions?: string[]): string {
   if (lowerName.endsWith('.json') || extList.includes('json')) return 'application/json';
   if (lowerName.endsWith('.md') || extList.includes('md')) return 'text/markdown';
   if (lowerName.endsWith('.txt') || extList.includes('txt')) return 'text/plain';
+  if (lowerName.endsWith('.csv') || extList.includes('csv')) return 'text/csv';
+  if (lowerName.endsWith('.pdf') || extList.includes('pdf')) return 'application/pdf';
+  if (lowerName.endsWith('.docx') || extList.includes('docx')) {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  if (lowerName.endsWith('.xlsx') || extList.includes('xlsx')) {
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  }
+  if (lowerName.endsWith('.pptx') || extList.includes('pptx')) {
+    return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  }
+  if (lowerName.endsWith('.png') || extList.includes('png')) return 'image/png';
+  if (lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg') || extList.includes('jpg')) return 'image/jpeg';
+  if (lowerName.endsWith('.svg') || extList.includes('svg')) return 'image/svg+xml';
+  if (lowerName.endsWith('.mp3') || extList.includes('mp3')) return 'audio/mpeg';
+  if (lowerName.endsWith('.wav') || extList.includes('wav')) return 'audio/wav';
   return 'application/octet-stream';
 }
 

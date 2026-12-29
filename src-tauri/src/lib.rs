@@ -2361,6 +2361,152 @@ async fn write_text_file_abs(path: String, content: String) -> Result<(), String
     .map_err(|e| format!("Ошибка записи файла: {e}"))?
 }
 
+fn decode_attachment_base64(raw: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine as _;
+    let trimmed = raw.trim();
+    let payload = match trimmed.find(";base64,") {
+        Some(idx) if trimmed.starts_with("data:") => &trimmed[idx + 8..],
+        _ => trimmed,
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(payload.trim())
+        .map_err(|e| format!("Ошибка декодирования base64 файла: {e}"))
+}
+
+fn sanitize_attachment_filename(raw: &str) -> String {
+    let base = raw
+        .replace('\\', "/")
+        .rsplit('/')
+        .next()
+        .unwrap_or("document")
+        .trim()
+        .to_string();
+    let cleaned: String = base
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "document.bin".to_string()
+    } else {
+        trimmed.chars().take(160).collect()
+    }
+}
+
+#[tauri::command]
+async fn write_binary_file_abs(path: String, data_base64: String) -> Result<String, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Путь к файлу не указан".to_string());
+    }
+    tokio::task::spawn_blocking(move || {
+        let bytes = decode_attachment_base64(&data_base64)?;
+        let p = std::path::Path::new(&trimmed);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Не удалось создать папку для файла: {e}"))?;
+            }
+        }
+        std::fs::write(p, &bytes)
+            .map_err(|e| format!("Не удалось записать файл «{trimmed}»: {e}"))?;
+        Ok(p.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Ошибка записи бинарного файла: {e}"))?
+}
+
+#[tauri::command]
+async fn materialize_attachment_file(
+    state: State<'_, SharedState>,
+    file_name: String,
+    data_base64: String,
+    preferred_path: Option<String>,
+    scope_type: Option<String>,
+    scope_id: Option<String>,
+    save_to_history_folder: Option<bool>,
+    custom_history_dir: Option<String>,
+) -> Result<String, String> {
+    let (primary_dir, mirror_dir) = {
+        let guard = state.read().await;
+        if let (Some(st), Some(sid)) = (
+            scope_type.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            scope_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            guard.resolve_attachment_files_dirs(
+                st,
+                sid,
+                save_to_history_folder.unwrap_or(false),
+                custom_history_dir.as_deref(),
+            )
+        } else {
+            (guard.data_dir().join("media_cache").join("files"), None)
+        }
+    };
+    tokio::task::spawn_blocking(move || {
+        if let Some(pref) = preferred_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let pref_path = std::path::Path::new(pref);
+            if pref_path.exists() && pref_path.is_file() {
+                return Ok(pref_path.to_string_lossy().to_string());
+            }
+        }
+        let bytes = decode_attachment_base64(&data_base64)?;
+        std::fs::create_dir_all(&primary_dir)
+            .map_err(|e| format!("Не удалось создать папку для файлов медиа mwai: {e}"))?;
+
+        let safe_name = sanitize_attachment_filename(&file_name);
+        let mut target = primary_dir.join(&safe_name);
+        if target.exists() {
+            if let Ok(existing) = std::fs::read(&target) {
+                if existing == bytes {
+                    return Ok(target.to_string_lossy().to_string());
+                }
+            }
+            let stem = std::path::Path::new(&safe_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file");
+            let ext = std::path::Path::new(&safe_name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            for idx in 1..=500u32 {
+                let candidate_name = if ext.is_empty() {
+                    format!("{stem}_{idx}")
+                } else {
+                    format!("{stem}_{idx}.{ext}")
+                };
+                let candidate = primary_dir.join(candidate_name);
+                if !candidate.exists() {
+                    target = candidate;
+                    break;
+                }
+                if let Ok(existing) = std::fs::read(&candidate) {
+                    if existing == bytes {
+                        return Ok(candidate.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        std::fs::write(&target, &bytes)
+            .map_err(|e| format!("Не удалось сохранить файл «{}»: {e}", target.display()))?;
+        if let Some(mirror) = mirror_dir {
+            if mirror != primary_dir && std::fs::create_dir_all(&mirror).is_ok() {
+                if let Some(fname) = target.file_name() {
+                    let _ = std::fs::write(mirror.join(fname), &bytes);
+                }
+            }
+        }
+        Ok(target.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("Ошибка сохранения вложения на диск: {e}"))?
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct StorageRootInfo {
     pub label: String,
@@ -4138,6 +4284,8 @@ pub fn run() {
             pick_save_file,
             read_text_file_abs,
             write_text_file_abs,
+            write_binary_file_abs,
+            materialize_attachment_file,
             get_platform_storage_roots,
             list_filesystem_entries,
             create_directory_abs,

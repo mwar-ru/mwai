@@ -312,6 +312,7 @@ import {
   evaluateStreamCompleteness,
   isRetryableStreamError,
   isVerificationToolCall,
+  shouldPreserveChatStepBeforeContinuing,
   type SupervisorHistoryEntry,
 } from './core/agentSupervisor';
 import {
@@ -403,6 +404,7 @@ import {
 } from './core/settingsSync';
 import {
   listSyncSettingsBackups,
+  pickSystemSaveFile,
   readAbsTextFile,
   restoreSyncSettingsBackup,
   writeAbsTextFile,
@@ -517,8 +519,10 @@ import {
   deleteScopeMediaCache,
   hydrateMessagesMediaCache,
   isBinaryCacheableAttachment,
+  isHistoryMediaMirrorEnabled,
   persistAttachmentsToMediaCache,
   pruneScopeMediaCache,
+  resolveHistoryMediaBaseDir,
   stripBinaryFromChatsForLocalStorage,
   stripBinaryFromProjectsForLocalStorage,
 } from './core/mediaCache';
@@ -558,8 +562,11 @@ import { SyncConflictModal } from './components/modals/SyncConflictModal';
 import { WatchDigestModal } from './components/modals/WatchDigestModal';
 import {
   buildChatOfficeToolPromptLine,
+  executeOfficeEditDocumentTool,
   executeOfficeGenerateDocumentTool,
   executeOfficeReadDocumentTool,
+  findChatEditableAttachment,
+  isOfficeEditToolName,
   isOfficeGenerateToolName,
   isOfficeReadToolCall,
 } from './core/officeToolRunner';
@@ -694,10 +701,19 @@ import {
 } from './core/mcpSlash';
 import { buildRuntimeContextSummary } from './core/runtimeContext';
 import {
+  extractBase64FromDataUrl,
+  formatAttachmentSize,
   formatWebSearchContext,
   simulatePreviewWebSearch,
   type WebSearchResponse,
 } from './core/attachmentsSearch';
+import { base64ToBytes } from './core/officeDocuments';
+import {
+  ToolOutputBuffer,
+  buildToolOutputQueryPromptLine,
+  executeToolOutputQuery,
+  splitMwaiExtractArg,
+} from './core/toolOutputBuffer';
 import {
   buildMcpReflectionPrompt,
   deleteMcpRule,
@@ -2289,6 +2305,18 @@ export default function App() {
       window.removeEventListener('beforeunload', flushWorkspace);
     };
   }, []);
+
+  // Per-scope lossless buffer for large MCP/tool outputs queried via `tool_output_query`
+  const toolOutputBuffersRef = useRef<Map<string, ToolOutputBuffer>>(new Map());
+  const getScopeToolOutputBuffer = (scopeType: AppMode, scopeId: string): ToolOutputBuffer => {
+    const key = `${scopeType}:${scopeId}`;
+    let buf = toolOutputBuffersRef.current.get(key);
+    if (!buf) {
+      buf = new ToolOutputBuffer();
+      toolOutputBuffersRef.current.set(key, buf);
+    }
+    return buf;
+  };
 
   // Hydrate binary attachments (images, voice notes, files) from device/history media cache on demand
   const mediaHydrateSettledRef = useRef<Set<string>>(new Set());
@@ -9980,6 +10008,7 @@ export default function App() {
       projectId: proj.id,
       trustedAutoRelease: Boolean(proj.trustedAutoRelease),
       permissions: effectivePerms,
+      watchAutoRerunTransientCi: Boolean(proj.watchConfig?.autoRerunTransientCiFailures),
       crossAccess: proj.crossAccess,
       allProjects: projectsRef.current,
       gitTokenConfigured: Boolean(resolveProjectGitConnection(proj, curSettings).token?.trim()),
@@ -10049,6 +10078,7 @@ export default function App() {
     const runMcpOutcomesByServer = new Map<string, string[]>();
     const runErrorsAndGuardrails: string[] = [];
     const readOnlyCache = new Map<string, AgentToolExecutionResult>();
+    const scopeOutputBuffer = getScopeToolOutputBuffer(scopeType, scopeId);
     const effectiveCtxLength = resolveEffectiveContextLength({
       modelOverride: settingsRef.current.modelContextOverrides?.[`${provider.id}::${modelId}`],
       capabilityContextLength: resolveModelCapability(capabilityCacheRef.current, provider, modelId).contextLength,
@@ -11510,6 +11540,10 @@ export default function App() {
         else if (tc.name === 'mcp_rule_upsert' || tc.name === 'mcp_rule_delete') {
           execResult = executeMcpRuleToolCall(tc.name, tc.args ?? {});
         }
+        // 2.3 Lossless inspection & deterministic extraction over buffered large tool/MCP outputs
+        else if (tc.name === 'tool_output_query') {
+          execResult = executeToolOutputQuery(scopeOutputBuffer, tc.args ?? {});
+        }
         // 2.5 Cross-project workspace listing
         else if (tc.name === 'workspace_list_projects') {
           execResult = executeWorkspaceListProjectsTool({
@@ -11919,27 +11953,46 @@ export default function App() {
             mcpServersRef.current.filter((s) => s.enabled).map((s) => s.id),
           );
           if (mcpParsed) {
+            const { cleanArgs, extractSpec } = splitMwaiExtractArg(tc.args);
             try {
               const mcpRes = await invokeBackend<McpCallResult>('call_mcp_tool', {
                 serverId: mcpParsed.serverId,
                 toolName: mcpParsed.mcpToolName,
-                arguments: tc.args,
+                arguments: cleanArgs,
               });
-              execResult = mcpRes
-                ? {
-                    status: mcpRes.ok && !mcpRes.is_error ? 'ok' : 'error',
-                    tool_name: tc.name,
-                    summary: mcpRes.ok
-                      ? `MCP ${mcpParsed.mcpToolName} выполнен`
-                      : `Ошибка MCP ${mcpParsed.mcpToolName}`,
-                    output: mcpRes.output,
-                  }
-                : {
-                    status: 'error',
-                    tool_name: tc.name,
-                    summary: 'Пустой ответ MCP-сервера',
-                    output: '',
-                  };
+              if (mcpRes && mcpRes.ok && !mcpRes.is_error && extractSpec) {
+                const rawEntry = scopeOutputBuffer.store({
+                  toolName: tc.name,
+                  summary: `MCP ${mcpParsed.mcpToolName} выполнен`,
+                  rawOutput: mcpRes.output,
+                });
+                const extracted = executeToolOutputQuery(scopeOutputBuffer, {
+                  ...extractSpec,
+                  output_id: rawEntry.id,
+                });
+                execResult = {
+                  status: extracted.status,
+                  tool_name: tc.name,
+                  summary: `MCP ${mcpParsed.mcpToolName} → ${extracted.summary} [полный ответ: ${rawEntry.id}]`,
+                  output: `[Полный ответ MCP сохранён в буфере как ${rawEntry.id} (${rawEntry.charCount.toLocaleString('ru-RU')} симв., ${rawEntry.lineCount} строк); для доп. выборок используй tool_output_query]\n\n${extracted.output}`,
+                };
+              } else {
+                execResult = mcpRes
+                  ? {
+                      status: mcpRes.ok && !mcpRes.is_error ? 'ok' : 'error',
+                      tool_name: tc.name,
+                      summary: mcpRes.ok
+                        ? `MCP ${mcpParsed.mcpToolName} выполнен`
+                        : `Ошибка MCP ${mcpParsed.mcpToolName}`,
+                      output: mcpRes.output,
+                    }
+                  : {
+                      status: 'error',
+                      tool_name: tc.name,
+                      summary: 'Пустой ответ MCP-сервера',
+                      output: '',
+                    };
+              }
             } catch (err) {
               execResult = {
                 status: 'error',
@@ -11950,7 +12003,7 @@ export default function App() {
             }
             const mcpList = runMcpOutcomesByServer.get(mcpParsed.serverId) ?? [];
             mcpList.push(
-              `${mcpParsed.mcpToolName}(${JSON.stringify(tc.args ?? {}).slice(0, 140)}) -> ${execResult.status}: ${execResult.summary} | ${execResult.output.slice(0, 220)}`,
+              `${mcpParsed.mcpToolName}(${JSON.stringify(cleanArgs ?? {}).slice(0, 140)}) -> ${execResult.status}: ${execResult.summary} | ${execResult.output.slice(0, 220)}`,
             );
             runMcpOutcomesByServer.set(mcpParsed.serverId, mcpList);
           } else {
@@ -12066,6 +12119,8 @@ export default function App() {
                 args: effectiveArgs,
                 permissions: projectPerms,
                 trustedAutoRelease: execTargetProj.trustedAutoRelease,
+                watchAutoRerunTransientCi:
+                  !resolvedIsCrossProject && Boolean(curProj.watchConfig?.autoRerunTransientCiFailures),
                 policy: curProj.policy,
               });
               if (permEval.decision === 'deny') {
@@ -12167,6 +12222,151 @@ export default function App() {
                   if (execResult.status === 'ok') {
                     readOnlyCache.set(cacheKey, execResult);
                   }
+                } else if (tc.name === 'project_attach_file') {
+                  const rawRel = String(effectiveArgs?.path ?? effectiveArgs?.file ?? '')
+                    .trim()
+                    .replace(/^[/\\]+/, '');
+                  const labelText = typeof effectiveArgs?.label === 'string' ? effectiveArgs.label.trim() : '';
+                  if (!rawRel) {
+                    execResult = {
+                      status: 'error',
+                      tool_name: tc.name,
+                      summary: 'Не указан путь к файлу проекта',
+                      output: 'Передайте параметр "path" с относительным путём к файлу внутри проекта.',
+                    };
+                  } else {
+                    try {
+                      let b64 = '';
+                      let sizeBytes = 0;
+                      let textFallback: string | undefined;
+                      if (isTauriRuntime()) {
+                        const bin = await invokeBackend<{ data_base64: string; size_bytes: number }>(
+                          'read_project_binary_file',
+                          {
+                            projectId: execTargetProj.id,
+                            relativePath: rawRel,
+                          },
+                        );
+                        if (bin?.data_base64) {
+                          b64 = bin.data_base64;
+                          sizeBytes = bin.size_bytes;
+                        }
+                      } else {
+                        const findInTree = (nodes: ProjectFileNode[]): ProjectFileNode | null => {
+                          for (const n of nodes) {
+                            if (n.kind === 'file' && (n.path === rawRel || n.name === rawRel)) return n;
+                            if (n.children) {
+                              const hit = findInTree(n.children);
+                              if (hit) return hit;
+                            }
+                          }
+                          return null;
+                        };
+                        const node = findInTree(execTargetProj.files);
+                        if (node && typeof node.content === 'string') {
+                          textFallback = node.content;
+                          const encoded = new TextEncoder().encode(node.content);
+                          sizeBytes = encoded.byteLength;
+                          let binStr = '';
+                          for (let i = 0; i < encoded.length; i += 1) binStr += String.fromCharCode(encoded[i]);
+                          b64 = btoa(binStr);
+                        }
+                      }
+                      if (!b64 && textFallback === undefined) {
+                        execResult = {
+                          status: 'error',
+                          tool_name: tc.name,
+                          summary: `Файл не найден: ${rawRel}`,
+                          output: `Не удалось прочитать файл «${rawRel}» в проекте «${execTargetProj.name}». Проверьте путь через project_list_files.`,
+                        };
+                      } else {
+                        const fileName = rawRel.split(/[/\\]/).pop() || rawRel;
+                        const lower = fileName.toLowerCase();
+                        const kind: AttachmentItem['kind'] = /\.(png|jpe?g|webp|gif|svg|bmp|ico)$/i.test(lower)
+                          ? 'image'
+                          : /\.pdf$/i.test(lower)
+                            ? 'pdf'
+                            : /\.(mp3|wav|ogg|m4a|flac|aac)$/i.test(lower)
+                              ? 'audio'
+                              : /\.(mp4|webm|mov|mkv)$/i.test(lower)
+                                ? 'video'
+                                : 'document';
+                        const mimeByExt: Record<string, string> = {
+                          docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                          xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                          pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+                          pdf: 'application/pdf',
+                          csv: 'text/csv',
+                          json: 'application/json',
+                          md: 'text/markdown',
+                          txt: 'text/plain',
+                          png: 'image/png',
+                          jpg: 'image/jpeg',
+                          jpeg: 'image/jpeg',
+                          webp: 'image/webp',
+                          gif: 'image/gif',
+                          svg: 'image/svg+xml',
+                          wav: 'audio/wav',
+                          mp3: 'audio/mpeg',
+                          mp4: 'video/mp4',
+                          zip: 'application/zip',
+                        };
+                        const ext = lower.includes('.') ? lower.split('.').pop() || '' : '';
+                        const mimeType = mimeByExt[ext] || 'application/octet-stream';
+                        const fullDiskPath = execTargetProj.rootPath
+                          ? joinProjectPath(execTargetProj.rootPath, rawRel)
+                          : undefined;
+                        const rawAtt: AttachmentItem = {
+                          id: `proj-att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                          name: fileName,
+                          sizeBytes: sizeBytes || Math.round((b64.length * 3) / 4),
+                          kind,
+                          mimeType,
+                          dataBase64: b64 || undefined,
+                          dataUrl: b64 ? `data:${mimeType};base64,${b64}` : undefined,
+                          textContent: textFallback,
+                          diskPath: fullDiskPath,
+                          skipBinaryForLlm: true,
+                          previewText: labelText
+                            ? `${labelText} · ${formatAttachmentSize(sizeBytes)}`
+                            : `${rawRel} · ${formatAttachmentSize(sizeBytes)}`,
+                        };
+                        const [persistedAtt] = await persistAttachmentsToMediaCache({
+                          scopeType,
+                          scopeId,
+                          attachments: [rawAtt],
+                          settings: settingsRef.current,
+                        });
+                        const finalAtt: AttachmentItem = {
+                          ...(persistedAtt || rawAtt),
+                          diskPath: fullDiskPath || persistedAtt?.diskPath || rawAtt.diskPath,
+                        };
+                        updateMessagesForScope(scopeType, scopeId, (prev) =>
+                          prev.map((m) =>
+                            m.id === stepMsgId
+                              ? {
+                                  ...m,
+                                  attachments: [...(m.attachments ?? []), finalAtt],
+                                }
+                              : m,
+                          ),
+                        );
+                        execResult = {
+                          status: 'ok',
+                          tool_name: tc.name,
+                          summary: `Прикреплён файл ${rawRel} (${formatAttachmentSize(finalAtt.sizeBytes)})`,
+                          output: `Файл «${rawRel}» прикреплён к сообщению.${fullDiskPath ? `\nПуть на диске: ${fullDiskPath}` : ''}`,
+                        };
+                      }
+                    } catch (err) {
+                      execResult = {
+                        status: 'error',
+                        tool_name: tc.name,
+                        summary: `Не удалось прикрепить ${rawRel}`,
+                        output: formatError(err, 'Ошибка чтения файла проекта'),
+                      };
+                    }
+                  }
                 } else if (isOfficeGenerateToolName(tc.name)) {
                   if (!officeToolsOn) {
                     execResult = {
@@ -12196,13 +12396,123 @@ export default function App() {
                         void hydrateProjectDetails(execTargetProj.id);
                       }
                       if (outcome.attachment) {
+                        const projectDiskPath =
+                          outcome.writtenPath && execTargetProj.rootPath
+                            ? joinProjectPath(execTargetProj.rootPath, outcome.writtenPath)
+                            : undefined;
+                        const attWithPath: AttachmentItem = {
+                          ...outcome.attachment,
+                          ...(projectDiskPath ? { diskPath: projectDiskPath } : {}),
+                        };
                         const [persistedAtt] = await persistAttachmentsToMediaCache({
                           scopeType,
                           scopeId,
-                          attachments: [outcome.attachment],
+                          attachments: [attWithPath],
                           settings: settingsRef.current,
                         });
-                        const finalAtt = persistedAtt || outcome.attachment;
+                        const finalAtt: AttachmentItem = {
+                          ...(persistedAtt || attWithPath),
+                          diskPath: projectDiskPath || persistedAtt?.diskPath || attWithPath.diskPath,
+                        };
+                        if (projectDiskPath) {
+                          execResult = {
+                            ...execResult,
+                            output: `${execResult.output}\nПуть на диске: ${projectDiskPath}`,
+                          };
+                        }
+                        updateMessagesForScope(scopeType, scopeId, (prev) =>
+                          prev.map((m) =>
+                            m.id === stepMsgId
+                              ? {
+                                  ...m,
+                                  attachments: [...(m.attachments ?? []), finalAtt],
+                                }
+                              : m,
+                          ),
+                        );
+                      }
+                    }
+                  }
+                } else if (isOfficeEditToolName(tc.name)) {
+                  if (!officeToolsOn) {
+                    execResult = {
+                      status: 'blocked',
+                      tool_name: tc.name,
+                      summary: 'Инструменты PDF/Office отключены в настройках',
+                      output:
+                        'Включите «Инструменты PDF и офисных документов» в Настройках, чтобы редактировать файлы DOCX/XLSX/PPTX/ODT/CSV.',
+                    };
+                  } else if (isReadOnlyAgentPolicy(curProj.policy) || crossReadOnlyEnforced) {
+                    execResult = {
+                      status: 'blocked',
+                      tool_name: tc.name,
+                      summary: `Редактирование документов заблокировано режимом ${curProj.policy}`,
+                      output: `Режим ${curProj.policy} (только чтение) запрещает изменять файлы проекта через ${tc.name}.`,
+                    };
+                  } else {
+                    const outcome = await executeOfficeEditDocumentTool({
+                      toolName: tc.name,
+                      args: effectiveArgs,
+                      readBinaryBase64: async (relPath) => {
+                        const cleanRel = relPath.replace(/^[/\\]+/, '');
+                        if (!cleanRel) return null;
+                        if (isTauriRuntime()) {
+                          const bin = await invokeBackend<{ data_base64: string; size_bytes: number }>(
+                            'read_project_binary_file',
+                            {
+                              projectId: execTargetProj.id,
+                              relativePath: cleanRel,
+                            },
+                          ).catch(() => null);
+                          if (!bin?.data_base64) return null;
+                          return {
+                            base64: bin.data_base64,
+                            fileName: cleanRel.split(/[/\\]/).pop() || cleanRel,
+                            sizeBytes: bin.size_bytes,
+                          };
+                        }
+                        return null;
+                      },
+                      writeBinaryBase64: isTauriRuntime()
+                        ? async (relPath, dataBase64) => {
+                            await invokeBackend<number>('write_project_binary_file', {
+                              projectId: execTargetProj.id,
+                              relativePath: relPath,
+                              dataBase64,
+                            });
+                          }
+                        : undefined,
+                    });
+                    execResult = outcome.result;
+                    if (outcome.result.status === 'ok') {
+                      if (isTauriRuntime()) {
+                        void hydrateProjectDetails(execTargetProj.id);
+                      }
+                      if (outcome.attachment) {
+                        const projectDiskPath =
+                          outcome.writtenPath && execTargetProj.rootPath
+                            ? joinProjectPath(execTargetProj.rootPath, outcome.writtenPath)
+                            : undefined;
+                        const attWithPath: AttachmentItem = {
+                          ...outcome.attachment,
+                          ...(projectDiskPath ? { diskPath: projectDiskPath } : {}),
+                        };
+                        const [persistedAtt] = await persistAttachmentsToMediaCache({
+                          scopeType,
+                          scopeId,
+                          attachments: [attWithPath],
+                          settings: settingsRef.current,
+                        });
+                        const finalAtt: AttachmentItem = {
+                          ...(persistedAtt || attWithPath),
+                          diskPath: projectDiskPath || persistedAtt?.diskPath || attWithPath.diskPath,
+                        };
+                        if (projectDiskPath) {
+                          execResult = {
+                            ...execResult,
+                            output: `${execResult.output}\nПуть на диске: ${projectDiskPath}`,
+                          };
+                        }
                         updateMessagesForScope(scopeType, scopeId, (prev) =>
                           prev.map((m) =>
                             m.id === stepMsgId
@@ -12340,37 +12650,85 @@ export default function App() {
                     }
                   } else {
                     try {
-                      const res = await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
-                        projectId: execTargetProj.id,
-                        policy: curProj.policy,
-                        toolName: tc.name,
-                        args: invocationArgs,
-                        allowLocalShell: resolveLocalShellToolMode(settingsRef.current) !== 'off',
-                        allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
-                        shellApproved: true,
-                        trustedAutoRelease:
-                          Boolean(execTargetProj.trustedAutoRelease) ||
-                          projectPerms.githubWrite === 'allow' ||
-                          projectPerms.gitLocalWrite === 'allow' ||
-                          projectPerms.ciRerunFailedJobs === 'allow',
-                        crossProjectReadOnly:
-                          !resolvedIsCrossProject &&
-                          (tc.name === 'git_ci_rerun_failed' ||
-                            (tc.name === 'github_repo_manage' &&
-                              String(invocationArgs?.action ?? '').trim().toLowerCase() ===
-                                'rerun_failed_jobs')) &&
-                          permEval.decision === 'allow'
-                            ? false
-                            : crossReadOnlyEnforced,
-                        ...(() => {
-                          const g = getProjectGitAuth(execTargetProj);
-                          return {
-                            gitService: g.gitService,
-                            gitServiceUrl: g.gitServiceUrl,
-                            gitServiceToken: g.gitServiceToken,
+                      const isRerunFailedTool =
+                        tc.name === 'git_ci_rerun_failed' ||
+                        (tc.name === 'github_repo_manage' &&
+                          String(invocationArgs?.action ?? '').trim().toLowerCase() ===
+                            'rerun_failed_jobs');
+                      const isWatchTransientRerun =
+                        curProj.policy === 'watch' &&
+                        !resolvedIsCrossProject &&
+                        isRerunFailedTool &&
+                        Boolean(curProj.watchConfig?.autoRerunTransientCiFailures);
+                      let blockedByWatchGuard: AgentToolExecutionResult | null = null;
+                      if (isWatchTransientRerun) {
+                        const gAuth = getProjectGitAuth(execTargetProj);
+                        const statusCheck = await invokeBackend<AgentToolExecutionResult>(
+                          'execute_agent_tool',
+                          {
+                            projectId: execTargetProj.id,
+                            policy: 'watch',
+                            toolName: 'git_ci_status',
+                            args: {
+                              ...(typeof invocationArgs?.repo === 'string' && invocationArgs.repo.trim()
+                                ? { repo: invocationArgs.repo }
+                                : execTargetProj.remoteRepo
+                                  ? { repo: normalizeRemoteRepoInput(execTargetProj.remoteRepo) }
+                                  : {}),
+                              ...(typeof invocationArgs?.run_id === 'number' && invocationArgs.run_id > 0
+                                ? { run_id: invocationArgs.run_id }
+                                : {}),
+                              ...(typeof invocationArgs?.branch === 'string' && invocationArgs.branch.trim()
+                                ? { branch: invocationArgs.branch }
+                                : {}),
+                            },
+                            allowLocalShell: false,
+                            shellApproved: false,
+                            trustedAutoRelease: false,
+                            crossProjectReadOnly: true,
+                            gitService: gAuth.gitService,
+                            gitServiceUrl: gAuth.gitServiceUrl,
+                            gitServiceToken: gAuth.gitServiceToken,
+                          },
+                        );
+                        const transientCheck = statusCheck
+                          ? detectTransientCiRunnerFailure(statusCheck.output || '', statusCheck.summary || '')
+                          : { isTransientRunnerFailure: false, reason: 'Не удалось проверить статус CI' };
+                        if (!transientCheck.isTransientRunnerFailure) {
+                          blockedByWatchGuard = {
+                            status: 'blocked',
+                            tool_name: tc.name,
+                            summary: 'Watch: перезапуск отменён (не сбой раннера Actions)',
+                            output:
+                              'В режиме Watch разрешён перезапуск ТОЛЬКО упавших джоб с инфраструктурной ошибкой раннера GitHub Actions (например, не нашёлся hosted-раннер). Текущее падение не подтверждено как сбой раннера (возможна ошибка в коде или сборке) — перезапуск в Watch запрещён.',
                           };
-                        })(),
-                      });
+                        }
+                      }
+                      const res = blockedByWatchGuard
+                        ? blockedByWatchGuard
+                        : await invokeBackend<AgentToolExecutionResult>('execute_agent_tool', {
+                            projectId: execTargetProj.id,
+                            policy: curProj.policy,
+                            toolName: tc.name,
+                            args: invocationArgs,
+                            allowLocalShell: resolveLocalShellToolMode(settingsRef.current) !== 'off',
+                            allowRecursiveDirDelete: Boolean(settingsRef.current.allowRecursiveDirDelete),
+                            shellApproved: true,
+                            trustedAutoRelease:
+                              Boolean(execTargetProj.trustedAutoRelease) ||
+                              projectPerms.githubWrite === 'allow' ||
+                              projectPerms.gitLocalWrite === 'allow' ||
+                              isWatchTransientRerun,
+                            crossProjectReadOnly: isWatchTransientRerun ? false : crossReadOnlyEnforced,
+                            ...(() => {
+                              const g = getProjectGitAuth(execTargetProj);
+                              return {
+                                gitService: g.gitService,
+                                gitServiceUrl: g.gitServiceUrl,
+                                gitServiceToken: g.gitServiceToken,
+                              };
+                            })(),
+                          });
                       execResult = res || {
                         status: 'error',
                         tool_name: tc.name,
@@ -12448,7 +12806,7 @@ export default function App() {
         );
         completedCards.push({ toolName: tc.name, status: execResult.status });
         runToolOutcomes.push(`${tc.name}(${execResult.status}): ${execResult.summary.slice(0, 110)}`);
-        observations.push(formatToolResultMessage(execResult));
+        observations.push(formatToolResultMessage(execResult, { buffer: scopeOutputBuffer }));
         appendLog(
           execResult.status === 'ok' ? 'info' : 'warn',
           'agent::tool',
@@ -12456,7 +12814,7 @@ export default function App() {
         );
 
         const formattedArgs = JSON.stringify(tc.args, null, 2);
-        const fullOutput = execResult.output ? execResult.output.slice(0, 16000) : '';
+        const fullOutput = execResult.output ? execResult.output.slice(0, 40000) : '';
 
         updateMessagesForScope(scopeType, scopeId, (prev) =>
           prev.map((m) =>
@@ -13033,13 +13391,13 @@ export default function App() {
     branch?: string;
     ciSummary: string;
     ciOutput: string;
-    source: 'watch' | 'ci_watch';
+    source: 'watch';
   }): Promise<{ restarted: boolean; attempt: number; reason: string; summary: string }> => {
-    const perms = normalizeProjectPermissions(
-      params.project.permissions,
-      params.project.trustedAutoRelease,
-    );
-    if (perms.ciRerunFailedJobs !== 'allow') {
+    // Strictly Watch-only exception: disabled by default, never affects Build/Auto/Plan.
+    if (
+      params.project.policy !== 'watch' ||
+      !params.project.watchConfig?.autoRerunTransientCiFailures
+    ) {
       return { restarted: false, attempt: 0, reason: '', summary: '' };
     }
     const transient = detectTransientCiRunnerFailure(params.ciOutput, params.ciSummary);
@@ -13287,48 +13645,6 @@ export default function App() {
         );
         if (manual) showToast(res.summary);
         return;
-      }
-
-      // If CI failed exclusively due to a transient GitHub hosted-runner error and project allows
-      // auto-rerunning failed CI jobs, trigger rerun and keep polling in a loop!
-      if (parsed.phase === 'failure') {
-        const autoRerun = await tryAutoRerunTransientCiFailure({
-          project: targetProject,
-          runId: parsed.runId ?? watch.runId,
-          branch: parsed.branch ?? watch.branch,
-          ciSummary: res.summary,
-          ciOutput: res.output,
-          source: 'ci_watch',
-        });
-        if (autoRerun.restarted) {
-          setProjects((prev) =>
-            prev.map((p) =>
-              p.id === projectId && p.ciWatch
-                ? {
-                    ...p,
-                    ciWatch: {
-                      ...p.ciWatch,
-                      runId: parsed.runId ?? p.ciWatch.runId,
-                      branch: parsed.branch ?? p.ciWatch.branch,
-                      webUrl: parsed.webUrl ?? p.ciWatch.webUrl,
-                      phase: 'pending',
-                      statusText: `Авто-перезапуск джоб (${autoRerun.attempt}/${CI_AUTO_RERUN_MAX_ATTEMPTS})`,
-                      pollCount: p.ciWatch.pollCount + 1,
-                      autoRerunAttempts: autoRerun.attempt,
-                      lastAutoRerunAt: Date.now(),
-                      lastCheckedAt: Date.now() + 15_000,
-                      lastSummary: autoRerun.summary,
-                      lastOutput: res.output.slice(0, 4000),
-                    },
-                  }
-                : p,
-            ),
-          );
-          if (manual) {
-            showToast(autoRerun.summary);
-          }
-          return;
-        }
       }
 
       // CI finished (success or failure)! Check if provider slot is free to resume agent.
@@ -16992,6 +17308,7 @@ export default function App() {
         const MAX_CHAT_STREAM_ERROR_RETRIES = 2;
         const MAX_CHAT_NO_TOOL_NUDGES = 3;
         const MAX_CHAT_LOOP_BREAKS = 2;
+        let activeAssistantMsgId = assistantMsgId;
         try {
           // Ensure enabled HTTP/SSE MCP servers are probed once before constructing the Chat prompt
           const enabledHttpMcp = mcpServersRef.current.filter(
@@ -17048,6 +17365,13 @@ export default function App() {
             includeCallFormat: true,
             allowRuleLearning: curSettings.autoSelfLearn ?? true,
           });
+          const hasLinkedChatProject = Boolean(
+            chatProjectContextEnabledRef.current &&
+              (projectsRef.current.find(
+                (p) => p.id === (chatLinkedProjectIdRef.current || activeProjectIdRef.current),
+              ) ||
+                activeProject),
+          );
           const chatToolsParts: string[] = [];
           if (curSettings.webSearchEnabled) {
             chatToolsParts.push(
@@ -17055,10 +17379,15 @@ export default function App() {
             );
           }
           if (curSettings.officeDocumentToolsEnabled !== false) {
-            chatToolsParts.push(buildChatOfficeToolPromptLine());
+            chatToolsParts.push(buildChatOfficeToolPromptLine(hasLinkedChatProject));
           }
           if (mcpSection) {
             chatToolsParts.push(mcpSection);
+          }
+          if (chatToolsParts.length > 0) {
+            chatToolsParts.push(
+              `Работа с длинными ответами инструментов без потерь:\n${buildToolOutputQueryPromptLine()}`,
+            );
           }
           const chatToolsSpec = chatToolsParts.join('\n\n');
 
@@ -17230,7 +17559,26 @@ export default function App() {
           }
 
           const hasAnyChatTool = chatToolsParts.length > 0;
-          const recordedToolCalls: NonNullable<MessageItem['toolCalls']> = [];
+          activeAssistantMsgId = assistantMsgId;
+          let recordedToolCalls: NonNullable<MessageItem['toolCalls']> = [];
+          const spawnNextChatStepCard = (activityHint?: string) => {
+            const nextId = `msg-ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            activeAssistantMsgId = nextId;
+            recordedToolCalls = [];
+            updateMessagesForScope(scopeType, scopeId, (prev) => [
+              ...prev,
+              {
+                id: nextId,
+                role: 'assistant',
+                model: effectiveModel,
+                content: '',
+                createdAt: nowIsoTimestamp(),
+                inContext: true,
+                temporaryContext: false,
+                ...(activityHint ? { activityHint } : {}),
+              },
+            ]);
+          };
 
           const stripCompleteToolCallTags = (text: string) => stripToolCallMarkup(text);
 
@@ -17244,6 +17592,7 @@ export default function App() {
           let chatStreamingReasoningLoopStopped = false;
           const chatSupervisorHistory: SupervisorHistoryEntry[] = [];
           const chatMcpOutcomesByServer = new Map<string, string[]>();
+          const chatOutputBuffer = getScopeToolOutputBuffer(scopeType, scopeId);
           try {
           for (let step = 0; step < MAX_CHAT_TOOL_STEPS; step++) {
             chatStreamingReasoningLoopStopped = false;
@@ -17382,7 +17731,7 @@ export default function App() {
                       );
                       updateMessagesForScope(scopeType, scopeId, (prev) =>
                         prev.map((m) =>
-                          m.id === assistantMsgId
+                          m.id === activeAssistantMsgId
                             ? {
                                 ...m,
                                 content: cleaned,
@@ -17429,7 +17778,7 @@ export default function App() {
 
                   updateMessagesForScope(scopeType, scopeId, (prev) =>
                     prev.map((m) =>
-                      m.id === assistantMsgId
+                      m.id === activeAssistantMsgId
                         ? {
                             ...m,
                             content:
@@ -17600,7 +17949,7 @@ export default function App() {
                 );
                 updateMessagesForScope(scopeType, scopeId, (prev) =>
                   prev.map((m) =>
-                    m.id === assistantMsgId
+                    m.id === activeAssistantMsgId
                       ? {
                           ...m,
                           content: cleanChatVisible || 'Вызов инструмента оборвался — повторяю…',
@@ -17613,6 +17962,15 @@ export default function App() {
                       : m,
                   ),
                 );
+                if (
+                  shouldPreserveChatStepBeforeContinuing({
+                    visibleText: cleanChatVisible,
+                    toolCallCount: recordedToolCalls.length,
+                    hasIssueLabel: true,
+                  })
+                ) {
+                  spawnNextChatStepCard(`Повтор оборванного вызова (#${chatTruncatedRetries})…`);
+                }
                 conversation.push({ role: 'assistant', content: cleanChatVisible || '(вызов инструмента оборвался)' });
                 conversation.push({ role: 'user', content: retryPrompt });
                 markScopeRun(scopeType, scopeId, `Повтор оборванного вызова (#${chatTruncatedRetries})…`, chatRunId);
@@ -17645,7 +18003,7 @@ export default function App() {
                   );
                   updateMessagesForScope(scopeType, scopeId, (prev) =>
                     prev.map((m) =>
-                      m.id === assistantMsgId
+                      m.id === activeAssistantMsgId
                         ? {
                             ...m,
                             content: cleanChatVisible,
@@ -17658,6 +18016,15 @@ export default function App() {
                         : m,
                     ),
                   );
+                  if (
+                    shouldPreserveChatStepBeforeContinuing({
+                      visibleText: cleanChatVisible,
+                      toolCallCount: recordedToolCalls.length,
+                      hasIssueLabel: true,
+                    })
+                  ) {
+                    spawnNextChatStepCard(`Продолжение ответа (#${chatStreamContinuationRetries})…`);
+                  }
                   conversation.push({ role: 'assistant', content: finalSnap.content });
                   conversation.push({ role: 'user', content: completeness.nudgePrompt });
                   markScopeRun(
@@ -17695,7 +18062,7 @@ export default function App() {
                 );
                 updateMessagesForScope(scopeType, scopeId, (prev) =>
                   prev.map((m) =>
-                    m.id === assistantMsgId
+                    m.id === activeAssistantMsgId
                       ? {
                           ...m,
                           content: cleanChatVisible,
@@ -17708,6 +18075,20 @@ export default function App() {
                       : m,
                   ),
                 );
+                // Preserve real intermediate replies instead of overwriting them on the next step
+                if (
+                  shouldPreserveChatStepBeforeContinuing({
+                    visibleText: cleanChatVisible,
+                    toolCallCount: recordedToolCalls.length,
+                    hasIssueLabel: true,
+                  })
+                ) {
+                  spawnNextChatStepCard(
+                    chatNudge.guardrail === 'intent_nudge'
+                      ? 'Переход к выполнению инструментов…'
+                      : 'Продолжение ответа…',
+                  );
+                }
                 conversation.push({
                   role: 'assistant',
                   content:
@@ -17732,7 +18113,7 @@ export default function App() {
               const finalText = cleanChatVisible;
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === assistantMsgId
+                  m.id === activeAssistantMsgId
                     ? {
                         ...m,
                         content: finalText,
@@ -17790,7 +18171,7 @@ export default function App() {
               const finalText = cleanChatVisible;
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === assistantMsgId
+                  m.id === activeAssistantMsgId
                     ? {
                         ...m,
                         content: finalText,
@@ -17806,7 +18187,23 @@ export default function App() {
               break;
             }
 
-            // Execute requested MCP / web_search / generate_document tool calls and feed results back to the model
+            // Preserve any intermediate visible commentary produced alongside tool calls on this step
+            if (cleanChatVisible.trim()) {
+              updateMessagesForScope(scopeType, scopeId, (prev) =>
+                prev.map((m) =>
+                  m.id === activeAssistantMsgId
+                    ? {
+                        ...m,
+                        content: cleanChatVisible,
+                        rawContent: finalSnap.content || m.rawContent,
+                        thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
+                      }
+                    : m,
+                ),
+              );
+            }
+
+            // Execute requested MCP / web_search / generate_document / edit_document tool calls and feed results back to the model
             const resultBlocks: string[] = [];
             const stepToolSignatures: string[] = [];
             let stepHadError = false;
@@ -17829,7 +18226,7 @@ export default function App() {
               recordedToolCalls.push(pendingEntry);
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === assistantMsgId ? { ...m, toolCalls: [...recordedToolCalls] } : m,
+                  m.id === activeAssistantMsgId ? { ...m, toolCalls: [...recordedToolCalls] } : m,
                 ),
               );
 
@@ -17839,27 +18236,46 @@ export default function App() {
                 mcpServersRef.current.filter((s) => s.enabled).map((s) => s.id),
               );
               if (mcpParsed) {
+                const { cleanArgs, extractSpec } = splitMwaiExtractArg(tc.args);
                 try {
                   const mcpRes = await invokeBackend<McpCallResult>('call_mcp_tool', {
                     serverId: mcpParsed.serverId,
                     toolName: mcpParsed.mcpToolName,
-                    arguments: tc.args,
+                    arguments: cleanArgs,
                   });
-                  execResult = mcpRes
-                    ? {
-                        status: mcpRes.ok && !mcpRes.is_error ? 'ok' : 'error',
-                        tool_name: tc.name,
-                        summary: mcpRes.ok
-                          ? `MCP ${mcpParsed.mcpToolName} выполнен`
-                          : `Ошибка MCP ${mcpParsed.mcpToolName}`,
-                        output: mcpRes.output,
-                      }
-                    : {
-                        status: 'error',
-                        tool_name: tc.name,
-                        summary: 'Пустой ответ MCP-сервера',
-                        output: '',
-                      };
+                  if (mcpRes && mcpRes.ok && !mcpRes.is_error && extractSpec) {
+                    const rawEntry = chatOutputBuffer.store({
+                      toolName: tc.name,
+                      summary: `MCP ${mcpParsed.mcpToolName} выполнен`,
+                      rawOutput: mcpRes.output,
+                    });
+                    const extracted = executeToolOutputQuery(chatOutputBuffer, {
+                      ...extractSpec,
+                      output_id: rawEntry.id,
+                    });
+                    execResult = {
+                      status: extracted.status,
+                      tool_name: tc.name,
+                      summary: `MCP ${mcpParsed.mcpToolName} → ${extracted.summary} [полный ответ: ${rawEntry.id}]`,
+                      output: `[Полный ответ MCP сохранён в буфере как ${rawEntry.id} (${rawEntry.charCount.toLocaleString('ru-RU')} симв., ${rawEntry.lineCount} строк); для доп. выборок используй tool_output_query]\n\n${extracted.output}`,
+                    };
+                  } else {
+                    execResult = mcpRes
+                      ? {
+                          status: mcpRes.ok && !mcpRes.is_error ? 'ok' : 'error',
+                          tool_name: tc.name,
+                          summary: mcpRes.ok
+                            ? `MCP ${mcpParsed.mcpToolName} выполнен`
+                            : `Ошибка MCP ${mcpParsed.mcpToolName}`,
+                          output: mcpRes.output,
+                        }
+                      : {
+                          status: 'error',
+                          tool_name: tc.name,
+                          summary: 'Пустой ответ MCP-сервера',
+                          output: '',
+                        };
+                  }
                 } catch (err) {
                   execResult = {
                     status: 'error',
@@ -17870,11 +18286,13 @@ export default function App() {
                 }
                 const mcpList = chatMcpOutcomesByServer.get(mcpParsed.serverId) ?? [];
                 mcpList.push(
-                  `${mcpParsed.mcpToolName}(${JSON.stringify(tc.args ?? {}).slice(0, 140)}) -> ${execResult.status}: ${execResult.summary} | ${execResult.output.slice(0, 220)}`,
+                  `${mcpParsed.mcpToolName}(${JSON.stringify(cleanArgs ?? {}).slice(0, 140)}) -> ${execResult.status}: ${execResult.summary} | ${execResult.output.slice(0, 220)}`,
                 );
                 chatMcpOutcomesByServer.set(mcpParsed.serverId, mcpList);
               } else if (tc.name === 'mcp_rule_upsert' || tc.name === 'mcp_rule_delete') {
                 execResult = executeMcpRuleToolCall(tc.name, tc.args ?? {});
+              } else if (tc.name === 'tool_output_query') {
+                execResult = executeToolOutputQuery(chatOutputBuffer, tc.args ?? {});
               } else if (tc.name === 'web_search') {
                 const query = String(tc.args?.query || effectiveText || '').trim();
                 if (!query) {
@@ -17915,22 +18333,203 @@ export default function App() {
                       'Включите «Инструменты PDF и офисных документов» в Настройках для генерации файлов.',
                   };
                 } else {
+                  const saveToProjectRequested =
+                    Boolean(linkedChatProject) &&
+                    Boolean(tc.args?.save_to_project ?? tc.args?.saveToProject);
                   const outcome = await executeOfficeGenerateDocumentTool({
                     toolName: tc.name,
                     args: tc.args ?? {},
+                    writeBinaryBase64:
+                      saveToProjectRequested && linkedChatProject && isTauriRuntime()
+                        ? async (relPath, dataBase64) => {
+                            await invokeBackend<number>('write_project_binary_file', {
+                              projectId: linkedChatProject.id,
+                              relativePath: relPath,
+                              dataBase64,
+                            });
+                          }
+                        : undefined,
                   });
                   execResult = outcome.result;
                   if (outcome.result.status === 'ok' && outcome.attachment) {
+                    if (saveToProjectRequested && linkedChatProject && isTauriRuntime()) {
+                      void hydrateProjectDetails(linkedChatProject.id);
+                    }
                     const [persistedAtt] = await persistAttachmentsToMediaCache({
                       scopeType,
                       scopeId,
                       attachments: [outcome.attachment],
                       settings: settingsRef.current,
                     });
-                    const finalAtt = persistedAtt || outcome.attachment;
+                    let diskPath: string | undefined =
+                      saveToProjectRequested && outcome.writtenPath && linkedChatProject?.rootPath
+                        ? joinProjectPath(linkedChatProject.rootPath, outcome.writtenPath)
+                        : undefined;
+                    const base64ForDisk =
+                      outcome.attachment.dataBase64 ||
+                      (outcome.attachment.dataUrl
+                        ? extractBase64FromDataUrl(outcome.attachment.dataUrl)
+                        : '');
+                    if (!diskPath && isTauriRuntime() && base64ForDisk) {
+                      const saved = await invokeBackend<string>('materialize_attachment_file', {
+                        fileName: outcome.attachment.name,
+                        dataBase64: base64ForDisk,
+                        preferredPath: null,
+                        scopeType,
+                        scopeId,
+                        saveToHistoryFolder: isHistoryMediaMirrorEnabled(
+                          scopeType,
+                          settingsRef.current,
+                        ),
+                        customHistoryDir:
+                          resolveHistoryMediaBaseDir(scopeType, settingsRef.current) || null,
+                      }).catch(() => null);
+                      if (saved && saved.trim()) {
+                        diskPath = saved.trim();
+                      }
+                    }
+                    const finalAtt: AttachmentItem = {
+                      ...(persistedAtt || outcome.attachment),
+                      ...(diskPath ? { diskPath } : {}),
+                    };
+                    if (diskPath) {
+                      execResult = {
+                        ...execResult,
+                        output: `${execResult.output}\nФайл сохранён на диск: ${diskPath}`,
+                      };
+                    }
                     updateMessagesForScope(scopeType, scopeId, (prev) =>
                       prev.map((m) =>
-                        m.id === assistantMsgId
+                        m.id === activeAssistantMsgId
+                          ? {
+                              ...m,
+                              attachments: [...(m.attachments ?? []), finalAtt],
+                            }
+                          : m,
+                      ),
+                    );
+                  }
+                }
+              } else if (isOfficeEditToolName(tc.name)) {
+                if (settingsRef.current.officeDocumentToolsEnabled === false) {
+                  execResult = {
+                    status: 'blocked',
+                    tool_name: tc.name,
+                    summary: 'Инструменты PDF/Office отключены в настройках',
+                    output:
+                      'Включите «Инструменты PDF и офисных документов» в Настройках для редактирования файлов.',
+                  };
+                } else {
+                  const saveToProjectRequested =
+                    Boolean(linkedChatProject) &&
+                    Boolean(tc.args?.save_to_project ?? tc.args?.saveToProject);
+                  const outcome = await executeOfficeEditDocumentTool({
+                    toolName: tc.name,
+                    args: tc.args ?? {},
+                    readBinaryBase64: async (sourceHint) => {
+                      const currentChat = chatsRef.current.find((c) => c.id === scopeId);
+                      const hintId =
+                        typeof tc.args?.attachment_id === 'string'
+                          ? tc.args.attachment_id
+                          : typeof tc.args?.attachmentId === 'string'
+                            ? tc.args.attachmentId
+                            : undefined;
+                      const foundAtt = findChatEditableAttachment(currentChat?.messages ?? [], {
+                        attachmentId: hintId,
+                        fileName: sourceHint || undefined,
+                      });
+                      if (foundAtt) {
+                        const b64 = await resolveAttachmentBase64(foundAtt, scopeType, scopeId);
+                        if (b64) {
+                          return {
+                            base64: b64,
+                            fileName: foundAtt.name,
+                            mimeType: foundAtt.mimeType,
+                            sizeBytes: foundAtt.sizeBytes,
+                          };
+                        }
+                      }
+                      if (linkedChatProject && sourceHint && isTauriRuntime()) {
+                        const cleanRel = sourceHint.replace(/^[/\\]+/, '');
+                        const bin = await invokeBackend<{ data_base64: string; size_bytes: number }>(
+                          'read_project_binary_file',
+                          {
+                            projectId: linkedChatProject.id,
+                            relativePath: cleanRel,
+                          },
+                        ).catch(() => null);
+                        if (bin?.data_base64) {
+                          return {
+                            base64: bin.data_base64,
+                            fileName: cleanRel.split(/[/\\]/).pop() || cleanRel,
+                            sizeBytes: bin.size_bytes,
+                          };
+                        }
+                      }
+                      return null;
+                    },
+                    writeBinaryBase64:
+                      saveToProjectRequested && linkedChatProject && isTauriRuntime()
+                        ? async (relPath, dataBase64) => {
+                            await invokeBackend<number>('write_project_binary_file', {
+                              projectId: linkedChatProject.id,
+                              relativePath: relPath,
+                              dataBase64,
+                            });
+                          }
+                        : undefined,
+                  });
+                  execResult = outcome.result;
+                  if (outcome.result.status === 'ok' && outcome.attachment) {
+                    if (saveToProjectRequested && linkedChatProject && isTauriRuntime()) {
+                      void hydrateProjectDetails(linkedChatProject.id);
+                    }
+                    const [persistedAtt] = await persistAttachmentsToMediaCache({
+                      scopeType,
+                      scopeId,
+                      attachments: [outcome.attachment],
+                      settings: settingsRef.current,
+                    });
+                    let diskPath: string | undefined =
+                      saveToProjectRequested && outcome.writtenPath && linkedChatProject?.rootPath
+                        ? joinProjectPath(linkedChatProject.rootPath, outcome.writtenPath)
+                        : undefined;
+                    const base64ForDisk =
+                      outcome.attachment.dataBase64 ||
+                      (outcome.attachment.dataUrl
+                        ? extractBase64FromDataUrl(outcome.attachment.dataUrl)
+                        : '');
+                    if (!diskPath && isTauriRuntime() && base64ForDisk) {
+                      const saved = await invokeBackend<string>('materialize_attachment_file', {
+                        fileName: outcome.attachment.name,
+                        dataBase64: base64ForDisk,
+                        preferredPath: null,
+                        scopeType,
+                        scopeId,
+                        saveToHistoryFolder: isHistoryMediaMirrorEnabled(
+                          scopeType,
+                          settingsRef.current,
+                        ),
+                        customHistoryDir:
+                          resolveHistoryMediaBaseDir(scopeType, settingsRef.current) || null,
+                      }).catch(() => null);
+                      if (saved && saved.trim()) {
+                        diskPath = saved.trim();
+                      }
+                    }
+                    const finalAtt: AttachmentItem = {
+                      ...(persistedAtt || outcome.attachment),
+                      ...(diskPath ? { diskPath } : {}),
+                    };
+                    if (diskPath) {
+                      execResult = {
+                        ...execResult,
+                        output: `${execResult.output}\nФайл сохранён на диск: ${diskPath}`,
+                      };
+                    }
+                    updateMessagesForScope(scopeType, scopeId, (prev) =>
+                      prev.map((m) =>
+                        m.id === activeAssistantMsgId
                           ? {
                               ...m,
                               attachments: [...(m.attachments ?? []), finalAtt],
@@ -17946,7 +18545,7 @@ export default function App() {
                   tool_name: tc.name,
                   summary: 'Инструмент недоступен в режиме Чат',
                   output:
-                    'В режиме Чат доступны только подключённые MCP-инструменты, web_search и generate_document.',
+                    'В режиме Чат доступны только подключённые MCP-инструменты, tool_output_query, web_search, generate_document и edit_document.',
                 };
               }
 
@@ -17956,12 +18555,12 @@ export default function App() {
                   ...recordedToolCalls[idx],
                   status: execResult.status === 'ok' ? 'ok' : execResult.status === 'blocked' ? 'blocked' : 'error',
                   summary: execResult.summary,
-                  outputText: execResult.output.slice(0, 6000),
+                  outputText: execResult.output.slice(0, 24000),
                 };
               }
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === assistantMsgId ? { ...m, toolCalls: [...recordedToolCalls] } : m,
+                  m.id === activeAssistantMsgId ? { ...m, toolCalls: [...recordedToolCalls] } : m,
                 ),
               );
               appendLog(
@@ -17973,7 +18572,7 @@ export default function App() {
                 stepHadError = true;
                 stepErrorSig = `${tc.name}:${execResult.summary.slice(0, 120)}`;
               }
-              resultBlocks.push(formatToolResultMessage(execResult));
+              resultBlocks.push(formatToolResultMessage(execResult, { buffer: chatOutputBuffer }));
             }
 
             const loopCheck = detectRepeatedToolLoop(
@@ -18010,12 +18609,22 @@ export default function App() {
               appendLog('warn', 'chat::supervisor', `Разорван цикл инструментов в чате: ${loopCheck.reason}`);
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === assistantMsgId
+                  m.id === activeAssistantMsgId
                     ? { ...m, stepIssueLabel: `стоп-цикл #${chatLoopBreaksUsed}` }
                     : m,
                 ),
               );
               chatToolFollowUp = `${resultBlocks.join('\n\n')}\n\n[СИСТЕМНЫЙ СУПЕРВИЗОР — СТОП-ЦИКЛ #${chatLoopBreaksUsed}]: ${loopCheck.reason}. Немедленно смени подход: НЕ повторяй тот же вызов с теми же аргументами. Попробуй другой инструмент/параметры или дай честный, полный ответ на основе уже полученных данных.`;
+            }
+            // If this tool-call step also emitted real visible commentary, seal it and start a fresh card for the next step
+            if (
+              shouldPreserveChatStepBeforeContinuing({
+                visibleText: cleanChatVisible,
+                toolCallCount: recordedToolCalls.length,
+                hasIssueLabel: Boolean(loopCheck.isLoop),
+              })
+            ) {
+              spawnNextChatStepCard();
             }
             conversation.push({
               role: 'user',
@@ -18040,7 +18649,7 @@ export default function App() {
             }
             updateMessagesForScope(scopeType, scopeId, (prev) =>
               prev.map((m) =>
-                m.id === assistantMsgId
+                m.id === activeAssistantMsgId
                   ? settleRunningToolCallsOnMessage(m, { reason: settleReason })
                   : m,
               ),
@@ -18052,7 +18661,7 @@ export default function App() {
           if ((err as Error)?.name === 'AbortError' || isScopeRunCancelled(scopeType, scopeId, chatRunId)) {
             updateMessagesForScope(scopeType, scopeId, (prev) =>
               prev.map((m) =>
-                m.id === assistantMsgId ? { ...m, interrupted: true } : m,
+                m.id === activeAssistantMsgId ? { ...m, interrupted: true } : m,
               ),
             );
             return;
@@ -18061,7 +18670,7 @@ export default function App() {
           handleReasoningEffortError(provider.id, effectiveModel, msg);
           updateMessagesForScope(scopeType, scopeId, (prev) =>
             prev.map((m) =>
-              m.id === assistantMsgId
+              m.id === activeAssistantMsgId
                 ? { ...m, content: `**Ошибка подключения к модели:** ${msg}` }
                 : m,
             ),
@@ -19364,6 +19973,228 @@ export default function App() {
     });
   };
 
+  const patchAttachmentDiskPath = (
+    scopeType: AppMode,
+    scopeId: string,
+    attachmentId: string,
+    diskPath: string,
+  ) => {
+    if (!diskPath.trim()) return;
+    const patchMsgList = (msgs: MessageItem[]): MessageItem[] =>
+      msgs.map((m) =>
+        m.attachments?.some((a) => a.id === attachmentId && a.diskPath !== diskPath)
+          ? {
+              ...m,
+              attachments: m.attachments.map((a) =>
+                a.id === attachmentId ? { ...a, diskPath } : a,
+              ),
+            }
+          : m,
+      );
+    if (scopeType === 'chat') {
+      setChats((prev) => {
+        const next = prev.map((c) =>
+          c.id === scopeId ? { ...c, messages: patchMsgList(c.messages) } : c,
+        );
+        const updated = next.find((c) => c.id === scopeId);
+        if (updated) persistChatToDisk(updated);
+        return next;
+      });
+    } else {
+      setProjects((prev) => {
+        const next = prev.map((p) =>
+          p.id === scopeId ? { ...p, messages: patchMsgList(p.messages) } : p,
+        );
+        const updated = next.find((p) => p.id === scopeId);
+        if (updated) persistProjectMessagesToDisk(updated.id, updated.messages);
+        return next;
+      });
+    }
+  };
+
+  const resolveAttachmentBase64 = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ): Promise<string | null> => {
+    if (att.dataBase64 && att.dataBase64.trim()) return att.dataBase64.trim();
+    if (att.dataUrl) {
+      const b64 = extractBase64FromDataUrl(att.dataUrl);
+      if (b64) return b64;
+    }
+    if (att.mediaCacheKey && isTauriRuntime()) {
+      const customHistoryDir = resolveHistoryMediaBaseDir(scopeType, settingsRef.current);
+      const cached = await invokeBackend<string | null>('load_media_cache_item', {
+        scopeType,
+        scopeId,
+        cacheKey: att.mediaCacheKey,
+        customHistoryDir: customHistoryDir || null,
+      }).catch(() => null);
+      if (cached && cached.trim()) return cached.trim();
+    }
+    if (typeof att.textContent === 'string') {
+      const bytes = new TextEncoder().encode(att.textContent);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin);
+    }
+    return null;
+  };
+
+  const ensureAttachmentOnDisk = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ): Promise<string | null> => {
+    if (!isTauriRuntime()) return att.diskPath || null;
+    const base64 = await resolveAttachmentBase64(att, scopeType, scopeId);
+    if (!base64) {
+      return att.diskPath || null;
+    }
+    const savedPath = await invokeBackend<string>('materialize_attachment_file', {
+      fileName: att.name || 'document',
+      dataBase64: base64,
+      preferredPath: att.diskPath || null,
+      scopeType,
+      scopeId,
+      saveToHistoryFolder: isHistoryMediaMirrorEnabled(scopeType, settingsRef.current),
+      customHistoryDir: resolveHistoryMediaBaseDir(scopeType, settingsRef.current) || null,
+    });
+    if (savedPath && savedPath.trim()) {
+      const clean = savedPath.trim();
+      if (clean !== att.diskPath) {
+        patchAttachmentDiskPath(scopeType, scopeId, att.id, clean);
+      }
+      return clean;
+    }
+    return att.diskPath || null;
+  };
+
+  const triggerWebAttachmentDownload = (att: AttachmentItem, base64: string) => {
+    const bytes = base64ToBytes(base64);
+    const safeCopy = new Uint8Array(bytes.byteLength);
+    safeCopy.set(bytes);
+    const blob = new Blob([safeCopy.buffer], {
+      type: att.mimeType || 'application/octet-stream',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = att.name || 'document';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+  };
+
+  const handleOpenAttachment = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ) => {
+    try {
+      if (isTauriRuntime()) {
+        const diskPath = await ensureAttachmentOnDisk(att, scopeType, scopeId);
+        if (!diskPath) {
+          showToast(`Данные файла «${att.name}» недоступны на диске`);
+          return;
+        }
+        await invokeBackend('open_path_in_system', { path: diskPath });
+        return;
+      }
+      const b64 = await resolveAttachmentBase64(att, scopeType, scopeId);
+      if (!b64) {
+        showToast(`Файл «${att.name}» недоступен в веб-превью`);
+        return;
+      }
+      triggerWebAttachmentDownload(att, b64);
+      showToast(`Файл «${att.name}» скачан (открытие в приложении доступно на ПК)`);
+    } catch (err) {
+      showToast(formatError(err, `Не удалось открыть «${att.name}»`));
+    }
+  };
+
+  const handleRevealAttachment = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ) => {
+    try {
+      if (!isTauriRuntime()) {
+        const target = att.diskPath || att.name;
+        navigator.clipboard?.writeText(target).catch(() => {});
+        showToast(`Проводник доступен на ПК. Путь скопирован: ${target}`);
+        return;
+      }
+      const diskPath = await ensureAttachmentOnDisk(att, scopeType, scopeId);
+      if (!diskPath) {
+        showToast(`Не удалось определить путь к файлу «${att.name}»`);
+        return;
+      }
+      await invokeBackend('reveal_in_file_manager', { path: diskPath });
+    } catch (err) {
+      showToast(formatError(err, `Не удалось открыть папку с файлом «${att.name}»`));
+    }
+  };
+
+  const handleSaveAttachmentAs = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ) => {
+    try {
+      const b64 = await resolveAttachmentBase64(att, scopeType, scopeId);
+      if (!b64) {
+        showToast(`Содержимое файла «${att.name}» недоступно для сохранения`);
+        return;
+      }
+      if (!isTauriRuntime()) {
+        triggerWebAttachmentDownload(att, b64);
+        showToast(`Файл «${att.name}» скачан`);
+        return;
+      }
+      const extMatch = (att.name || '').match(/\.([a-z0-9]{1,8})$/i);
+      const ext = extMatch?.[1]?.toLowerCase();
+      const defaultDir = att.diskPath
+        ? att.diskPath.replace(/[\\/][^\\/]+$/, '')
+        : undefined;
+      const pickedPath = await pickSystemSaveFile({
+        title: `Сохранить ${att.name || 'файл'}`,
+        defaultPath: defaultDir,
+        defaultName: att.name || 'document',
+        filterName: ext ? `${ext.toUpperCase()} файл` : 'Файл',
+        extensions: ext ? [ext] : undefined,
+      });
+      if (!pickedPath) return;
+      const writtenPath = await invokeBackend<string>('write_binary_file_abs', {
+        path: pickedPath,
+        dataBase64: b64,
+      });
+      const finalPath = writtenPath?.trim() || pickedPath;
+      patchAttachmentDiskPath(scopeType, scopeId, att.id, finalPath);
+      showToast(`Файл сохранён: ${finalPath}`);
+    } catch (err) {
+      showToast(formatError(err, `Не удалось сохранить «${att.name}»`));
+    }
+  };
+
+  const handleCopyAttachmentPath = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ) => {
+    try {
+      const diskPath = isTauriRuntime()
+        ? await ensureAttachmentOnDisk(att, scopeType, scopeId)
+        : att.diskPath || null;
+      const value = diskPath || att.name;
+      await navigator.clipboard?.writeText(value);
+      showToast(`Путь скопирован: ${value}`);
+    } catch (err) {
+      showToast(formatError(err, 'Не удалось скопировать путь к файлу'));
+    }
+  };
+
   const handleMentionProjectPath = (relativePath: string) => {
     setComposerMention((prev) => ({
       text: `@${relativePath}`,
@@ -20409,6 +21240,18 @@ export default function App() {
                           onOpenExternalUrl={(url) => {
                             void handleOpenExternalUrl(url);
                           }}
+                          onOpenAttachment={(att) => {
+                            void handleOpenAttachment(att, 'agent', activeProject.id);
+                          }}
+                          onSaveAttachment={(att) => {
+                            void handleSaveAttachmentAs(att, 'agent', activeProject.id);
+                          }}
+                          onRevealAttachment={(att) => {
+                            void handleRevealAttachment(att, 'agent', activeProject.id);
+                          }}
+                          onCopyAttachmentPath={(att) => {
+                            void handleCopyAttachmentPath(att, 'agent', activeProject.id);
+                          }}
                           onReplaceSource={(filename, code) => {
                             if (isTauriRuntime()) {
                               void (async () => {
@@ -20760,6 +21603,18 @@ export default function App() {
                     platform={settings.platform}
                     onOpenExternalUrl={(url) => {
                       void handleOpenExternalUrl(url);
+                    }}
+                    onOpenAttachment={(att) => {
+                      void handleOpenAttachment(att, mode, currentScopeId);
+                    }}
+                    onSaveAttachment={(att) => {
+                      void handleSaveAttachmentAs(att, mode, currentScopeId);
+                    }}
+                    onRevealAttachment={(att) => {
+                      void handleRevealAttachment(att, mode, currentScopeId);
+                    }}
+                    onCopyAttachmentPath={(att) => {
+                      void handleCopyAttachmentPath(att, mode, currentScopeId);
                     }}
                     onReplaceSource={(filename, code) => {
                       if (isTauriRuntime()) {

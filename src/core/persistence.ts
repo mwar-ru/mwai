@@ -30,6 +30,7 @@ export interface RustAttachmentItem {
   text_content?: string | null;
   duration_sec?: number | null;
   media_cache_key?: string | null;
+  disk_path?: string | null;
   skip_binary_for_llm?: boolean;
 }
 
@@ -266,6 +267,7 @@ export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): Messag
             textContent: att.text_content ?? undefined,
             durationSec: typeof att.duration_sec === 'number' ? att.duration_sec : undefined,
             mediaCacheKey: att.media_cache_key ?? undefined,
+            diskPath: att.disk_path ?? undefined,
             skipBinaryForLlm: att.skip_binary_for_llm ? true : undefined,
           }))
         : undefined,
@@ -321,6 +323,7 @@ export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] 
             text_content: att.textContent ?? null,
             duration_sec: typeof att.durationSec === 'number' ? att.durationSec : null,
             media_cache_key: att.mediaCacheKey ?? null,
+            disk_path: att.diskPath ?? null,
             skip_binary_for_llm: Boolean(att.skipBinaryForLlm),
           }))
         : null,

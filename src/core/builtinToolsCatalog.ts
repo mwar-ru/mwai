@@ -137,9 +137,20 @@ export function buildBuiltinToolsCatalog(
         },
         {
           name: 'project_generate_document',
-          description: 'Сгенерировать DOCX, XLSX, PPTX, PDF или CSV файл прямо в папке проекта.',
+          description: 'Сгенерировать DOCX, XLSX, PPTX, PDF или CSV файл прямо в папке проекта и прикрепить к сообщению (с поддержкой цветного форматирования и выделений).',
           availability: officeEnabled ? 'policy' : 'disabled',
           availabilityHint: officeEnabled ? 'Auto / Build' : 'выкл. переключателем',
+        },
+        {
+          name: 'project_edit_document',
+          description: 'Точечно редактировать существующие DOCX, XLSX, PPTX, ODT/ODS/ODP и CSV/TSV файлы на месте без переписывания с нуля (замена и окраска текста, таблицы, ячейки, формулы, слайды).',
+          availability: officeEnabled ? 'policy' : 'disabled',
+          availabilityHint: officeEnabled ? 'Auto / Build' : 'выкл. переключателем',
+        },
+        {
+          name: 'project_attach_file',
+          description: 'Прикрепить существующий файл из проекта прямо в сообщение ленты для открытия и сохранения.',
+          availability: 'enabled',
         },
       ],
     },
@@ -200,6 +211,11 @@ export function buildBuiltinToolsCatalog(
           description: 'Запуск пользовательских /-команд: «всегда» — как инструмент (даже при откл. shell), «с разрешения» — по настройке команд shell.',
           availability: 'enabled',
           availabilityHint: 'всегда / с разрешения',
+        },
+        {
+          name: 'tool_output_query',
+          description: 'Локальный парсер и читалка полных буферизованных ответов MCP/инструментов (схема JSON, фильтры/проекция, grep, regex, постраничное чтение без потери данных).',
+          availability: 'enabled',
         },
       ],
     },

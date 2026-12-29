@@ -169,6 +169,8 @@ export interface AttachmentItem {
   durationSec?: number;
   /** Stable cache filename (`<id>.<ext>`) stored in device local cache and/or history folder. */
   mediaCacheKey?: string;
+  /** Optional real absolute path on local disk (project file or materialized mwai files folder). */
+  diskPath?: string;
   /** When true (e.g. already transcribed via STT or extracted via OCR), do not send raw binary to LLM. */
   skipBinaryForLlm?: boolean;
 }
@@ -220,8 +222,6 @@ export interface ProjectAccessPermissions {
   githubRead: PermissionDecisionLevel;
   /** Create repo on GitHub (never delete!), push, create issues/PRs/releases, edit metadata. */
   githubWrite: PermissionDecisionLevel;
-  /** Restart failed GitHub Actions jobs (e.g. hosted runner unavailable) — works even in Watch mode when set to allow. */
-  ciRerunFailedJobs: PermissionDecisionLevel;
   /** Local git mutations: git init, commit, tag, branch, checkout, remote. */
   gitLocalWrite: PermissionDecisionLevel;
   /** Local test suites, linters, builds, and local release scripts. */
@@ -412,6 +412,8 @@ export interface ProjectWatchConfig {
   watchReleases?: boolean;
   showReleaseNotesInFeed?: boolean;
   mergeReleaseWithCi?: boolean;
+  /** Watch-only exception: automatically rerun failed GitHub Actions jobs ONLY on transient Actions/runner errors (never code errors, never affects Build). */
+  autoRerunTransientCiFailures?: boolean;
   autoUpdateDigest: boolean;
   customFocus?: string;
 }

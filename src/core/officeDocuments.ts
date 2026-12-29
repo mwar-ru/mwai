@@ -1298,20 +1298,283 @@ function normalizeFileName(rawName: string | undefined, title: string | undefine
   return `${safe.replace(/\.(docx|xlsx|pptx|pdf|csv|md|txt)$/i, '')}${ext}`;
 }
 
-function renderDocxRunsXml(text: string): string {
-  // Support basic inline **bold** and *italic* cleanly
-  const segments = text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g).filter(Boolean);
-  return segments
-    .map((seg) => {
-      if (seg.startsWith('**') && seg.endsWith('**') && seg.length > 4) {
-        return `<w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">${escapeXml(seg.slice(2, -2))}</w:t></w:r>`;
-      }
-      if (seg.startsWith('*') && seg.endsWith('*') && seg.length > 2) {
-        return `<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">${escapeXml(seg.slice(1, -1))}</w:t></w:r>`;
-      }
-      return `<w:r><w:t xml:space="preserve">${escapeXml(seg)}</w:t></w:r>`;
+export interface InlineRichTextStyle {
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  strike?: boolean;
+  code?: boolean;
+  /** 6-char uppercase RGB hex without '#', e.g. "DC2626". */
+  color?: string;
+  /** 6-char uppercase RGB hex without '#', e.g. "FEF08A". */
+  background?: string;
+  /** Font size in points (e.g. 12). */
+  fontSizePt?: number;
+}
+
+export interface InlineRichRun {
+  text: string;
+  style: InlineRichTextStyle;
+}
+
+const CSS_NAMED_OFFICE_COLORS: Record<string, string> = {
+  red: 'DC2626',
+  crimson: 'DC143C',
+  darkred: '991B1B',
+  firebrick: 'B22222',
+  tomato: 'EF4444',
+  coral: 'F97316',
+  orange: 'EA580C',
+  darkorange: 'C2410C',
+  amber: 'D97706',
+  gold: 'CA8A04',
+  yellow: 'EAB308',
+  lime: '65A30D',
+  green: '16A34A',
+  darkgreen: '166534',
+  emerald: '059669',
+  teal: '0D9488',
+  cyan: '0891B2',
+  sky: '0284C7',
+  blue: '2563EB',
+  darkblue: '1E3A8A',
+  navy: '1E3A8A',
+  indigo: '4F46E5',
+  purple: '7C3AED',
+  violet: '7C3AED',
+  magenta: 'C026D3',
+  pink: 'DB2777',
+  brown: '78350F',
+  gray: '64748B',
+  grey: '64748B',
+  darkgray: '334155',
+  darkgrey: '334155',
+  lightgray: 'CBD5E1',
+  lightgrey: 'CBD5E1',
+  silver: '94A3B8',
+  black: '0F172A',
+  white: 'FFFFFF',
+};
+
+export function normalizeOfficeColorHex(input?: string | null): string | undefined {
+  if (!input) return undefined;
+  const raw = String(input).trim().toLowerCase();
+  if (!raw || raw === 'none' || raw === 'transparent' || raw === 'inherit' || raw === 'auto') {
+    return undefined;
+  }
+  if (CSS_NAMED_OFFICE_COLORS[raw]) {
+    return CSS_NAMED_OFFICE_COLORS[raw];
+  }
+  const hex6 = raw.match(/^#?([0-9a-f]{6})$/);
+  if (hex6) return hex6[1].toUpperCase();
+  const hex3 = raw.match(/^#?([0-9a-f])([0-9a-f])([0-9a-f])$/);
+  if (hex3) {
+    return `${hex3[1]}${hex3[1]}${hex3[2]}${hex3[2]}${hex3[3]}${hex3[3]}`.toUpperCase();
+  }
+  const rgb = raw.match(/^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/);
+  if (rgb) {
+    const toHex = (v: string) =>
+      Math.max(0, Math.min(255, Number(v) || 0))
+        .toString(16)
+        .padStart(2, '0')
+        .toUpperCase();
+    return `${toHex(rgb[1])}${toHex(rgb[2])}${toHex(rgb[3])}`;
+  }
+  return undefined;
+}
+
+function parseCssStyleAttrToRichStyle(styleAttr: string): InlineRichTextStyle {
+  const out: InlineRichTextStyle = {};
+  const decls = styleAttr.split(';');
+  for (const decl of decls) {
+    const colon = decl.indexOf(':');
+    if (colon < 0) continue;
+    const prop = decl.slice(0, colon).trim().toLowerCase();
+    const val = decl.slice(colon + 1).trim();
+    if (!val) continue;
+    if (prop === 'color') {
+      const hex = normalizeOfficeColorHex(val);
+      if (hex) out.color = hex;
+    } else if (prop === 'background' || prop === 'background-color') {
+      const hex = normalizeOfficeColorHex(val);
+      if (hex) out.background = hex;
+    } else if (prop === 'font-weight') {
+      if (/bold|[6-9]00/i.test(val)) out.bold = true;
+    } else if (prop === 'font-style') {
+      if (/italic|oblique/i.test(val)) out.italic = true;
+    } else if (prop === 'text-decoration' || prop === 'text-decoration-line') {
+      if (/underline/i.test(val)) out.underline = true;
+      if (/line-through/i.test(val)) out.strike = true;
+    } else if (prop === 'font-size') {
+      const pt = val.match(/^(\d+(?:\.\d+)?)\s*pt$/i);
+      const px = val.match(/^(\d+(?:\.\d+)?)\s*px$/i);
+      if (pt) out.fontSizePt = Number(pt[1]);
+      else if (px) out.fontSizePt = Math.round(Number(px[1]) * 0.75 * 2) / 2;
+    }
+  }
+  return out;
+}
+
+function parseMarkdownInlineLeaf(text: string, baseStyle: InlineRichTextStyle): InlineRichRun[] {
+  if (!text) return [];
+  const tokenRe = /(\*\*[^*]+\*\*|~~[^~]+~~|`[^`]+`|\*[^*\n]+\*)/g;
+  const out: InlineRichRun[] = [];
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > lastIdx) {
+      out.push({ text: text.slice(lastIdx, m.index), style: { ...baseStyle } });
+    }
+    const tok = m[0];
+    if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
+      out.push(...parseMarkdownInlineLeaf(tok.slice(2, -2), { ...baseStyle, bold: true }));
+    } else if (tok.startsWith('~~') && tok.endsWith('~~') && tok.length > 4) {
+      out.push(...parseMarkdownInlineLeaf(tok.slice(2, -2), { ...baseStyle, strike: true }));
+    } else if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
+      out.push({
+        text: tok.slice(1, -1),
+        style: { ...baseStyle, code: true, background: baseStyle.background ?? 'F1F5F9' },
+      });
+    } else if (tok.startsWith('*') && tok.endsWith('*') && tok.length > 2) {
+      out.push(...parseMarkdownInlineLeaf(tok.slice(1, -1), { ...baseStyle, italic: true }));
+    } else {
+      out.push({ text: tok, style: { ...baseStyle } });
+    }
+    lastIdx = m.index + tok.length;
+  }
+  if (lastIdx < text.length) {
+    out.push({ text: text.slice(lastIdx), style: { ...baseStyle } });
+  }
+  return out;
+}
+
+/**
+ * Parses both Markdown inline syntax (**bold**, *italic*, ~~strike~~, `code`) and
+ * common HTML styling tags (<span style="color:red">, <font color="...">, <mark>, <b>, <i>, <u>, <s>, <code>, <br/>)
+ * into clean rich runs so DOCX/PDF/PPTX generators render true native styling instead of raw HTML tags.
+ */
+export function parseInlineRichRuns(
+  input: string,
+  baseStyle: InlineRichTextStyle = {},
+): InlineRichRun[] {
+  const source = String(input ?? '').replace(/<br\s*\/?>/gi, '\n');
+  if (!source) return [];
+
+  const htmlTagRe =
+    /<(span|font|mark|b|strong|i|em|u|s|del|code)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
+  const out: InlineRichRun[] = [];
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+
+  while ((m = htmlTagRe.exec(source)) !== null) {
+    if (m.index > lastIdx) {
+      out.push(...parseMarkdownInlineLeaf(source.slice(lastIdx, m.index), baseStyle));
+    }
+    const tag = m[1].toLowerCase();
+    const attrs = m[2] ?? '';
+    const inner = m[3] ?? '';
+    const nextStyle: InlineRichTextStyle = { ...baseStyle };
+
+    if (tag === 'b' || tag === 'strong') nextStyle.bold = true;
+    else if (tag === 'i' || tag === 'em') nextStyle.italic = true;
+    else if (tag === 'u') nextStyle.underline = true;
+    else if (tag === 's' || tag === 'del') nextStyle.strike = true;
+    else if (tag === 'code') {
+      nextStyle.code = true;
+      nextStyle.background = nextStyle.background ?? 'F1F5F9';
+    } else if (tag === 'mark') {
+      nextStyle.background = 'FEF08A';
+    } else if (tag === 'font') {
+      const colAttr = attrs.match(/\bcolor\s*=\s*["']?([^"'\s>]+)["']?/i)?.[1];
+      const hex = normalizeOfficeColorHex(colAttr);
+      if (hex) nextStyle.color = hex;
+    }
+
+    const styleAttr = attrs.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1];
+    if (styleAttr) {
+      Object.assign(nextStyle, parseCssStyleAttrToRichStyle(styleAttr));
+    }
+    if (tag === 'mark' && !nextStyle.background) {
+      nextStyle.background = 'FEF08A';
+    }
+
+    out.push(...parseInlineRichRuns(inner, nextStyle));
+    lastIdx = m.index + m[0].length;
+  }
+
+  if (lastIdx < source.length) {
+    out.push(...parseMarkdownInlineLeaf(source.slice(lastIdx), baseStyle));
+  }
+  return out;
+}
+
+export function buildDocxRPrXmlFromStyle(style: InlineRichTextStyle): string {
+  const parts: string[] = [];
+  if (style.code) {
+    parts.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/>');
+  }
+  if (style.bold) parts.push('<w:b/>');
+  if (style.italic) parts.push('<w:i/>');
+  if (style.underline) parts.push('<w:u w:val="single"/>');
+  if (style.strike) parts.push('<w:strike/>');
+  if (style.color) parts.push(`<w:color w:val="${style.color}"/>`);
+  if (style.fontSizePt && Number.isFinite(style.fontSizePt) && style.fontSizePt > 0) {
+    const halfPts = Math.round(style.fontSizePt * 2);
+    parts.push(`<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/>`);
+  }
+  if (style.background) {
+    parts.push(`<w:shd w:val="clear" w:color="auto" w:fill="${style.background}"/>`);
+  }
+  return parts.length > 0 ? `<w:rPr>${parts.join('')}</w:rPr>` : '';
+}
+
+export function renderDocxRunsXml(text: string, baseStyle: InlineRichTextStyle = {}): string {
+  const runs = parseInlineRichRuns(text, baseStyle);
+  if (runs.length === 0) {
+    const rPr = buildDocxRPrXmlFromStyle(baseStyle);
+    return `<w:r>${rPr}<w:t xml:space="preserve"></w:t></w:r>`;
+  }
+  return runs
+    .map((run) => {
+      const rPr = buildDocxRPrXmlFromStyle(run.style);
+      const lines = run.text.split('\n');
+      return lines
+        .map((line, idx) => {
+          const br = idx > 0 ? '<w:br/>' : '';
+          return `<w:r>${rPr}${br}<w:t xml:space="preserve">${escapeXml(line)}</w:t></w:r>`;
+        })
+        .join('');
     })
     .join('');
+}
+
+function renderPdfMakeRichText(text: string): unknown {
+  const runs = parseInlineRichRuns(text);
+  if (runs.length === 0) return '';
+  const hasAnyStyle = runs.some(
+    (r) =>
+      r.style.bold ||
+      r.style.italic ||
+      r.style.underline ||
+      r.style.strike ||
+      r.style.color ||
+      r.style.background ||
+      r.style.fontSizePt,
+  );
+  if (!hasAnyStyle && runs.length === 1) {
+    return runs[0].text;
+  }
+  return runs.map((r) => {
+    const seg: Record<string, unknown> = { text: r.text };
+    if (r.style.bold) seg.bold = true;
+    if (r.style.italic) seg.italics = true;
+    if (r.style.underline) seg.decoration = 'underline';
+    else if (r.style.strike) seg.decoration = 'lineThrough';
+    if (r.style.color) seg.color = `#${r.style.color}`;
+    if (r.style.background) seg.background = `#${r.style.background}`;
+    if (r.style.fontSizePt) seg.fontSize = r.style.fontSizePt;
+    return seg;
+  });
 }
 
 function buildDocxTableXml(table: DocumentTableSpec): string {
@@ -1367,9 +1630,9 @@ async function generateDocxBytes(spec: DocumentGenerationSpec): Promise<{ bytes:
     if (sec.heading) {
       const level = sec.level ?? 2;
       const styleId = level === 1 ? 'Heading1' : level === 2 ? 'Heading2' : 'Heading3';
-      const sz = level === 1 ? 32 : level === 2 ? 26 : 23;
+      const fontSizePt = level === 1 ? 16 : level === 2 ? 13 : 11.5;
       bodyParts.push(
-        `<w:p><w:pPr><w:pStyle w:val="${styleId}"/><w:spacing w:before="220" w:after="100"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val="${sz}"/><w:color w:val="0F172A"/></w:rPr><w:t xml:space="preserve">${escapeXml(sec.heading)}</w:t></w:r></w:p>`,
+        `<w:p><w:pPr><w:pStyle w:val="${styleId}"/><w:spacing w:before="220" w:after="100"/></w:pPr>${renderDocxRunsXml(sec.heading, { bold: true, fontSizePt, color: '0F172A' })}</w:p>`,
       );
     }
     for (const para of sec.paragraphs ?? []) {
@@ -1923,18 +2186,20 @@ async function generatePdfBytes(spec: DocumentGenerationSpec): Promise<{ bytes: 
     if (sec.heading) {
       const level = sec.level ?? 2;
       content.push({
-        text: sec.heading,
+        text: renderPdfMakeRichText(sec.heading),
         style: level === 1 ? 'h1' : level === 2 ? 'h2' : 'h3',
         margin: [0, 12, 0, 6],
       });
     }
     for (const para of sec.paragraphs ?? []) {
       if (!para.trim()) continue;
-      content.push({ text: para, margin: [0, 0, 0, 6], lineHeight: 1.3 });
+      content.push({ text: renderPdfMakeRichText(para), margin: [0, 0, 0, 6], lineHeight: 1.3 });
     }
     if (sec.bullets && sec.bullets.length > 0) {
       content.push({
-        ul: sec.bullets.filter((b) => b.trim().length > 0),
+        ul: sec.bullets
+          .filter((b) => b.trim().length > 0)
+          .map((b) => ({ text: renderPdfMakeRichText(b) })),
         margin: [0, 2, 0, 8],
         lineHeight: 1.25,
       });
@@ -1948,7 +2213,7 @@ async function generatePdfBytes(spec: DocumentGenerationSpec): Promise<{ bytes: 
       );
       if (sec.table.headers && sec.table.headers.length > 0) {
         const hdr = Array.from({ length: colCount }, (_, i) => ({
-          text: String(sec.table?.headers?.[i] ?? ''),
+          text: renderPdfMakeRichText(String(sec.table?.headers?.[i] ?? '')),
           bold: true,
           fillColor: '#E2E8F0',
           color: '#0F172A',
@@ -1959,7 +2224,7 @@ async function generatePdfBytes(spec: DocumentGenerationSpec): Promise<{ bytes: 
         body.push(
           Array.from({ length: colCount }, (_, i) => {
             const v = r[i];
-            return v === null || v === undefined ? '' : String(v);
+            return v === null || v === undefined ? '' : { text: renderPdfMakeRichText(String(v)) };
           }),
         );
       }

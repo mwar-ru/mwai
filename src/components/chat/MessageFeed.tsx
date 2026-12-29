@@ -13,8 +13,10 @@ import {
   Clock,
   Cog,
   Copy,
+  ExternalLink,
   FileText,
   Film,
+  FolderOpen,
   ListChecks,
   Play,
   Search,
@@ -88,6 +90,10 @@ interface MessageFeedProps {
   onContinueAgentTask?: () => void;
   onReplaceSource?: (filename: string, code: string) => void;
   onOpenExternalUrl?: (url: string) => void;
+  onOpenAttachment?: (att: AttachmentItem) => void;
+  onSaveAttachment?: (att: AttachmentItem) => void;
+  onRevealAttachment?: (att: AttachmentItem) => void;
+  onCopyAttachmentPath?: (att: AttachmentItem) => void;
   findOpen?: boolean;
   findFocusNonce?: number;
   onFindOpenChange?: (open: boolean) => void;
@@ -184,6 +190,10 @@ export function MessageFeed({
   onContinueAgentTask,
   onReplaceSource,
   onOpenExternalUrl,
+  onOpenAttachment,
+  onSaveAttachment,
+  onRevealAttachment,
+  onCopyAttachmentPath,
   findOpen: controlledFindOpen,
   findFocusNonce = 0,
   onFindOpenChange,
@@ -1506,107 +1516,215 @@ export function MessageFeed({
                       {/* Message attachments */}
                       {msg.attachments && msg.attachments.length > 0 && (
                         <div className="mb-2.5 flex flex-wrap gap-2 text-xs">
-                          {msg.attachments.map((att) => (
-                            <div
-                              key={att.id}
-                              data-testid={`message-attachment-${att.kind}`}
-                              className={`inline-flex max-w-full items-center gap-2 rounded-lg border border-slate-400/35 bg-white/60 px-2.5 py-1.5 dark:border-slate-700/80 dark:bg-slate-950/55 ${
-                                att.kind === 'audio' && att.dataUrl ? 'flex-col items-start gap-1.5 sm:flex-row sm:items-center' : ''
-                              }`}
-                            >
-                              {att.kind === 'image' && att.dataUrl && (
-                                <img
-                                  src={att.dataUrl}
-                                  alt={att.name}
-                                  className="h-12 w-12 shrink-0 rounded object-cover border border-black/10 dark:border-white/10"
-                                />
-                              )}
-                              {att.kind === 'video' && (
-                                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-violet-500/15 text-violet-700 dark:text-violet-300">
-                                  <Film className="h-4 w-4" />
-                                </span>
-                              )}
-                              {att.kind === 'pdf' && (
-                                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-rose-500/15 text-rose-700 dark:text-rose-300">
-                                  <FileText className="h-4 w-4" />
-                                </span>
-                              )}
-                              {att.kind === 'document' && (
-                                <span
-                                  className={`flex h-9 w-9 shrink-0 items-center justify-center rounded ${
-                                    /\.xlsx?$/i.test(att.name) || /\.ods$/i.test(att.name) || /\.csv$/i.test(att.name)
-                                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                                      : /\.pptx?$/i.test(att.name) || /\.odp$/i.test(att.name)
-                                        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                                        : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                          {msg.attachments.map((att) => {
+                              const hasAttachmentPayload = Boolean(
+                                att.dataUrl ||
+                                  att.dataBase64 ||
+                                  att.textContent ||
+                                  att.mediaCacheKey ||
+                                  att.diskPath,
+                              );
+                              const triggerFallbackDownload = (item: AttachmentItem) => {
+                                let blob: Blob;
+                                if (item.dataBase64) {
+                                  const bytes = base64ToBytes(item.dataBase64);
+                                  const safeCopy = new Uint8Array(bytes.byteLength);
+                                  safeCopy.set(bytes);
+                                  blob = new Blob([safeCopy.buffer], {
+                                    type: item.mimeType || 'application/octet-stream',
+                                  });
+                                } else if (item.dataUrl) {
+                                  const bytes = base64ToBytes(item.dataUrl);
+                                  const safeCopy = new Uint8Array(bytes.byteLength);
+                                  safeCopy.set(bytes);
+                                  blob = new Blob([safeCopy.buffer], {
+                                    type: item.mimeType || 'application/octet-stream',
+                                  });
+                                } else {
+                                  blob = new Blob([item.textContent || ''], {
+                                    type: item.mimeType || 'text/plain;charset=utf-8',
+                                  });
+                                }
+                                const url = URL.createObjectURL(blob);
+                                const a = document.createElement('a');
+                                a.href = url;
+                                a.download = item.name || 'document';
+                                document.body.appendChild(a);
+                                a.click();
+                                a.remove();
+                                window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+                              };
+                              const handleOpen = () => {
+                                if (onOpenAttachment) onOpenAttachment(att);
+                                else if (hasAttachmentPayload) triggerFallbackDownload(att);
+                              };
+                              const handleSave = () => {
+                                if (onSaveAttachment) onSaveAttachment(att);
+                                else if (hasAttachmentPayload) triggerFallbackDownload(att);
+                              };
+                              const handleReveal = () => {
+                                if (onRevealAttachment) onRevealAttachment(att);
+                              };
+                              const handleCopyPath = () => {
+                                if (onCopyAttachmentPath) onCopyAttachmentPath(att);
+                                else {
+                                  navigator.clipboard?.writeText(att.diskPath || att.name).catch(() => {});
+                                }
+                              };
+                              const attCtxProps = bindContextMenu(() => ({
+                                title: att.name,
+                                items: [
+                                  {
+                                    id: 'open',
+                                    label: 'Открыть файл',
+                                    icon: <ExternalLink className="h-3.5 w-3.5" />,
+                                    disabled: !hasAttachmentPayload,
+                                    onSelect: handleOpen,
+                                  },
+                                  {
+                                    id: 'reveal',
+                                    label: 'Открыть папку с файлом',
+                                    icon: <FolderOpen className="h-3.5 w-3.5" />,
+                                    disabled: !hasAttachmentPayload,
+                                    onSelect: handleReveal,
+                                  },
+                                  {
+                                    id: 'save-as',
+                                    label: 'Сохранить как…',
+                                    icon: <ArrowDownToLine className="h-3.5 w-3.5" />,
+                                    disabled: !hasAttachmentPayload,
+                                    onSelect: handleSave,
+                                  },
+                                  {
+                                    id: 'copy-path',
+                                    label: 'Скопировать путь',
+                                    icon: <Copy className="h-3.5 w-3.5" />,
+                                    dividerBefore: true,
+                                    onSelect: handleCopyPath,
+                                  },
+                                ],
+                              }));
+                              const compactDiskPath = att.diskPath
+                                ? att.diskPath.length > 48
+                                  ? `…${att.diskPath.slice(-45)}`
+                                  : att.diskPath
+                                : null;
+
+                              return (
+                                <div
+                                  key={att.id}
+                                  data-testid={`message-attachment-${att.kind}`}
+                                  {...attCtxProps}
+                                  className={`group/att inline-flex max-w-full items-center gap-2 rounded-lg border border-slate-400/35 bg-white/60 px-2.5 py-1.5 transition-colors hover:border-sky-400/50 dark:border-slate-700/80 dark:bg-slate-950/55 dark:hover:border-sky-500/45 ${
+                                    att.kind === 'audio' && att.dataUrl ? 'flex-col items-start gap-1.5 sm:flex-row sm:items-center' : ''
                                   }`}
                                 >
-                                  <FileText className="h-4 w-4" />
-                                </span>
-                              )}
-                              <div className="min-w-0">
-                                <div className="max-w-[200px] truncate font-mono text-[0.71875rem] font-medium text-slate-800 dark:text-slate-100">
-                                  {att.name}
+                                  <button
+                                    type="button"
+                                    onClick={handleOpen}
+                                    disabled={!hasAttachmentPayload}
+                                    title={
+                                      att.diskPath
+                                        ? `Открыть ${att.name}\n${att.diskPath}\n(ПКМ — открыть папку / сохранить как)`
+                                        : `Нажмите, чтобы открыть ${att.name} (ПКМ — открыть папку / сохранить как)`
+                                    }
+                                    className="flex min-w-0 items-center gap-2 text-left transition-opacity hover:opacity-90 disabled:cursor-default"
+                                  >
+                                    {att.kind === 'image' && att.dataUrl && (
+                                      <img
+                                        src={att.dataUrl}
+                                        alt={att.name}
+                                        className="h-12 w-12 shrink-0 rounded object-cover border border-black/10 dark:border-white/10"
+                                      />
+                                    )}
+                                    {att.kind === 'video' && (
+                                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-violet-500/15 text-violet-700 dark:text-violet-300">
+                                        <Film className="h-4 w-4" />
+                                      </span>
+                                    )}
+                                    {att.kind === 'pdf' && (
+                                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded bg-rose-500/15 text-rose-700 dark:text-rose-300">
+                                        <FileText className="h-4 w-4" />
+                                      </span>
+                                    )}
+                                    {att.kind === 'document' && (
+                                      <span
+                                        className={`flex h-9 w-9 shrink-0 items-center justify-center rounded ${
+                                          /\.xlsx?$/i.test(att.name) || /\.ods$/i.test(att.name) || /\.csv$/i.test(att.name)
+                                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                            : /\.pptx?$/i.test(att.name) || /\.odp$/i.test(att.name)
+                                              ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                              : 'bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                                        }`}
+                                      >
+                                        <FileText className="h-4 w-4" />
+                                      </span>
+                                    )}
+                                    <div className="min-w-0">
+                                      <div className="max-w-[220px] truncate font-mono text-[0.71875rem] font-medium text-slate-800 group-hover/att:text-sky-700 dark:text-slate-100 dark:group-hover/att:text-sky-300">
+                                        {att.name}
+                                      </div>
+                                      <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
+                                        {att.previewText || `${Math.max(1, Math.round(att.sizeBytes / 1024))} КБ`}
+                                      </div>
+                                      {compactDiskPath && (
+                                        <div
+                                          className="max-w-[240px] truncate font-mono text-[0.6rem] text-slate-400 dark:text-slate-500"
+                                          title={att.diskPath}
+                                        >
+                                          {compactDiskPath}
+                                        </div>
+                                      )}
+                                    </div>
+                                  </button>
+                                  {hasAttachmentPayload && (
+                                    <div className="flex shrink-0 items-center gap-1">
+                                      <button
+                                        type="button"
+                                        data-testid="message-attachment-open"
+                                        title={`Открыть ${att.name}`}
+                                        aria-label={`Открыть ${att.name}`}
+                                        onClick={handleOpen}
+                                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-sky-500/15 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-sky-500/20 dark:hover:text-sky-200"
+                                      >
+                                        <ExternalLink className="h-3.5 w-3.5" />
+                                      </button>
+                                      {onRevealAttachment && (
+                                        <button
+                                          type="button"
+                                          data-testid="message-attachment-reveal"
+                                          title={`Открыть папку с файлом ${att.name}`}
+                                          aria-label={`Открыть папку с файлом ${att.name}`}
+                                          onClick={handleReveal}
+                                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                                        >
+                                          <FolderOpen className="h-3.5 w-3.5" />
+                                        </button>
+                                      )}
+                                      <button
+                                        type="button"
+                                        data-testid="message-attachment-download"
+                                        title={`Сохранить ${att.name} как…`}
+                                        aria-label={`Сохранить ${att.name} как`}
+                                        onClick={handleSave}
+                                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                                      >
+                                        <ArrowDownToLine className="h-3.5 w-3.5" />
+                                      </button>
+                                    </div>
+                                  )}
+                                  {att.kind === 'audio' && att.dataUrl && (
+                                    <audio
+                                      controls
+                                      preload="metadata"
+                                      src={att.dataUrl}
+                                      className="h-8 max-w-[240px]"
+                                      aria-label={`Аудиовложение ${att.name}`}
+                                    />
+                                  )}
                                 </div>
-                                <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
-                                  {att.previewText || `${Math.max(1, Math.round(att.sizeBytes / 1024))} КБ`}
-                                </div>
-                              </div>
-                              {(att.dataUrl || att.dataBase64 || att.textContent) && (
-                                <button
-                                  type="button"
-                                  data-testid="message-attachment-download"
-                                  title={`Скачать ${att.name}`}
-                                  aria-label={`Скачать ${att.name}`}
-                                  onClick={() => {
-                                    const downloadAttachment = (item: AttachmentItem) => {
-                                      let blob: Blob;
-                                      if (item.dataBase64) {
-                                        const bytes = base64ToBytes(item.dataBase64);
-                                        const safeCopy = new Uint8Array(bytes.byteLength);
-                                        safeCopy.set(bytes);
-                                        blob = new Blob([safeCopy.buffer], {
-                                          type: item.mimeType || 'application/octet-stream',
-                                        });
-                                      } else if (item.dataUrl) {
-                                        const bytes = base64ToBytes(item.dataUrl);
-                                        const safeCopy = new Uint8Array(bytes.byteLength);
-                                        safeCopy.set(bytes);
-                                        blob = new Blob([safeCopy.buffer], {
-                                          type: item.mimeType || 'application/octet-stream',
-                                        });
-                                      } else {
-                                        blob = new Blob([item.textContent || ''], {
-                                          type: item.mimeType || 'text/plain;charset=utf-8',
-                                        });
-                                      }
-                                      const url = URL.createObjectURL(blob);
-                                      const a = document.createElement('a');
-                                      a.href = url;
-                                      a.download = item.name || 'document';
-                                      document.body.appendChild(a);
-                                      a.click();
-                                      a.remove();
-                                      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-                                    };
-                                    downloadAttachment(att);
-                                  }}
-                                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
-                                >
-                                  <ArrowDownToLine className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                              {att.kind === 'audio' && att.dataUrl && (
-                                <audio
-                                  controls
-                                  preload="metadata"
-                                  src={att.dataUrl}
-                                  className="h-8 max-w-[240px]"
-                                  aria-label={`Аудиовложение ${att.name}`}
-                                />
-                              )}
-                            </div>
-                          ))}
+                              );
+                          })}
                         </div>
                       )}
 

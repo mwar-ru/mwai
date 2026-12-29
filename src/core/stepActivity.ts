@@ -104,14 +104,38 @@ export function describeSingleToolCall(tc: ToolCallTrace): string {
         ? 'Модель удаляет каталог проекта'
         : 'Модель удалила каталог проекта';
   }
-  if (name === 'project_generate_document' || name.startsWith('project_generate_')) {
-    return filePath
+  if (
+    name === 'project_generate_document' ||
+    name === 'generate_document' ||
+    name.startsWith('project_generate_')
+  ) {
+    const docName = filePath || shortValue(args.file_name ?? args.fileName, 52);
+    return docName
       ? running
-        ? `Модель генерирует файл ${filePath}`
-        : `Модель сгенерировала файл ${filePath}`
+        ? `Модель генерирует файл ${docName}`
+        : `Модель сгенерировала файл ${docName}`
       : running
         ? 'Модель генерирует файл'
         : 'Модель сгенерировала файл';
+  }
+  if (name === 'project_edit_document' || name === 'edit_document' || name === 'update_document') {
+    const docName = filePath || shortValue(args.file_name ?? args.fileName, 52);
+    return docName
+      ? running
+        ? `Модель редактирует документ ${docName}`
+        : `Модель обновила документ ${docName}`
+      : running
+        ? 'Модель редактирует офисный документ'
+        : 'Модель обновила офисный документ';
+  }
+  if (name === 'project_attach_file') {
+    return filePath
+      ? running
+        ? `Модель прикрепляет файл ${filePath}`
+        : `Модель прикрепила файл ${filePath}`
+      : running
+        ? 'Модель прикрепляет файл проекта'
+        : 'Модель прикрепила файл проекта';
   }
   if (name === 'project_run_command') {
     return cmd
@@ -174,6 +198,13 @@ export function describeSingleToolCall(tc: ToolCallTrace): string {
   }
   if (name === 'mcp_rule_delete') {
     return running ? 'Модель удаляет устаревшее правило MCP' : 'Модель удалила устаревшее правило MCP';
+  }
+  if (name === 'tool_output_query') {
+    const outId = shortValue(args.output_id, 24);
+    const mode = shortValue(args.mode, 20);
+    return running
+      ? `Модель анализирует полный буфер ответа${outId ? ` ${outId}` : ''}${mode ? ` (${mode})` : ''}`
+      : `Модель извлекла данные из буфера${outId ? ` ${outId}` : ''}${mode ? ` (${mode})` : ''}`;
   }
   if (name.startsWith('mcp__') || name.startsWith('mcp::')) {
     const shortMcp = name.startsWith('mcp::')

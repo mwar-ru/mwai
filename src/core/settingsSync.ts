@@ -348,6 +348,9 @@ export function stripPortableWatchConfig(
     ...(typeof cfg.mergeReleaseWithCi === 'boolean'
       ? { mergeReleaseWithCi: cfg.mergeReleaseWithCi }
       : {}),
+    ...(typeof cfg.autoRerunTransientCiFailures === 'boolean'
+      ? { autoRerunTransientCiFailures: cfg.autoRerunTransientCiFailures }
+      : {}),
     ...(cfg.customFocus?.trim() ? { customFocus: cfg.customFocus.trim() } : {}),
   };
 }
@@ -727,6 +730,14 @@ export function mergePortableProjects(
             ? { mergeReleaseWithCi: baseWatchCfg.mergeReleaseWithCi }
             : typeof existing?.watchConfig?.mergeReleaseWithCi === 'boolean'
               ? { mergeReleaseWithCi: existing.watchConfig.mergeReleaseWithCi }
+              : {}),
+          ...(typeof baseWatchCfg.autoRerunTransientCiFailures === 'boolean'
+            ? { autoRerunTransientCiFailures: baseWatchCfg.autoRerunTransientCiFailures }
+            : typeof existing?.watchConfig?.autoRerunTransientCiFailures === 'boolean'
+              ? {
+                  autoRerunTransientCiFailures:
+                    existing.watchConfig.autoRerunTransientCiFailures,
+                }
               : {}),
           ...(baseWatchCfg.customFocus?.trim()
             ? { customFocus: baseWatchCfg.customFocus.trim() }

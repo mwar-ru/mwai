@@ -25,6 +25,12 @@ import {
   stripThinkBlocks,
   stripToolCallMarkup,
 } from './parser';
+import {
+  DEFAULT_INLINE_OUTPUT_LIMIT,
+  ToolOutputBuffer,
+  buildToolOutputQueryPromptLine,
+  formatBufferedToolOutputPreview,
+} from './toolOutputBuffer';
 
 export interface AgentToolCallSpec {
   name: string;
@@ -67,6 +73,7 @@ const MUTATING_FILE_TOOLS = new Set([
   'project_delete_file',
   'project_delete_directory',
   'project_generate_document',
+  'project_edit_document',
   'git_init',
   'git_remote',
   'git_branch',
@@ -99,6 +106,8 @@ const READ_ONLY_AGENT_TOOLS = new Set([
   'remote_repo_read_file',
   'remote_repo_search_code',
   'web_search',
+  'tool_output_query',
+  'project_attach_file',
 ]);
 
 export function isReadOnlyAgentTool(name: string): boolean {
@@ -124,6 +133,7 @@ export function buildAgentToolsSpec(params: {
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
+  watchAutoRerunTransientCi?: boolean;
   crossAccess?: CrossProjectAccessConfig;
   autoSelfLearn?: boolean;
   mcpPromptSection?: string;
@@ -141,6 +151,7 @@ export function buildAgentToolsSpec(params: {
     webSearchEnabled,
     trustedAutoRelease,
     permissions,
+    watchAutoRerunTransientCi = false,
     crossAccess,
     autoSelfLearn = true,
     mcpPromptSection,
@@ -198,9 +209,9 @@ export function buildAgentToolsSpec(params: {
           `Режим Watch (Слежение и база знаний проекта):`,
           `- watch_update_digest: {"overview": "архитектура/факты", "recent_changes": "новые изменения", "alerts": "риски/ошибки CI", "ci_status": "статус CI", "file": "OVERVIEW.md"} — обновить структурированную .md-сводку проекта в папке знаний (не изменяя сам проект)`,
           `- watch_emit_trigger: {"kind": "watch_alert|ci_failed|ci_passed", "title": "краткий заголовок", "summary": "суть события", "details_md": "опциональная .md-выжимка для вложения в Telegram"} — отправить триггер-уведомление пользователю`,
-          ...(permissions?.ciRerunFailedJobs === 'allow'
+          ...(watchAutoRerunTransientCi
             ? [
-                `- git_ci_rerun_failed: {"repo": "owner/name (опц.)", "run_id": 0, "branch": "main (опц.)"} — РАЗРЕШЕНО даже в Watch: перезапустить упавшие джобы GitHub Actions (например, если hosted-раннер не нашёлся: "The job was not acquired by Runner of type hosted")`,
+                `- git_ci_rerun_failed: {"repo": "owner/name (опц.)", "run_id": 0, "branch": "main (опц.)"} — исключение Watch: перезапустить ТОЛЬКО упавшие джобы GitHub Actions и ТОЛЬКО если падение вызвано сбоем раннера/инфраструктуры Actions (например, "The job was not acquired by Runner of type hosted"), но НЕ ошибкой компиляции/тестов в коде`,
               ]
             : []),
         ]
@@ -242,6 +253,7 @@ export function buildAgentToolsSpec(params: {
       : []),
     `- project_grep: {"pattern": "regex", "glob": "*.rs", "context_lines": 2, "max_results": 50, "project": "опц."} — regex-поиск по коду с контекстом`,
     `- project_search_text: {"query": "текст", "max_results": 40, "project": "опц."} — быстрый текстовый поиск`,
+    `- project_attach_file: {"path": "относительный/путь/к/файлу", "label": "опц. подпись", "project": "опц."} — прикрепить существующий файл из проекта прямо в сообщение (чтобы пользователь мог открыть/скачать его из чата)`,
     ...(isReadOnly
       ? []
       : [
@@ -252,7 +264,8 @@ export function buildAgentToolsSpec(params: {
           `- project_delete_directory: {"path": "относительный/путь/к/папке"${allowRecursiveDirDelete ? ', "recursive": false' : ''}${normalizedCross.projectsMode === 'read_write' ? ', "project": "опц."' : ''}} — удалить папку (${allowRecursiveDirDelete ? 'пустую по умолчанию, или с файлами при "recursive": true' : 'только пустую папку; рекурсивное удаление непустых папок отключено в настройках'})`,
           ...(officeDocumentToolsEnabled
             ? [
-                `- project_generate_document: {"path": "docs/report.docx|xlsx|pptx|pdf|csv", "title": "Заголовок", "markdown": "опц. Markdown", "sections": [{"heading": "...", "paragraphs": [...], "bullets": [...], "table": {"headers": [...], "rows": [...]}}], "sheets": [{"name": "Лист1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]} — создать Word, Excel, PowerPoint, PDF или CSV файл`,
+                `- project_generate_document: {"path": "docs/report.docx|xlsx|pptx|pdf|csv", "title": "Заголовок", "markdown": "опц. Markdown (поддерживаются <span style=\\"color:red\\">...</span>, <mark>...</mark>, **жирный**, *курсив* — конвертируются в нативные стили Word/PDF)", "sections": [{"heading": "...", "paragraphs": [...], "bullets": [...], "table": {"headers": [...], "rows": [...]}}], "sheets": [{"name": "Лист1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]} — создать новый Word, Excel, PowerPoint, PDF или CSV файл`,
+                `- project_edit_document: {"path": "docs/file.docx|xlsx|pptx|odt|ods|odp|csv|tsv", "output_path": "опц. новый путь", "operations": [{"op": "style_text|format_paragraph|replace_text|append_paragraph|append_heading|append_bullets|append_markdown|insert_after|insert_before|delete_paragraph|set_table_cell|style_table_cell|append_table_row|update_table_row|delete_table_row|set_cell|set_cells|append_row|append_rows|update_row|delete_row|rename_sheet|add_sheet|add_column|set_slide_title|set_slide_bullets|append_slide_bullets|set_slide_notes|duplicate_slide|delete_slide", ...}]} — точечно отредактировать существующий офисный документ IN-PLACE (сохраняет исходные стили, шаблоны, формулы и макет; для выделения цветом/фоном/жирным в DOCX/PPTX используй style_text/format_paragraph/style_table_cell, в XLSX — color/background/bold в set_cell)`,
               ]
             : []),
           `- project_generate_svg: {"path": "assets/logo.svg", "svg": "<svg ...>...</svg>"} — создать векторный SVG-ассет`,
@@ -301,10 +314,11 @@ export function buildAgentToolsSpec(params: {
     `- github_repo_manage: {"action": "repo_info|list_commits|list_branches|list_tags|list_releases|list_issues|get_issue|list_pulls|get_pull|list_workflows|list_runs|rerun_failed_jobs|create_issue|update_issue|comment_issue|create_pull|comment_pull|create_release|update_repo", "repo": "owner/repo (опц.)", ...} — полноценная работа с данными и объектами GitHub-репозитория (кроме удаления репозитория; чужие репо без права записи — только чтение)`,
     `- git_ci_status: {"repo": "owner/name (опционально)", "limit": 5, "run_id": 0, "branch": "main"} — проверить текущий статус CI (GitHub / GitLab / Gitea / Bitbucket)`,
     `- git_ci_wait: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main", "poll_interval_secs": 20} — фоновая задача ожидания CI (автоматически выдерживает короткую паузу после push и отсеивает старые запуски, ставит задачу на паузу, освобождает слот и продолжает сразу после завершения CI)`,
-    `- git_ci_rerun_failed: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main (опц.)"} — перезапустить упавшие джобы запуска GitHub Actions (полезно, если не нашёлся hosted-раннер; подчиняется праву «Перезапуск упавших джоб CI» и работает даже в Watch при «Авто»)`,
+    `- git_ci_rerun_failed: {"repo": "owner/name (опционально)", "run_id": 0, "branch": "main (опц.)"} — перезапустить упавшие джобы запуска GitHub Actions (полезно, если не нашёлся hosted-раннер)`,
     ``,
-    `Команды, веб и память:`,
+    `Команды, буфер больших ответов, веб и память:`,
     shellLine,
+    buildToolOutputQueryPromptLine(),
     searchLine,
     ...memoryLines,
     ``,
@@ -326,7 +340,8 @@ export function isAssetGeneratorTool(name: string): boolean {
     name === 'project_generate_ico' ||
     name === 'project_generate_audio' ||
     name === 'project_generate_wav' ||
-    name === 'project_generate_document'
+    name === 'project_generate_document' ||
+    name === 'project_edit_document'
   );
 }
 
@@ -346,6 +361,7 @@ export function buildAgentSystemPrompt(params: {
   webSearchEnabled?: boolean;
   trustedAutoRelease?: boolean;
   permissions?: ProjectAccessPermissions;
+  watchAutoRerunTransientCi?: boolean;
   crossAccess?: CrossProjectAccessConfig;
   allProjects?: ProjectSession[];
   gitTokenConfigured?: boolean;
@@ -379,6 +395,7 @@ export function buildAgentSystemPrompt(params: {
     webSearchEnabled,
     trustedAutoRelease,
     permissions,
+    watchAutoRerunTransientCi = false,
     crossAccess,
     allProjects = [],
     gitTokenConfigured,
@@ -413,6 +430,7 @@ export function buildAgentSystemPrompt(params: {
     webSearchEnabled,
     trustedAutoRelease,
     permissions,
+    watchAutoRerunTransientCi,
     crossAccess,
     autoSelfLearn,
     mcpPromptSection,
@@ -547,12 +565,26 @@ export function extractAgentToolCalls(rawText: string): AgentStepParseResult {
   };
 }
 
-export function formatToolResultMessage(result: AgentToolExecutionResult): string {
-  const maxLen = 6500;
-  const output =
-    result.output.length > maxLen
-      ? `${result.output.slice(0, maxLen)}\n… [обрезано до ${maxLen} символов]`
-      : result.output;
+export function formatToolResultMessage(
+  result: AgentToolExecutionResult,
+  opts?: { buffer?: ToolOutputBuffer; inlineLimit?: number },
+): string {
+  const maxLen = opts?.inlineLimit ?? DEFAULT_INLINE_OUTPUT_LIMIT;
+  let output: string;
+  if (result.output.length > maxLen) {
+    if (opts?.buffer && result.tool_name !== 'tool_output_query') {
+      const entry = opts.buffer.store({
+        toolName: result.tool_name,
+        summary: result.summary,
+        rawOutput: result.output,
+      });
+      output = formatBufferedToolOutputPreview(entry, maxLen);
+    } else {
+      output = `${result.output.slice(0, maxLen)}\n… [обрезано до ${maxLen} символов]`;
+    }
+  } else {
+    output = result.output;
+  }
   return `<tool_result name="${result.tool_name}" status="${result.status}">\n${result.summary}\n${output}\n</tool_result>`;
 }
 

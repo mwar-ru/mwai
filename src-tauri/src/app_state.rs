@@ -86,6 +86,8 @@ pub struct PersistedAttachment {
     #[serde(default)]
     pub media_cache_key: Option<String>,
     #[serde(default)]
+    pub disk_path: Option<String>,
+    #[serde(default)]
     pub skip_binary_for_llm: bool,
 }
 
@@ -950,6 +952,24 @@ impl AppState {
             self.chats_dir.join("projects").join("_media").join(folder)
         } else {
             self.chats_dir.join("_media").join(folder)
+        }
+    }
+
+    pub fn resolve_attachment_files_dirs(
+        &self,
+        scope_type: &str,
+        scope_id: &str,
+        save_to_history_folder: bool,
+        custom_history_dir: Option<&str>,
+    ) -> (PathBuf, Option<PathBuf>) {
+        let local_files_dir = self.local_media_scope_dir(scope_type, scope_id).join("files");
+        if save_to_history_folder {
+            let hist_files_dir = self
+                .history_media_scope_dir(scope_type, scope_id, custom_history_dir)
+                .join("files");
+            (hist_files_dir, Some(local_files_dir))
+        } else {
+            (local_files_dir, None)
         }
     }
 

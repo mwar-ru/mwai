@@ -574,3 +574,23 @@ export function evaluateChatNoToolResponse(params: {
   return { shouldContinue: false };
 }
 
+/**
+ * Decides whether the current assistant message card in Chat mode must be sealed
+ * and preserved (with a new assistant card spawned for the next loop step) rather
+ * than overwritten in-place.
+ *
+ * Preserving whenever real visible prose was produced guarantees that intermediate
+ * assistant commentary never disappears when an internal guardrail (such as
+ * `intent_nudge`, `stream_resume`, `truncated tool call`) or a tool-call step
+ * triggers a follow-up turn. Meanwhile, silent tool-call steps with no visible prose
+ * remain compactly grouped in a single message card.
+ */
+export function shouldPreserveChatStepBeforeContinuing(params: {
+  visibleText: string;
+  toolCallCount?: number;
+  hasIssueLabel?: boolean;
+}): boolean {
+  if (params.visibleText.trim().length > 0) return true;
+  if (params.hasIssueLabel && (params.toolCallCount ?? 0) > 0) return true;
+  return false;
+}

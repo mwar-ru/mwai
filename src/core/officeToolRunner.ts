@@ -11,9 +11,20 @@ import {
   type DocumentSheetSpec,
   type DocumentSlideSpec,
 } from './officeDocuments';
+import {
+  editOfficeDocument,
+  type OfficeDocumentEditOperation,
+} from './officeDocumentEditor';
 
-export function buildChatOfficeToolPromptLine(): string {
-  return 'Доступна генерация офисных файлов (используй только когда пользователь просит создать/сохранить/экспортировать документ, таблицу, презентацию или PDF): <tool_call>{"name": "generate_document", "args": {"format": "docx|xlsx|pptx|pdf|csv", "file_name": "report.docx", "title": "Заголовок", "markdown": "текст/таблицы в Markdown", "sheets": [{"name": "Лист 1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]}}</tool_call>';
+export function buildChatOfficeToolPromptLine(hasLinkedProject = false): string {
+  const projectHint = hasLinkedProject
+    ? ' Если пользователь просит сохранить новый или отредактированный файл также в подключённый проект — добавь "save_to_project": true и относительный "path" (например "docs/report.docx").'
+    : '';
+  return [
+    `Доступны встроенные инструменты для офисных файлов (используй только когда пользователь просит создать, отредактировать или экспортировать документ/таблицу/презентацию/PDF):`,
+    `- Создание нового файла: <tool_call>{"name": "generate_document", "args": {"format": "docx|xlsx|pptx|pdf|csv", "file_name": "report.docx", "title": "Заголовок", "markdown": "текст/таблицы в Markdown (поддерживается цвет и выделение: <span style=\\"color:red\\">...</span>, **жирный**, *курсив*, <mark>...</mark>)", "sheets": [{"name": "Лист 1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]}}</tool_call>`,
+    `- Точечное редактирование существующего файла в чате (DOCX, XLSX, PPTX, ODT, ODS, ODP, CSV/TSV — сохраняет исходные стили, таблицы, формулы и макет, не переписывая с нуля): <tool_call>{"name": "edit_document", "args": {"file_name": "имя_файла.docx (опц., по умолчанию последний офисный файл в чате)", "output_file_name": "опц. новое имя", "operations": [{"op": "style_text", "find": "строка", "color": "red", "bold": true}, {"op": "replace_text", "find": "старый", "replace": "новый"}, {"op": "set_table_cell", "table_index": 0, "row": 1, "col": 0, "value": "..."}, {"op": "style_table_cell", "table_index": 0, "row": 1, "col": 0, "color": "red", "background": "#FEE2E2"}, {"op": "append_paragraph", "text": "..."}, {"op": "set_cell", "sheet": "Лист1", "cell": "B2", "value": 42, "color": "red", "bold": true}, {"op": "append_row", "sheet": "Лист1", "values": [...]}, {"op": "set_slide_title", "slide": 1, "title": "..."}]}}</tool_call> — для выделения цветом/жирным/фоном в существующем файле используй "style_text" / "format_paragraph" / "style_table_cell" или цвет в "set_cell"; при создании/добавлении текста HTML-теги <span style="color:..."> преобразуются в нативное форматирование Word/PDF (не вставляются сырым текстом).`,
+  ].join('\n') + projectHint;
 }
 
 export function isOfficeGenerateToolName(toolName: string): boolean {
@@ -22,6 +33,15 @@ export function isOfficeGenerateToolName(toolName: string): boolean {
     clean === 'project_generate_document' ||
     clean === 'generate_document' ||
     clean === 'create_document'
+  );
+}
+
+export function isOfficeEditToolName(toolName: string): boolean {
+  const clean = toolName.trim();
+  return (
+    clean === 'project_edit_document' ||
+    clean === 'edit_document' ||
+    clean === 'update_document'
   );
 }
 
@@ -192,6 +212,176 @@ export async function executeOfficeGenerateDocumentTool(params: {
         tool_name: params.toolName,
         summary: `Ошибка генерации документа (${detectedFmt})`,
         output: `Не удалось создать документ: ${msg}`,
+      },
+    };
+  }
+}
+
+export interface OfficeEditToolOutcome {
+  result: AgentToolExecutionResult;
+  attachment?: AttachmentItem;
+  writtenPath?: string;
+}
+
+const EDITABLE_OFFICE_EXT_RE = /\.(docx|xlsx|pptx|odt|ods|odp|csv|tsv)$/i;
+
+/**
+ * Finds the most relevant editable office attachment in a chat message history
+ * by explicit id / file_name / path, or falls back to the latest editable office attachment.
+ */
+export function findChatEditableAttachment(
+  messages: Array<{ attachments?: AttachmentItem[] }>,
+  hint?: { attachmentId?: string; fileName?: string },
+): AttachmentItem | null {
+  const all: AttachmentItem[] = [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const atts = messages[i]?.attachments;
+    if (!atts || atts.length === 0) continue;
+    for (let j = atts.length - 1; j >= 0; j -= 1) {
+      all.push(atts[j]);
+    }
+  }
+  if (all.length === 0) return null;
+
+  const targetId = hint?.attachmentId?.trim();
+  if (targetId) {
+    const byId = all.find((a) => a.id === targetId);
+    if (byId) return byId;
+  }
+
+  const targetName = hint?.fileName?.trim().replace(/^[/\\]+/, '');
+  if (targetName) {
+    const lowerTarget = targetName.toLowerCase();
+    const baseTarget = lowerTarget.split(/[/\\]/).pop() || lowerTarget;
+    const exact = all.find((a) => a.name.toLowerCase() === lowerTarget || a.name.toLowerCase() === baseTarget);
+    if (exact) return exact;
+    const partial = all.find(
+      (a) =>
+        a.name.toLowerCase().includes(baseTarget) ||
+        (a.diskPath && a.diskPath.toLowerCase().endsWith(baseTarget)),
+    );
+    if (partial) return partial;
+  }
+
+  return all.find((a) => EDITABLE_OFFICE_EXT_RE.test(a.name)) ?? null;
+}
+
+export async function executeOfficeEditDocumentTool(params: {
+  toolName: string;
+  args: Record<string, unknown>;
+  /** Reads source document base64 by relative path (Agent mode) or chat attachment lookup (Chat mode). */
+  readBinaryBase64: (
+    sourceHint: string,
+  ) => Promise<{ base64: string; fileName: string; mimeType?: string; sizeBytes?: number } | null>;
+  /** Optional writer for saving the updated binary back into the project folder. */
+  writeBinaryBase64?: (relativePath: string, base64: string) => Promise<void>;
+}): Promise<OfficeEditToolOutcome> {
+  const args = params.args ?? {};
+  const rawSourcePath = String(
+    args.path ?? args.file_name ?? args.fileName ?? args.file ?? '',
+  ).trim();
+  const rawOutputPath = String(
+    args.output_path ?? args.outputPath ?? args.output_file_name ?? args.outputFileName ?? '',
+  ).trim();
+  const rawOperations = Array.isArray(args.operations)
+    ? (args.operations as OfficeDocumentEditOperation[])
+    : Array.isArray(args.edits)
+      ? (args.edits as OfficeDocumentEditOperation[])
+      : [];
+
+  if (rawOperations.length === 0) {
+    return {
+      result: {
+        status: 'error',
+        tool_name: params.toolName,
+        summary: 'Не переданы операции редактирования',
+        output:
+          'Передайте непустой массив "operations" (например [{"op": "style_text", "find": "...", "color": "red"}, {"op": "replace_text", "find": "...", "replace": "..."}]).',
+      },
+    };
+  }
+
+  try {
+    const loaded = await params.readBinaryBase64(rawSourcePath);
+    if (!loaded || !loaded.base64) {
+      return {
+        result: {
+          status: 'error',
+          tool_name: params.toolName,
+          summary: `Исходный документ не найден${rawSourcePath ? `: ${rawSourcePath}` : ''}`,
+          output: rawSourcePath
+            ? `Не удалось прочитать исходный документ «${rawSourcePath}». Проверьте имя файла или путь.`
+            : 'В истории не найден офисный документ (DOCX/XLSX/PPTX/ODT/ODS/ODP/CSV) для редактирования. Укажите параметр "path" / "file_name" или сначала прикрепите/создайте файл.',
+        },
+      };
+    }
+
+    const sourceBytes = base64ToBytes(loaded.base64);
+    const outFileName = rawOutputPath
+      ? rawOutputPath.split(/[/\\]/).pop() || loaded.fileName
+      : loaded.fileName;
+
+    const edited = await editOfficeDocument({
+      bytes: sourceBytes,
+      fileName: outFileName,
+      mimeType: loaded.mimeType,
+      operations: rawOperations,
+    });
+
+    let writtenPath: string | undefined;
+    if (params.writeBinaryBase64) {
+      const targetRelPath = (rawOutputPath || rawSourcePath || edited.fileName).replace(
+        /^[/\\]+/,
+        '',
+      );
+      await params.writeBinaryBase64(targetRelPath, edited.base64);
+      writtenPath = targetRelPath;
+    }
+
+    const dataUrl = `data:${edited.mimeType};base64,${edited.base64}`;
+    const opsSummary =
+      edited.operationSummaries.length > 0
+        ? edited.operationSummaries.join('; ')
+        : `применено операций: ${edited.appliedCount}`;
+
+    const attachment: AttachmentItem = {
+      id: `doc-edit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: edited.fileName,
+      sizeBytes: edited.sizeBytes,
+      kind: 'document',
+      mimeType: edited.mimeType,
+      dataBase64: edited.base64,
+      dataUrl,
+      skipBinaryForLlm: true,
+      previewText: `${edited.formatLabel} · обновлено (${edited.appliedCount}) · ${formatAttachmentSize(edited.sizeBytes)}`,
+    };
+
+    const locationNote = writtenPath
+      ? `Документ обновлён в проекте: ${writtenPath}`
+      : `Обновлённый файл «${edited.fileName}» прикреплён к сообщению`;
+    const warningsNote =
+      edited.warnings.length > 0
+        ? `\nПредупреждения:\n- ${edited.warnings.join('\n- ')}`
+        : '';
+
+    return {
+      result: {
+        status: 'ok',
+        tool_name: params.toolName,
+        summary: `Обновлён ${edited.formatLabel} (${writtenPath || edited.fileName}, правок: ${edited.appliedCount}, ${formatAttachmentSize(edited.sizeBytes)})`,
+        output: `${locationNote}\nФормат: ${edited.formatLabel}\nРазмер: ${formatAttachmentSize(edited.sizeBytes)}\nИзменения: ${opsSummary}${warningsNote}`,
+      },
+      attachment,
+      writtenPath,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      result: {
+        status: 'error',
+        tool_name: params.toolName,
+        summary: `Ошибка редактирования документа${rawSourcePath ? ` (${rawSourcePath})` : ''}`,
+        output: `Не удалось отредактировать документ: ${msg}`,
       },
     };
   }

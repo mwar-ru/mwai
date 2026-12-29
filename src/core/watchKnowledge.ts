@@ -868,6 +868,7 @@ export function createDefaultWatchConfig(): ProjectWatchConfig {
     watchReleases: true,
     showReleaseNotesInFeed: true,
     mergeReleaseWithCi: true,
+    autoRerunTransientCiFailures: false,
     autoUpdateDigest: true,
     customFocus: '',
   };

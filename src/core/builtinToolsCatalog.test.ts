@@ -21,10 +21,14 @@ test('buildBuiltinToolsCatalog reflects live settings toggles and active tool co
   });
   const offCount = countBuiltinTools(someOff);
   assert.equal(offCount.total, onCount.total);
-  // web_search (1) + project_run_command (1) + 2 office tools + memory_learn (1) = 5 disabled
-  assert.equal(offCount.total - offCount.active, 5);
+  // web_search (1) + project_run_command (1) + 3 office tools (read/generate/edit) + memory_learn (1) = 6 disabled
+  assert.equal(offCount.total - offCount.active, 6);
 
   const officeGroup = someOff.find((g) => g.id === 'office');
   assert.ok(officeGroup);
-  assert.ok(officeGroup.tools.every((t) => t.availability === 'disabled'));
+  const toggledOfficeTools = officeGroup.tools.filter((t) => t.name !== 'project_attach_file');
+  assert.equal(toggledOfficeTools.length, 3);
+  assert.ok(toggledOfficeTools.every((t) => t.availability === 'disabled'));
+  const attachTool = officeGroup.tools.find((t) => t.name === 'project_attach_file');
+  assert.equal(attachTool?.availability, 'enabled');
 });

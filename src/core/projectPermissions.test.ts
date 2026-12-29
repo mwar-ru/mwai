@@ -147,59 +147,78 @@ test('evaluateAgentToolPermission allows workspace_list_projects and honors gith
   assert.equal(manageRead.decision, 'allow');
 });
 
-test('ciRerunFailedJobs allows rerunning failed GitHub Actions jobs even in watch mode, but stays blocked in plan mode', () => {
-  const defaultPerms = createDefaultProjectPermissions(false);
-  assert.equal(defaultPerms.ciRerunFailedJobs, 'ask');
+test('watchAutoRerunTransientCi applies ONLY in watch mode and leaves build/auto/plan untouched', () => {
+  const askPerms = createDefaultProjectPermissions(false);
+  const autoPushPerms = { ...askPerms, githubWrite: 'allow' as const };
 
-  const watchAllow = evaluateAgentToolPermission({
+  // Watch with option OFF (default): blocked as before
+  const watchOff = evaluateAgentToolPermission({
     toolName: 'git_ci_rerun_failed',
     args: { run_id: 52349962269 },
-    permissions: { ...defaultPerms, ciRerunFailedJobs: 'allow' },
+    permissions: autoPushPerms,
+    watchAutoRerunTransientCi: false,
     policy: 'watch',
   });
-  assert.equal(watchAllow.decision, 'allow');
-  assert.equal(watchAllow.capability, 'ciRerunFailedJobs');
+  assert.equal(watchOff.decision, 'deny');
 
-  const watchManageAllow = evaluateAgentToolPermission({
+  // Watch with option ON: allowed ONLY for rerun_failed_jobs
+  const watchOn = evaluateAgentToolPermission({
+    toolName: 'git_ci_rerun_failed',
+    args: { run_id: 52349962269 },
+    permissions: askPerms,
+    watchAutoRerunTransientCi: true,
+    policy: 'watch',
+  });
+  assert.equal(watchOn.decision, 'allow');
+
+  const watchManageOn = evaluateAgentToolPermission({
     toolName: 'github_repo_manage',
     args: { action: 'rerun_failed_jobs', run_id: 52349962269 },
-    permissions: { ...defaultPerms, ciRerunFailedJobs: 'allow' },
+    permissions: askPerms,
+    watchAutoRerunTransientCi: true,
     policy: 'watch',
   });
-  assert.equal(watchManageAllow.decision, 'allow');
-  assert.equal(watchManageAllow.capability, 'ciRerunFailedJobs');
+  assert.equal(watchManageOn.decision, 'allow');
 
-  const watchAsk = evaluateAgentToolPermission({
-    toolName: 'git_ci_rerun_failed',
-    args: { run_id: 52349962269 },
-    permissions: { ...defaultPerms, ciRerunFailedJobs: 'ask' },
+  // Watch with option ON still blocks normal writes like git_push
+  const watchPushStillBlocked = evaluateAgentToolPermission({
+    toolName: 'git_push',
+    args: {},
+    permissions: autoPushPerms,
+    watchAutoRerunTransientCi: true,
     policy: 'watch',
   });
-  assert.equal(watchAsk.decision, 'ask');
+  assert.equal(watchPushStillBlocked.decision, 'deny');
 
-  const watchDeny = evaluateAgentToolPermission({
-    toolName: 'git_ci_rerun_failed',
-    args: { run_id: 52349962269 },
-    permissions: { ...defaultPerms, ciRerunFailedJobs: 'deny' },
-    policy: 'watch',
-  });
-  assert.equal(watchDeny.decision, 'deny');
-
+  // Plan stays blocked even if watchAutoRerunTransientCi is true
   const planBlocked = evaluateAgentToolPermission({
     toolName: 'git_ci_rerun_failed',
     args: { run_id: 52349962269 },
     permissions: applyProjectPermissionPreset('full_control'),
+    watchAutoRerunTransientCi: true,
     policy: 'plan',
   });
   assert.equal(planBlocked.decision, 'deny');
 
-  const buildAllow = evaluateAgentToolPermission({
+  // Build mode ignores watchAutoRerunTransientCi completely and follows normal githubWrite
+  const buildWithAutoPushWatchOff = evaluateAgentToolPermission({
     toolName: 'git_ci_rerun_failed',
     args: { run_id: 52349962269 },
-    permissions: { ...defaultPerms, ciRerunFailedJobs: 'allow' },
+    permissions: autoPushPerms,
+    watchAutoRerunTransientCi: false,
     policy: 'build',
   });
-  assert.equal(buildAllow.decision, 'allow');
+  assert.equal(buildWithAutoPushWatchOff.decision, 'allow');
+
+  const buildWithAskWatchOn = evaluateAgentToolPermission({
+    toolName: 'git_ci_rerun_failed',
+    args: { run_id: 52349962269 },
+    permissions: askPerms,
+    watchAutoRerunTransientCi: true,
+    policy: 'build',
+  });
+  assert.equal(buildWithAskWatchOn.decision, 'ask');
 });
+
 
 
