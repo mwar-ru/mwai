@@ -2447,6 +2447,539 @@ async fn write_binary_file_abs(path: String, data_base64: String) -> Result<Stri
     .map_err(|e| format!("Ошибка записи бинарного файла: {e}"))?
 }
 
+fn clean_display_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().into_owned();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw
+    }
+}
+
+fn is_forbidden_external_path(path: &std::path::Path) -> bool {
+    for comp in path.components() {
+        if let std::path::Component::Normal(os_name) = comp {
+            if os_name.to_string_lossy().eq_ignore_ascii_case(".git") {
+                return true;
+            }
+        }
+    }
+    let norm = clean_display_path(path).replace('\\', "/").to_lowercase();
+    let forbidden_prefixes = [
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata/microsoft",
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/system",
+        "/library",
+        "/proc",
+        "/sys",
+        "/dev",
+    ];
+    forbidden_prefixes
+        .iter()
+        .any(|prefix| norm == *prefix || norm.starts_with(&format!("{prefix}/")))
+}
+
+fn canonicalize_safe_external_file(raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Путь к файлу не указан.".to_string());
+    }
+    let p = std::path::PathBuf::from(trimmed);
+    let meta = std::fs::symlink_metadata(&p)
+        .map_err(|e| format!("Файл не найден или недоступен («{trimmed}»): {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err("Символические ссылки запрещены для прямого редактирования оригиналов.".to_string());
+    }
+    if !meta.is_file() {
+        return Err("Указанный путь не является обычным файлом.".to_string());
+    }
+    let canon = std::fs::canonicalize(&p)
+        .map_err(|e| format!("Не удалось нормализовать путь «{trimmed}»: {e}"))?;
+    if is_forbidden_external_path(&canon) {
+        return Err("Системные каталоги и внутренние папки .git защищены от редактирования.".to_string());
+    }
+    Ok(canon)
+}
+
+#[derive(Serialize)]
+struct PickedAttachmentFilePayload {
+    path: String,
+    name: String,
+    size_bytes: u64,
+    data_base64: Option<String>,
+    too_large: bool,
+}
+
+const MAX_PICKED_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+
+fn read_local_file_as_picked_payload(
+    raw_path: &str,
+) -> Result<PickedAttachmentFilePayload, String> {
+    use base64::Engine as _;
+    let canon = canonicalize_safe_external_file(raw_path)?;
+    let meta = std::fs::metadata(&canon)
+        .map_err(|e| format!("Не удалось прочитать метаданные файла: {e}"))?;
+    let size_bytes = meta.len();
+    let display_path = clean_display_path(&canon);
+    let name = canon
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "file".to_string());
+    if size_bytes > MAX_PICKED_ATTACHMENT_BYTES {
+        return Ok(PickedAttachmentFilePayload {
+            path: display_path,
+            name,
+            size_bytes,
+            data_base64: None,
+            too_large: true,
+        });
+    }
+    let bytes = std::fs::read(&canon)
+        .map_err(|e| format!("Не удалось прочитать файл «{display_path}»: {e}"))?;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(PickedAttachmentFilePayload {
+        path: display_path,
+        name,
+        size_bytes: bytes.len() as u64,
+        data_base64: Some(data_base64),
+        too_large: false,
+    })
+}
+
+#[tauri::command]
+async fn pick_attachment_files(
+    app: AppHandle,
+    title: Option<String>,
+    default_path: Option<String>,
+) -> Result<Vec<PickedAttachmentFilePayload>, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        tokio::task::spawn_blocking(move || {
+            let mut builder = app.dialog().file();
+            builder = builder.set_title(
+                title
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Прикрепить файлы".to_string()),
+            );
+            if let Some(dp) = default_path.filter(|s| !s.trim().is_empty()) {
+                let path = std::path::PathBuf::from(dp);
+                if path.is_dir() {
+                    builder = builder.set_directory(path);
+                } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+                    builder = builder.set_directory(parent);
+                }
+            }
+            let picked = match builder.blocking_pick_files() {
+                Some(list) => list,
+                None => return Ok(Vec::new()),
+            };
+            let mut out = Vec::new();
+            for fp in picked {
+                let path_str = dialog_filepath_to_string(fp);
+                if let Ok(item) = read_local_file_as_picked_payload(&path_str) {
+                    out.push(item);
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| format!("Ошибка выбора файлов: {e}"))?
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (app, title, default_path);
+        Ok(Vec::new())
+    }
+}
+
+#[tauri::command]
+async fn read_picked_attachment_files(
+    paths: Vec<String>,
+) -> Result<Vec<PickedAttachmentFilePayload>, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for p in paths {
+            if let Ok(item) = read_local_file_as_picked_payload(&p) {
+                out.push(item);
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения перетаскиваемых файлов: {e}"))?
+}
+
+#[tauri::command]
+async fn set_attachment_edit_permission(
+    state: State<'_, SharedState>,
+    path: String,
+    allowed: bool,
+) -> Result<bool, String> {
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("Путь к файлу не указан.".to_string());
+    }
+    if allowed {
+        let canon = tokio::task::spawn_blocking(move || canonicalize_safe_external_file(&trimmed))
+            .await
+            .map_err(|e| format!("Ошибка проверки пути: {e}"))??;
+        let mut guard = state.write().await;
+        guard.authorized_attachment_paths.insert(canon);
+        Ok(true)
+    } else {
+        let raw_path = std::path::PathBuf::from(&trimmed);
+        let canon_opt = std::fs::canonicalize(&raw_path).ok();
+        let mut guard = state.write().await;
+        guard.authorized_attachment_paths.remove(&raw_path);
+        if let Some(c) = canon_opt {
+            guard.authorized_attachment_paths.remove(&c);
+        }
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+async fn read_external_attachment_fresh(
+    path: String,
+) -> Result<PickedAttachmentFilePayload, String> {
+    tokio::task::spawn_blocking(move || read_local_file_as_picked_payload(&path))
+        .await
+        .map_err(|e| format!("Ошибка чтения файла с диска: {e}"))?
+}
+
+#[tauri::command]
+async fn write_authorized_external_file(
+    state: State<'_, SharedState>,
+    path: String,
+    data_base64: String,
+) -> Result<String, String> {
+    let trimmed = path.trim().to_string();
+    let canon = tokio::task::spawn_blocking({
+        let t = trimmed.clone();
+        move || canonicalize_safe_external_file(&t)
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки пути: {e}"))??;
+
+    {
+        let guard = state.read().await;
+        if !guard.authorized_attachment_paths.contains(&canon) {
+            return Err(
+                "Прямая запись в этот файл не разрешена пользователем. Включите «Редактировать оригинал» на вложении."
+                    .to_string(),
+            );
+        }
+    }
+
+    let canon_clone = canon.clone();
+    tokio::task::spawn_blocking(move || {
+        let bytes = decode_attachment_base64(&data_base64)?;
+        // Re-check symlink right before writing to prevent TOCTOU swap
+        let meta = std::fs::symlink_metadata(&canon_clone)
+            .map_err(|e| format!("Исходный файл стал недоступен: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Целевой путь больше не является обычным файлом.".to_string());
+        }
+        std::fs::write(&canon_clone, &bytes).map_err(|e| {
+            let raw_os = e.raw_os_error();
+            let is_locked = e.kind() == std::io::ErrorKind::PermissionDenied
+                || matches!(raw_os, Some(32) | Some(33) | Some(5));
+            if is_locked {
+                format!(
+                    "FILE_LOCKED: Файл «{}» заблокирован другой программой (вероятно, открыт в Word/Excel). Закройте его и повторите или сохраните копию. ({e})",
+                    clean_display_path(&canon_clone)
+                )
+            } else {
+                format!(
+                    "Не удалось перезаписать оригинал «{}»: {e}",
+                    clean_display_path(&canon_clone)
+                )
+            }
+        })?;
+        Ok(clean_display_path(&canon_clone))
+    })
+    .await
+    .map_err(|e| format!("Ошибка записи оригинала: {e}"))?
+}
+
+#[tauri::command]
+async fn sync_authorized_reference_folders(
+    state: State<'_, SharedState>,
+    folders: Vec<String>,
+) -> Result<usize, String> {
+    let valid_dirs: Vec<std::path::PathBuf> = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for f in folders {
+            let trimmed = f.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = std::path::PathBuf::from(trimmed);
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                if !is_forbidden_external_path(&canon) {
+                    out.push(canon);
+                }
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки справочных папок: {e}"))?;
+
+    let mut guard = state.write().await;
+    guard.authorized_reference_folders.clear();
+    for d in valid_dirs {
+        guard.authorized_reference_folders.insert(d);
+    }
+    Ok(guard.authorized_reference_folders.len())
+}
+
+#[tauri::command]
+async fn list_reference_folder_files(
+    state: State<'_, SharedState>,
+    folder_path: String,
+    subpath: Option<String>,
+) -> Result<Vec<ProjectFileEntry>, String> {
+    let canon_root = tokio::task::spawn_blocking({
+        let fp = folder_path.clone();
+        move || {
+            let p = std::path::PathBuf::from(fp.trim());
+            let canon = std::fs::canonicalize(&p)
+                .map_err(|e| format!("Справочная папка недоступна: {e}"))?;
+            if !canon.is_dir() || is_forbidden_external_path(&canon) {
+                return Err("Некорректная справочная папка.".to_string());
+            }
+            Ok::<std::path::PathBuf, String>(canon)
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки папки: {e}"))??;
+
+    {
+        let guard = state.read().await;
+        if !guard.authorized_reference_folders.contains(&canon_root) {
+            return Err("Эта папка не входит в список разрешённых справочных папок проекта.".to_string());
+        }
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let target_dir = if let Some(sub) = subpath
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != ".")
+        {
+            let clean_sub = sub.trim_start_matches(['/', '\\']);
+            let joined = canon_root.join(clean_sub);
+            let canon_sub = std::fs::canonicalize(&joined)
+                .map_err(|e| format!("Подпапка «{clean_sub}» не найдена: {e}"))?;
+            if !canon_sub.starts_with(&canon_root) || !canon_sub.is_dir() {
+                return Err("Выход за пределы справочной папки запрещён.".to_string());
+            }
+            canon_sub
+        } else {
+            canon_root.clone()
+        };
+
+        let mut entries: Vec<ProjectFileEntry> = Vec::new();
+        for entry in walkdir::WalkDir::new(&target_dir)
+            .max_depth(3)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            let p = entry.path();
+            if p == target_dir {
+                continue;
+            }
+            if entry.file_type().is_symlink() {
+                continue;
+            }
+            let rel = match p.strip_prefix(&canon_root) {
+                Ok(r) => r.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            if rel.split('/').any(|seg| seg == ".git" || seg == "node_modules") {
+                continue;
+            }
+            let is_dir = entry.file_type().is_dir();
+            let size_bytes = if is_dir {
+                0
+            } else {
+                entry.metadata().map(|m| m.len()).unwrap_or(0)
+            };
+            entries.push(ProjectFileEntry {
+                path: rel,
+                name: entry.file_name().to_string_lossy().into_owned(),
+                kind: if is_dir {
+                    "dir".to_string()
+                } else {
+                    "file".to_string()
+                },
+                size_bytes,
+            });
+            if entries.len() >= 300 {
+                break;
+            }
+        }
+        entries.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(entries)
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения справочной папки: {e}"))?
+}
+
+#[tauri::command]
+async fn read_reference_folder_file(
+    state: State<'_, SharedState>,
+    folder_path: String,
+    relative_path: String,
+) -> Result<PickedAttachmentFilePayload, String> {
+    let canon_root = tokio::task::spawn_blocking({
+        let fp = folder_path.clone();
+        move || {
+            let canon = std::fs::canonicalize(fp.trim())
+                .map_err(|e| format!("Справочная папка недоступна: {e}"))?;
+            if !canon.is_dir() || is_forbidden_external_path(&canon) {
+                return Err("Некорректная справочная папка.".to_string());
+            }
+            Ok::<std::path::PathBuf, String>(canon)
+        }
+    })
+    .await
+    .map_err(|e| format!("Ошибка проверки папки: {e}"))??;
+
+    {
+        let guard = state.read().await;
+        if !guard.authorized_reference_folders.contains(&canon_root) {
+            return Err("Эта папка не входит в список разрешённых справочных папок проекта.".to_string());
+        }
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let clean_rel = relative_path.trim().trim_start_matches(['/', '\\']);
+        if clean_rel.is_empty() {
+            return Err("Не указан относительный путь к файлу.".to_string());
+        }
+        let candidate = canon_root.join(clean_rel);
+        let meta = std::fs::symlink_metadata(&candidate)
+            .map_err(|e| format!("Файл «{clean_rel}» не найден в справочной папке: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("Символические ссылки и каталоги нельзя читать как файл.".to_string());
+        }
+        let canon_file = std::fs::canonicalize(&candidate)
+            .map_err(|e| format!("Не удалось открыть «{clean_rel}»: {e}"))?;
+        if !canon_file.starts_with(&canon_root) || is_forbidden_external_path(&canon_file) {
+            return Err("Выход за пределы справочной папки запрещён.".to_string());
+        }
+        read_local_file_as_picked_payload(&canon_file.to_string_lossy())
+    })
+    .await
+    .map_err(|e| format!("Ошибка чтения справочного файла: {e}"))?
+}
+
+#[tauri::command]
+async fn convert_document_to_pdf(
+    input_path: String,
+    output_dir: Option<String>,
+) -> Result<String, String> {
+    #[cfg(not(target_os = "android"))]
+    {
+        tokio::task::spawn_blocking(move || {
+            let canon = canonicalize_safe_external_file(&input_path)?;
+            let out_dir_path = match output_dir.filter(|s| !s.trim().is_empty()) {
+                Some(d) => std::path::PathBuf::from(d),
+                None => canon
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .ok_or_else(|| "Не удалось определить папку для сохранения PDF.".to_string())?,
+            };
+            let _ = std::fs::create_dir_all(&out_dir_path);
+
+            let mut candidates: Vec<String> = vec!["soffice".to_string(), "libreoffice".to_string()];
+            #[cfg(target_os = "windows")]
+            {
+                candidates.push(r"C:\Program Files\LibreOffice\program\soffice.exe".to_string());
+                candidates.push(r"C:\Program Files (x86)\LibreOffice\program\soffice.exe".to_string());
+            }
+            #[cfg(target_os = "macos")]
+            {
+                candidates.push("/Applications/LibreOffice.app/Contents/MacOS/soffice".to_string());
+            }
+
+            let mut last_err = String::new();
+            let mut converted = false;
+            for bin in candidates {
+                let mut cmd = std::process::Command::new(&bin);
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                let res = cmd
+                    .arg("--headless")
+                    .arg("--convert-to")
+                    .arg("pdf")
+                    .arg("--outdir")
+                    .arg(&out_dir_path)
+                    .arg(&canon)
+                    .output();
+                match res {
+                    Ok(out) if out.status.success() => {
+                        converted = true;
+                        break;
+                    }
+                    Ok(out) => {
+                        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
+                }
+            }
+
+            if !converted {
+                return Err(format!(
+                    "Для конвертации офисного документа в PDF требуется установленный LibreOffice (soffice). Детали: {last_err}"
+                ));
+            }
+
+            let stem = canon
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "document".to_string());
+            let pdf_path = out_dir_path.join(format!("{stem}.pdf"));
+            if !pdf_path.exists() {
+                return Err("LibreOffice завершился успешно, но итоговый PDF не найден на диске.".to_string());
+            }
+            Ok(clean_display_path(&pdf_path))
+        })
+        .await
+        .map_err(|e| format!("Ошибка конвертации в PDF: {e}"))?
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (input_path, output_dir);
+        Err("Конвертация офисных документов в PDF доступна только на десктопе.".to_string())
+    }
+}
+
 #[tauri::command]
 async fn materialize_attachment_file(
     state: State<'_, SharedState>,
@@ -4309,6 +4842,15 @@ pub fn run() {
             pick_directory,
             pick_file,
             pick_save_file,
+            pick_attachment_files,
+            read_picked_attachment_files,
+            set_attachment_edit_permission,
+            read_external_attachment_fresh,
+            write_authorized_external_file,
+            sync_authorized_reference_folders,
+            list_reference_folder_files,
+            read_reference_folder_file,
+            convert_document_to_pdf,
             read_text_file_abs,
             write_text_file_abs,
             write_binary_file_abs,
@@ -4362,6 +4904,16 @@ pub fn run() {
             tauri::WindowEvent::Focused(true) => {
                 let _ = window.request_user_attention(None);
                 let _ = window.app_handle().emit("mwai://window-focused", true);
+            }
+            tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) => {
+                let str_paths: Vec<String> = paths
+                    .iter()
+                    .map(|p| clean_display_path(p))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                if !str_paths.is_empty() {
+                    let _ = window.app_handle().emit("mwai://native-file-drop", str_paths);
+                }
             }
             _ => {}
         }

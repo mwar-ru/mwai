@@ -340,6 +340,58 @@ export async function readBrowserFileAsAttachment(
   };
 }
 
+export interface PickedAttachmentFilePayload {
+  path: string;
+  name: string;
+  size_bytes: number;
+  data_base64?: string | null;
+  too_large?: boolean;
+}
+
+/**
+ * Converts a desktop-picked / natively dropped file payload from Rust into an
+ * AttachmentItem while preserving `sourceDiskPath` (the real OS path on disk).
+ */
+export async function readPickedPayloadAsAttachment(
+  payload: PickedAttachmentFilePayload,
+  idx = 0,
+): Promise<AttachmentItem> {
+  const cleanName = payload.name || payload.path.split(/[/\\]/).pop() || 'file';
+  const kind = classifyAttachmentKind(cleanName, '');
+  const mimeType = inferFallbackMimeType(kind, cleanName);
+  const id = `att-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 6)}`;
+
+  if (payload.too_large || !payload.data_base64) {
+    return {
+      id,
+      name: cleanName,
+      sizeBytes: payload.size_bytes || 0,
+      kind,
+      mimeType,
+      sourceDiskPath: payload.path,
+      diskPath: payload.path,
+      previewText: payload.too_large
+        ? `Файл превышает лимит 20 МБ (${formatAttachmentSize(payload.size_bytes || 0)})`
+        : formatAttachmentSize(payload.size_bytes || 0),
+    };
+  }
+
+  // Decode base64 into a standard File so all office/text/media parsing logic stays 100% unified
+  const binary = atob(payload.data_base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const file = new File([bytes], cleanName, { type: mimeType });
+  const parsed = await readBrowserFileAsAttachment(file, idx);
+  return {
+    ...parsed,
+    sourceDiskPath: payload.path,
+    diskPath: payload.path,
+    dataBase64: parsed.dataBase64 ?? payload.data_base64,
+  };
+}
+
 export function mapAttachmentsToLlmPayloads(
   attachments?: AttachmentItem[],
 ): LlmAttachmentPayload[] {

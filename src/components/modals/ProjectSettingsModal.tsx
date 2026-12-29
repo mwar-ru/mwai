@@ -79,6 +79,8 @@ import type {
 } from '../../types/mwai';
 import { AnimatedSelect } from '../ui/AnimatedSelect';
 import { PathPickerInput } from '../ui/PathPickerInput';
+import { pickSystemDirectory } from '../../api/dialogs';
+import { isTauriRuntime } from '../../api/transport';
 
 export interface GitHubRepoSummaryResult {
   full_name: string;
@@ -121,6 +123,7 @@ interface ProjectSettingsModalProps {
       trustedAutoRelease: boolean;
       permissions: ProjectAccessPermissions;
       crossAccess: CrossProjectAccessConfig;
+      referenceFolders?: string[];
       watchConfig: ProjectWatchConfig;
       sandboxConfig: ProjectSandboxConfig;
     },
@@ -263,6 +266,8 @@ export function ProjectSettingsModal({
   const [crossAccess, setCrossAccess] = useState<CrossProjectAccessConfig>(() =>
     createDefaultCrossAccessConfig(),
   );
+  const [referenceFolders, setReferenceFolders] = useState<string[]>([]);
+  const [newReferenceFolderInput, setNewReferenceFolderInput] = useState('');
   const [availableRemoteRepos, setAvailableRemoteRepos] = useState<RemoteGitRepoSummary[]>([]);
   const [remoteReposBusy, setRemoteReposBusy] = useState(false);
   const [remoteReposError, setRemoteReposError] = useState<string | null>(null);
@@ -327,6 +332,12 @@ export function ProjectSettingsModal({
         (normalizedPerms.githubWrite === 'allow' && normalizedPerms.gitLocalWrite === 'allow'),
     );
     setCrossAccess(normalizeCrossAccessConfig(project.crossAccess));
+    setReferenceFolders(
+      Array.isArray(project.referenceFolders)
+        ? project.referenceFolders.map((f) => f.trim()).filter(Boolean)
+        : [],
+    );
+    setNewReferenceFolderInput('');
     setRemoteReposError(null);
     setRemoteRepoFilter('');
     setManualRemoteRepoInput('');
@@ -704,6 +715,7 @@ export function ProjectSettingsModal({
         trustedAutoRelease,
         permissions: { ...permissions },
         crossAccess: normalizeCrossAccessConfig(crossAccess),
+        referenceFolders: referenceFolders.map((f) => f.trim()).filter(Boolean),
         watchConfig: {
           enabled: watchEnabled,
           intervalSec: Math.max(15, Math.min(3600, Number(watchIntervalSec) || 60)),
@@ -874,6 +886,117 @@ export function ProjectSettingsModal({
               dialogTitle="Выберите каталог .git"
               testId="project-settings-git-dir"
             />
+
+            {/* Read-only Reference Folders */}
+            <div
+              data-testid="project-reference-folders"
+              className="space-y-2 rounded-lg border border-slate-200/80 bg-white/75 p-2.5 dark:border-slate-800 dark:bg-slate-950/40"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-[0.71875rem] font-medium text-slate-800 dark:text-slate-100">
+                    Справочные папки (только чтение) ({referenceFolders.length})
+                  </div>
+                  <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
+                    Агент сможет искать и читать файлы (включая PDF/DOCX/XLSX) из этих папок, но не сможет их изменять или удалять.
+                  </div>
+                </div>
+                {isTauriRuntime() && (
+                  <button
+                    type="button"
+                    data-testid="project-add-reference-folder-browse"
+                    onClick={() => {
+                      void pickSystemDirectory({
+                        title: 'Выберите справочную папку (только чтение)',
+                      }).then((picked) => {
+                        const clean = (picked ?? '').trim();
+                        if (!clean) return;
+                        setReferenceFolders((prev) =>
+                          prev.some((f) => f.toLowerCase() === clean.toLowerCase())
+                            ? prev
+                            : [...prev, clean],
+                        );
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2 py-1 text-[0.6875rem] font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                  >
+                    <FolderOpen className="h-3 w-3" />
+                    <span>Выбрать папку…</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  data-testid="project-reference-folder-input"
+                  value={newReferenceFolderInput}
+                  onChange={(e) => setNewReferenceFolderInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const clean = newReferenceFolderInput.trim();
+                      if (!clean) return;
+                      setReferenceFolders((prev) =>
+                        prev.some((f) => f.toLowerCase() === clean.toLowerCase())
+                          ? prev
+                          : [...prev, clean],
+                      );
+                      setNewReferenceFolderInput('');
+                    }
+                  }}
+                  placeholder="C:\Docs\Specs или /path/to/reference-docs"
+                  aria-label="Путь к справочной папке (только чтение)"
+                  className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-[0.6875rem] text-slate-900 outline-none focus:border-sky-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                />
+                <button
+                  type="button"
+                  data-testid="project-add-reference-folder-btn"
+                  onClick={() => {
+                    const clean = newReferenceFolderInput.trim();
+                    if (!clean) return;
+                    setReferenceFolders((prev) =>
+                      prev.some((f) => f.toLowerCase() === clean.toLowerCase())
+                        ? prev
+                        : [...prev, clean],
+                    );
+                    setNewReferenceFolderInput('');
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-sky-500/45 bg-sky-500/10 px-2.5 py-1.5 text-[0.6875rem] font-medium text-sky-700 hover:bg-sky-500/20 dark:border-sky-400/40 dark:bg-sky-500/15 dark:text-sky-200 dark:hover:bg-sky-500/25"
+                >
+                  <Plus className="h-3 w-3" />
+                  <span>Добавить</span>
+                </button>
+              </div>
+
+              {referenceFolders.length > 0 && (
+                <div className="space-y-1">
+                  {referenceFolders.map((folder, idx) => (
+                    <div
+                      key={`${folder}-${idx}`}
+                      className="flex items-center justify-between gap-2 rounded-md border border-slate-200/90 bg-slate-50/80 px-2 py-1 dark:border-slate-800 dark:bg-slate-900/70"
+                    >
+                      <span
+                        className="min-w-0 flex-1 truncate font-mono text-[0.6875rem] text-slate-700 dark:text-slate-200"
+                        title={folder}
+                      >
+                        {idx + 1}. {folder}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReferenceFolders((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label={`Удалить справочную папку ${folder}`}
+                        className="shrink-0 rounded p-0.5 text-slate-400 hover:bg-rose-500/10 hover:text-rose-500"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
 
             <div className="space-y-2">
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">

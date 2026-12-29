@@ -560,16 +560,32 @@ import {
 import { ReleaseNotesModal, type ReleaseNotesModalMode } from './components/modals/ReleaseNotesModal';
 import { SyncConflictModal } from './components/modals/SyncConflictModal';
 import { WatchDigestModal } from './components/modals/WatchDigestModal';
+import { AttachmentDiffModal } from './components/modals/AttachmentDiffModal';
 import {
   buildChatOfficeToolPromptLine,
   executeOfficeEditDocumentTool,
   executeOfficeGenerateDocumentTool,
   executeOfficeReadDocumentTool,
   findChatEditableAttachment,
+  findChatImageAttachment,
+  findChatReadableAttachment,
   isOfficeEditToolName,
   isOfficeGenerateToolName,
   isOfficeReadToolCall,
 } from './core/officeToolRunner';
+import {
+  base64ToUtf8,
+  executeTextFileEditTool,
+  executeTextFileGenerateTool,
+  executeZipPackageTool,
+  findChatEditableTextAttachment,
+  isAttachmentEligibleForOriginalEdit,
+  isTextFileEditToolName,
+  isTextFileGenerateToolName,
+  isZipPackageToolName,
+  utf8ToBase64,
+  type ZipArchiveEntry,
+} from './core/textFileEditor';
 import { buildFeedScopeKey } from './core/feedScrollMemory';
 import {
   DEFAULT_WATCH_AI_BUSY_WAIT_TIMEOUT_SEC,
@@ -705,9 +721,14 @@ import {
   formatAttachmentSize,
   formatWebSearchContext,
   simulatePreviewWebSearch,
+  type PickedAttachmentFilePayload,
   type WebSearchResponse,
 } from './core/attachmentsSearch';
-import { base64ToBytes } from './core/officeDocuments';
+import {
+  base64ToBytes,
+  extractDocumentContent,
+  isRichOfficeDocumentPath,
+} from './core/officeDocuments';
 import {
   ToolOutputBuffer,
   buildToolOutputQueryPromptLine,
@@ -1619,6 +1640,27 @@ export default function App() {
     filePath: string;
     markdown: string;
   } | null>(null);
+  const [diffModalState, setDiffModalState] = useState<{
+    attachment: AttachmentItem;
+    scopeType: AppMode;
+    scopeId: string;
+  } | null>(null);
+  const [revertingAttachmentId, setRevertingAttachmentId] = useState<string | null>(null);
+  const referenceFoldersSyncKey = useMemo(
+    () =>
+      projects
+        .flatMap((p) => p.referenceFolders ?? [])
+        .map((f) => f.trim())
+        .filter(Boolean)
+        .sort()
+        .join('\n'),
+    [projects],
+  );
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const folders = referenceFoldersSyncKey ? referenceFoldersSyncKey.split('\n') : [];
+    void invokeBackend('sync_authorized_reference_folders', { folders }).catch(() => {});
+  }, [referenceFoldersSyncKey]);
   const watchCheckInFlightRef = useRef<Set<string>>(new Set());
   const watchLastCiStateRef = useRef<
     Map<string, { runId?: number; phase: string; key: string }>
@@ -9983,6 +10025,14 @@ export default function App() {
       proj.permissions,
       proj.trustedAutoRelease,
     );
+    const authorizedOriginalFiles = Array.from(
+      new Set(
+        proj.messages
+          .flatMap((m) => m.attachments ?? [])
+          .filter((a) => Boolean(a.allowOriginalEdit && a.sourceDiskPath))
+          .map((a) => a.name),
+      ),
+    );
     return buildAgentSystemPrompt({
       projectName: proj.name,
       rootPath: proj.rootPath,
@@ -10011,6 +10061,8 @@ export default function App() {
       watchAutoRerunTransientCi: Boolean(proj.watchConfig?.autoRerunTransientCiFailures),
       crossAccess: proj.crossAccess,
       allProjects: projectsRef.current,
+      referenceFolders: proj.referenceFolders ?? [],
+      authorizedOriginalFiles,
       gitTokenConfigured: Boolean(resolveProjectGitConnection(proj, curSettings).token?.trim()),
       projectGitTargetsSummary: formatProjectGitTargetsForPrompt(proj, curSettings),
       autoSelfLearn: curSettings.autoSelfLearn ?? true,
@@ -12200,27 +12252,185 @@ export default function App() {
                     summary: `${cached.summary} (кэш текущего прогона)`,
                   };
                 } else if (officeToolsOn && isOfficeReadToolCall(tc.name, effectiveArgs)) {
+                  const rawHint = String(
+                    effectiveArgs?.path ?? effectiveArgs?.file_name ?? effectiveArgs?.fileName ?? effectiveArgs?.file ?? '',
+                  ).trim();
+                  const latestProj = projectsRef.current.find((p) => p.id === curProj.id) ?? curProj;
+                  const attachedReadable = findChatReadableAttachment(latestProj.messages, {
+                    fileName: rawHint || undefined,
+                  });
+                  const resolvedReadPath = rawHint || attachedReadable?.name || '';
                   execResult = await executeOfficeReadDocumentTool({
                     toolName: tc.name,
-                    args: effectiveArgs,
+                    args: {
+                      ...effectiveArgs,
+                      ...(resolvedReadPath ? { path: resolvedReadPath } : {}),
+                    },
                     readBinaryBase64: async (relPath) => {
-                      if (!isTauriRuntime()) {
-                        return null;
+                      if (isTauriRuntime()) {
+                        const bin = await invokeBackend<{ data_base64: string; size_bytes: number }>(
+                          'read_project_binary_file',
+                          {
+                            projectId: execTargetProj.id,
+                            relativePath: relPath,
+                          },
+                        ).catch(() => null);
+                        if (bin?.data_base64) {
+                          return { base64: bin.data_base64, sizeBytes: bin.size_bytes };
+                        }
                       }
-                      const bin = await invokeBackend<{ data_base64: string; size_bytes: number }>(
-                        'read_project_binary_file',
-                        {
-                          projectId: execTargetProj.id,
-                          relativePath: relPath,
-                        },
-                      );
-                      return bin
-                        ? { base64: bin.data_base64, sizeBytes: bin.size_bytes }
-                        : null;
+                      const attMatch =
+                        findChatReadableAttachment(latestProj.messages, { fileName: relPath }) ||
+                        attachedReadable;
+                      if (attMatch) {
+                        const b64 = await readAttachmentBase64Fresh(attMatch, scopeType, scopeId);
+                        if (b64) {
+                          return { base64: b64, sizeBytes: attMatch.sizeBytes };
+                        }
+                      }
+                      return null;
                     },
                   });
                   if (execResult.status === 'ok') {
                     readOnlyCache.set(cacheKey, execResult);
+                  }
+                } else if (tc.name === 'reference_list_files' || tc.name === 'reference_read_file') {
+                  const refFolders = curProj.referenceFolders ?? [];
+                  if (refFolders.length === 0) {
+                    execResult = {
+                      status: 'blocked',
+                      tool_name: tc.name,
+                      summary: 'Справочные папки не настроены',
+                      output:
+                        'У проекта не добавлены справочные папки (только чтение). Пользователь может добавить их в Настройках проекта → Справочные папки.',
+                    };
+                  } else if (!isTauriRuntime()) {
+                    execResult = {
+                      status: 'blocked',
+                      tool_name: tc.name,
+                      summary: 'Чтение справочных папок доступно на ПК (Tauri)',
+                      output: 'Справочные папки на диске доступны только в десктопном приложении mwai.',
+                    };
+                  } else {
+                    const folderArg = effectiveArgs?.folder ?? effectiveArgs?.folder_index ?? effectiveArgs?.folder_path;
+                    let resolvedFolder: string | undefined;
+                    if (typeof folderArg === 'number' && Number.isFinite(folderArg)) {
+                      resolvedFolder = refFolders[Math.trunc(folderArg) - 1];
+                    } else if (typeof folderArg === 'string' && folderArg.trim()) {
+                      const trimmed = folderArg.trim();
+                      const asNum = Number(trimmed);
+                      if (Number.isInteger(asNum) && asNum >= 1 && asNum <= refFolders.length) {
+                        resolvedFolder = refFolders[asNum - 1];
+                      } else {
+                        resolvedFolder =
+                          refFolders.find((f) => f.toLowerCase() === trimmed.toLowerCase()) ||
+                          refFolders.find((f) => f.toLowerCase().endsWith(trimmed.toLowerCase()));
+                      }
+                    } else {
+                      resolvedFolder = refFolders[0];
+                    }
+                    if (!resolvedFolder) {
+                      execResult = {
+                        status: 'error',
+                        tool_name: tc.name,
+                        summary: 'Справочная папка не найдена в списке разрешённых',
+                        output: `Укажите параметр "folder" из подключённых справочных папок (1..${refFolders.length}):\n${refFolders.map((f, i) => `${i + 1}. ${f}`).join('\n')}`,
+                      };
+                    } else if (tc.name === 'reference_list_files') {
+                      try {
+                        const subpath =
+                          typeof effectiveArgs?.subpath === 'string' && effectiveArgs.subpath.trim()
+                            ? effectiveArgs.subpath.trim()
+                            : null;
+                        const entries = await invokeBackend<
+                          Array<{ path: string; name: string; kind: string; size_bytes: number }>
+                        >(
+                          'list_reference_folder_files',
+                          { folderPath: resolvedFolder, subpath },
+                        );
+                        const list = entries ?? [];
+                        const lines = list
+                          .slice(0, 200)
+                          .map(
+                            (e) =>
+                              `${e.kind === 'dir' ? '[dir]' : '[file]'} ${e.path}${e.kind === 'dir' ? '' : ` (${formatAttachmentSize(e.size_bytes)})`}`,
+                          );
+                        execResult = {
+                          status: 'ok',
+                          tool_name: tc.name,
+                          summary: `Справочная папка: ${list.length} элементов`,
+                          output: `Справочная папка (только чтение): ${resolvedFolder}${subpath ? ` / ${subpath}` : ''}\nНайдено: ${list.length}\n\n${lines.join('\n') || '(пусто)'}`,
+                        };
+                        readOnlyCache.set(cacheKey, execResult);
+                      } catch (err) {
+                        execResult = {
+                          status: 'error',
+                          tool_name: tc.name,
+                          summary: 'Ошибка чтения списка справочной папки',
+                          output: formatError(err, 'Не удалось прочитать справочную папку'),
+                        };
+                      }
+                    } else {
+                      const relPath = String(effectiveArgs?.path ?? effectiveArgs?.relative_path ?? '').trim();
+                      if (!relPath) {
+                        execResult = {
+                          status: 'error',
+                          tool_name: tc.name,
+                          summary: 'Не указан путь к файлу в справочной папке',
+                          output: 'Передайте параметр "path" (относительный путь внутри справочной папки).',
+                        };
+                      } else {
+                        try {
+                          const payload = await invokeBackend<PickedAttachmentFilePayload>(
+                            'read_reference_folder_file',
+                            { folderPath: resolvedFolder, relativePath: relPath },
+                          );
+                          if (!payload?.data_base64) {
+                            throw new Error('Пустой ответ при чтении файла');
+                          }
+                          if (isRichOfficeDocumentPath(relPath)) {
+                            const bytes = base64ToBytes(payload.data_base64);
+                            const extracted = await extractDocumentContent(bytes, payload.name || relPath, {
+                              pages: typeof effectiveArgs?.pages === 'string' ? effectiveArgs.pages : undefined,
+                              sheet: typeof effectiveArgs?.sheet === 'string' ? effectiveArgs.sheet : undefined,
+                              maxChars:
+                                typeof effectiveArgs?.max_chars === 'number' && Number.isFinite(effectiveArgs.max_chars)
+                                  ? effectiveArgs.max_chars
+                                  : 24_000,
+                              includeStructure: Boolean(
+                                effectiveArgs?.include_structure ?? effectiveArgs?.includeStructure,
+                              ),
+                            });
+                            execResult = {
+                              status: 'ok',
+                              tool_name: tc.name,
+                              summary: `Справочный файл ${relPath} (${extracted.summary})`,
+                              output: `Справочный файл (только чтение): ${payload.path}\n${extracted.summary} · ${formatAttachmentSize(payload.size_bytes)}\n\n${extracted.text}`,
+                            };
+                          } else {
+                            const text = base64ToUtf8(payload.data_base64);
+                            const maxChars =
+                              typeof effectiveArgs?.max_chars === 'number' && Number.isFinite(effectiveArgs.max_chars)
+                                ? Math.max(2000, effectiveArgs.max_chars)
+                                : 28_000;
+                            execResult = {
+                              status: 'ok',
+                              tool_name: tc.name,
+                              summary: `Справочный файл ${relPath} (${formatAttachmentSize(payload.size_bytes)})`,
+                              output: `Справочный файл (только чтение): ${payload.path}\n\n${text.slice(0, maxChars)}${text.length > maxChars ? '\n…[обрезано]' : ''}`,
+                            };
+                          }
+                          readOnlyCache.set(cacheKey, execResult);
+                        } catch (err) {
+                          execResult = {
+                            status: 'error',
+                            tool_name: tc.name,
+                            summary: `Ошибка чтения справочного файла ${relPath}`,
+                            output: formatError(err, 'Не удалось прочитать файл из справочной папки'),
+                          };
+                        }
+                      }
+                    }
                   }
                 } else if (tc.name === 'project_attach_file') {
                   const rawRel = String(effectiveArgs?.path ?? effectiveArgs?.file ?? '')
@@ -12450,13 +12660,24 @@ export default function App() {
                       output: `Режим ${curProj.policy} (только чтение) запрещает изменять файлы проекта через ${tc.name}.`,
                     };
                   } else {
+                    const latestProj = projectsRef.current.find((p) => p.id === curProj.id) ?? curProj;
+                    const rawOutHint = String(
+                      effectiveArgs?.output_path ??
+                        effectiveArgs?.outputPath ??
+                        effectiveArgs?.output_file_name ??
+                        effectiveArgs?.outputFileName ??
+                        '',
+                    ).trim();
+                    const matchedRef: { att: AttachmentItem | null; preEditBase64: string } = {
+                      att: null,
+                      preEditBase64: '',
+                    };
                     const outcome = await executeOfficeEditDocumentTool({
                       toolName: tc.name,
                       args: effectiveArgs,
                       readBinaryBase64: async (relPath) => {
                         const cleanRel = relPath.replace(/^[/\\]+/, '');
-                        if (!cleanRel) return null;
-                        if (isTauriRuntime()) {
+                        if (cleanRel && isTauriRuntime()) {
                           const bin = await invokeBackend<{ data_base64: string; size_bytes: number }>(
                             'read_project_binary_file',
                             {
@@ -12464,17 +12685,36 @@ export default function App() {
                               relativePath: cleanRel,
                             },
                           ).catch(() => null);
-                          if (!bin?.data_base64) return null;
-                          return {
-                            base64: bin.data_base64,
-                            fileName: cleanRel.split(/[/\\]/).pop() || cleanRel,
-                            sizeBytes: bin.size_bytes,
-                          };
+                          if (bin?.data_base64) {
+                            matchedRef.preEditBase64 = bin.data_base64;
+                            return {
+                              base64: bin.data_base64,
+                              fileName: cleanRel.split(/[/\\]/).pop() || cleanRel,
+                              sizeBytes: bin.size_bytes,
+                            };
+                          }
+                        }
+                        const attCandidate = findChatEditableAttachment(latestProj.messages, {
+                          fileName: relPath || undefined,
+                        });
+                        if (attCandidate) {
+                          const b64 = await readAttachmentBase64Fresh(attCandidate, scopeType, scopeId);
+                          if (b64) {
+                            matchedRef.att = attCandidate;
+                            matchedRef.preEditBase64 = b64;
+                            return {
+                              base64: b64,
+                              fileName: attCandidate.name,
+                              mimeType: attCandidate.mimeType,
+                              sizeBytes: attCandidate.sizeBytes,
+                            };
+                          }
                         }
                         return null;
                       },
                       writeBinaryBase64: isTauriRuntime()
                         ? async (relPath, dataBase64) => {
+                            if (matchedRef.att) return;
                             await invokeBackend<number>('write_project_binary_file', {
                               projectId: execTargetProj.id,
                               relativePath: relPath,
@@ -12482,32 +12722,98 @@ export default function App() {
                             });
                           }
                         : undefined,
+                      resolveImage: async (hint) => {
+                        const imgAtt = findChatImageAttachment(latestProj.messages, hint);
+                        if (imgAtt) {
+                          const b64 = await readAttachmentBase64Fresh(imgAtt, scopeType, scopeId);
+                          if (b64) {
+                            return {
+                              base64: b64,
+                              name: imgAtt.name,
+                              mimeType: imgAtt.mimeType,
+                            };
+                          }
+                        }
+                        if (hint && isTauriRuntime()) {
+                          const cleanImg = hint.replace(/^[/\\]+/, '');
+                          const bin = await invokeBackend<{ data_base64: string }>(
+                            'read_project_binary_file',
+                            { projectId: execTargetProj.id, relativePath: cleanImg },
+                          ).catch(() => null);
+                          if (bin?.data_base64) {
+                            return {
+                              base64: bin.data_base64,
+                              name: cleanImg.split(/[/\\]/).pop() || cleanImg,
+                            };
+                          }
+                        }
+                        return null;
+                      },
                     });
                     execResult = outcome.result;
                     if (outcome.result.status === 'ok') {
-                      if (isTauriRuntime()) {
+                      const matchedExternalAtt = matchedRef.att;
+                      if (isTauriRuntime() && !matchedExternalAtt) {
                         void hydrateProjectDetails(execTargetProj.id);
                       }
                       if (outcome.attachment) {
+                        const newB64 =
+                          outcome.attachment.dataBase64 ||
+                          (outcome.attachment.dataUrl
+                            ? extractBase64FromDataUrl(outcome.attachment.dataUrl)
+                            : '');
+                        const inPlaceRes = matchedExternalAtt
+                          ? await applyInPlaceOriginalWriteIfAllowed({
+                              sourceAtt: matchedExternalAtt,
+                              newBase64: newB64,
+                              preEditBase64: matchedRef.preEditBase64,
+                              hasExplicitOutputName: Boolean(rawOutHint),
+                              scopeType,
+                              scopeId,
+                              targetAttachmentId: outcome.attachment.id,
+                            })
+                          : { editedInPlace: false };
                         const projectDiskPath =
-                          outcome.writtenPath && execTargetProj.rootPath
+                          !matchedExternalAtt && outcome.writtenPath && execTargetProj.rootPath
                             ? joinProjectPath(execTargetProj.rootPath, outcome.writtenPath)
                             : undefined;
-                        const attWithPath: AttachmentItem = {
+                        const attWithMeta: AttachmentItem = {
                           ...outcome.attachment,
-                          ...(projectDiskPath ? { diskPath: projectDiskPath } : {}),
+                          ...(inPlaceRes.diskPath || projectDiskPath
+                            ? { diskPath: inPlaceRes.diskPath || projectDiskPath }
+                            : {}),
+                          ...(inPlaceRes.editedInPlace && matchedExternalAtt?.sourceDiskPath
+                            ? {
+                                sourceDiskPath: matchedExternalAtt.sourceDiskPath,
+                                allowOriginalEdit: true,
+                                editedInPlace: true,
+                                originalBackupMediaId: inPlaceRes.originalBackupMediaId,
+                                originalBackupBase64: inPlaceRes.originalBackupBase64,
+                              }
+                            : {}),
                         };
                         const [persistedAtt] = await persistAttachmentsToMediaCache({
                           scopeType,
                           scopeId,
-                          attachments: [attWithPath],
+                          attachments: [attWithMeta],
                           settings: settingsRef.current,
                         });
                         const finalAtt: AttachmentItem = {
-                          ...(persistedAtt || attWithPath),
-                          diskPath: projectDiskPath || persistedAtt?.diskPath || attWithPath.diskPath,
+                          ...(persistedAtt || attWithMeta),
+                          diskPath: inPlaceRes.diskPath || projectDiskPath || persistedAtt?.diskPath || attWithMeta.diskPath,
                         };
-                        if (projectDiskPath) {
+                        if (inPlaceRes.editedInPlace && inPlaceRes.diskPath) {
+                          execResult = {
+                            ...execResult,
+                            summary: `${execResult.summary} · оригинал обновлён`,
+                            output: `${execResult.output}\nОригинал обновлён на диске: ${inPlaceRes.diskPath} (резервная копия сохранена для отката).`,
+                          };
+                        } else if (inPlaceRes.warning) {
+                          execResult = {
+                            ...execResult,
+                            output: `${execResult.output}\n⚠ ${inPlaceRes.warning}`,
+                          };
+                        } else if (projectDiskPath) {
                           execResult = {
                             ...execResult,
                             output: `${execResult.output}\nПуть на диске: ${projectDiskPath}`,
@@ -12525,6 +12831,193 @@ export default function App() {
                         );
                       }
                     }
+                  }
+                } else if (isTextFileEditToolName(tc.name)) {
+                  if (isReadOnlyAgentPolicy(curProj.policy) || crossReadOnlyEnforced) {
+                    execResult = {
+                      status: 'blocked',
+                      tool_name: tc.name,
+                      summary: `Редактирование файлов заблокировано режимом ${curProj.policy}`,
+                      output: `Режим ${curProj.policy} (только чтение) запрещает изменять файлы через ${tc.name}.`,
+                    };
+                  } else {
+                    const latestProj = projectsRef.current.find((p) => p.id === curProj.id) ?? curProj;
+                    const rawOutHint = String(
+                      effectiveArgs?.output_path ??
+                        effectiveArgs?.outputPath ??
+                        effectiveArgs?.output_file_name ??
+                        effectiveArgs?.outputFileName ??
+                        '',
+                    ).trim();
+                    const matchedRef: { att: AttachmentItem | null; preEditBase64: string } = {
+                      att: null,
+                      preEditBase64: '',
+                    };
+                    const outcome = await executeTextFileEditTool({
+                      toolName: tc.name,
+                      args: effectiveArgs,
+                      readSourceText: async (sourceHint) => {
+                        const attCandidate = findChatEditableTextAttachment(latestProj.messages, {
+                          fileName: sourceHint || undefined,
+                        });
+                        if (attCandidate) {
+                          const b64 = await readAttachmentBase64Fresh(attCandidate, scopeType, scopeId);
+                          if (b64) {
+                            matchedRef.att = attCandidate;
+                            matchedRef.preEditBase64 = b64;
+                            return {
+                              text: base64ToUtf8(b64),
+                              fileName: attCandidate.name,
+                              mimeType: attCandidate.mimeType,
+                              sourceBase64: b64,
+                              sourceDiskPath: attCandidate.sourceDiskPath,
+                              allowOriginalEdit: attCandidate.allowOriginalEdit,
+                            };
+                          }
+                        }
+                        if (sourceHint && isTauriRuntime()) {
+                          const cleanRel = sourceHint.replace(/^[/\\]+/, '');
+                          const bin = await invokeBackend<{ data_base64: string }>(
+                            'read_project_binary_file',
+                            { projectId: execTargetProj.id, relativePath: cleanRel },
+                          ).catch(() => null);
+                          if (bin?.data_base64) {
+                            matchedRef.preEditBase64 = bin.data_base64;
+                            return {
+                              text: base64ToUtf8(bin.data_base64),
+                              fileName: cleanRel.split(/[/\\]/).pop() || cleanRel,
+                              sourceBase64: bin.data_base64,
+                            };
+                          }
+                        }
+                        return null;
+                      },
+                      writeBinaryBase64: isTauriRuntime()
+                        ? async (relPath, dataBase64) => {
+                            if (matchedRef.att) return;
+                            await invokeBackend<number>('write_project_binary_file', {
+                              projectId: execTargetProj.id,
+                              relativePath: relPath,
+                              dataBase64,
+                            });
+                          }
+                        : undefined,
+                    });
+                    execResult = outcome.result;
+                    if (outcome.result.status === 'ok' && outcome.attachment) {
+                      const matchedAtt = matchedRef.att;
+                      const newB64 = outcome.attachment.dataBase64 || utf8ToBase64(outcome.attachment.textContent || '');
+                      const inPlaceRes = matchedAtt
+                        ? await applyInPlaceOriginalWriteIfAllowed({
+                            sourceAtt: matchedAtt,
+                            newBase64: newB64,
+                            preEditBase64: matchedRef.preEditBase64,
+                            hasExplicitOutputName: Boolean(rawOutHint),
+                            scopeType,
+                            scopeId,
+                            targetAttachmentId: outcome.attachment.id,
+                          })
+                        : { editedInPlace: false };
+                      const projectDiskPath =
+                        !matchedAtt && outcome.writtenPath && execTargetProj.rootPath
+                          ? joinProjectPath(execTargetProj.rootPath, outcome.writtenPath)
+                          : undefined;
+                      const attWithMeta: AttachmentItem = {
+                        ...outcome.attachment,
+                        ...(inPlaceRes.diskPath || projectDiskPath
+                          ? { diskPath: inPlaceRes.diskPath || projectDiskPath }
+                          : {}),
+                        ...(inPlaceRes.editedInPlace && matchedAtt?.sourceDiskPath
+                          ? {
+                              sourceDiskPath: matchedAtt.sourceDiskPath,
+                              allowOriginalEdit: true,
+                              editedInPlace: true,
+                              originalBackupMediaId: inPlaceRes.originalBackupMediaId,
+                              originalBackupBase64: inPlaceRes.originalBackupBase64,
+                            }
+                          : {}),
+                      };
+                      const [persistedAtt] = await persistAttachmentsToMediaCache({
+                        scopeType,
+                        scopeId,
+                        attachments: [attWithMeta],
+                        settings: settingsRef.current,
+                      });
+                      const finalAtt: AttachmentItem = {
+                        ...(persistedAtt || attWithMeta),
+                        diskPath: inPlaceRes.diskPath || projectDiskPath || persistedAtt?.diskPath || attWithMeta.diskPath,
+                      };
+                      if (inPlaceRes.editedInPlace && inPlaceRes.diskPath) {
+                        execResult = {
+                          ...execResult,
+                          summary: `${execResult.summary} · оригинал обновлён`,
+                          output: `${execResult.output}\nОригинал обновлён на диске: ${inPlaceRes.diskPath}`,
+                        };
+                      } else if (inPlaceRes.warning) {
+                        execResult = {
+                          ...execResult,
+                          output: `${execResult.output}\n⚠ ${inPlaceRes.warning}`,
+                        };
+                      }
+                      updateMessagesForScope(scopeType, scopeId, (prev) =>
+                        prev.map((m) =>
+                          m.id === stepMsgId
+                            ? { ...m, attachments: [...(m.attachments ?? []), finalAtt] }
+                            : m,
+                        ),
+                      );
+                    }
+                  }
+                } else if (isZipPackageToolName(tc.name)) {
+                  const latestProj = projectsRef.current.find((p) => p.id === curProj.id) ?? curProj;
+                  const outcome = await executeZipPackageTool({
+                    toolName: tc.name,
+                    args: effectiveArgs,
+                    resolveFiles: async (requestedNames) => {
+                      const entries: ZipArchiveEntry[] = [];
+                      const allAtts = latestProj.messages.flatMap((m) => m.attachments ?? []);
+                      const targets = requestedNames.length > 0 ? requestedNames : allAtts.slice(-6).map((a) => a.name);
+                      for (const name of targets) {
+                        const att = [...allAtts]
+                          .reverse()
+                          .find((a) => a.name.toLowerCase() === name.toLowerCase() || a.name.toLowerCase().includes(name.toLowerCase()));
+                        if (att) {
+                          const b64 = await readAttachmentBase64Fresh(att, scopeType, scopeId);
+                          if (b64) {
+                            entries.push({ name: att.name, bytes: base64ToBytes(b64) });
+                            continue;
+                          }
+                        }
+                        if (isTauriRuntime()) {
+                          const cleanRel = name.replace(/^[/\\]+/, '');
+                          const bin = await invokeBackend<{ data_base64: string }>('read_project_binary_file', {
+                            projectId: execTargetProj.id,
+                            relativePath: cleanRel,
+                          }).catch(() => null);
+                          if (bin?.data_base64) {
+                            entries.push({ name: cleanRel, bytes: base64ToBytes(bin.data_base64) });
+                          }
+                        }
+                      }
+                      return entries;
+                    },
+                  });
+                  execResult = outcome.result;
+                  if (outcome.result.status === 'ok' && outcome.attachment) {
+                    const [persistedAtt] = await persistAttachmentsToMediaCache({
+                      scopeType,
+                      scopeId,
+                      attachments: [outcome.attachment],
+                      settings: settingsRef.current,
+                    });
+                    const finalAtt: AttachmentItem = persistedAtt || outcome.attachment;
+                    updateMessagesForScope(scopeType, scopeId, (prev) =>
+                      prev.map((m) =>
+                        m.id === stepMsgId
+                          ? { ...m, attachments: [...(m.attachments ?? []), finalAtt] }
+                          : m,
+                      ),
+                    );
                   }
                 } else {
                   const isCiWaitCall =
@@ -16960,6 +17453,16 @@ export default function App() {
           settings: settingsRef.current,
         });
       }
+      if (isTauriRuntime()) {
+        for (const att of preparedAttachments) {
+          if (att.allowOriginalEdit && att.sourceDiskPath) {
+            void invokeBackend('set_attachment_edit_permission', {
+              path: att.sourceDiskPath,
+              allowed: true,
+            }).catch(() => {});
+          }
+        }
+      }
     };
 
     // Remote client mode: ALWAYS execute on Host (no local LLM requests!) and tag with client device label.
@@ -17379,7 +17882,25 @@ export default function App() {
             );
           }
           if (curSettings.officeDocumentToolsEnabled !== false) {
-            chatToolsParts.push(buildChatOfficeToolPromptLine(hasLinkedChatProject));
+            const currentChatForPrompt = chatsRef.current.find((c) => c.id === scopeId);
+            const authorizedAtts = [
+              ...(currentChatForPrompt?.messages.flatMap((m) => m.attachments ?? []) ?? []),
+              ...preparedAttachments,
+            ].filter((a) => Boolean(a.allowOriginalEdit && a.sourceDiskPath));
+            if (isTauriRuntime()) {
+              for (const att of authorizedAtts) {
+                if (att.sourceDiskPath) {
+                  void invokeBackend('set_attachment_edit_permission', {
+                    path: att.sourceDiskPath,
+                    allowed: true,
+                  }).catch(() => {});
+                }
+              }
+            }
+            const authorizedOriginalFiles = Array.from(new Set(authorizedAtts.map((a) => a.name)));
+            chatToolsParts.push(
+              buildChatOfficeToolPromptLine(hasLinkedChatProject, authorizedOriginalFiles),
+            );
           }
           if (mcpSection) {
             chatToolsParts.push(mcpSection);
@@ -18366,6 +18887,66 @@ export default function App() {
                     };
                   }
                 }
+              } else if (isOfficeReadToolCall(tc.name, tc.args)) {
+                if (settingsRef.current.officeDocumentToolsEnabled === false) {
+                  execResult = {
+                    status: 'blocked',
+                    tool_name: tc.name,
+                    summary: 'Инструменты PDF/Office отключены в настройках',
+                    output:
+                      'Включите «Инструменты PDF и офисных документов» в Настройках для чтения документов.',
+                  };
+                } else {
+                  const currentChat = chatsRef.current.find((c) => c.id === scopeId);
+                  const rawHint = String(
+                    tc.args?.file_name ?? tc.args?.fileName ?? tc.args?.path ?? tc.args?.file ?? '',
+                  ).trim();
+                  const hintId =
+                    typeof tc.args?.attachment_id === 'string'
+                      ? tc.args.attachment_id
+                      : typeof tc.args?.attachmentId === 'string'
+                        ? tc.args.attachmentId
+                        : undefined;
+                  const foundAtt = findChatReadableAttachment(currentChat?.messages ?? [], {
+                    attachmentId: hintId,
+                    fileName: rawHint || undefined,
+                  });
+                  const targetName = rawHint || foundAtt?.name || '';
+                  execResult = await executeOfficeReadDocumentTool({
+                    toolName: tc.name,
+                    args: {
+                      ...(tc.args ?? {}),
+                      ...(targetName ? { path: targetName } : {}),
+                    },
+                    readBinaryBase64: async (sourceHint) => {
+                      const att =
+                        foundAtt ||
+                        findChatReadableAttachment(currentChat?.messages ?? [], {
+                          fileName: sourceHint || undefined,
+                        });
+                      if (att) {
+                        const b64 = await readAttachmentBase64Fresh(att, scopeType, scopeId);
+                        if (b64) {
+                          return { base64: b64, sizeBytes: att.sizeBytes };
+                        }
+                      }
+                      if (linkedChatProject && sourceHint && isTauriRuntime()) {
+                        const cleanRel = sourceHint.replace(/^[/\\]+/, '');
+                        const bin = await invokeBackend<{ data_base64: string; size_bytes: number }>(
+                          'read_project_binary_file',
+                          {
+                            projectId: linkedChatProject.id,
+                            relativePath: cleanRel,
+                          },
+                        ).catch(() => null);
+                        if (bin?.data_base64) {
+                          return { base64: bin.data_base64, sizeBytes: bin.size_bytes };
+                        }
+                      }
+                      return null;
+                    },
+                  });
+                }
               } else if (isOfficeGenerateToolName(tc.name)) {
                 if (settingsRef.current.officeDocumentToolsEnabled === false) {
                   execResult = {
@@ -18467,6 +19048,18 @@ export default function App() {
                   const saveToProjectRequested =
                     Boolean(linkedChatProject) &&
                     Boolean(tc.args?.save_to_project ?? tc.args?.saveToProject);
+                  const rawOutHint = String(
+                    tc.args?.output_path ??
+                      tc.args?.outputPath ??
+                      tc.args?.output_file_name ??
+                      tc.args?.outputFileName ??
+                      '',
+                  ).trim();
+                  const currentChatSnap = chatsRef.current.find((c) => c.id === scopeId);
+                  const matchedRef: { att: AttachmentItem | null; preEditBase64: string } = {
+                    att: null,
+                    preEditBase64: '',
+                  };
                   const outcome = await executeOfficeEditDocumentTool({
                     toolName: tc.name,
                     args: tc.args ?? {},
@@ -18483,8 +19076,10 @@ export default function App() {
                         fileName: sourceHint || undefined,
                       });
                       if (foundAtt) {
-                        const b64 = await resolveAttachmentBase64(foundAtt, scopeType, scopeId);
+                        const b64 = await readAttachmentBase64Fresh(foundAtt, scopeType, scopeId);
                         if (b64) {
+                          matchedRef.att = foundAtt;
+                          matchedRef.preEditBase64 = b64;
                           return {
                             base64: b64,
                             fileName: foundAtt.name,
@@ -18503,6 +19098,7 @@ export default function App() {
                           },
                         ).catch(() => null);
                         if (bin?.data_base64) {
+                          matchedRef.preEditBase64 = bin.data_base64;
                           return {
                             base64: bin.data_base64,
                             fileName: cleanRel.split(/[/\\]/).pop() || cleanRel,
@@ -18522,27 +19118,61 @@ export default function App() {
                             });
                           }
                         : undefined,
+                    resolveImage: async (hint) => {
+                      const imgAtt = findChatImageAttachment(currentChatSnap?.messages ?? [], hint);
+                      if (imgAtt) {
+                        const b64 = await readAttachmentBase64Fresh(imgAtt, scopeType, scopeId);
+                        if (b64) {
+                          return {
+                            base64: b64,
+                            name: imgAtt.name,
+                            mimeType: imgAtt.mimeType,
+                          };
+                        }
+                      }
+                      if (linkedChatProject && hint && isTauriRuntime()) {
+                        const cleanImg = hint.replace(/^[/\\]+/, '');
+                        const bin = await invokeBackend<{ data_base64: string }>(
+                          'read_project_binary_file',
+                          { projectId: linkedChatProject.id, relativePath: cleanImg },
+                        ).catch(() => null);
+                        if (bin?.data_base64) {
+                          return {
+                            base64: bin.data_base64,
+                            name: cleanImg.split(/[/\\]/).pop() || cleanImg,
+                          };
+                        }
+                      }
+                      return null;
+                    },
                   });
                   execResult = outcome.result;
                   if (outcome.result.status === 'ok' && outcome.attachment) {
+                    const matchedSourceAtt = matchedRef.att;
                     if (saveToProjectRequested && linkedChatProject && isTauriRuntime()) {
                       void hydrateProjectDetails(linkedChatProject.id);
                     }
-                    const [persistedAtt] = await persistAttachmentsToMediaCache({
-                      scopeType,
-                      scopeId,
-                      attachments: [outcome.attachment],
-                      settings: settingsRef.current,
-                    });
-                    let diskPath: string | undefined =
-                      saveToProjectRequested && outcome.writtenPath && linkedChatProject?.rootPath
-                        ? joinProjectPath(linkedChatProject.rootPath, outcome.writtenPath)
-                        : undefined;
                     const base64ForDisk =
                       outcome.attachment.dataBase64 ||
                       (outcome.attachment.dataUrl
                         ? extractBase64FromDataUrl(outcome.attachment.dataUrl)
                         : '');
+                    const inPlaceRes = matchedSourceAtt
+                      ? await applyInPlaceOriginalWriteIfAllowed({
+                          sourceAtt: matchedSourceAtt,
+                          newBase64: base64ForDisk,
+                          preEditBase64: matchedRef.preEditBase64,
+                          hasExplicitOutputName: Boolean(rawOutHint),
+                          scopeType,
+                          scopeId,
+                          targetAttachmentId: outcome.attachment.id,
+                        })
+                      : { editedInPlace: false };
+                    let diskPath: string | undefined =
+                      inPlaceRes.diskPath ||
+                      (saveToProjectRequested && outcome.writtenPath && linkedChatProject?.rootPath
+                        ? joinProjectPath(linkedChatProject.rootPath, outcome.writtenPath)
+                        : undefined);
                     if (!diskPath && isTauriRuntime() && base64ForDisk) {
                       const saved = await invokeBackend<string>('materialize_attachment_file', {
                         fileName: outcome.attachment.name,
@@ -18561,11 +19191,41 @@ export default function App() {
                         diskPath = saved.trim();
                       }
                     }
+                    const attWithMeta: AttachmentItem = {
+                      ...outcome.attachment,
+                      ...(diskPath ? { diskPath } : {}),
+                      ...(inPlaceRes.editedInPlace && matchedSourceAtt?.sourceDiskPath
+                        ? {
+                            sourceDiskPath: matchedSourceAtt.sourceDiskPath,
+                            allowOriginalEdit: true,
+                            editedInPlace: true,
+                            originalBackupMediaId: inPlaceRes.originalBackupMediaId,
+                            originalBackupBase64: inPlaceRes.originalBackupBase64,
+                          }
+                        : {}),
+                    };
+                    const [persistedAtt] = await persistAttachmentsToMediaCache({
+                      scopeType,
+                      scopeId,
+                      attachments: [attWithMeta],
+                      settings: settingsRef.current,
+                    });
                     const finalAtt: AttachmentItem = {
-                      ...(persistedAtt || outcome.attachment),
+                      ...(persistedAtt || attWithMeta),
                       ...(diskPath ? { diskPath } : {}),
                     };
-                    if (diskPath) {
+                    if (inPlaceRes.editedInPlace && diskPath) {
+                      execResult = {
+                        ...execResult,
+                        summary: `${execResult.summary} · оригинал обновлён`,
+                        output: `${execResult.output}\nОригинал обновлён на диске: ${diskPath} (резервная копия сохранена для отката).`,
+                      };
+                    } else if (inPlaceRes.warning) {
+                      execResult = {
+                        ...execResult,
+                        output: `${execResult.output}\n⚠ ${inPlaceRes.warning}${diskPath ? `\nКопия сохранена: ${diskPath}` : ''}`,
+                      };
+                    } else if (diskPath) {
                       execResult = {
                         ...execResult,
                         output: `${execResult.output}\nФайл сохранён на диск: ${diskPath}`,
@@ -18587,13 +19247,335 @@ export default function App() {
                     );
                   }
                 }
+              } else if (isTextFileGenerateToolName(tc.name)) {
+                const saveToProjectRequested =
+                  Boolean(linkedChatProject) &&
+                  Boolean(tc.args?.save_to_project ?? tc.args?.saveToProject);
+                const outcome = await executeTextFileGenerateTool({
+                  toolName: tc.name,
+                  args: tc.args ?? {},
+                  writeBinaryBase64:
+                    saveToProjectRequested && linkedChatProject && isTauriRuntime()
+                      ? async (relPath, dataBase64) => {
+                          await invokeBackend<number>('write_project_binary_file', {
+                            projectId: linkedChatProject.id,
+                            relativePath: relPath,
+                            dataBase64,
+                          });
+                        }
+                      : undefined,
+                });
+                execResult = outcome.result;
+                if (outcome.result.status === 'ok' && outcome.attachment) {
+                  if (saveToProjectRequested && linkedChatProject && isTauriRuntime()) {
+                    void hydrateProjectDetails(linkedChatProject.id);
+                  }
+                  const [persistedAtt] = await persistAttachmentsToMediaCache({
+                    scopeType,
+                    scopeId,
+                    attachments: [outcome.attachment],
+                    settings: settingsRef.current,
+                  });
+                  let diskPath: string | undefined =
+                    saveToProjectRequested && outcome.writtenPath && linkedChatProject?.rootPath
+                      ? joinProjectPath(linkedChatProject.rootPath, outcome.writtenPath)
+                      : undefined;
+                  const base64ForDisk =
+                    outcome.attachment.dataBase64 ||
+                    utf8ToBase64(outcome.attachment.textContent || '');
+                  if (!diskPath && isTauriRuntime() && base64ForDisk) {
+                    const saved = await invokeBackend<string>('materialize_attachment_file', {
+                      fileName: outcome.attachment.name,
+                      dataBase64: base64ForDisk,
+                      preferredPath: null,
+                      scopeType,
+                      scopeId,
+                      saveToHistoryFolder: isHistoryMediaMirrorEnabled(
+                        scopeType,
+                        settingsRef.current,
+                      ),
+                      customHistoryDir:
+                        resolveHistoryMediaBaseDir(scopeType, settingsRef.current) || null,
+                    }).catch(() => null);
+                    if (saved && saved.trim()) diskPath = saved.trim();
+                  }
+                  const finalAtt: AttachmentItem = {
+                    ...(persistedAtt || outcome.attachment),
+                    ...(diskPath ? { diskPath } : {}),
+                  };
+                  if (diskPath) {
+                    execResult = {
+                      ...execResult,
+                      output: `${execResult.output}\nФайл сохранён на диск: ${diskPath}`,
+                    };
+                  }
+                  recordRunAttachment(finalAtt);
+                  updateMessagesForScope(scopeType, scopeId, (prev) =>
+                    prev.map((m) =>
+                      m.id === stepMsgId
+                        ? { ...m, attachments: [...(m.attachments ?? []), finalAtt] }
+                        : m,
+                    ),
+                  );
+                }
+              } else if (isTextFileEditToolName(tc.name)) {
+                const saveToProjectRequested =
+                  Boolean(linkedChatProject) &&
+                  Boolean(tc.args?.save_to_project ?? tc.args?.saveToProject);
+                const rawOutHint = String(
+                  tc.args?.output_path ??
+                    tc.args?.outputPath ??
+                    tc.args?.output_file_name ??
+                    tc.args?.outputFileName ??
+                    '',
+                ).trim();
+                const matchedRef: { att: AttachmentItem | null; preEditBase64: string } = {
+                  att: null,
+                  preEditBase64: '',
+                };
+                const outcome = await executeTextFileEditTool({
+                  toolName: tc.name,
+                  args: tc.args ?? {},
+                  readSourceText: async (sourceHint) => {
+                    const currentChat = chatsRef.current.find((c) => c.id === scopeId);
+                    const hintId =
+                      typeof tc.args?.attachment_id === 'string'
+                        ? tc.args.attachment_id
+                        : typeof tc.args?.attachmentId === 'string'
+                          ? tc.args.attachmentId
+                          : undefined;
+                    const foundAtt = findChatEditableTextAttachment(currentChat?.messages ?? [], {
+                      attachmentId: hintId,
+                      fileName: sourceHint || undefined,
+                    });
+                    if (foundAtt) {
+                      const b64 = await readAttachmentBase64Fresh(foundAtt, scopeType, scopeId);
+                      if (b64) {
+                        matchedRef.att = foundAtt;
+                        matchedRef.preEditBase64 = b64;
+                        return {
+                          text: base64ToUtf8(b64),
+                          fileName: foundAtt.name,
+                          mimeType: foundAtt.mimeType,
+                          sourceBase64: b64,
+                          sourceDiskPath: foundAtt.sourceDiskPath,
+                          allowOriginalEdit: foundAtt.allowOriginalEdit,
+                        };
+                      }
+                    }
+                    if (linkedChatProject && sourceHint && isTauriRuntime()) {
+                      const cleanRel = sourceHint.replace(/^[/\\]+/, '');
+                      const bin = await invokeBackend<{ data_base64: string }>(
+                        'read_project_binary_file',
+                        { projectId: linkedChatProject.id, relativePath: cleanRel },
+                      ).catch(() => null);
+                      if (bin?.data_base64) {
+                        matchedRef.preEditBase64 = bin.data_base64;
+                        return {
+                          text: base64ToUtf8(bin.data_base64),
+                          fileName: cleanRel.split(/[/\\]/).pop() || cleanRel,
+                          sourceBase64: bin.data_base64,
+                        };
+                      }
+                    }
+                    return null;
+                  },
+                  writeBinaryBase64:
+                    saveToProjectRequested && linkedChatProject && isTauriRuntime()
+                      ? async (relPath, dataBase64) => {
+                          await invokeBackend<number>('write_project_binary_file', {
+                            projectId: linkedChatProject.id,
+                            relativePath: relPath,
+                            dataBase64,
+                          });
+                        }
+                      : undefined,
+                });
+                execResult = outcome.result;
+                if (outcome.result.status === 'ok' && outcome.attachment) {
+                  const matchedSourceAtt = matchedRef.att;
+                  const base64ForDisk =
+                    outcome.attachment.dataBase64 ||
+                    utf8ToBase64(outcome.attachment.textContent || '');
+                  const inPlaceRes = matchedSourceAtt
+                    ? await applyInPlaceOriginalWriteIfAllowed({
+                        sourceAtt: matchedSourceAtt,
+                        newBase64: base64ForDisk,
+                        preEditBase64: matchedRef.preEditBase64,
+                        hasExplicitOutputName: Boolean(rawOutHint),
+                        scopeType,
+                        scopeId,
+                        targetAttachmentId: outcome.attachment.id,
+                      })
+                    : { editedInPlace: false };
+                  let diskPath: string | undefined =
+                    inPlaceRes.diskPath ||
+                    (saveToProjectRequested && outcome.writtenPath && linkedChatProject?.rootPath
+                      ? joinProjectPath(linkedChatProject.rootPath, outcome.writtenPath)
+                      : undefined);
+                  if (!diskPath && isTauriRuntime() && base64ForDisk) {
+                    const saved = await invokeBackend<string>('materialize_attachment_file', {
+                      fileName: outcome.attachment.name,
+                      dataBase64: base64ForDisk,
+                      preferredPath: null,
+                      scopeType,
+                      scopeId,
+                      saveToHistoryFolder: isHistoryMediaMirrorEnabled(
+                        scopeType,
+                        settingsRef.current,
+                      ),
+                      customHistoryDir:
+                        resolveHistoryMediaBaseDir(scopeType, settingsRef.current) || null,
+                    }).catch(() => null);
+                    if (saved && saved.trim()) diskPath = saved.trim();
+                  }
+                  const attWithMeta: AttachmentItem = {
+                    ...outcome.attachment,
+                    ...(diskPath ? { diskPath } : {}),
+                    ...(inPlaceRes.editedInPlace && matchedSourceAtt?.sourceDiskPath
+                      ? {
+                          sourceDiskPath: matchedSourceAtt.sourceDiskPath,
+                          allowOriginalEdit: true,
+                          editedInPlace: true,
+                          originalBackupMediaId: inPlaceRes.originalBackupMediaId,
+                          originalBackupBase64: inPlaceRes.originalBackupBase64,
+                        }
+                      : {}),
+                  };
+                  const [persistedAtt] = await persistAttachmentsToMediaCache({
+                    scopeType,
+                    scopeId,
+                    attachments: [attWithMeta],
+                    settings: settingsRef.current,
+                  });
+                  const finalAtt: AttachmentItem = {
+                    ...(persistedAtt || attWithMeta),
+                    ...(diskPath ? { diskPath } : {}),
+                  };
+                  if (inPlaceRes.editedInPlace && diskPath) {
+                    execResult = {
+                      ...execResult,
+                      summary: `${execResult.summary} · оригинал обновлён`,
+                      output: `${execResult.output}\nОригинал обновлён на диске: ${diskPath} (резервная копия сохранена для отката).`,
+                    };
+                  } else if (inPlaceRes.warning) {
+                    execResult = {
+                      ...execResult,
+                      output: `${execResult.output}\n⚠ ${inPlaceRes.warning}${diskPath ? `\nКопия сохранена: ${diskPath}` : ''}`,
+                    };
+                  } else if (diskPath) {
+                    execResult = {
+                      ...execResult,
+                      output: `${execResult.output}\nФайл сохранён на диск: ${diskPath}`,
+                    };
+                  }
+                  const editSourceHint = String(
+                    tc.args?.path ?? tc.args?.file_name ?? tc.args?.fileName ?? tc.args?.file ?? '',
+                  ).trim();
+                  recordRunAttachment(finalAtt, editSourceHint || undefined);
+                  updateMessagesForScope(scopeType, scopeId, (prev) =>
+                    prev.map((m) =>
+                      m.id === stepMsgId
+                        ? { ...m, attachments: [...(m.attachments ?? []), finalAtt] }
+                        : m,
+                    ),
+                  );
+                }
+              } else if (isZipPackageToolName(tc.name)) {
+                const outcome = await executeZipPackageTool({
+                  toolName: tc.name,
+                  args: tc.args ?? {},
+                  resolveFiles: async (requestedNames) => {
+                    const currentChat = chatsRef.current.find((c) => c.id === scopeId);
+                    const allAtts = currentChat?.messages.flatMap((m) => m.attachments ?? []) ?? [];
+                    const targets =
+                      requestedNames.length > 0
+                        ? requestedNames
+                        : allAtts
+                            .filter((a) => !a.name.toLowerCase().endsWith('.zip'))
+                            .slice(-6)
+                            .map((a) => a.name);
+                    const entries: ZipArchiveEntry[] = [];
+                    for (const name of targets) {
+                      const att = [...allAtts]
+                        .reverse()
+                        .find(
+                          (a) =>
+                            a.name.toLowerCase() === name.toLowerCase() ||
+                            a.name.toLowerCase().includes(name.toLowerCase()),
+                        );
+                      if (att) {
+                        const b64 = await readAttachmentBase64Fresh(att, scopeType, scopeId);
+                        if (b64) {
+                          entries.push({ name: att.name, bytes: base64ToBytes(b64) });
+                          continue;
+                        }
+                      }
+                      if (linkedChatProject && isTauriRuntime()) {
+                        const cleanRel = name.replace(/^[/\\]+/, '');
+                        const bin = await invokeBackend<{ data_base64: string }>(
+                          'read_project_binary_file',
+                          { projectId: linkedChatProject.id, relativePath: cleanRel },
+                        ).catch(() => null);
+                        if (bin?.data_base64) {
+                          entries.push({ name: cleanRel, bytes: base64ToBytes(bin.data_base64) });
+                        }
+                      }
+                    }
+                    return entries;
+                  },
+                });
+                execResult = outcome.result;
+                if (outcome.result.status === 'ok' && outcome.attachment) {
+                  const [persistedAtt] = await persistAttachmentsToMediaCache({
+                    scopeType,
+                    scopeId,
+                    attachments: [outcome.attachment],
+                    settings: settingsRef.current,
+                  });
+                  let diskPath: string | undefined;
+                  if (isTauriRuntime() && outcome.attachment.dataBase64) {
+                    const saved = await invokeBackend<string>('materialize_attachment_file', {
+                      fileName: outcome.attachment.name,
+                      dataBase64: outcome.attachment.dataBase64,
+                      preferredPath: null,
+                      scopeType,
+                      scopeId,
+                      saveToHistoryFolder: isHistoryMediaMirrorEnabled(
+                        scopeType,
+                        settingsRef.current,
+                      ),
+                      customHistoryDir:
+                        resolveHistoryMediaBaseDir(scopeType, settingsRef.current) || null,
+                    }).catch(() => null);
+                    if (saved && saved.trim()) diskPath = saved.trim();
+                  }
+                  const finalAtt: AttachmentItem = {
+                    ...(persistedAtt || outcome.attachment),
+                    ...(diskPath ? { diskPath } : {}),
+                  };
+                  if (diskPath) {
+                    execResult = {
+                      ...execResult,
+                      output: `${execResult.output}\nАрхив сохранён: ${diskPath}`,
+                    };
+                  }
+                  recordRunAttachment(finalAtt);
+                  updateMessagesForScope(scopeType, scopeId, (prev) =>
+                    prev.map((m) =>
+                      m.id === stepMsgId
+                        ? { ...m, attachments: [...(m.attachments ?? []), finalAtt] }
+                        : m,
+                    ),
+                  );
+                }
               } else {
                 execResult = {
                   status: 'blocked',
                   tool_name: tc.name,
                   summary: 'Инструмент недоступен в режиме Чат',
                   output:
-                    'В режиме Чат доступны только подключённые MCP-инструменты, tool_output_query, web_search, generate_document и edit_document.',
+                    'В режиме Чат доступны подключённые MCP-инструменты, tool_output_query, web_search, read_document, generate_document, edit_document, generate_text_file, edit_file и create_zip.',
                 };
               }
 
@@ -20023,20 +21005,19 @@ export default function App() {
     });
   };
 
-  const patchAttachmentDiskPath = (
+  const patchAttachmentFields = (
     scopeType: AppMode,
     scopeId: string,
     attachmentId: string,
-    diskPath: string,
+    patch: Partial<AttachmentItem>,
   ) => {
-    if (!diskPath.trim()) return;
     const patchMsgList = (msgs: MessageItem[]): MessageItem[] =>
       msgs.map((m) =>
-        m.attachments?.some((a) => a.id === attachmentId && a.diskPath !== diskPath)
+        m.attachments?.some((a) => a.id === attachmentId)
           ? {
               ...m,
               attachments: m.attachments.map((a) =>
-                a.id === attachmentId ? { ...a, diskPath } : a,
+                a.id === attachmentId ? { ...a, ...patch } : a,
               ),
             }
           : m,
@@ -20059,6 +21040,249 @@ export default function App() {
         if (updated) persistProjectMessagesToDisk(updated.id, updated.messages);
         return next;
       });
+    }
+  };
+
+  const patchAttachmentDiskPath = (
+    scopeType: AppMode,
+    scopeId: string,
+    attachmentId: string,
+    diskPath: string,
+  ) => {
+    if (!diskPath.trim()) return;
+    patchAttachmentFields(scopeType, scopeId, attachmentId, { diskPath });
+  };
+
+  const readAttachmentBase64Fresh = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ): Promise<string | null> => {
+    if (isTauriRuntime() && att.sourceDiskPath) {
+      const fresh = await invokeBackend<PickedAttachmentFilePayload>(
+        'read_external_attachment_fresh',
+        { path: att.sourceDiskPath },
+      ).catch(() => null);
+      if (fresh?.data_base64) {
+        return fresh.data_base64;
+      }
+    }
+    return resolveAttachmentBase64(att, scopeType, scopeId);
+  };
+
+  const saveOriginalBackupSnapshot = async (
+    scopeType: AppMode,
+    scopeId: string,
+    attachmentId: string,
+    preEditBase64: string,
+  ): Promise<{ originalBackupMediaId?: string; originalBackupBase64?: string }> => {
+    if (!preEditBase64) return {};
+    if (isTauriRuntime()) {
+      const backupKey = `backup-${attachmentId.replace(/[^a-zA-Z0-9._-]+/g, '_')}.bin`;
+      try {
+        await invokeBackend('save_media_cache_item', {
+          scopeType,
+          scopeId,
+          cacheKey: backupKey,
+          dataBase64: preEditBase64,
+          saveToHistoryFolder: isHistoryMediaMirrorEnabled(scopeType, settingsRef.current),
+          customHistoryDir: resolveHistoryMediaBaseDir(scopeType, settingsRef.current) || null,
+        });
+        return { originalBackupMediaId: backupKey };
+      } catch {
+        // Fallback to inline backup below
+      }
+    }
+    if (preEditBase64.length <= 2_500_000) {
+      return { originalBackupBase64: preEditBase64 };
+    }
+    return {};
+  };
+
+  const applyInPlaceOriginalWriteIfAllowed = async (opts: {
+    sourceAtt: AttachmentItem;
+    newBase64: string;
+    preEditBase64: string;
+    hasExplicitOutputName: boolean;
+    scopeType: AppMode;
+    scopeId: string;
+    targetAttachmentId: string;
+  }): Promise<{
+    editedInPlace: boolean;
+    diskPath?: string;
+    originalBackupMediaId?: string;
+    originalBackupBase64?: string;
+    warning?: string;
+  }> => {
+    const {
+      sourceAtt,
+      newBase64,
+      preEditBase64,
+      hasExplicitOutputName,
+      scopeType,
+      scopeId,
+      targetAttachmentId,
+    } = opts;
+    if (
+      !isTauriRuntime() ||
+      !sourceAtt.allowOriginalEdit ||
+      !sourceAtt.sourceDiskPath ||
+      hasExplicitOutputName ||
+      !newBase64
+    ) {
+      return { editedInPlace: false };
+    }
+    try {
+      await invokeBackend('set_attachment_edit_permission', {
+        path: sourceAtt.sourceDiskPath,
+        allowed: true,
+      });
+      const backup = await saveOriginalBackupSnapshot(
+        scopeType,
+        scopeId,
+        targetAttachmentId,
+        preEditBase64,
+      );
+      const writtenPath = await invokeBackend<string>('write_authorized_external_file', {
+        path: sourceAtt.sourceDiskPath,
+        dataBase64: newBase64,
+      });
+      return {
+        editedInPlace: true,
+        diskPath: writtenPath?.trim() || sourceAtt.sourceDiskPath,
+        originalBackupMediaId: backup.originalBackupMediaId,
+        originalBackupBase64: backup.originalBackupBase64,
+      };
+    } catch (err) {
+      const msg = formatError(err, 'Не удалось обновить оригинал на диске');
+      const cleanWarning = msg.replace(/^FILE_LOCKED:\s*/i, '');
+      showToast(`Оригинал не перезаписан — сохранена копия: ${cleanWarning}`);
+      return {
+        editedInPlace: false,
+        warning: `${cleanWarning} (изменения сохранены как копия).`,
+      };
+    }
+  };
+
+  const handleToggleAttachmentOriginalEdit = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ) => {
+    if (!att.sourceDiskPath) {
+      showToast('Прямое редактирование оригинала доступно для файлов, прикреплённых с ПК');
+      return;
+    }
+    if (!isAttachmentEligibleForOriginalEdit(att)) {
+      showToast(`Формат «${att.name}» не поддерживает прямое редактирование`);
+      return;
+    }
+    const nextAllowed = !Boolean(att.allowOriginalEdit);
+    if (isTauriRuntime()) {
+      try {
+        await invokeBackend('set_attachment_edit_permission', {
+          path: att.sourceDiskPath,
+          allowed: nextAllowed,
+        });
+      } catch (err) {
+        showToast(formatError(err, 'Не удалось изменить разрешение на редактирование оригинала'));
+        return;
+      }
+    }
+    patchAttachmentFields(scopeType, scopeId, att.id, { allowOriginalEdit: nextAllowed });
+    showToast(
+      nextAllowed
+        ? `Разрешено прямое редактирование оригинала «${att.name}»`
+        : `Редактирование «${att.name}» переключено на безопасную копию`,
+    );
+  };
+
+  const handleRevertAttachmentOriginal = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ) => {
+    if (!att.sourceDiskPath) {
+      showToast('Нет пути к оригинальному файлу для отката');
+      return;
+    }
+    if (!isTauriRuntime()) {
+      showToast('Откат файла на диске доступен только в десктопном приложении mwai');
+      return;
+    }
+    setRevertingAttachmentId(att.id);
+    try {
+      let backupB64 = att.originalBackupBase64?.trim() || '';
+      if (!backupB64 && att.originalBackupMediaId) {
+        const loaded = await invokeBackend<string | null>('load_media_cache_item', {
+          scopeType,
+          scopeId,
+          cacheKey: att.originalBackupMediaId,
+          customHistoryDir: resolveHistoryMediaBaseDir(scopeType, settingsRef.current) || null,
+        }).catch(() => null);
+        if (loaded && loaded.trim()) backupB64 = loaded.trim();
+      }
+      if (!backupB64) {
+        showToast(`Резервная копия «${att.name}» не найдена`);
+        return;
+      }
+      await invokeBackend('set_attachment_edit_permission', {
+        path: att.sourceDiskPath,
+        allowed: true,
+      });
+      await invokeBackend<string>('write_authorized_external_file', {
+        path: att.sourceDiskPath,
+        dataBase64: backupB64,
+      });
+      patchAttachmentFields(scopeType, scopeId, att.id, {
+        editedInPlace: false,
+        changeSummary: att.changeSummary
+          ? `${att.changeSummary} · откачено к оригиналу`
+          : 'Откачено к исходной версии',
+      });
+      setDiffModalState((prev) =>
+        prev && prev.attachment.id === att.id
+          ? {
+              ...prev,
+              attachment: { ...prev.attachment, editedInPlace: false },
+            }
+          : prev,
+      );
+      showToast(`Оригинал «${att.name}» восстановлен из резервной копии`);
+    } catch (err) {
+      const msg = formatError(err, `Не удалось откатить «${att.name}»`).replace(/^FILE_LOCKED:\s*/i, '');
+      showToast(msg);
+    } finally {
+      setRevertingAttachmentId(null);
+    }
+  };
+
+  const handleConvertAttachmentToPdf = async (
+    att: AttachmentItem,
+    scopeType: AppMode,
+    scopeId: string,
+  ) => {
+    if (!isTauriRuntime()) {
+      showToast('Конвертация в PDF (через LibreOffice) доступна в десктопном приложении mwai');
+      return;
+    }
+    try {
+      const inputPath = await ensureAttachmentOnDisk(att, scopeType, scopeId);
+      if (!inputPath) {
+        showToast(`Файл «${att.name}» недоступен на диске`);
+        return;
+      }
+      showToast(`Конвертирую «${att.name}» в PDF…`);
+      const pdfPath = await invokeBackend<string>('convert_document_to_pdf', {
+        inputPath,
+        outputDir: null,
+      });
+      if (pdfPath && pdfPath.trim()) {
+        showToast(`PDF создан: ${pdfPath.trim()}`);
+        await invokeBackend('reveal_in_file_manager', { path: pdfPath.trim() }).catch(() => {});
+      }
+    } catch (err) {
+      showToast(formatError(err, `Не удалось конвертировать «${att.name}» в PDF`));
     }
   };
 
@@ -21302,6 +22526,22 @@ export default function App() {
                           onCopyAttachmentPath={(att) => {
                             void handleCopyAttachmentPath(att, 'agent', activeProject.id);
                           }}
+                          onToggleAttachmentOriginalEdit={(att) => {
+                            void handleToggleAttachmentOriginalEdit(att, 'agent', activeProject.id);
+                          }}
+                          onInspectAttachmentDiff={(att) => {
+                            setDiffModalState({
+                              attachment: att,
+                              scopeType: 'agent',
+                              scopeId: activeProject.id,
+                            });
+                          }}
+                          onRevertAttachmentOriginal={(att) => {
+                            void handleRevertAttachmentOriginal(att, 'agent', activeProject.id);
+                          }}
+                          onConvertAttachmentToPdf={(att) => {
+                            void handleConvertAttachmentToPdf(att, 'agent', activeProject.id);
+                          }}
                           onReplaceSource={(filename, code) => {
                             if (isTauriRuntime()) {
                               void (async () => {
@@ -21665,6 +22905,22 @@ export default function App() {
                     }}
                     onCopyAttachmentPath={(att) => {
                       void handleCopyAttachmentPath(att, mode, currentScopeId);
+                    }}
+                    onToggleAttachmentOriginalEdit={(att) => {
+                      void handleToggleAttachmentOriginalEdit(att, mode, currentScopeId);
+                    }}
+                    onInspectAttachmentDiff={(att) => {
+                      setDiffModalState({
+                        attachment: att,
+                        scopeType: mode,
+                        scopeId: currentScopeId,
+                      });
+                    }}
+                    onRevertAttachmentOriginal={(att) => {
+                      void handleRevertAttachmentOriginal(att, mode, currentScopeId);
+                    }}
+                    onConvertAttachmentToPdf={(att) => {
+                      void handleConvertAttachmentToPdf(att, mode, currentScopeId);
                     }}
                     onReplaceSource={(filename, code) => {
                       if (isTauriRuntime()) {
@@ -22195,6 +23451,10 @@ export default function App() {
                 trustedAutoRelease: patch.trustedAutoRelease,
                 permissions: patch.permissions,
                 crossAccess: patch.crossAccess,
+                referenceFolders:
+                  patch.referenceFolders && patch.referenceFolders.length > 0
+                    ? patch.referenceFolders
+                    : undefined,
                 watchConfig: nextWatchConfig,
                 watchState: nextWatchState,
                 sandboxConfig: patch.sandboxConfig,
@@ -22591,6 +23851,25 @@ export default function App() {
             showToast('Сводка Watch сохранена в .md');
           }
         }}
+      />
+
+      <AttachmentDiffModal
+        attachment={diffModalState?.attachment ?? null}
+        reverting={Boolean(
+          diffModalState && revertingAttachmentId === diffModalState.attachment.id,
+        )}
+        onClose={() => setDiffModalState(null)}
+        onRevertOriginal={
+          diffModalState
+            ? (att) => {
+                void handleRevertAttachmentOriginal(
+                  att,
+                  diffModalState.scopeType,
+                  diffModalState.scopeId,
+                );
+              }
+            : undefined
+        }
       />
 
       <ReleaseNotesModal

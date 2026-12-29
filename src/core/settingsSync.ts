@@ -611,6 +611,9 @@ export function buildPortableProjectsList(
       watchConfig: stripPortableWatchConfig(proj.watchConfig),
       ...(proj.sandboxConfig ? { sandboxConfig: { ...proj.sandboxConfig } } : {}),
       platformPaths: Object.keys(platformPaths).length > 0 ? platformPaths : undefined,
+      ...(proj.referenceFolders && proj.referenceFolders.length > 0
+        ? { referenceFolders: proj.referenceFolders.map((f) => f.trim()).filter(Boolean) }
+        : {}),
       ...(mergedDevices.length > 0 ? { watchDevices: mergedDevices } : {}),
     };
 
@@ -766,6 +769,10 @@ export function mergePortableProjects(
       gitDirOverride: resolvedGitDir,
       platformPaths:
         Object.keys(combinedPlatformPaths).length > 0 ? combinedPlatformPaths : undefined,
+      referenceFolders:
+        entry.referenceFolders !== undefined
+          ? entry.referenceFolders
+          : existing?.referenceFolders,
       policy: resolvedPolicy,
       ...(resolvedPortablePolicy ? { portablePolicy: resolvedPortablePolicy } : {}),
       trustedAutoRelease: entry.trustedAutoRelease ?? existing?.trustedAutoRelease,

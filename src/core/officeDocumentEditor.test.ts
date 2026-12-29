@@ -607,4 +607,45 @@ test('PPTX extractDocumentContent follows presentation.xml slide order', async (
   assert.ok(read.text.indexOf('Второй') < read.text.indexOf('Первый'));
 });
 
+test('DOCX insert_image embeds PNG media, relationship, content type, and drawing XML with caption', async () => {
+  const generated = await generateOfficeDocument({
+    format: 'docx',
+    fileName: 'with-img.docx',
+    markdown: '# Отчёт\n\nЗдесь ниже будет скриншот.',
+  });
+  // Valid 1x1 PNG bytes (base64)
+  const png1x1Base64 =
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+
+  const edited = await editOfficeDocument({
+    bytes: generated.bytes,
+    fileName: 'with-img.docx',
+    operations: [
+      {
+        op: 'insert_image',
+        image_name: 'chart.png',
+        after: 'Здесь ниже будет скриншот',
+        width_px: 320,
+        caption: 'Рис. 1 — График показателей',
+      },
+    ],
+    resolveImage: async (hint) =>
+      hint.includes('chart') ? { base64: png1x1Base64, mimeType: 'image/png', name: 'chart.png' } : null,
+  });
+
+  assert.equal(edited.warnings.length, 0);
+  assert.equal(edited.appliedCount, 1);
+
+  const zip = await JSZip.loadAsync(edited.bytes);
+  assert.ok(zip.file('word/media/image1.png'), 'Image binary should be stored under word/media/');
+  const ctXml = await zip.file('[Content_Types].xml')!.async('string');
+  assert.match(ctXml, /Extension="png"/i);
+  const relsXml = await zip.file('word/_rels/document.xml.rels')!.async('string');
+  assert.match(relsXml, /Target="media\/image1\.png"/);
+  const docXml = await zip.file('word/document.xml')!.async('string');
+  assert.match(docXml, /<w:drawing>/);
+  assert.match(docXml, /<wp:extent cx="3048000" cy="3048000"\/>/);
+  assert.match(docXml, /Рис\. 1 — График показателей/);
+});
+
 

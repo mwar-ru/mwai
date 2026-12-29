@@ -14,19 +14,24 @@ import {
   MessageSquareOff,
   Mic,
   Paperclip,
+  Pencil,
   ScanText,
   Send,
   Square,
   X,
   Zap,
 } from 'lucide-react';
+import { invokeBackend, isTauriRuntime, listenBackendEvent } from '../../api/transport';
 import { canAcquireProviderSlot } from '../../core/concurrency';
 import {
   encodePcm16MonoWav,
   formatAttachmentSize,
   formatRecordingDuration,
   readBrowserFileAsAttachment,
+  readPickedPayloadAsAttachment,
+  type PickedAttachmentFilePayload,
 } from '../../core/attachmentsSearch';
+import { isAttachmentEligibleForOriginalEdit } from '../../core/textFileEditor';
 import { base64ToBytes, extractDocumentContent } from '../../core/officeDocuments';
 import {
   attachmentKindToModality,
@@ -1017,6 +1022,43 @@ export function Composer({
     }
   };
 
+  const lastNativeDropAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!isTauriRuntime() || platform === 'android') return;
+    let active = true;
+    let unlisten: (() => void) | null = null;
+    void listenBackendEvent<string[]>('mwai://native-file-drop', (paths) => {
+      if (!active || !Array.isArray(paths) || paths.length === 0) return;
+      lastNativeDropAtRef.current = Date.now();
+      setIsDraggingFiles(false);
+      void (async () => {
+        try {
+          const payloads = await invokeBackend<PickedAttachmentFilePayload[]>(
+            'read_picked_attachment_files',
+            { paths },
+          );
+          if (!active || !payloads || payloads.length === 0) return;
+          const loaded = await Promise.all(
+            payloads.map((p, idx) => readPickedPayloadAsAttachment(p, idx)),
+          );
+          if (active && loaded.length > 0) {
+            setAttachments((prev) => [...prev, ...loaded]);
+          }
+        } catch {
+          // Ignore unreadable dropped directories/system items
+        }
+      })();
+    }).then((fn) => {
+      if (active) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      active = false;
+      if (unlisten) unlisten();
+    };
+  }, [platform]);
+
   const handleFilesSelected = async (files: FileList | File[] | null) => {
     if (!files || files.length === 0) return;
     const list = Array.from(files);
@@ -1027,6 +1069,45 @@ export function Composer({
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
     }
+  };
+
+  const handleAttachButtonClick = async () => {
+    if (isTauriRuntime() && platform !== 'android') {
+      try {
+        const payloads = await invokeBackend<PickedAttachmentFilePayload[]>(
+          'pick_attachment_files',
+          { title: 'Выберите файлы для прикрепления' },
+        );
+        if (payloads && payloads.length > 0) {
+          const loaded = await Promise.all(
+            payloads.map((p, idx) => readPickedPayloadAsAttachment(p, idx)),
+          );
+          setAttachments((prev) => [...prev, ...loaded]);
+        }
+        return;
+      } catch {
+        // Fallback to standard HTML file input
+      }
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleToggleAttachmentOriginalEdit = async (att: AttachmentItem) => {
+    if (!att.sourceDiskPath) return;
+    const nextAllowed = !Boolean(att.allowOriginalEdit);
+    if (isTauriRuntime()) {
+      try {
+        await invokeBackend('set_attachment_edit_permission', {
+          path: att.sourceDiskPath,
+          allowed: nextAllowed,
+        });
+      } catch {
+        return;
+      }
+    }
+    setAttachments((prev) =>
+      prev.map((a) => (a.id === att.id ? { ...a, allowOriginalEdit: nextAllowed } : a)),
+    );
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -1416,13 +1497,42 @@ export function Composer({
                   </span>
                 )}
                 <div className="min-w-0">
-                  <div className="max-w-[160px] truncate font-mono text-[0.6875rem] font-medium">
+                  <div
+                    className="max-w-[160px] truncate font-mono text-[0.6875rem] font-medium"
+                    title={att.sourceDiskPath || att.name}
+                  >
                     {att.name}
                   </div>
                   <div className="text-[0.625rem] text-slate-500 dark:text-slate-400">
                     {att.previewText || formatAttachmentSize(att.sizeBytes)}
                   </div>
                 </div>
+                {att.sourceDiskPath && isAttachmentEligibleForOriginalEdit(att) && (
+                  <button
+                    type="button"
+                    data-testid="composer-attachment-original-toggle"
+                    aria-pressed={Boolean(att.allowOriginalEdit)}
+                    aria-label={
+                      att.allowOriginalEdit
+                        ? `Запретить правку оригинала ${att.name}`
+                        : `Разрешить правку оригинала ${att.name}`
+                    }
+                    title={
+                      att.allowOriginalEdit
+                        ? `Разрешено прямое редактирование оригинала на диске (${att.sourceDiskPath}). Перед записью сохраняется резервная копия.`
+                        : 'По умолчанию модель создаёт копию. Включите, чтобы разрешить точечное редактирование исходного файла на диске.'
+                    }
+                    onClick={() => void handleToggleAttachmentOriginalEdit(att)}
+                    className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[0.625rem] font-medium transition-colors ${
+                      att.allowOriginalEdit
+                        ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:border-amber-400/45 dark:bg-amber-500/20 dark:text-amber-200'
+                        : 'border-slate-300/80 bg-slate-100/70 text-slate-600 hover:border-slate-400 hover:text-slate-800 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-300 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    <Pencil className="h-2.5 w-2.5" />
+                    <span>{att.allowOriginalEdit ? 'Оригинал ✓' : 'Оригинал'}</span>
+                  </button>
+                )}
                 {att.kind === 'audio' && att.dataUrl && (
                   <audio
                     controls
@@ -1542,6 +1652,9 @@ export function Composer({
           onDrop={(e) => {
             e.preventDefault();
             setIsDraggingFiles(false);
+            if (isTauriRuntime() && platform !== 'android' && Date.now() - lastNativeDropAtRef.current < 500) {
+              return;
+            }
             void handleFilesSelected(e.dataTransfer.files);
           }}
           className={`flex flex-col rounded-xl border mwai-focus-ring transition-colors backdrop-blur-sm ${
@@ -1573,7 +1686,7 @@ export function Composer({
             />
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => void handleAttachButtonClick()}
               aria-label="Прикрепить файлы"
               title="Прикрепить изображения, аудио, видео, PDF, код или документы (Ctrl+V для скриншотов или перетаскивание)"
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-300/50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-slate-100"

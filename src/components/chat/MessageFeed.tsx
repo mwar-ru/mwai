@@ -14,11 +14,15 @@ import {
   Cog,
   Copy,
   ExternalLink,
+  FileDiff,
+  FileOutput,
   FileText,
   Film,
   FolderOpen,
   ListChecks,
+  Pencil,
   Play,
+  RotateCcw,
   Search,
   Sparkles,
   Square,
@@ -27,6 +31,7 @@ import {
   Wrench,
   X,
 } from 'lucide-react';
+import { isAttachmentEligibleForOriginalEdit } from '../../core/textFileEditor';
 import type {
   AgentPolicy,
   AttachmentItem,
@@ -94,6 +99,10 @@ interface MessageFeedProps {
   onSaveAttachment?: (att: AttachmentItem) => void;
   onRevealAttachment?: (att: AttachmentItem) => void;
   onCopyAttachmentPath?: (att: AttachmentItem) => void;
+  onToggleAttachmentOriginalEdit?: (att: AttachmentItem) => void;
+  onInspectAttachmentDiff?: (att: AttachmentItem) => void;
+  onRevertAttachmentOriginal?: (att: AttachmentItem) => void;
+  onConvertAttachmentToPdf?: (att: AttachmentItem) => void;
   findOpen?: boolean;
   findFocusNonce?: number;
   onFindOpenChange?: (open: boolean) => void;
@@ -194,6 +203,10 @@ export function MessageFeed({
   onSaveAttachment,
   onRevealAttachment,
   onCopyAttachmentPath,
+  onToggleAttachmentOriginalEdit,
+  onInspectAttachmentDiff,
+  onRevertAttachmentOriginal,
+  onConvertAttachmentToPdf,
   findOpen: controlledFindOpen,
   findFocusNonce = 0,
   onFindOpenChange,
@@ -1571,6 +1584,25 @@ export function MessageFeed({
                                   navigator.clipboard?.writeText(att.diskPath || att.name).catch(() => {});
                                 }
                               };
+                              const canToggleOriginal = Boolean(
+                                att.sourceDiskPath &&
+                                  isAttachmentEligibleForOriginalEdit(att) &&
+                                  onToggleAttachmentOriginalEdit,
+                              );
+                              const canInspectDiff = Boolean(
+                                (att.diffText || att.changeSummary) && onInspectAttachmentDiff,
+                              );
+                              const canRevertOriginal = Boolean(
+                                att.editedInPlace &&
+                                  att.sourceDiskPath &&
+                                  (att.originalBackupMediaId || att.originalBackupBase64) &&
+                                  onRevertAttachmentOriginal,
+                              );
+                              const canConvertToPdf = Boolean(
+                                onConvertAttachmentToPdf &&
+                                  /\.(docx|xlsx|pptx|odt|ods|odp)$/i.test(att.name) &&
+                                  hasAttachmentPayload,
+                              );
                               const attCtxProps = bindContextMenu(() => ({
                                 title: att.name,
                                 items: [
@@ -1595,6 +1627,51 @@ export function MessageFeed({
                                     disabled: !hasAttachmentPayload,
                                     onSelect: handleSave,
                                   },
+                                  ...(canInspectDiff
+                                    ? [
+                                        {
+                                          id: 'inspect-diff',
+                                          label: 'Что изменилось',
+                                          icon: <FileDiff className="h-3.5 w-3.5" />,
+                                          dividerBefore: true,
+                                          onSelect: () => onInspectAttachmentDiff?.(att),
+                                        },
+                                      ]
+                                    : []),
+                                  ...(canRevertOriginal
+                                    ? [
+                                        {
+                                          id: 'revert-original',
+                                          label: 'Откатить оригинал',
+                                          icon: <RotateCcw className="h-3.5 w-3.5" />,
+                                          onSelect: () => onRevertAttachmentOriginal?.(att),
+                                        },
+                                      ]
+                                    : []),
+                                  ...(canToggleOriginal
+                                    ? [
+                                        {
+                                          id: 'toggle-original',
+                                          label: att.allowOriginalEdit
+                                            ? 'Переключить на копию (запретить правку оригинала)'
+                                            : 'Разрешить правку оригинала на диске',
+                                          icon: <Pencil className="h-3.5 w-3.5" />,
+                                          dividerBefore: !canInspectDiff && !canRevertOriginal,
+                                          onSelect: () => onToggleAttachmentOriginalEdit?.(att),
+                                        },
+                                      ]
+                                    : []),
+                                  ...(canConvertToPdf
+                                    ? [
+                                        {
+                                          id: 'convert-pdf',
+                                          label: 'Конвертировать в PDF (LibreOffice)',
+                                          icon: <FileOutput className="h-3.5 w-3.5" />,
+                                          dividerBefore: true,
+                                          onSelect: () => onConvertAttachmentToPdf?.(att),
+                                        },
+                                      ]
+                                    : []),
                                   {
                                     id: 'copy-path',
                                     label: 'Скопировать путь',
@@ -1661,8 +1738,15 @@ export function MessageFeed({
                                       </span>
                                     )}
                                     <div className="min-w-0">
-                                      <div className="max-w-[220px] truncate font-mono text-[0.71875rem] font-medium text-slate-800 group-hover/att:text-sky-700 dark:text-slate-100 dark:group-hover/att:text-sky-300">
-                                        {att.name}
+                                      <div className="flex items-center gap-1.5">
+                                        <div className="max-w-[220px] truncate font-mono text-[0.71875rem] font-medium text-slate-800 group-hover/att:text-sky-700 dark:text-slate-100 dark:group-hover/att:text-sky-300">
+                                          {att.name}
+                                        </div>
+                                        {att.editedInPlace && (
+                                          <span className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 text-[0.58rem] font-semibold text-emerald-800 dark:text-emerald-300">
+                                            Оригинал обновлён
+                                          </span>
+                                        )}
                                       </div>
                                       <div className="text-[0.65625rem] text-slate-500 dark:text-slate-400">
                                         {att.previewText || `${Math.max(1, Math.round(att.sizeBytes / 1024))} КБ`}
@@ -1677,40 +1761,94 @@ export function MessageFeed({
                                       )}
                                     </div>
                                   </button>
-                                  {hasAttachmentPayload && (
+                                  {(hasAttachmentPayload || canToggleOriginal || canInspectDiff || canRevertOriginal) && (
                                     <div className="flex shrink-0 items-center gap-1">
-                                      <button
-                                        type="button"
-                                        data-testid="message-attachment-open"
-                                        title={`Открыть ${att.name}`}
-                                        aria-label={`Открыть ${att.name}`}
-                                        onClick={handleOpen}
-                                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-sky-500/15 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-sky-500/20 dark:hover:text-sky-200"
-                                      >
-                                        <ExternalLink className="h-3.5 w-3.5" />
-                                      </button>
-                                      {onRevealAttachment && (
+                                      {canToggleOriginal && !att.editedInPlace && (
                                         <button
                                           type="button"
-                                          data-testid="message-attachment-reveal"
-                                          title={`Открыть папку с файлом ${att.name}`}
-                                          aria-label={`Открыть папку с файлом ${att.name}`}
-                                          onClick={handleReveal}
-                                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                                          data-testid="message-attachment-original-toggle"
+                                          aria-pressed={Boolean(att.allowOriginalEdit)}
+                                          title={
+                                            att.allowOriginalEdit
+                                              ? 'Прямое редактирование оригинала разрешено — нажмите, чтобы вернуться к копиям'
+                                              : 'Разрешить модели редактировать этот исходный файл напрямую на диске'
+                                          }
+                                          aria-label={
+                                            att.allowOriginalEdit
+                                              ? `Запретить правку оригинала ${att.name}`
+                                              : `Разрешить правку оригинала ${att.name}`
+                                          }
+                                          onClick={() => onToggleAttachmentOriginalEdit?.(att)}
+                                          className={`inline-flex h-7 items-center gap-1 rounded-md border px-1.5 text-[0.625rem] font-medium transition-colors ${
+                                            att.allowOriginalEdit
+                                              ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:border-amber-400/45 dark:bg-amber-500/20 dark:text-amber-200'
+                                              : 'border-slate-300/80 bg-white/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white'
+                                          }`}
                                         >
-                                          <FolderOpen className="h-3.5 w-3.5" />
+                                          <Pencil className="h-3 w-3" />
+                                          <span>{att.allowOriginalEdit ? 'Оригинал ✓' : 'Оригинал'}</span>
                                         </button>
                                       )}
-                                      <button
-                                        type="button"
-                                        data-testid="message-attachment-download"
-                                        title={`Сохранить ${att.name} как…`}
-                                        aria-label={`Сохранить ${att.name} как`}
-                                        onClick={handleSave}
-                                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
-                                      >
-                                        <ArrowDownToLine className="h-3.5 w-3.5" />
-                                      </button>
+                                      {canInspectDiff && (
+                                        <button
+                                          type="button"
+                                          data-testid="message-attachment-diff"
+                                          title={`Что изменилось в ${att.name}`}
+                                          aria-label={`Что изменилось в ${att.name}`}
+                                          onClick={() => onInspectAttachmentDiff?.(att)}
+                                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-violet-500/15 hover:text-violet-700 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-violet-500/20 dark:hover:text-violet-200"
+                                        >
+                                          <FileDiff className="h-3.5 w-3.5" />
+                                        </button>
+                                      )}
+                                      {canRevertOriginal && (
+                                        <button
+                                          type="button"
+                                          data-testid="message-attachment-revert"
+                                          title={`Откатить оригинал ${att.name} к исходной версии`}
+                                          aria-label={`Откатить оригинал ${att.name}`}
+                                          onClick={() => onRevertAttachmentOriginal?.(att)}
+                                          className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-amber-500/40 bg-amber-500/10 text-amber-700 transition-colors hover:bg-amber-500/20 dark:border-amber-400/40 dark:bg-amber-500/15 dark:text-amber-200"
+                                        >
+                                          <RotateCcw className="h-3.5 w-3.5" />
+                                        </button>
+                                      )}
+                                      {hasAttachmentPayload && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            data-testid="message-attachment-open"
+                                            title={`Открыть ${att.name}`}
+                                            aria-label={`Открыть ${att.name}`}
+                                            onClick={handleOpen}
+                                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-sky-500/15 hover:text-sky-700 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-sky-500/20 dark:hover:text-sky-200"
+                                          >
+                                            <ExternalLink className="h-3.5 w-3.5" />
+                                          </button>
+                                          {onRevealAttachment && (
+                                            <button
+                                              type="button"
+                                              data-testid="message-attachment-reveal"
+                                              title={`Открыть папку с файлом ${att.name}`}
+                                              aria-label={`Открыть папку с файлом ${att.name}`}
+                                              onClick={handleReveal}
+                                              className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                                            >
+                                              <FolderOpen className="h-3.5 w-3.5" />
+                                            </button>
+                                          )}
+                                          <button
+                                            type="button"
+                                            data-testid="message-attachment-download"
+                                            title={`Сохранить ${att.name} как…`}
+                                            aria-label={`Сохранить ${att.name} как`}
+                                            onClick={handleSave}
+                                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-slate-300/80 bg-white/80 text-slate-600 transition-colors hover:bg-slate-200/70 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900/80 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-white"
+                                          >
+                                            <ArrowDownToLine className="h-3.5 w-3.5" />
+                                          </button>
+                                        </>
+                                      )}
                                     </div>
                                   )}
                                   {att.kind === 'audio' && att.dataUrl && (

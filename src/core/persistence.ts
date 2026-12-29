@@ -31,6 +31,12 @@ export interface RustAttachmentItem {
   duration_sec?: number | null;
   media_cache_key?: string | null;
   disk_path?: string | null;
+  source_disk_path?: string | null;
+  allow_original_edit?: boolean;
+  edited_in_place?: boolean;
+  original_backup_media_id?: string | null;
+  change_summary?: string | null;
+  diff_text?: string | null;
   skip_binary_for_llm?: boolean;
 }
 
@@ -268,6 +274,12 @@ export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): Messag
             durationSec: typeof att.duration_sec === 'number' ? att.duration_sec : undefined,
             mediaCacheKey: att.media_cache_key ?? undefined,
             diskPath: att.disk_path ?? undefined,
+            sourceDiskPath: att.source_disk_path ?? undefined,
+            allowOriginalEdit: att.allow_original_edit ? true : undefined,
+            editedInPlace: att.edited_in_place ? true : undefined,
+            originalBackupMediaId: att.original_backup_media_id ?? undefined,
+            changeSummary: att.change_summary ?? undefined,
+            diffText: att.diff_text ?? undefined,
             skipBinaryForLlm: att.skip_binary_for_llm ? true : undefined,
           }))
         : undefined,
@@ -324,6 +336,12 @@ export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] 
             duration_sec: typeof att.durationSec === 'number' ? att.durationSec : null,
             media_cache_key: att.mediaCacheKey ?? null,
             disk_path: att.diskPath ?? null,
+            source_disk_path: att.sourceDiskPath ?? null,
+            allow_original_edit: Boolean(att.allowOriginalEdit),
+            edited_in_place: Boolean(att.editedInPlace),
+            original_backup_media_id: att.originalBackupMediaId ?? null,
+            change_summary: att.changeSummary ?? null,
+            diff_text: att.diffText ?? null,
             skip_binary_for_llm: Boolean(att.skipBinaryForLlm),
           }))
         : null,

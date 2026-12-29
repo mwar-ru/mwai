@@ -1,5 +1,6 @@
 import JSZip from 'jszip';
 import {
+  base64ToBytes,
   buildDocxRPrXmlFromStyle,
   bytesToBase64,
   detectOfficeDocumentFormat,
@@ -52,7 +53,17 @@ export interface OfficeDocumentEditOperation {
     | 'append_slide_bullets'
     | 'set_slide_notes'
     | 'duplicate_slide'
-    | 'delete_slide';
+    | 'delete_slide'
+    | 'insert_image';
+  // Image insertion params (DOCX)
+  image_name?: string;
+  image_path?: string;
+  image_base64?: string;
+  mime_type?: string;
+  width_px?: number;
+  height_px?: number;
+  caption?: string;
+  after?: string;
   // Text replace params
   find?: string;
   replace?: string;
@@ -1137,9 +1148,139 @@ function findBalancedTagMatches(xml: string, tagName: string): Array<{ start: nu
   return results;
 }
 
+export type OfficeImageResolver = (
+  imageHint: string,
+) => Promise<{ base64: string; mimeType?: string; name?: string } | null>;
+
+function detectImageDimensionsFromBytes(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length < 16) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width at 16..20, height at 20..24
+  if (
+    bytes.length >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const w = view.getUint32(16, false);
+    const h = view.getUint32(20, false);
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+  // GIF: GIF87a / GIF89a
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    const w = bytes[6] | (bytes[7] << 8);
+    const h = bytes[8] | (bytes[9] << 8);
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+  // JPEG: FF D8 ... SOF0..SOF3
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = bytes[offset + 1];
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        offset += 2;
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = (bytes[offset + 2] << 8) | bytes[offset + 3];
+      if (segLen < 2) break;
+      if (
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf)
+      ) {
+        const h = (bytes[offset + 5] << 8) | bytes[offset + 6];
+        const w = (bytes[offset + 7] << 8) | bytes[offset + 8];
+        if (w > 0 && h > 0) return { width: w, height: h };
+        break;
+      }
+      offset += 2 + segLen;
+    }
+  }
+  return null;
+}
+
+function inferDocxImageFormat(
+  bytes: Uint8Array,
+  mimeType = '',
+  name = '',
+): { ext: string; contentType: string } {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return { ext: 'png', contentType: 'image/png' };
+  }
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    return { ext: 'jpeg', contentType: 'image/jpeg' };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) {
+    return { ext: 'gif', contentType: 'image/gif' };
+  }
+  const mime = mimeType.toLowerCase();
+  const lower = name.toLowerCase();
+  if (mime.includes('jpeg') || mime.includes('jpg') || /\.jpe?g$/i.test(lower)) {
+    return { ext: 'jpeg', contentType: 'image/jpeg' };
+  }
+  if (mime.includes('gif') || lower.endsWith('.gif')) {
+    return { ext: 'gif', contentType: 'image/gif' };
+  }
+  return { ext: 'png', contentType: 'image/png' };
+}
+
+function ensureDocxDrawingNamespaces(docXml: string): string {
+  return docXml.replace(/<w:document\b([^>]*)>/, (full, attrs: string) => {
+    let nextAttrs = attrs;
+    const needed: Array<[string, string]> = [
+      ['xmlns:r', 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'],
+      ['xmlns:wp', 'http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing'],
+      ['xmlns:a', 'http://schemas.openxmlformats.org/drawingml/2006/main'],
+      ['xmlns:pic', 'http://schemas.openxmlformats.org/drawingml/2006/picture'],
+    ];
+    for (const [k, v] of needed) {
+      if (!new RegExp(`\\b${k}=`).test(nextAttrs)) {
+        nextAttrs += ` ${k}="${v}"`;
+      }
+    }
+    return `<w:document${nextAttrs}>`;
+  });
+}
+
+function buildDocxImageParagraphXml(params: {
+  relId: string;
+  docPrId: number;
+  imageName: string;
+  cxEmu: number;
+  cyEmu: number;
+  align?: 'left' | 'center' | 'right' | 'justify';
+}): string {
+  const jc = params.align ? `<w:pPr><w:jc w:val="${params.align}"/></w:pPr>` : '';
+  const safeName = escapeXml(params.imageName || `image-${params.docPrId}`);
+  return (
+    `<w:p>${jc}<w:r><w:drawing>` +
+    `<wp:inline distT="0" distB="0" distL="0" distR="0">` +
+    `<wp:extent cx="${params.cxEmu}" cy="${params.cyEmu}"/>` +
+    `<wp:effectExtent l="0" t="0" r="0" b="0"/>` +
+    `<wp:docPr id="${params.docPrId}" name="${safeName}"/>` +
+    `<wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
+    `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture">` +
+    `<pic:pic>` +
+    `<pic:nvPicPr><pic:cNvPr id="${params.docPrId}" name="${safeName}"/><pic:cNvPicPr/></pic:nvPicPr>` +
+    `<pic:blipFill><a:blip r:embed="${params.relId}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
+    `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${params.cxEmu}" cy="${params.cyEmu}"/></a:xfrm>` +
+    `<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
+    `</pic:pic></a:graphicData></a:graphic>` +
+    `</wp:inline></w:drawing></w:r></w:p>`
+  );
+}
+
 async function editDocxArchive(
   zip: JSZip,
   operations: OfficeDocumentEditOperation[],
+  resolveImage?: OfficeImageResolver,
 ): Promise<{ appliedCount: number; summaries: string[]; warnings: string[] }> {
   const docEntry = zip.file('word/document.xml');
   if (!docEntry) {
@@ -1577,6 +1718,135 @@ async function editDocxArchive(
         appliedCount += 1;
         summaries.push(`delete_table_row (табл.${tblIdx + 1}, строка ${rIdx + 1})`);
       }
+    } else if (op.op === 'insert_image') {
+      let imageBase64 = typeof op.image_base64 === 'string' ? op.image_base64.trim() : '';
+      let imageMime = typeof op.mime_type === 'string' ? op.mime_type.trim() : '';
+      let imageLabel = String(op.image_name ?? op.image_path ?? '').trim();
+      if (!imageBase64 && imageLabel && resolveImage) {
+        const resolved = await resolveImage(imageLabel);
+        if (resolved?.base64) {
+          imageBase64 = resolved.base64;
+          imageMime = resolved.mimeType || imageMime;
+          imageLabel = resolved.name || imageLabel;
+        }
+      }
+      if (!imageBase64) {
+        warnings.push(
+          `insert_image: изображение ${imageLabel ? `«${imageLabel}» ` : ''}не найдено. Прикрепите картинку в чат или передайте image_name / image_base64.`,
+        );
+        continue;
+      }
+      const imgBytes = base64ToBytes(imageBase64);
+      if (imgBytes.byteLength === 0) {
+        warnings.push('insert_image: пустые байты изображения.');
+        continue;
+      }
+      const { ext, contentType } = inferDocxImageFormat(imgBytes, imageMime, imageLabel);
+      // Allocate unique word/media/imageN.<ext>
+      let mediaNum = 1;
+      while (zip.file(`word/media/image${mediaNum}.${ext}`)) {
+        mediaNum += 1;
+      }
+      const mediaRelTarget = `media/image${mediaNum}.${ext}`;
+      zip.file(`word/${mediaRelTarget}`, imgBytes);
+
+      // Ensure [Content_Types].xml declares this image extension
+      const ctFile = zip.file('[Content_Types].xml');
+      if (ctFile) {
+        let ctXml = await ctFile.async('string');
+        if (!new RegExp(`Extension="${ext}"`, 'i').test(ctXml)) {
+          ctXml = ctXml.replace(
+            /<\/Types>/,
+            `<Default Extension="${ext}" ContentType="${contentType}"/></Types>`,
+          );
+          zip.file('[Content_Types].xml', ctXml);
+        }
+      }
+
+      // Add relationship to word/_rels/document.xml.rels
+      const relsPath = 'word/_rels/document.xml.rels';
+      let relsXml =
+        (await zip.file(relsPath)?.async('string')) ??
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>`;
+      let maxRid = 0;
+      const ridRe = /\bId="rId(\d+)"/gi;
+      let rm: RegExpExecArray | null;
+      while ((rm = ridRe.exec(relsXml)) !== null) {
+        maxRid = Math.max(maxRid, Number(rm[1]) || 0);
+      }
+      const newRelId = `rId${maxRid + 1}`;
+      relsXml = relsXml.replace(
+        /<\/Relationships>/,
+        `<Relationship Id="${newRelId}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="${mediaRelTarget}"/></Relationships>`,
+      );
+      zip.file(relsPath, relsXml);
+
+      // Compute EMU size (max width 540px ~ 5.6 in so it fits page margins nicely)
+      const detectedDims = detectImageDimensionsFromBytes(imgBytes);
+      const naturalW = detectedDims?.width ?? 480;
+      const naturalH = detectedDims?.height ?? 320;
+      let targetW =
+        typeof op.width_px === 'number' && op.width_px > 10
+          ? Math.min(700, Math.round(op.width_px))
+          : Math.min(540, naturalW);
+      let targetH =
+        typeof op.height_px === 'number' && op.height_px > 10
+          ? Math.min(900, Math.round(op.height_px))
+          : Math.max(24, Math.round((targetW * naturalH) / Math.max(1, naturalW)));
+      const EMU_PER_PX = 9525;
+      const cxEmu = targetW * EMU_PER_PX;
+      const cyEmu = targetH * EMU_PER_PX;
+
+      docXml = ensureDocxDrawingNamespaces(docXml);
+      let maxDocPrId = 100;
+      const docPrRe = /<wp:docPr\b[^>]*\bid="(\d+)"/gi;
+      while ((rm = docPrRe.exec(docXml)) !== null) {
+        maxDocPrId = Math.max(maxDocPrId, Number(rm[1]) || 100);
+      }
+      const imgParaXml = buildDocxImageParagraphXml({
+        relId: newRelId,
+        docPrId: maxDocPrId + 1,
+        imageName: imageLabel || `image${mediaNum}.${ext}`,
+        cxEmu,
+        cyEmu,
+        align: op.align ?? 'center',
+      });
+      const captionXml = op.caption
+        ? buildDocxParagraphXml(op.caption, {
+            style: { italic: true, color: '#64748B', fontSizePt: 9.5 },
+            align: op.align ?? 'center',
+          })
+        : '';
+      const frag = `${imgParaXml}${captionXml}`;
+
+      const anchorText = String(op.after ?? op.anchor ?? op.match ?? '').trim();
+      if (typeof op.paragraph_index === 'number' && op.paragraph_index >= 1) {
+        const paras = findBalancedTagMatches(docXml, 'w:p');
+        const target = paras[Math.floor(op.paragraph_index) - 1];
+        if (target) {
+          docXml = `${docXml.slice(0, target.end)}${frag}${docXml.slice(target.end)}`;
+        } else {
+          docXml = insertIntoDocxBodyEnd(docXml, frag);
+        }
+      } else if (anchorText) {
+        const paras = findBalancedTagMatches(docXml, 'w:p');
+        const target = paras.find((p) =>
+          extractPlainTextFromXml(p.content, 'w:t')
+            .toLowerCase()
+            .includes(anchorText.toLowerCase()),
+        );
+        if (target) {
+          docXml = `${docXml.slice(0, target.end)}${frag}${docXml.slice(target.end)}`;
+        } else {
+          docXml = insertIntoDocxBodyEnd(docXml, frag);
+        }
+      } else {
+        docXml = insertIntoDocxBodyEnd(docXml, frag);
+      }
+      appliedCount += 1;
+      summaries.push(
+        `insert_image «${imageLabel || mediaRelTarget}» (${targetW}×${targetH}px${op.caption ? ', с подписью' : ''})`,
+      );
     } else {
       warnings.push(`Операция «${op.op}» не применима к формату DOCX.`);
     }
@@ -2973,6 +3243,7 @@ export async function editOfficeDocument(params: {
   fileName: string;
   mimeType?: string;
   operations: OfficeDocumentEditOperation[];
+  resolveImage?: OfficeImageResolver;
 }): Promise<EditOfficeDocumentResult> {
   const detected = detectOfficeDocumentFormat(params.fileName, params.mimeType ?? '');
   if (!isEditableOfficeFormat(detected)) {
@@ -3004,7 +3275,7 @@ export async function editOfficeDocument(params: {
   const zip = await JSZip.loadAsync(params.bytes);
   let outcome: { appliedCount: number; summaries: string[]; warnings: string[] };
   if (detected === 'docx') {
-    outcome = await editDocxArchive(zip, params.operations);
+    outcome = await editDocxArchive(zip, params.operations, params.resolveImage);
   } else if (detected === 'xlsx') {
     outcome = await editXlsxArchive(zip, params.operations);
   } else if (detected === 'pptx') {

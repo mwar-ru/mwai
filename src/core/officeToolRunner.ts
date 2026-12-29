@@ -14,17 +14,28 @@ import {
 import {
   editOfficeDocument,
   type OfficeDocumentEditOperation,
+  type OfficeImageResolver,
 } from './officeDocumentEditor';
 
-export function buildChatOfficeToolPromptLine(hasLinkedProject = false): string {
+export function buildChatOfficeToolPromptLine(
+  hasLinkedProject = false,
+  authorizedOriginalFiles: string[] = [],
+): string {
   const projectHint = hasLinkedProject
-    ? ' Если пользователь просит сохранить новый или отредактированный файл также в подключённый проект — добавь "save_to_project": true и относительный "path" (например "docs/report.docx").'
+    ? '\n- При подключённом проекте можно добавить "save_to_project": true и относительный "path" (например "docs/report.docx"), чтобы сохранить файл и в папку проекта.'
     : '';
+  const origHint =
+    authorizedOriginalFiles.length > 0
+      ? `\n- Пользователь разрешил прямое редактирование оригиналов на диске для файлов: ${authorizedOriginalFiles.map((f) => `«${f}»`).join(', ')}. При вызове edit_document / edit_file для них без output_file_name правки запишутся напрямую в оригинал (с резервной копией для отката).`
+      : '';
   return [
-    `Доступны встроенные инструменты для офисных файлов (используй только когда пользователь просит создать, отредактировать или экспортировать документ/таблицу/презентацию/PDF):`,
-    `- Создание нового файла: <tool_call>{"name": "generate_document", "args": {"format": "docx|xlsx|pptx|pdf|csv", "file_name": "report.docx", "title": "Заголовок", "markdown": "текст/таблицы в Markdown (поддерживается цвет, шрифт и выделение: <span style=\\"color:red; font-family:Roboto\\">...</span>, **жирный**, *курсив*, <mark>...</mark>)", "sheets": [{"name": "Лист 1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]}}</tool_call>`,
-    `- Точечное редактирование существующего файла в чате (DOCX, XLSX, PPTX, ODT, ODS, ODP, CSV/TSV — сохраняет стили всех соседних фрагментов, переносы, табы, ссылки, таблицы, формулы и макет; нумерация paragraph_index, table_index, row, col, slide и occurrence начинается с 1): <tool_call>{"name": "edit_document", "args": {"file_name": "имя_файла.docx (опц., по умолчанию последний офисный файл в чате)", "output_file_name": "опц. новое имя", "operations": [{"op": "style_text", "find": "фрагмент", "match": "опц. фильтр абзаца", "paragraph_index": 1, "occurrence": 1, "word_boundary": true, "color": "red", "background": "#FF0000", "clear_background": false, "bold": true, "italic": false, "underline": false, "strike": false, "font_family": "Roboto", "font_size": 12}, {"op": "replace_text", "find": "старый", "replace": "новый", "occurrence": 1}, {"op": "set_table_cell", "table_index": 1, "row": 2, "col": 1, "value": "..."}, {"op": "style_table_cell", "table_index": 1, "row": 2, "col": 1, "color": "red", "background": "#FEE2E2"}, {"op": "append_paragraph", "text": "..."}, {"op": "set_cell", "sheet": "Лист1", "cell": "B2", "value": 42, "color": "red", "bold": true, "font_family": "Roboto"}, {"op": "append_row", "sheet": "Лист1", "values": [...]}, {"op": "set_slide_title", "slide": 1, "title": "..."}]}}</tool_call> — для выделения цветом/фоном/шрифтом/жирным в существующем файле используй "style_text" / "format_paragraph" / "style_table_cell" или цвет/шрифт в "set_cell"; чтобы снять стиль, передавай явные false (bold: false, italic: false, clear_background: true); при создании нескольких правок в одном абзаце лучше передавать все операции в одном вызове "edit_document". Для одного конкретного вхождения указывай "occurrence": 1 (или -1 для последнего) и/или "match": "уникальный кусок абзаца".`,
-  ].join('\n') + projectHint;
+    `Доступны встроенные инструменты для файлов и документов (используй только когда пользователь просит прочитать структуру/страницы, создать, отредактировать или упаковать файлы):`,
+    `- Чтение документа/PDF/таблицы в чате: <tool_call>{"name": "read_document", "args": {"file_name": "имя_файла (опц., по умолчанию последний документ)", "pages": "1-10 (опц. для PDF)", "sheet": "имя листа (опц. для XLSX)", "include_structure": true, "max_chars": 24000}}</tool_call> — извлекает текст/таблицы; с include_structure: true для DOCX выводит 1-based индексы [P#]/[T#] для точных правок.`,
+    `- Создание нового офисного документа/PDF: <tool_call>{"name": "generate_document", "args": {"format": "docx|xlsx|pptx|pdf|csv", "file_name": "report.docx", "title": "Заголовок", "markdown": "текст/таблицы в Markdown (поддерживается цвет, шрифт и выделение: <span style=\\"color:red; font-family:Roboto\\">...</span>, **жирный**, *курсив*, <mark>...</mark>)", "sheets": [{"name": "Лист 1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]}}</tool_call>`,
+    `- Точечное редактирование офисного файла (DOCX, XLSX, PPTX, ODT, ODS, ODP, CSV/TSV — сохраняет стили соседних фрагментов, переносы, табы, ссылки, таблицы, формулы и макет; нумерация paragraph_index, table_index, row, col, slide и occurrence с 1): <tool_call>{"name": "edit_document", "args": {"file_name": "имя_файла.docx (опц.)", "output_file_name": "опц. новое имя (не передавай, если нужно обновить оригинал)", "operations": [{"op": "style_text", "find": "фрагмент", "match": "опц. фильтр абзаца", "paragraph_index": 1, "occurrence": 1, "word_boundary": true, "color": "red", "background": "#FF0000", "clear_background": false, "bold": true, "italic": false, "underline": false, "strike": false, "font_family": "Roboto", "font_size": 12}, {"op": "replace_text", "find": "старый", "replace": "новый", "occurrence": 1}, {"op": "insert_image", "image_name": "имя_прикреплённого_скриншота.png", "after": "опц. абзац-якорь", "width_px": 480, "caption": "опц. подпись"}, {"op": "set_table_cell", "table_index": 1, "row": 2, "col": 1, "value": "..."}, {"op": "style_table_cell", "table_index": 1, "row": 2, "col": 1, "color": "red", "background": "#FEE2E2"}, {"op": "append_paragraph", "text": "..."}, {"op": "set_cell", "sheet": "Лист1", "cell": "B2", "value": 42, "color": "red", "bold": true, "font_family": "Roboto"}, {"op": "append_row", "sheet": "Лист1", "values": [...]}, {"op": "set_slide_title", "slide": 1, "title": "..."}]}}</tool_call> — для снятия стиля передавай явные false (bold: false, italic: false, clear_background: true); все правки одного документа лучше передавать в одном вызове.`,
+    `- Создание и редактирование обычных текстовых/кодовых файлов (.txt, .md, .json, .yaml, .xml, .html, .sql, .py, .ts, .srt и др.): <tool_call>{"name": "generate_text_file", "args": {"file_name": "notes.md", "content": "..."}}</tool_call> и <tool_call>{"name": "edit_file", "args": {"file_name": "имя_файла (опц.)", "output_file_name": "опц.", "operations": [{"op": "replace", "find": "старое", "replace": "новое", "occurrence": 1}, {"op": "replace_lines", "start_line": 10, "end_line": 12, "content": "..."}, {"op": "insert_after", "find": "якорь", "content": "\\n..."}, {"op": "delete_lines", "start_line": 5, "end_line": 6}, {"op": "append", "content": "..."}]}}</tool_call>`,
+    `- Упаковка нескольких файлов в ZIP-архив: <tool_call>{"name": "create_zip", "args": {"archive_name": "bundle.zip", "files": ["file1.docx", "file2.json"]}}</tool_call>`,
+  ].join('\n') + projectHint + origHint;
 }
 
 export function isOfficeGenerateToolName(toolName: string): boolean {
@@ -282,6 +293,71 @@ export function findChatEditableAttachment(
   return all.find((a) => EDITABLE_OFFICE_EXT_RE.test(a.name)) ?? null;
 }
 
+const READABLE_DOC_EXT_RE = /\.(pdf|docx|xlsx|pptx|odt|ods|odp|rtf|epub|csv|tsv)$/i;
+
+export function findChatReadableAttachment(
+  messages: Array<{ attachments?: AttachmentItem[] }>,
+  hint?: { attachmentId?: string; fileName?: string },
+): AttachmentItem | null {
+  const all: AttachmentItem[] = [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const atts = messages[i]?.attachments;
+    if (!atts || atts.length === 0) continue;
+    for (let j = atts.length - 1; j >= 0; j -= 1) {
+      all.push(atts[j]);
+    }
+  }
+  if (all.length === 0) return null;
+  if (hint?.attachmentId?.trim()) {
+    const byId = all.find((a) => a.id === hint.attachmentId!.trim());
+    if (byId) return byId;
+  }
+  const targetName = hint?.fileName?.trim().replace(/^[/\\]+/, '');
+  if (targetName) {
+    const lowerTarget = targetName.toLowerCase();
+    const baseTarget = lowerTarget.split(/[/\\]/).pop() || lowerTarget;
+    const exact = all.find(
+      (a) =>
+        a.name.toLowerCase() === lowerTarget ||
+        a.name.toLowerCase() === baseTarget ||
+        (a.sourceDiskPath && a.sourceDiskPath.toLowerCase() === lowerTarget),
+    );
+    if (exact) return exact;
+    const partial = all.find(
+      (a) =>
+        a.name.toLowerCase().includes(baseTarget) ||
+        (a.diskPath && a.diskPath.toLowerCase().endsWith(baseTarget)) ||
+        (a.sourceDiskPath && a.sourceDiskPath.toLowerCase().endsWith(baseTarget)),
+    );
+    if (partial) return partial;
+  }
+  return all.find((a) => a.kind === 'pdf' || READABLE_DOC_EXT_RE.test(a.name)) ?? null;
+}
+
+export function findChatImageAttachment(
+  messages: Array<{ attachments?: AttachmentItem[] }>,
+  hint?: string,
+): AttachmentItem | null {
+  const images: AttachmentItem[] = [];
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const atts = messages[i]?.attachments;
+    if (!atts || atts.length === 0) continue;
+    for (let j = atts.length - 1; j >= 0; j -= 1) {
+      if (atts[j].kind === 'image') images.push(atts[j]);
+    }
+  }
+  if (images.length === 0) return null;
+  const clean = (hint ?? '').trim().toLowerCase();
+  if (clean) {
+    const base = clean.split(/[/\\]/).pop() || clean;
+    const exact = images.find((a) => a.name.toLowerCase() === clean || a.name.toLowerCase() === base);
+    if (exact) return exact;
+    const partial = images.find((a) => a.name.toLowerCase().includes(base));
+    if (partial) return partial;
+  }
+  return images[0];
+}
+
 export async function executeOfficeEditDocumentTool(params: {
   toolName: string;
   args: Record<string, unknown>;
@@ -291,6 +367,8 @@ export async function executeOfficeEditDocumentTool(params: {
   ) => Promise<{ base64: string; fileName: string; mimeType?: string; sizeBytes?: number } | null>;
   /** Optional writer for saving the updated binary back into the project folder. */
   writeBinaryBase64?: (relativePath: string, base64: string) => Promise<void>;
+  /** Optional image resolver for DOCX `insert_image` operations. */
+  resolveImage?: OfficeImageResolver;
 }): Promise<OfficeEditToolOutcome> {
   const args = params.args ?? {};
   const rawSourcePath = String(
@@ -342,6 +420,7 @@ export async function executeOfficeEditDocumentTool(params: {
       fileName: outFileName,
       mimeType: loaded.mimeType,
       operations: rawOperations,
+      resolveImage: params.resolveImage,
     });
 
     let writtenPath: string | undefined;
@@ -359,6 +438,15 @@ export async function executeOfficeEditDocumentTool(params: {
       edited.operationSummaries.length > 0
         ? edited.operationSummaries.join('; ')
         : `применено операций: ${edited.appliedCount}`;
+    const structuredDiffText = [
+      `Документ: ${edited.fileName} (${edited.formatLabel})`,
+      `Применено операций: ${edited.appliedCount}`,
+      '',
+      ...edited.operationSummaries.map((s, idx) => `+ ${idx + 1}. ${s}`),
+      ...(edited.warnings.length > 0
+        ? ['', 'Предупреждения:', ...edited.warnings.map((w) => `! ${w}`)]
+        : []),
+    ].join('\n');
 
     const attachment: AttachmentItem = {
       id: `doc-edit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -370,6 +458,8 @@ export async function executeOfficeEditDocumentTool(params: {
       dataUrl,
       skipBinaryForLlm: true,
       previewText: `${edited.formatLabel} · обновлено (${edited.appliedCount}) · ${formatAttachmentSize(edited.sizeBytes)}`,
+      changeSummary: opsSummary,
+      diffText: structuredDiffText,
     };
 
     const locationNote = writtenPath

@@ -505,7 +505,7 @@ export function stripThinkBlocks(raw: string): string {
 }
 
 const KNOWN_MWAI_TOOL_NAME_RE =
-  /^(?:(?:plan|project|git|github|memory|watch)_[a-z0-9_]+|mcp_rule_(?:upsert|delete)|tool_output_query|web_search|generate_document|edit_document|mcp__[a-zA-Z0-9_.-]+|mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+)$/i;
+  /^(?:(?:plan|project|git|github|memory|watch|reference)_[a-z0-9_]+|mcp_rule_(?:upsert|delete)|tool_output_query|web_search|read_document|generate_document|edit_document|generate_text_file|create_text_file|create_file|edit_file|edit_text_file|update_file|create_zip|package_files|archive_files|mcp__[a-zA-Z0-9_.-]+|mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+)$/i;
 const VALID_BARE_TOOL_NAME_RE =
   /^(?:mcp::[a-zA-Z0-9_.-]+::[a-zA-Z0-9_.:-]+|[a-z][a-z0-9_.-]{1,120})$/i;
 const ALLOWED_BARE_TOOL_KEYS = new Set(['name', 'args', 'arguments', 'id', 'type']);
@@ -680,7 +680,7 @@ function looksLikeTruncatedBareToolTail(
     const afterNameQuote = tail.slice(nameMatch[0].length);
     const nameClosed = afterNameQuote.startsWith('"');
     if (!nameClosed) {
-      return /^(?:plan_|project_|git_|github_|memory_|watch_|mcp_rule_|tool_output_query|web_search|generate_document|edit_document|mcp__|mcp::)/i.test(partialName);
+      return /^(?:plan_|project_|git_|github_|memory_|watch_|reference_|mcp_rule_|tool_output_query|web_search|read_document|generate_document|edit_document|generate_text_file|create_text_file|create_file|edit_file|edit_text_file|update_file|create_zip|package_files|archive_files|mcp__|mcp::)/i.test(partialName);
     }
     if (!VALID_BARE_TOOL_NAME_RE.test(partialName)) return false;
     if (

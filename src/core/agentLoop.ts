@@ -74,6 +74,8 @@ const MUTATING_FILE_TOOLS = new Set([
   'project_delete_directory',
   'project_generate_document',
   'project_edit_document',
+  'edit_file',
+  'edit_document',
   'git_init',
   'git_remote',
   'git_branch',
@@ -93,6 +95,9 @@ const READ_ONLY_AGENT_TOOLS = new Set([
   'project_glob',
   'project_read_file',
   'project_read_document',
+  'read_document',
+  'reference_list_files',
+  'reference_read_file',
   'project_grep',
   'project_search_text',
   'git_status',
@@ -139,6 +144,8 @@ export function buildAgentToolsSpec(params: {
   mcpPromptSection?: string;
   customCommandsPromptSection?: string;
   toolFormatHeader?: string;
+  referenceFolders?: string[];
+  authorizedOriginalFiles?: string[];
 }): string {
   const {
     policy,
@@ -157,6 +164,8 @@ export function buildAgentToolsSpec(params: {
     mcpPromptSection,
     customCommandsPromptSection,
     toolFormatHeader,
+    referenceFolders = [],
+    authorizedOriginalFiles = [],
   } = params;
   const normalizedCross = normalizeCrossAccessConfig(crossAccess);
 
@@ -254,6 +263,23 @@ export function buildAgentToolsSpec(params: {
     `- project_grep: {"pattern": "regex", "glob": "*.rs", "context_lines": 2, "max_results": 50, "project": "опц."} — regex-поиск по коду с контекстом`,
     `- project_search_text: {"query": "текст", "max_results": 40, "project": "опц."} — быстрый текстовый поиск`,
     `- project_attach_file: {"path": "относительный/путь/к/файлу", "label": "опц. подпись", "project": "опц."} — прикрепить существующий файл из проекта прямо в сообщение (чтобы пользователь мог открыть/скачать его из чата)`,
+    ...(referenceFolders.length > 0
+      ? [
+          ``,
+          `Справочные папки проекта (ТОЛЬКО ЧТЕНИЕ — шаблоны, документация, общие материалы вне корня проекта):`,
+          ...referenceFolders.map((dir, i) => `  [${i + 1}] ${dir}`),
+          `- reference_list_files: {"folder": "путь_или_номер_папки (1..N)", "subpath": "опц. подпапка"} — список файлов в справочной папке`,
+          `- reference_read_file: {"folder": "путь_или_номер_папки (1..N)", "path": "относительный/путь", "pages": "опц. для PDF", "sheet": "опц. для XLSX", "include_structure": true} — прочитать текстовый, PDF или офисный файл из справочной папки (только чтение)`,
+        ]
+      : []),
+    ...(authorizedOriginalFiles.length > 0
+      ? [
+          ``,
+          `Прикреплённые внешние файлы с явным разрешением пользователя на прямую правку оригинала (вне папки проекта):`,
+          ...authorizedOriginalFiles.map((f) => `  • ${f}`),
+          `- Для редактирования этих прикреплённых файлов используй edit_document (для DOCX/XLSX/PPTX/ODT/CSV) или edit_file (для .txt/.md/.json/.py и др.) с указанием "file_name" (без output_file_name — правки запишутся напрямую в оригинал с резервной копией для отката).`,
+        ]
+      : []),
     ...(isReadOnly
       ? []
       : [
@@ -265,9 +291,10 @@ export function buildAgentToolsSpec(params: {
           ...(officeDocumentToolsEnabled
             ? [
                 `- project_generate_document: {"path": "docs/report.docx|xlsx|pptx|pdf|csv", "title": "Заголовок", "markdown": "опц. Markdown (поддерживаются <span style=\\"color:red; font-family:Roboto\\">...</span>, <mark>...</mark>, **жирный**, *курсив* — конвертируются в нативные стили Word/PDF)", "sections": [{"heading": "...", "paragraphs": [...], "bullets": [...], "table": {"headers": [...], "rows": [...]}}], "sheets": [{"name": "Лист1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]} — создать новый Word, Excel, PowerPoint, PDF или CSV файл`,
-                `- project_edit_document: {"path": "docs/file.docx|xlsx|pptx|odt|ods|odp|csv|tsv", "output_path": "опц. новый путь", "operations": [{"op": "style_text|format_paragraph|replace_text|append_paragraph|append_heading|append_bullets|append_markdown|insert_after|insert_before|delete_paragraph|set_table_cell|style_table_cell|append_table_row|update_table_row|delete_table_row|set_cell|set_cells|append_row|append_rows|update_row|delete_row|rename_sheet|add_sheet|add_column|set_slide_title|set_slide_bullets|append_slide_bullets|set_slide_notes|duplicate_slide|delete_slide", ...}]} — точечно отредактировать существующий офисный документ IN-PLACE (сохраняет стили всех соседних фрагментов, переносы, табы, ссылки, формулы и макет; нумерация paragraph_index/table_index/row/col/slide/occurrence начинается с 1; поддерживаются font_family, occurrence (-1=последнее), word_boundary, match+find, background/highlight, clear_background: true и явные bold/italic/underline/strike: false)`,
+                `- project_edit_document: {"path": "docs/file.docx|xlsx|pptx|odt|ods|odp|csv|tsv", "output_path": "опц. новый путь", "operations": [{"op": "style_text|format_paragraph|replace_text|insert_image|append_paragraph|append_heading|append_bullets|append_markdown|insert_after|insert_before|delete_paragraph|set_table_cell|style_table_cell|append_table_row|update_table_row|delete_table_row|set_cell|set_cells|append_row|append_rows|update_row|delete_row|rename_sheet|add_sheet|add_column|set_slide_title|set_slide_bullets|append_slide_bullets|set_slide_notes|duplicate_slide|delete_slide", ...}]} — точечно отредактировать существующий офисный документ IN-PLACE (поддерживаются font_family, occurrence (-1=последнее), word_boundary, match+find, insert_image, background/highlight, clear_background: true и явные bold/italic/underline/strike: false)`,
               ]
             : []),
+          `- create_zip: {"archive_name": "bundle.zip", "files": ["docs/a.docx", "README.md"]} — упаковать выбранные файлы проекта или вложения в ZIP-архив и прикрепить к сообщению`,
           `- project_generate_svg: {"path": "assets/logo.svg", "svg": "<svg ...>...</svg>"} — создать векторный SVG-ассет`,
           `- project_generate_icon / project_generate_image: {"path": "assets/icon.png | icon.ico", "width": 256, "shape": "squircle|circle|rect|diamond|ring", "background": "#0ea5e9", "gradient_to": "#2563eb", "foreground": "#ffffff", "symbol": "MW", "shapes": [...]} — сгенерировать PNG или мульти-размерный ICO (также принимает base64)`,
           `- project_generate_audio: {"path": "assets/notify.wav", "preset": "chime|success|error|click|notification|levelup|beep", "notes": [{"freq": 523.25, "duration_ms": 140, "wave": "sine|triangle|square|sawtooth", "gain": 0.45}]} — сгенерировать WAV-звук`,
@@ -378,6 +405,8 @@ export function buildAgentSystemPrompt(params: {
   currentDateTime?: string;
   deviceInfo?: string;
   envCapabilities?: string;
+  referenceFolders?: string[];
+  authorizedOriginalFiles?: string[];
 }): string {
   const {
     projectId,
@@ -412,6 +441,8 @@ export function buildAgentSystemPrompt(params: {
     currentDateTime,
     deviceInfo,
     envCapabilities,
+    referenceFolders = [],
+    authorizedOriginalFiles = [],
   } = params;
 
   const fileList =
@@ -436,6 +467,8 @@ export function buildAgentSystemPrompt(params: {
     mcpPromptSection,
     customCommandsPromptSection,
     toolFormatHeader,
+    referenceFolders,
+    authorizedOriginalFiles,
   });
 
   const template = baseTemplate?.trim() || DEFAULT_AGENT_BASE_TEMPLATE;

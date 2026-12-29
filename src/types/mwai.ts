@@ -171,6 +171,20 @@ export interface AttachmentItem {
   mediaCacheKey?: string;
   /** Optional real absolute path on local disk (project file or materialized mwai files folder). */
   diskPath?: string;
+  /** Original OS disk path captured via native picker / Tauri drag-and-drop (outside project/media cache). */
+  sourceDiskPath?: string;
+  /** Explicit user opt-in allowing the model to edit `sourceDiskPath` directly in-place. */
+  allowOriginalEdit?: boolean;
+  /** True when this attachment reflects an in-place edit applied directly to `sourceDiskPath`. */
+  editedInPlace?: boolean;
+  /** Media cache key storing the pre-edit backup bytes of `sourceDiskPath` for 1-click rollback. */
+  originalBackupMediaId?: string;
+  /** Optional in-memory pre-edit backup base64 (used before persistence / in browser mode). */
+  originalBackupBase64?: string;
+  /** Short human-readable summary of edits applied to produce this file. */
+  changeSummary?: string;
+  /** Detailed unified diff (text/code) or structured list of office changes for the "Что изменилось" modal. */
+  diffText?: string;
   /** When true (e.g. already transcribed via STT or extracted via OCR), do not send raw binary to LLM. */
   skipBinaryForLlm?: boolean;
 }
@@ -564,6 +578,8 @@ export interface PortableProjectSyncEntry {
   sandboxConfig?: ProjectSandboxConfig;
   watchConfig?: Omit<ProjectWatchConfig, 'enabled'> & { enabled?: boolean };
   platformPaths?: Partial<Record<PlatformKind, ProjectPlatformPathsConfig>>;
+  /** Optional read-only external reference folders (templates, docs) accessible to the agent on this device. */
+  referenceFolders?: string[];
   /** Informational presence of which devices currently have Watch active for this project (never forces Watch on other devices). */
   watchDevices?: RemoteWatchDeviceInfo[];
 }
@@ -603,6 +619,8 @@ export interface ProjectSession {
   ciWatch?: import('../core/ciWatcher').ProjectCiWatch | null;
   watchConfig?: ProjectWatchConfig;
   watchState?: ProjectWatchState;
+  /** Optional read-only external reference folders (templates, docs) accessible to the agent on this device. */
+  referenceFolders?: string[];
   /** Other devices where Watch is currently active for this project (excluding this device). */
   remoteWatchDevices?: RemoteWatchDeviceInfo[];
   lastReplyAt?: string;

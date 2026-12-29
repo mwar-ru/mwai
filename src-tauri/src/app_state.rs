@@ -5,7 +5,7 @@ use crate::slash::{builtin_slash_commands, SlashCommandDef};
 use crate::system::{KeepAwakeCoordinator, KeepAwakeMode};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -87,6 +87,18 @@ pub struct PersistedAttachment {
     pub media_cache_key: Option<String>,
     #[serde(default)]
     pub disk_path: Option<String>,
+    #[serde(default)]
+    pub source_disk_path: Option<String>,
+    #[serde(default)]
+    pub allow_original_edit: bool,
+    #[serde(default)]
+    pub edited_in_place: bool,
+    #[serde(default)]
+    pub original_backup_media_id: Option<String>,
+    #[serde(default)]
+    pub change_summary: Option<String>,
+    #[serde(default)]
+    pub diff_text: Option<String>,
     #[serde(default)]
     pub skip_binary_for_llm: bool,
 }
@@ -274,6 +286,10 @@ pub struct AppState {
     pub self_learning_rules: Vec<serde_json::Value>,
     pub pending_approvals: HashMap<String, Vec<serde_json::Value>>,
     pub pty_tails: HashMap<String, Vec<String>>,
+    /// Explicitly user-authorized external attachment paths that tools may edit in-place.
+    pub authorized_attachment_paths: HashSet<PathBuf>,
+    /// Explicitly user-configured read-only external reference folders (templates, docs).
+    pub authorized_reference_folders: HashSet<PathBuf>,
 }
 
 impl AppState {
@@ -433,6 +449,8 @@ impl AppState {
             self_learning_rules,
             pending_approvals: HashMap::new(),
             pty_tails: HashMap::new(),
+            authorized_attachment_paths: HashSet::new(),
+            authorized_reference_folders: HashSet::new(),
         }
     }
 
