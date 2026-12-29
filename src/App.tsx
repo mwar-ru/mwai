@@ -17561,6 +17561,33 @@ export default function App() {
           const hasAnyChatTool = chatToolsParts.length > 0;
           activeAssistantMsgId = assistantMsgId;
           let recordedToolCalls: NonNullable<MessageItem['toolCalls']> = [];
+          let runGeneratedAttachments: AttachmentItem[] = [];
+          const recordRunAttachment = (att: AttachmentItem, replacedSourceName?: string) => {
+            const norm = (s: string) => s.trim().toLowerCase();
+            const attName = norm(att.name);
+            const srcNorm = replacedSourceName ? norm(replacedSourceName.split(/[/\\]/).pop() || replacedSourceName) : '';
+            runGeneratedAttachments = [
+              ...runGeneratedAttachments.filter((prev) => {
+                const pn = norm(prev.name);
+                if (prev.id === att.id || pn === attName) return false;
+                if (srcNorm && pn === srcNorm) return false;
+                return true;
+              }),
+              att,
+            ];
+          };
+          const mergeFinalAttachments = (existing?: AttachmentItem[]): AttachmentItem[] | undefined => {
+            if (runGeneratedAttachments.length === 0) return existing;
+            const out = [...(existing ?? [])];
+            for (const att of runGeneratedAttachments) {
+              const lower = att.name.trim().toLowerCase();
+              const already = out.some(
+                (e) => e.id === att.id || e.name.trim().toLowerCase() === lower,
+              );
+              if (!already) out.push(att);
+            }
+            return out.length > 0 ? out : existing;
+          };
           const spawnNextChatStepCard = (activityHint?: string) => {
             const nextId = `msg-ai-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
             activeAssistantMsgId = nextId;
@@ -17729,9 +17756,10 @@ export default function App() {
                         'llm::guard',
                         `Автостоп зацикливания текста в чате: ${rep.reason || ''}`,
                       );
+                      const targetMsgId = activeAssistantMsgId;
                       updateMessagesForScope(scopeType, scopeId, (prev) =>
                         prev.map((m) =>
-                          m.id === activeAssistantMsgId
+                          m.id === targetMsgId
                             ? {
                                 ...m,
                                 content: cleaned,
@@ -17776,9 +17804,12 @@ export default function App() {
                     modelId: effectiveModel,
                   });
 
+                  const streamMsgId = activeAssistantMsgId;
+                  const streamToolCallsSnapshot =
+                    recordedToolCalls.length > 0 ? [...recordedToolCalls] : null;
                   updateMessagesForScope(scopeType, scopeId, (prev) =>
                     prev.map((m) =>
-                      m.id === activeAssistantMsgId
+                      m.id === streamMsgId
                         ? {
                             ...m,
                             content:
@@ -17791,8 +17822,7 @@ export default function App() {
                             tokensUsed: snap.tokens_used > 0 ? snap.tokens_used : undefined,
                             tokPerSec: snap.tok_per_sec > 0 ? snap.tok_per_sec : undefined,
                             usage: mappedUsage ?? m.usage,
-                            toolCalls:
-                              recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                            toolCalls: streamToolCallsSnapshot ?? m.toolCalls,
                           }
                         : m,
                     ),
@@ -17947,17 +17977,19 @@ export default function App() {
                   ),
                   { attempt: String(chatTruncatedRetries) },
                 );
+                const truncStepMsgId = activeAssistantMsgId;
+                const truncToolCallsSnap =
+                  recordedToolCalls.length > 0 ? [...recordedToolCalls] : null;
                 updateMessagesForScope(scopeType, scopeId, (prev) =>
                   prev.map((m) =>
-                    m.id === activeAssistantMsgId
+                    m.id === truncStepMsgId
                       ? {
                           ...m,
                           content: cleanChatVisible || 'Вызов инструмента оборвался — повторяю…',
                           rawContent: finalSnap.content || m.rawContent,
                           thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
                           stepIssueLabel: 'truncated tool call — повтор',
-                          toolCalls:
-                            recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                          toolCalls: truncToolCallsSnap ?? m.toolCalls,
                         }
                       : m,
                   ),
@@ -18001,17 +18033,19 @@ export default function App() {
                     'chat::stream_resume',
                     `Обрыв вывода в чате (${completeness.reason}) — запрашиваю продолжение #${chatStreamContinuationRetries}`,
                   );
+                  const resumeStepMsgId = activeAssistantMsgId;
+                  const resumeToolCallsSnap =
+                    recordedToolCalls.length > 0 ? [...recordedToolCalls] : null;
                   updateMessagesForScope(scopeType, scopeId, (prev) =>
                     prev.map((m) =>
-                      m.id === activeAssistantMsgId
+                      m.id === resumeStepMsgId
                         ? {
                             ...m,
                             content: cleanChatVisible,
                             rawContent: finalSnap.content || m.rawContent,
                             thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
                             stepIssueLabel: completeness.reason || 'stream truncated',
-                            toolCalls:
-                              recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                            toolCalls: resumeToolCallsSnap ?? m.toolCalls,
                           }
                         : m,
                     ),
@@ -18060,17 +18094,19 @@ export default function App() {
                   'chat::supervisor',
                   `Супервизор чата (${chatNudge.guardrail}) запросил продолжение #${chatConsecutiveNoToolNudges}`,
                 );
+                const nudgeStepMsgId = activeAssistantMsgId;
+                const nudgeToolCallsSnap =
+                  recordedToolCalls.length > 0 ? [...recordedToolCalls] : null;
                 updateMessagesForScope(scopeType, scopeId, (prev) =>
                   prev.map((m) =>
-                    m.id === activeAssistantMsgId
+                    m.id === nudgeStepMsgId
                       ? {
                           ...m,
                           content: cleanChatVisible,
                           rawContent: finalSnap.content || m.rawContent,
                           thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
                           stepIssueLabel: chatNudge.issueLabel,
-                          toolCalls:
-                            recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                          toolCalls: nudgeToolCallsSnap ?? m.toolCalls,
                         }
                       : m,
                   ),
@@ -18111,9 +18147,12 @@ export default function App() {
               }
 
               const finalText = cleanChatVisible;
+              const finalStepMsgId = activeAssistantMsgId;
+              const finalToolCallsSnap =
+                recordedToolCalls.length > 0 ? [...recordedToolCalls] : null;
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === activeAssistantMsgId
+                  m.id === finalStepMsgId
                     ? {
                         ...m,
                         content: finalText,
@@ -18122,8 +18161,8 @@ export default function App() {
                         stepIssueLabel: chatNudge.escalatedStop
                           ? chatNudge.issueLabel
                           : m.stepIssueLabel,
-                        toolCalls:
-                          recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                        toolCalls: finalToolCallsSnap ?? m.toolCalls,
+                        attachments: mergeFinalAttachments(m.attachments),
                       }
                     : m,
                 ),
@@ -18167,19 +18206,22 @@ export default function App() {
             chatConsecutiveNoToolNudges = 0;
             chatStreamContinuationRetries = 0;
 
+            const stepMsgId = activeAssistantMsgId;
             if (step === MAX_CHAT_TOOL_STEPS - 1) {
               const finalText = cleanChatVisible;
+              const maxStepToolCallsSnap =
+                recordedToolCalls.length > 0 ? [...recordedToolCalls] : null;
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === activeAssistantMsgId
+                  m.id === stepMsgId
                     ? {
                         ...m,
                         content: finalText,
                         rawContent: finalSnap.content || m.rawContent,
                         thinking: finalSnap.reasoning || parsedStep.thinking || m.thinking,
                         stepIssueLabel: 'лимит шагов инструментов в чате',
-                        toolCalls:
-                          recordedToolCalls.length > 0 ? [...recordedToolCalls] : m.toolCalls,
+                        toolCalls: maxStepToolCallsSnap ?? m.toolCalls,
+                        attachments: mergeFinalAttachments(m.attachments),
                       }
                     : m,
                 ),
@@ -18191,7 +18233,7 @@ export default function App() {
             if (cleanChatVisible.trim()) {
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === activeAssistantMsgId
+                  m.id === stepMsgId
                     ? {
                         ...m,
                         content: cleanChatVisible,
@@ -18224,9 +18266,10 @@ export default function App() {
                 argsText,
               };
               recordedToolCalls.push(pendingEntry);
+              const pendingToolCallsSnap = [...recordedToolCalls];
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === activeAssistantMsgId ? { ...m, toolCalls: [...recordedToolCalls] } : m,
+                  m.id === stepMsgId ? { ...m, toolCalls: pendingToolCallsSnap } : m,
                 ),
               );
 
@@ -18398,9 +18441,10 @@ export default function App() {
                         output: `${execResult.output}\nФайл сохранён на диск: ${diskPath}`,
                       };
                     }
+                    recordRunAttachment(finalAtt);
                     updateMessagesForScope(scopeType, scopeId, (prev) =>
                       prev.map((m) =>
-                        m.id === activeAssistantMsgId
+                        m.id === stepMsgId
                           ? {
                               ...m,
                               attachments: [...(m.attachments ?? []), finalAtt],
@@ -18527,9 +18571,13 @@ export default function App() {
                         output: `${execResult.output}\nФайл сохранён на диск: ${diskPath}`,
                       };
                     }
+                    const editSourceHint = String(
+                      tc.args?.path ?? tc.args?.file_name ?? tc.args?.fileName ?? tc.args?.file ?? '',
+                    ).trim();
+                    recordRunAttachment(finalAtt, editSourceHint || undefined);
                     updateMessagesForScope(scopeType, scopeId, (prev) =>
                       prev.map((m) =>
-                        m.id === activeAssistantMsgId
+                        m.id === stepMsgId
                           ? {
                               ...m,
                               attachments: [...(m.attachments ?? []), finalAtt],
@@ -18558,9 +18606,10 @@ export default function App() {
                   outputText: execResult.output.slice(0, 24000),
                 };
               }
+              const completedToolCallsSnap = [...recordedToolCalls];
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === activeAssistantMsgId ? { ...m, toolCalls: [...recordedToolCalls] } : m,
+                  m.id === stepMsgId ? { ...m, toolCalls: completedToolCallsSnap } : m,
                 ),
               );
               appendLog(
@@ -18609,7 +18658,7 @@ export default function App() {
               appendLog('warn', 'chat::supervisor', `Разорван цикл инструментов в чате: ${loopCheck.reason}`);
               updateMessagesForScope(scopeType, scopeId, (prev) =>
                 prev.map((m) =>
-                  m.id === activeAssistantMsgId
+                  m.id === stepMsgId
                     ? { ...m, stepIssueLabel: `стоп-цикл #${chatLoopBreaksUsed}` }
                     : m,
                 ),
@@ -18647,9 +18696,10 @@ export default function App() {
                 };
               }
             }
+            const settleMsgId = activeAssistantMsgId;
             updateMessagesForScope(scopeType, scopeId, (prev) =>
               prev.map((m) =>
-                m.id === activeAssistantMsgId
+                m.id === settleMsgId
                   ? settleRunningToolCallsOnMessage(m, { reason: settleReason })
                   : m,
               ),

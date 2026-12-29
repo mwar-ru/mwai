@@ -6,9 +6,12 @@ import {
   getOfficeFormatLabel,
   getOfficeMimeType,
   normalizeOfficeColorHex,
+  orderDocxRPrInnerXml,
   parseInlineRichRuns,
   parseMarkdownToDocumentSections,
   renderDocxRunsXml,
+  resolveDocxHighlightName,
+  sanitizeOfficeFontFamily,
   type InlineRichTextStyle,
   type ReadableOfficeFormat,
 } from './officeDocuments';
@@ -54,6 +57,10 @@ export interface OfficeDocumentEditOperation {
   find?: string;
   replace?: string;
   replace_all?: boolean;
+  /** 1-based match occurrence to target (-1 for last occurrence). Overrides replace_all when set. */
+  occurrence?: number;
+  /** Match only at Unicode word boundaries so e.g. "текст" does not match inside another word. */
+  word_boundary?: boolean;
   case_insensitive?: boolean;
   match_regex?: boolean;
   include_headers_footers?: boolean;
@@ -62,11 +69,15 @@ export interface OfficeDocumentEditOperation {
   color?: string;
   background?: string;
   highlight?: string;
+  clear_background?: boolean;
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
   strike?: boolean;
   font_size?: number;
+  font_family?: string;
+  font_name?: string;
+  font?: string;
   align?: 'left' | 'center' | 'right' | 'justify';
   scope?: 'match' | 'paragraph';
   // Document paragraph / section params
@@ -100,6 +111,8 @@ export interface OfficeDocumentEditOperation {
     background?: string;
     bold?: boolean;
     italic?: boolean;
+    font_size?: number;
+    font_family?: string;
   }>;
   headers?: string[];
   rows?: OfficeCellScalar[][];
@@ -357,41 +370,100 @@ function extractPlainTextFromXml(xmlFragment: string, textTag: string): string {
 // DOCX In-Place Editor
 // ============================================================================
 
+function isUnicodeWordChar(ch: string): boolean {
+  if (!ch) return false;
+  return /[\p{L}\p{N}_]/u.test(ch);
+}
+
+function findTextMatchesInString(
+  haystack: string,
+  find: string,
+  opts?: {
+    match_regex?: boolean;
+    case_insensitive?: boolean;
+    word_boundary?: boolean;
+    global?: boolean;
+  },
+): Array<{ start: number; end: number; text: string }> {
+  if (!find) return [];
+  const searchRe = buildSearchRegex(find, {
+    match_regex: opts?.match_regex,
+    case_insensitive: opts?.case_insensitive,
+    global: true,
+  });
+  const matches: Array<{ start: number; end: number; text: string }> = [];
+  let m: RegExpExecArray | null;
+  while ((m = searchRe.exec(haystack)) !== null) {
+    if (m[0].length === 0) {
+      searchRe.lastIndex += 1;
+      continue;
+    }
+    const start = m.index;
+    const end = start + m[0].length;
+    if (opts?.word_boundary) {
+      const before = start > 0 ? haystack[start - 1] : '';
+      const after = end < haystack.length ? haystack[end] : '';
+      if (isUnicodeWordChar(before) || isUnicodeWordChar(after)) {
+        continue;
+      }
+    }
+    matches.push({ start, end, text: m[0] });
+    if (opts?.global === false) break;
+  }
+  return matches;
+}
+
 function extractOpRichStyle(op: {
   color?: string;
   background?: string;
   highlight?: string;
+  clear_background?: boolean;
   bold?: boolean;
   italic?: boolean;
   underline?: boolean;
   strike?: boolean;
   font_size?: number;
+  font_family?: string;
+  font_name?: string;
+  font?: string;
 }): InlineRichTextStyle {
   const style: InlineRichTextStyle = {};
   const colorHex = normalizeOfficeColorHex(op.color);
   if (colorHex) style.color = colorHex;
-  const bgHex = normalizeOfficeColorHex(op.background ?? op.highlight);
-  if (bgHex) style.background = bgHex;
-  if (op.bold) style.bold = true;
-  if (op.italic) style.italic = true;
-  if (op.underline) style.underline = true;
-  if (op.strike) style.strike = true;
+  const rawBg = op.background ?? op.highlight;
+  if (
+    op.clear_background === true ||
+    (typeof rawBg === 'string' && /^(none|transparent|clear)$/i.test(rawBg.trim()))
+  ) {
+    style.clearBackground = true;
+  } else {
+    const bgHex = normalizeOfficeColorHex(rawBg);
+    if (bgHex) style.background = bgHex;
+  }
+  if (typeof op.bold === 'boolean') style.bold = op.bold;
+  if (typeof op.italic === 'boolean') style.italic = op.italic;
+  if (typeof op.underline === 'boolean') style.underline = op.underline;
+  if (typeof op.strike === 'boolean') style.strike = op.strike;
   if (typeof op.font_size === 'number' && Number.isFinite(op.font_size) && op.font_size > 0) {
     style.fontSizePt = op.font_size;
   }
+  const ff = sanitizeOfficeFontFamily(op.font_family ?? op.font_name ?? op.font);
+  if (ff) style.fontFamily = ff;
   return style;
 }
 
 function hasAnyRichStyle(style: InlineRichTextStyle): boolean {
   return Boolean(
-    style.color ||
-      style.background ||
-      style.bold ||
-      style.italic ||
-      style.underline ||
-      style.strike ||
-      style.fontSizePt ||
-      style.code,
+    style.color !== undefined ||
+      style.background !== undefined ||
+      style.clearBackground === true ||
+      style.bold !== undefined ||
+      style.italic !== undefined ||
+      style.underline !== undefined ||
+      style.strike !== undefined ||
+      style.fontSizePt !== undefined ||
+      style.fontFamily !== undefined ||
+      style.code !== undefined,
   );
 }
 
@@ -402,27 +474,62 @@ function textHasInlineMarkup(text: string): boolean {
 function mergeDocxRPrXml(existingRPrXml: string, style: InlineRichTextStyle): string {
   if (!hasAnyRichStyle(style)) return existingRPrXml;
   let inner = existingRPrXml.replace(/^<w:rPr(?:\s[^>]*)?>/, '').replace(/<\/w:rPr>$/, '');
-  if (style.bold && !/<w:b(?:\s|\/|>)/.test(inner)) inner += '<w:b/>';
-  if (style.italic && !/<w:i(?:\s|\/|>)/.test(inner)) inner += '<w:i/>';
-  if (style.underline) {
-    inner = inner.replace(/<w:u\b[^>]*\/>/g, '') + '<w:u w:val="single"/>';
+  if (style.fontFamily) {
+    const escapedFont = escapeXml(style.fontFamily);
+    inner = inner.replace(/<w:rFonts\b[^>]*\/>|<w:rFonts\b[^>]*>[\s\S]*?<\/w:rFonts>/g, '');
+    inner += `<w:rFonts w:ascii="${escapedFont}" w:hAnsi="${escapedFont}" w:cs="${escapedFont}" w:eastAsia="${escapedFont}"/>`;
   }
-  if (style.strike && !/<w:strike(?:\s|\/|>)/.test(inner)) inner += '<w:strike/>';
+  if (style.bold === true) {
+    inner = inner.replace(/<w:b(?:Cs)?\b[^>]*\/>|<w:b(?:Cs)?\b[^>]*>[\s\S]*?<\/w:b(?:Cs)?>/g, '');
+    inner += '<w:b/><w:bCs/>';
+  } else if (style.bold === false) {
+    inner = inner.replace(/<w:b(?:Cs)?\b[^>]*\/>|<w:b(?:Cs)?\b[^>]*>[\s\S]*?<\/w:b(?:Cs)?>/g, '');
+    inner += '<w:b w:val="0"/><w:bCs w:val="0"/>';
+  }
+  if (style.italic === true) {
+    inner = inner.replace(/<w:i(?:Cs)?\b[^>]*\/>|<w:i(?:Cs)?\b[^>]*>[\s\S]*?<\/w:i(?:Cs)?>/g, '');
+    inner += '<w:i/><w:iCs/>';
+  } else if (style.italic === false) {
+    inner = inner.replace(/<w:i(?:Cs)?\b[^>]*\/>|<w:i(?:Cs)?\b[^>]*>[\s\S]*?<\/w:i(?:Cs)?>/g, '');
+    inner += '<w:i w:val="0"/><w:iCs w:val="0"/>';
+  }
+  if (style.strike === true) {
+    inner = inner.replace(/<w:strike\b[^>]*\/>|<w:strike\b[^>]*>[\s\S]*?<\/w:strike>/g, '');
+    inner += '<w:strike/>';
+  } else if (style.strike === false) {
+    inner = inner.replace(/<w:strike\b[^>]*\/>|<w:strike\b[^>]*>[\s\S]*?<\/w:strike>/g, '');
+    inner += '<w:strike w:val="0"/>';
+  }
+  if (style.underline === true) {
+    inner = inner.replace(/<w:u\b[^>]*\/>|<w:u\b[^>]*>[\s\S]*?<\/w:u>/g, '');
+    inner += '<w:u w:val="single"/>';
+  } else if (style.underline === false) {
+    inner = inner.replace(/<w:u\b[^>]*\/>|<w:u\b[^>]*>[\s\S]*?<\/w:u>/g, '');
+    inner += '<w:u w:val="none"/>';
+  }
   if (style.color) {
-    inner = inner.replace(/<w:color\b[^>]*\/>/g, '') + `<w:color w:val="${style.color}"/>`;
+    inner = inner.replace(/<w:color\b[^>]*\/>|<w:color\b[^>]*>[\s\S]*?<\/w:color>/g, '');
+    inner += `<w:color w:val="${style.color}"/>`;
   }
   if (style.fontSizePt && Number.isFinite(style.fontSizePt) && style.fontSizePt > 0) {
     const halfPts = Math.round(style.fontSizePt * 2);
-    inner =
-      inner.replace(/<w:sz(?:Cs)?\b[^>]*\/>/g, '') +
-      `<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/>`;
+    inner = inner.replace(/<w:sz(?:Cs)?\b[^>]*\/>|<w:sz(?:Cs)?\b[^>]*>[\s\S]*?<\/w:sz(?:Cs)?>/g, '');
+    inner += `<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/>`;
   }
-  if (style.background) {
-    inner =
-      inner.replace(/<w:shd\b[^>]*\/>/g, '') +
-      `<w:shd w:val="clear" w:color="auto" w:fill="${style.background}"/>`;
+  if (style.clearBackground) {
+    inner = inner.replace(/<w:shd\b[^>]*\/>|<w:shd\b[^>]*>[\s\S]*?<\/w:shd>/g, '');
+    inner = inner.replace(/<w:highlight\b[^>]*\/>|<w:highlight\b[^>]*>[\s\S]*?<\/w:highlight>/g, '');
+  } else if (style.background) {
+    inner = inner.replace(/<w:shd\b[^>]*\/>|<w:shd\b[^>]*>[\s\S]*?<\/w:shd>/g, '');
+    inner = inner.replace(/<w:highlight\b[^>]*\/>|<w:highlight\b[^>]*>[\s\S]*?<\/w:highlight>/g, '');
+    const hlName = resolveDocxHighlightName(style.background);
+    if (hlName) {
+      inner += `<w:highlight w:val="${hlName}"/>`;
+    }
+    inner += `<w:shd w:val="clear" w:color="auto" w:fill="${style.background}"/>`;
   }
-  return inner ? `<w:rPr>${inner}</w:rPr>` : '';
+  const ordered = orderDocxRPrInnerXml(inner);
+  return ordered ? `<w:rPr>${ordered}</w:rPr>` : '';
 }
 
 function applyDocxAlignToPPr(pPrXml: string, align?: 'left' | 'center' | 'right' | 'justify'): string {
@@ -495,9 +602,238 @@ function buildDocxParagraphXml(
   return `<w:p>${pPr}${runs}</w:p>`;
 }
 
+interface DocxRunTextPiece {
+  /** Absolute char offset in the paragraph's reconstructed plain text. */
+  start: number;
+  end: number;
+  kind: 'text' | 'special';
+  text: string;
+  /** Original raw XML for special tokens (<w:tab/>, <w:br/>, <w:cr/>, <w:noBreakHyphen/>). */
+  rawXml: string;
+  /** Original opening tag for <w:t ...> (preserving attributes when needed). */
+  openTag?: string;
+}
+
+interface DocxParagraphRunSpan {
+  /** Range of this <w:r> inside paraXml. */
+  start: number;
+  end: number;
+  openRunTag: string;
+  rPrXml: string;
+  pieces: DocxRunTextPiece[];
+  /** Preserved non-text/non-break inner tags inside <w:r> (e.g. <w:drawing>, <w:sym>). */
+  hasUnsupportedContent: boolean;
+}
+
+function parseDocxParagraphRunMap(paraXml: string): {
+  plain: string;
+  runs: DocxParagraphRunSpan[];
+} {
+  const runs: DocxParagraphRunSpan[] = [];
+  let plain = '';
+
+  // Skip deleted revisions (<w:del>...</w:del>) so edits target live text only
+  const delRanges: Array<{ start: number; end: number }> = findBalancedTagMatches(paraXml, 'w:del').map(
+    (d) => ({ start: d.start, end: d.end }),
+  );
+  const isInsideDel = (pos: number) => delRanges.some((d) => pos >= d.start && pos < d.end);
+
+  const runMatches = findBalancedTagMatches(paraXml, 'w:r');
+  const pieceRe =
+    /(<w:t(?:\s[^>]*)?>)([\s\S]*?)(<\/w:t>)|<w:tab\s*\/>|<w:br(?:\s[^>]*)?\/>|<w:cr\s*\/>|<w:noBreakHyphen\s*\/>/g;
+
+  for (const rm of runMatches) {
+    if (isInsideDel(rm.start)) continue;
+    const rawRun = rm.content;
+    const openEnd = rawRun.indexOf('>') + 1;
+    const openRunTag = rawRun.slice(0, openEnd);
+    const innerRun = rawRun.slice(openEnd, rawRun.length - '</w:r>'.length);
+    const rPrMatch = innerRun.match(/<w:rPr(?:\s[^>]*)?>[\s\S]*?<\/w:rPr>|<w:rPr(?:\s[^>]*)?\/>/);
+    const rPrXml = rPrMatch?.[0] ?? '';
+
+    const pieces: DocxRunTextPiece[] = [];
+    let bodyWithoutRPr = rPrMatch
+      ? innerRun.slice(0, rPrMatch.index ?? 0) + innerRun.slice((rPrMatch.index ?? 0) + rPrMatch[0].length)
+      : innerRun;
+    let pm: RegExpExecArray | null;
+    pieceRe.lastIndex = 0;
+    let matchedChars = 0;
+    while ((pm = pieceRe.exec(bodyWithoutRPr)) !== null) {
+      matchedChars += pm[0].length;
+      if (pm[1] !== undefined) {
+        const decoded = decodeXmlEntities(pm[2]);
+        const start = plain.length;
+        plain += decoded;
+        pieces.push({
+          start,
+          end: plain.length,
+          kind: 'text',
+          text: decoded,
+          rawXml: pm[0],
+          openTag: pm[1],
+        });
+      } else if (pm[0].startsWith('<w:tab')) {
+        const start = plain.length;
+        plain += '\t';
+        pieces.push({ start, end: plain.length, kind: 'special', text: '\t', rawXml: pm[0] });
+      } else if (pm[0].startsWith('<w:noBreakHyphen')) {
+        const start = plain.length;
+        plain += '-';
+        pieces.push({ start, end: plain.length, kind: 'special', text: '-', rawXml: pm[0] });
+      } else {
+        const start = plain.length;
+        plain += '\n';
+        pieces.push({ start, end: plain.length, kind: 'special', text: '\n', rawXml: pm[0] });
+      }
+    }
+    const leftover = bodyWithoutRPr.replace(pieceRe, '').replace(/\s+/g, '');
+    if (pieces.length === 0 && matchedChars === 0 && leftover.length > 0) {
+      continue;
+    }
+    if (pieces.length > 0) {
+      runs.push({
+        start: rm.start,
+        end: rm.end,
+        openRunTag,
+        rPrXml,
+        pieces,
+        hasUnsupportedContent: leftover.length > 0,
+      });
+    }
+  }
+
+  return { plain, runs };
+}
+
+function buildDocxTElement(text: string): string {
+  // Always use xml:space="preserve" when leading/trailing/multiple spaces or empty exist
+  const needsPreserve = text.length === 0 || /^\s|\s$|\s{2,}|\t/.test(text);
+  const attr = needsPreserve ? ' xml:space="preserve"' : '';
+  return `<w:t${attr}>${escapeXml(text)}</w:t>`;
+}
+
 /**
- * Applies rich formatting (color, background, bold, italic, underline, strike, font size, alignment)
- * directly inside existing DOCX paragraphs without losing any surrounding styling.
+ * Splits a single DOCX run (<w:r>) cleanly at match spans so:
+ * - Untouched text keeps the EXACT original <w:rPr>
+ * - Matched spans get merged <w:rPr> (or replacement rich runs)
+ * - Breaks (<w:br/>), tabs (<w:tab/>), hyperlinks, bookmarks, and spaces are 100% preserved.
+ */
+function rewriteDocxParagraphAtSpans(
+  paraXml: string,
+  runs: DocxParagraphRunSpan[],
+  spans: Array<{
+    start: number;
+    end: number;
+    style?: InlineRichTextStyle;
+    replacementRuns?: Array<{ text: string; style: InlineRichTextStyle }>;
+  }>,
+): string {
+  if (spans.length === 0) return paraXml;
+  const sortedSpans = [...spans].sort((a, b) => a.start - b.start);
+
+  const emitStyledRun = (openRunTag: string, rPrXml: string, text: string, extraStyle?: InlineRichTextStyle) => {
+    if (!text) return '';
+    const nextRPr = extraStyle && hasAnyRichStyle(extraStyle)
+      ? mergeDocxRPrXml(rPrXml, extraStyle)
+      : rPrXml;
+    return `${openRunTag}${nextRPr}${buildDocxTElement(text)}</w:r>`;
+  };
+
+  // Replace affected runs from right to left so paraXml offsets stay valid
+  let nextParaXml = paraXml;
+  const insertedReplacementForSpan = new Set<number>();
+
+  for (let ri = runs.length - 1; ri >= 0; ri -= 1) {
+    const run = runs[ri];
+    const runStart = run.pieces[0].start;
+    const runEnd = run.pieces[run.pieces.length - 1].end;
+    const overlapping = sortedSpans
+      .map((sp, sIdx) => ({ sp, sIdx }))
+      .filter(({ sp }) => sp.end > runStart && sp.start < runEnd);
+    if (overlapping.length === 0 || run.hasUnsupportedContent) continue;
+
+    // Emit replacement in forward order inside this run
+    const outRuns: string[] = [];
+    for (const piece of run.pieces) {
+      if (piece.kind === 'special') {
+        const coveredByReplace = overlapping.some(
+          ({ sp }) => sp.replacementRuns && piece.start >= sp.start && piece.end <= sp.end,
+        );
+        if (coveredByReplace) {
+          // If this is the exact start of the replacement span, emit replacement runs once
+          for (const { sp, sIdx } of overlapping) {
+            if (sp.replacementRuns && sp.start === piece.start && !insertedReplacementForSpan.has(sIdx)) {
+              insertedReplacementForSpan.add(sIdx);
+              for (const rr of sp.replacementRuns) {
+                const lines = rr.text.split('\n');
+                lines.forEach((line, lIdx) => {
+                  const br = lIdx > 0 ? '<w:br/>' : '';
+                  const nextRPr = run.rPrXml
+                    ? mergeDocxRPrXml(run.rPrXml, rr.style)
+                    : buildDocxRPrXmlFromStyle(rr.style);
+                  outRuns.push(`${run.openRunTag}${nextRPr}${br}${buildDocxTElement(line)}</w:r>`);
+                });
+              }
+            }
+          }
+          continue;
+        }
+        const styleSpan = overlapping.find(
+          ({ sp }) => !sp.replacementRuns && sp.style && piece.start >= sp.start && piece.end <= sp.end,
+        );
+        const rPr = styleSpan?.sp.style
+          ? mergeDocxRPrXml(run.rPrXml, styleSpan.sp.style)
+          : run.rPrXml;
+        outRuns.push(`${run.openRunTag}${rPr}${piece.rawXml}</w:r>`);
+        continue;
+      }
+
+      // Text piece: slice by span boundaries
+      let cursor = piece.start;
+      for (const { sp, sIdx } of overlapping) {
+        if (sp.end <= piece.start || sp.start >= piece.end) continue;
+        const localStart = Math.max(piece.start, sp.start);
+        const localEnd = Math.min(piece.end, sp.end);
+        if (localStart > cursor) {
+          const pre = piece.text.slice(cursor - piece.start, localStart - piece.start);
+          outRuns.push(emitStyledRun(run.openRunTag, run.rPrXml, pre));
+        }
+        if (sp.replacementRuns) {
+          if (!insertedReplacementForSpan.has(sIdx)) {
+            insertedReplacementForSpan.add(sIdx);
+            for (const rr of sp.replacementRuns) {
+              const lines = rr.text.split('\n');
+              lines.forEach((line, lIdx) => {
+                const br = lIdx > 0 ? '<w:br/>' : '';
+                const nextRPr = run.rPrXml
+                  ? mergeDocxRPrXml(run.rPrXml, rr.style)
+                  : buildDocxRPrXmlFromStyle(rr.style);
+                outRuns.push(`${run.openRunTag}${nextRPr}${br}${buildDocxTElement(line)}</w:r>`);
+              });
+            }
+          }
+        } else {
+          const mid = piece.text.slice(localStart - piece.start, localEnd - piece.start);
+          outRuns.push(emitStyledRun(run.openRunTag, run.rPrXml, mid, sp.style));
+        }
+        cursor = localEnd;
+      }
+      if (cursor < piece.end) {
+        const post = piece.text.slice(cursor - piece.start);
+        outRuns.push(emitStyledRun(run.openRunTag, run.rPrXml, post));
+      }
+    }
+
+    nextParaXml = nextParaXml.slice(0, run.start) + outRuns.join('') + nextParaXml.slice(run.end);
+  }
+
+  return nextParaXml;
+}
+
+/**
+ * Applies rich formatting (color, background/highlight, bold, italic, underline, strike,
+ * font_family, font_size, alignment) directly inside existing DOCX paragraphs while
+ * preserving every untouched sibling run, break, tab, hyperlink, and bookmark.
  */
 function styleDocxParagraphsInXml(
   docXml: string,
@@ -509,52 +845,82 @@ function styleDocxParagraphsInXml(
     style: InlineRichTextStyle;
     align?: 'left' | 'center' | 'right' | 'justify';
     replaceAll?: boolean;
+    occurrence?: number;
+    wordBoundary?: boolean;
     caseInsensitive?: boolean;
     matchRegex?: boolean;
   },
-): { xml: string; styledCount: number } {
+): { xml: string; styledCount: number; totalMatchesFound: number; details: string[] } {
   const paras = findBalancedTagMatches(docXml, 'w:p');
-  if (paras.length === 0) return { xml: docXml, styledCount: 0 };
+  if (paras.length === 0) return { xml: docXml, styledCount: 0, totalMatchesFound: 0, details: [] };
 
-  const needle = String(opts.find ?? opts.match ?? '');
+  const paraFilter = opts.match ? String(opts.match) : '';
+  const findText = opts.find ? String(opts.find) : '';
+  const targetNeedle = findText || paraFilter;
   const scope: 'match' | 'paragraph' =
     opts.scope ??
-    (opts.paragraphIndex || (!opts.find && opts.match) || opts.align ? 'paragraph' : 'match');
-  const replaceAll = opts.replaceAll !== false;
-  let styledCount = 0;
+    (opts.paragraphIndex && !findText
+      ? 'paragraph'
+      : !findText && (opts.match || opts.align)
+        ? 'paragraph'
+        : 'match');
+  const hasExplicitOccurrence =
+    typeof opts.occurrence === 'number' && Number.isFinite(opts.occurrence) && opts.occurrence !== 0;
+  const targetOccurrence = hasExplicitOccurrence ? Math.floor(opts.occurrence!) : undefined;
+  const replaceAll = hasExplicitOccurrence ? true : opts.replaceAll !== false;
 
-  // Process from right to left so offsets in docXml stay valid
-  let nextXml = docXml;
-  const targetIndices: number[] = [];
-
+  // Determine candidate paragraphs
+  const candidateIndices: number[] = [];
   if (typeof opts.paragraphIndex === 'number' && opts.paragraphIndex >= 1) {
     const idx = Math.floor(opts.paragraphIndex) - 1;
-    if (paras[idx]) targetIndices.push(idx);
-  } else if (needle) {
-    const testRe = buildSearchRegex(needle, {
-      match_regex: opts.matchRegex,
-      case_insensitive: opts.caseInsensitive,
-      global: false,
-    });
+    if (paras[idx]) candidateIndices.push(idx);
+  } else {
     for (let i = 0; i < paras.length; i += 1) {
-      const plain = extractPlainTextFromXml(paras[i].content, 'w:t');
-      if (testRe.test(plain)) {
-        targetIndices.push(i);
-        if (!replaceAll) break;
+      const { plain } = parseDocxParagraphRunMap(paras[i].content);
+      if (paraFilter && findText) {
+        const filterHits = findTextMatchesInString(plain, paraFilter, {
+          case_insensitive: opts.caseInsensitive,
+          match_regex: false,
+          global: false,
+        });
+        if (filterHits.length === 0) continue;
       }
+      if (targetNeedle) {
+        const hits = findTextMatchesInString(plain, targetNeedle, {
+          match_regex: opts.matchRegex,
+          case_insensitive: opts.caseInsensitive,
+          word_boundary: opts.wordBoundary,
+          global: false,
+        });
+        if (hits.length === 0) continue;
+      }
+      candidateIndices.push(i);
     }
   }
 
-  for (let ti = targetIndices.length - 1; ti >= 0; ti -= 1) {
-    const para = paras[targetIndices[ti]];
-    const paraXml = para.content;
-    const pPrMatch = paraXml.match(/<w:pPr[\s\S]*?<\/w:pPr>/);
-    const basePPr = applyDocxAlignToPPr(pPrMatch?.[0] ?? '', opts.align);
+  let styledCount = 0;
+  let totalMatchesFound = 0;
+  const details: string[] = [];
 
-    if (scope === 'paragraph' || !needle) {
-      // Restyle all runs in the paragraph while preserving existing run properties
-      let updatedPara = paraXml;
+  if (scope === 'paragraph' || !targetNeedle) {
+    const pickedIndices = hasExplicitOccurrence
+      ? (() => {
+          const idx = targetOccurrence! < 0 ? candidateIndices.length + targetOccurrence! : targetOccurrence! - 1;
+          return candidateIndices[idx] !== undefined ? [candidateIndices[idx]] : [];
+        })()
+      : replaceAll
+        ? candidateIndices
+        : candidateIndices.slice(0, 1);
+    totalMatchesFound = candidateIndices.length;
+
+    let nextXml = docXml;
+    for (let ti = pickedIndices.length - 1; ti >= 0; ti -= 1) {
+      const pIdx = pickedIndices[ti];
+      const para = paras[pIdx];
+      let updatedPara = para.content;
+      const pPrMatch = updatedPara.match(/<w:pPr[\s\S]*?<\/w:pPr>/);
       if (opts.align) {
+        const basePPr = applyDocxAlignToPPr(pPrMatch?.[0] ?? '', opts.align);
         if (pPrMatch) {
           updatedPara = updatedPara.replace(pPrMatch[0], basePPr);
         } else {
@@ -562,66 +928,99 @@ function styleDocxParagraphsInXml(
         }
       }
       if (hasAnyRichStyle(opts.style)) {
-        updatedPara = updatedPara.replace(/<w:r(?:\s[^>]*)?>([\s\S]*?)<\/w:r>/g, (fullRun, inner) => {
-          if (!/<w:t(?:\s|>)/.test(inner)) return fullRun;
-          const openRun = fullRun.slice(0, fullRun.indexOf('>') + 1);
-          const rPrMatch = inner.match(/<w:rPr[\s\S]*?<\/w:rPr>/);
-          if (rPrMatch) {
-            const merged = mergeDocxRPrXml(rPrMatch[0], opts.style);
-            return `${openRun}${inner.replace(rPrMatch[0], merged)}</w:r>`;
-          }
-          const added = buildDocxRPrXmlFromStyle(opts.style);
-          return `${openRun}${added}${inner}</w:r>`;
-        });
+        const { plain, runs } = parseDocxParagraphRunMap(updatedPara);
+        if (runs.length > 0 && plain.length > 0) {
+          updatedPara = rewriteDocxParagraphAtSpans(updatedPara, runs, [
+            { start: 0, end: plain.length, style: opts.style },
+          ]);
+        }
       }
       nextXml = nextXml.slice(0, para.start) + updatedPara + nextXml.slice(para.end);
       styledCount += 1;
-    } else {
-      // Match-level styling: rebuild paragraph runs so ONLY the matched span gets the new style
-      const plain = extractPlainTextFromXml(paraXml, 'w:t');
-      const baseRPr = paraXml.match(/<w:rPr[\s\S]*?<\/w:rPr>/)?.[0] ?? '';
-      const searchRe = buildSearchRegex(needle, {
-        match_regex: opts.matchRegex,
-        case_insensitive: opts.caseInsensitive,
-        global: replaceAll,
-      });
-      const parts: string[] = [];
-      let lastIdx = 0;
-      let matchedHere = 0;
-      let m: RegExpExecArray | null;
-      while ((m = searchRe.exec(plain)) !== null) {
-        if (m[0].length === 0) {
-          if (!searchRe.global) break;
-          searchRe.lastIndex += 1;
-          continue;
-        }
-        if (m.index > lastIdx) {
-          parts.push(
-            `<w:r>${baseRPr}<w:t xml:space="preserve">${escapeXml(plain.slice(lastIdx, m.index))}</w:t></w:r>`,
-          );
-        }
-        const styledRPr = mergeDocxRPrXml(baseRPr, opts.style);
-        parts.push(
-          `<w:r>${styledRPr}<w:t xml:space="preserve">${escapeXml(m[0])}</w:t></w:r>`,
-        );
-        lastIdx = m.index + m[0].length;
-        matchedHere += 1;
-        if (!replaceAll) break;
-      }
-      if (matchedHere > 0) {
-        if (lastIdx < plain.length) {
-          parts.push(
-            `<w:r>${baseRPr}<w:t xml:space="preserve">${escapeXml(plain.slice(lastIdx))}</w:t></w:r>`,
-          );
-        }
-        const rebuilt = `<w:p>${basePPr}${parts.join('')}</w:p>`;
-        nextXml = nextXml.slice(0, para.start) + rebuilt + nextXml.slice(para.end);
-        styledCount += matchedHere;
-      }
+      details.push(`абз. ${pIdx + 1}`);
     }
+    return { xml: nextXml, styledCount, totalMatchesFound, details: details.reverse() };
   }
 
-  return { xml: nextXml, styledCount };
+  // Match-level styling: collect ALL matches across candidate paragraphs first (for global occurrence)
+  interface GlobalMatchItem {
+    pIdx: number;
+    start: number;
+    end: number;
+    text: string;
+    localOrder: number;
+  }
+  const allMatches: GlobalMatchItem[] = [];
+  const parsedByPara = new Map<number, { plain: string; runs: DocxParagraphRunSpan[] }>();
+
+  for (const pIdx of candidateIndices) {
+    const parsed = parseDocxParagraphRunMap(paras[pIdx].content);
+    parsedByPara.set(pIdx, parsed);
+    const hits = findTextMatchesInString(parsed.plain, targetNeedle, {
+      match_regex: opts.matchRegex,
+      case_insensitive: opts.caseInsensitive,
+      word_boundary: opts.wordBoundary,
+      global: true,
+    });
+    hits.forEach((h, idx) => {
+      allMatches.push({
+        pIdx,
+        start: h.start,
+        end: h.end,
+        text: h.text,
+        localOrder: idx + 1,
+      });
+    });
+  }
+
+  totalMatchesFound = allMatches.length;
+  let selectedMatches: GlobalMatchItem[];
+  if (hasExplicitOccurrence) {
+    const occIdx = targetOccurrence! < 0 ? allMatches.length + targetOccurrence! : targetOccurrence! - 1;
+    selectedMatches = allMatches[occIdx] ? [allMatches[occIdx]] : [];
+  } else if (!replaceAll) {
+    selectedMatches = allMatches.slice(0, 1);
+  } else {
+    selectedMatches = allMatches;
+  }
+
+  if (selectedMatches.length === 0) {
+    return { xml: docXml, styledCount: 0, totalMatchesFound, details: [] };
+  }
+
+  const byPara = new Map<number, GlobalMatchItem[]>();
+  for (const sm of selectedMatches) {
+    const arr = byPara.get(sm.pIdx) ?? [];
+    arr.push(sm);
+    byPara.set(sm.pIdx, arr);
+  }
+
+  let nextXml = docXml;
+  const affectedParas = Array.from(byPara.keys()).sort((a, b) => b - a);
+  for (const pIdx of affectedParas) {
+    const para = paras[pIdx];
+    const items = byPara.get(pIdx)!;
+    const parsed = parsedByPara.get(pIdx)!;
+    let updatedPara = rewriteDocxParagraphAtSpans(
+      para.content,
+      parsed.runs,
+      items.map((it) => ({ start: it.start, end: it.end, style: opts.style })),
+    );
+    if (opts.align) {
+      const pPrMatch = updatedPara.match(/<w:pPr[\s\S]*?<\/w:pPr>/);
+      const basePPr = applyDocxAlignToPPr(pPrMatch?.[0] ?? '', opts.align);
+      if (pPrMatch) {
+        updatedPara = updatedPara.replace(pPrMatch[0], basePPr);
+      } else {
+        updatedPara = updatedPara.replace(/^<w:p(?:\s[^>]*)?>/, (m) => `${m}${basePPr}`);
+      }
+    }
+    nextXml = nextXml.slice(0, para.start) + updatedPara + nextXml.slice(para.end);
+    styledCount += items.length;
+    details.push(`абз. ${pIdx + 1} (×${items.length})`);
+  }
+
+  return { xml: nextXml, styledCount, totalMatchesFound, details: details.reverse() };
 }
 
 function buildDocxSimpleTableXml(headers: string[] | undefined, rows: OfficeCellScalar[][]): string {
@@ -775,77 +1174,75 @@ async function editDocxArchive(
       if (needsRichReplace) {
         const plainRuns = parseInlineRichRuns(replace, opStyle);
         const plainReplacement = plainRuns.map((r) => r.text).join('');
+        const hasExplicitOccurrence =
+          typeof op.occurrence === 'number' && Number.isFinite(op.occurrence) && op.occurrence !== 0;
+        const targetOccurrence = hasExplicitOccurrence ? Math.floor(op.occurrence!) : undefined;
         const replaceDocxRich = (xmlStr: string): { xml: string; replacements: number } => {
           const paras = findBalancedTagMatches(xmlStr, 'w:p');
-          let nextXml = xmlStr;
-          let reps = 0;
-          const replaceAll = op.replace_all !== false;
-          const testRe = buildSearchRegex(find, {
-            match_regex: op.match_regex,
-            case_insensitive: op.case_insensitive,
-            global: false,
-          });
-          const hitIndices: number[] = [];
+          const replaceAll = hasExplicitOccurrence ? true : op.replace_all !== false;
+          const allHits: Array<{ pIdx: number; start: number; end: number }> = [];
+          const parsedByPara = new Map<number, { plain: string; runs: DocxParagraphRunSpan[] }>();
+
           for (let i = 0; i < paras.length; i += 1) {
-            if (testRe.test(extractPlainTextFromXml(paras[i].content, 'w:t'))) {
-              hitIndices.push(i);
-              if (!replaceAll) break;
+            if (typeof op.paragraph_index === 'number' && op.paragraph_index >= 1 && i !== Math.floor(op.paragraph_index) - 1) {
+              continue;
             }
-          }
-          for (let hi = hitIndices.length - 1; hi >= 0; hi -= 1) {
-            const para = paras[hitIndices[hi]];
-            const plain = extractPlainTextFromXml(para.content, 'w:t');
-            const pPr = para.content.match(/<w:pPr[\s\S]*?<\/w:pPr>/)?.[0] ?? '';
-            const baseRPr = para.content.match(/<w:rPr[\s\S]*?<\/w:rPr>/)?.[0] ?? '';
-            const searchRe = buildSearchRegex(find, {
+            const parsed = parseDocxParagraphRunMap(paras[i].content);
+            if (op.match) {
+              const fm = findTextMatchesInString(parsed.plain, String(op.match), {
+                case_insensitive: op.case_insensitive,
+                global: false,
+              });
+              if (fm.length === 0) continue;
+            }
+            const hits = findTextMatchesInString(parsed.plain, find, {
               match_regex: op.match_regex,
               case_insensitive: op.case_insensitive,
-              global: replaceAll,
+              word_boundary: op.word_boundary,
+              global: true,
             });
-            const pieces: string[] = [];
-            let lastIdx = 0;
-            let matchedHere = 0;
-            let m: RegExpExecArray | null;
-            while ((m = searchRe.exec(plain)) !== null) {
-              if (m[0].length === 0) {
-                if (!searchRe.global) break;
-                searchRe.lastIndex += 1;
-                continue;
+            if (hits.length > 0) {
+              parsedByPara.set(i, parsed);
+              for (const h of hits) {
+                allHits.push({ pIdx: i, start: h.start, end: h.end });
               }
-              if (m.index > lastIdx) {
-                pieces.push(
-                  `<w:r>${baseRPr}<w:t xml:space="preserve">${escapeXml(plain.slice(lastIdx, m.index))}</w:t></w:r>`,
-                );
-              }
-              for (const run of plainRuns) {
-                const mergedRPr = baseRPr
-                  ? mergeDocxRPrXml(baseRPr, run.style)
-                  : buildDocxRPrXmlFromStyle(run.style);
-                pieces.push(
-                  `<w:r>${mergedRPr}<w:t xml:space="preserve">${escapeXml(run.text)}</w:t></w:r>`,
-                );
-              }
-              lastIdx = m.index + m[0].length;
-              matchedHere += 1;
-              if (!replaceAll) break;
-            }
-            if (matchedHere > 0) {
-              if (lastIdx < plain.length) {
-                pieces.push(
-                  `<w:r>${baseRPr}<w:t xml:space="preserve">${escapeXml(plain.slice(lastIdx))}</w:t></w:r>`,
-                );
-              }
-              const rebuilt = `<w:p>${pPr}${pieces.join('')}</w:p>`;
-              nextXml = nextXml.slice(0, para.start) + rebuilt + nextXml.slice(para.end);
-              reps += matchedHere;
             }
           }
-          return { xml: nextXml, replacements: reps };
+
+          let selected = allHits;
+          if (hasExplicitOccurrence) {
+            const occIdx = targetOccurrence! < 0 ? allHits.length + targetOccurrence! : targetOccurrence! - 1;
+            selected = allHits[occIdx] ? [allHits[occIdx]] : [];
+          } else if (!replaceAll) {
+            selected = allHits.slice(0, 1);
+          }
+          if (selected.length === 0) return { xml: xmlStr, replacements: 0 };
+
+          const byPara = new Map<number, Array<{ start: number; end: number }>>();
+          for (const s of selected) {
+            const arr = byPara.get(s.pIdx) ?? [];
+            arr.push({ start: s.start, end: s.end });
+            byPara.set(s.pIdx, arr);
+          }
+          let nextXml = xmlStr;
+          const pIndices = Array.from(byPara.keys()).sort((a, b) => b - a);
+          for (const pIdx of pIndices) {
+            const para = paras[pIdx];
+            const parsed = parsedByPara.get(pIdx)!;
+            const spans = byPara.get(pIdx)!.map((sp) => ({
+              start: sp.start,
+              end: sp.end,
+              replacementRuns: plainRuns,
+            }));
+            const updatedPara = rewriteDocxParagraphAtSpans(para.content, parsed.runs, spans);
+            nextXml = nextXml.slice(0, para.start) + updatedPara + nextXml.slice(para.end);
+          }
+          return { xml: nextXml, replacements: selected.length };
         };
         const res = replaceDocxRich(docXml);
         docXml = res.xml;
         let count = res.replacements;
-        if (op.include_headers_footers !== false && (op.replace_all !== false || count === 0)) {
+        if (op.include_headers_footers !== false && !op.paragraph_index && (op.replace_all !== false || count === 0)) {
           for (const hfName of headerFooterNames) {
             const hfXml = await getHfXml(hfName);
             const hfRes = replaceDocxRich(hfXml);
@@ -896,7 +1293,7 @@ async function editDocxArchive(
       }
     } else if (op.op === 'style_text' || op.op === 'format_paragraph') {
       if (!hasAnyRichStyle(opStyle) && !op.align) {
-        warnings.push(`${op.op} пропущен: не указан ни один стиль (color, background, bold, italic, underline, font_size, align).`);
+        warnings.push(`${op.op} пропущен: не указан ни один стиль (color, background, clear_background, bold, italic, underline, strike, font_family, font_size, align).`);
         continue;
       }
       const res = styleDocxParagraphsInXml(docXml, {
@@ -907,11 +1304,15 @@ async function editDocxArchive(
         style: opStyle,
         align: op.align,
         replaceAll: op.replace_all,
+        occurrence: op.occurrence,
+        wordBoundary: op.word_boundary,
         caseInsensitive: op.case_insensitive,
         matchRegex: op.match_regex,
       });
       docXml = res.xml;
       let count = res.styledCount;
+      let totalFound = res.totalMatchesFound;
+      const details = [...res.details];
       if (op.include_headers_footers !== false && !op.paragraph_index && (op.replace_all !== false || count === 0)) {
         for (const hfName of headerFooterNames) {
           const hfXml = await getHfXml(hfName);
@@ -922,20 +1323,34 @@ async function editDocxArchive(
             style: opStyle,
             align: op.align,
             replaceAll: op.replace_all,
+            occurrence: op.occurrence,
+            wordBoundary: op.word_boundary,
             caseInsensitive: op.case_insensitive,
             matchRegex: op.match_regex,
           });
           if (hfRes.styledCount > 0) {
             headerFooterCache.set(hfName, hfRes.xml);
             count += hfRes.styledCount;
+            totalFound += hfRes.totalMatchesFound;
+            details.push(`колонтитул ${hfName.split('/').pop()}`);
           }
         }
       }
       if (count > 0) {
         appliedCount += count;
-        summaries.push(`${op.op}: оформлено ${count} фрагм./абз.`);
+        const targetLabel = op.find ?? op.match ?? (op.paragraph_index ? `P${op.paragraph_index}` : '');
+        const multiNote =
+          totalFound > 1 && op.occurrence === undefined && op.replace_all !== false
+            ? ` [всего вхождений: ${totalFound}; для одного укажи "occurrence": 1..${totalFound}]`
+            : totalFound > 1
+              ? ` [вхожд. ${op.occurrence ?? 1} из ${totalFound}]`
+              : '';
+        const whereNote = details.length > 0 ? ` (${details.join(', ')})` : '';
+        summaries.push(`${op.op} «${String(targetLabel).slice(0, 32)}»: оформлено ${count}${whereNote}${multiNote}`);
       } else {
-        warnings.push(`${op.op}: целевой текст/абзац не найден в DOCX.`);
+        warnings.push(
+          `${op.op}: целевой текст/абзац «${String(op.find ?? op.match ?? op.paragraph_index ?? '').slice(0, 50)}» не найден в DOCX${totalFound > 0 ? ` (найдено вхождений: ${totalFound}, проверь occurrence)` : ''}.`,
+        );
       }
     } else if (op.op === 'append_paragraph') {
       const txt = String(op.text ?? '').trim();
@@ -1465,21 +1880,28 @@ async function editXlsxArchive(
     background?: string;
     bold?: boolean;
     italic?: boolean;
+    fontSizePt?: number;
+    fontFamily?: string;
   }): string | undefined => {
     const colorHex = normalizeOfficeColorHex(spec.color);
     const bgHex = normalizeOfficeColorHex(spec.background);
-    if (!colorHex && !bgHex && !spec.bold && !spec.italic) return undefined;
+    const safeFont = sanitizeOfficeFontFamily(spec.fontFamily);
+    const fontSz =
+      typeof spec.fontSizePt === 'number' && Number.isFinite(spec.fontSizePt) && spec.fontSizePt > 0
+        ? spec.fontSizePt
+        : undefined;
+    if (!colorHex && !bgHex && !spec.bold && !spec.italic && !safeFont && !fontSz) return undefined;
     if (!stylesXml) return undefined;
-    const key = `${colorHex ?? ''}|${bgHex ?? ''}|${spec.bold ? 1 : 0}|${spec.italic ? 1 : 0}`;
+    const key = `${colorHex ?? ''}|${bgHex ?? ''}|${spec.bold ? 1 : 0}|${spec.italic ? 1 : 0}|${safeFont ?? ''}|${fontSz ?? ''}`;
     if (createdStyleMap.has(key)) return createdStyleMap.get(key);
 
     let fontId = 0;
-    if (colorHex || spec.bold || spec.italic) {
+    if (colorHex || spec.bold || spec.italic || safeFont || fontSz) {
       const fontsMatch = stylesXml.match(/<fonts\b[^>]*>([\s\S]*?)<\/fonts>/);
       if (fontsMatch) {
         const existingFonts = (fontsMatch[1].match(/<font\b[\s\S]*?<\/font>|<font\b[^>]*\/>/g) ?? []).length;
         fontId = existingFonts;
-        const newFont = `<font>${spec.bold ? '<b/>' : ''}${spec.italic ? '<i/>' : ''}<sz val="11"/>${colorHex ? `<color rgb="FF${colorHex}"/>` : ''}<name val="Calibri"/></font>`;
+        const newFont = `<font>${spec.bold ? '<b/>' : ''}${spec.italic ? '<i/>' : ''}<sz val="${fontSz ?? 11}"/>${colorHex ? `<color rgb="FF${colorHex}"/>` : ''}<name val="${escapeXml(safeFont ?? 'Calibri')}"/></font>`;
         const nextCount = existingFonts + 1;
         const updatedFonts = fontsMatch[0]
           .replace(/count="\d+"/, `count="${nextCount}"`)
@@ -1539,6 +1961,8 @@ async function editXlsxArchive(
                 background: op.background ?? op.highlight,
                 bold: op.bold,
                 italic: op.italic,
+                font_size: op.font_size,
+                font_family: op.font_family ?? op.font_name ?? op.font,
               },
             ];
       let written = 0;
@@ -1562,6 +1986,8 @@ async function editXlsxArchive(
           background: item.background ?? op.background ?? op.highlight,
           bold: item.bold ?? op.bold,
           italic: item.italic ?? op.italic,
+          fontSizePt: item.font_size ?? op.font_size,
+          fontFamily: item.font_family ?? op.font_family ?? op.font_name ?? op.font,
         });
         const curXml = await getSheetXml(targetSheet.zipPath);
         let nextXml = setXlsxCellInSheetXml(
@@ -2006,13 +2432,16 @@ async function editPptxArchive(
           const updatedP = p.content.replace(/<a:r(?:\s[^>]*)?>([\s\S]*?)<\/a:r>/g, (fullRun, inner) => {
             if (!/<a:t(?:\s|>)/.test(inner)) return fullRun;
             const extraAttrs = [
-              style.bold ? ' b="1"' : '',
-              style.italic ? ' i="1"' : '',
-              style.underline ? ' u="sng"' : '',
+              style.bold === true ? ' b="1"' : style.bold === false ? ' b="0"' : '',
+              style.italic === true ? ' i="1"' : style.italic === false ? ' i="0"' : '',
+              style.underline === true ? ' u="sng"' : style.underline === false ? ' u="none"' : '',
               style.fontSizePt ? ` sz="${Math.round(style.fontSizePt * 100)}"` : '',
             ].join('');
             const colorTag = style.color
               ? `<a:solidFill><a:srgbClr val="${style.color}"/></a:solidFill>`
+              : '';
+            const fontTag = style.fontFamily
+              ? `<a:latin typeface="${escapeXml(style.fontFamily)}"/><a:cs typeface="${escapeXml(style.fontFamily)}"/>`
               : '';
             const rPrMatch = inner.match(/<a:rPr\b([^>]*)(?:\/>|>([\s\S]*?)<\/a:rPr>)/);
             if (rPrMatch) {
@@ -2021,10 +2450,17 @@ async function editPptxArchive(
               if (colorTag) {
                 oldInner = oldInner.replace(/<a:solidFill[\s\S]*?<\/a:solidFill>/g, '') + colorTag;
               }
+              if (fontTag) {
+                oldInner =
+                  oldInner.replace(/<a:(?:latin|cs)\b[^>]*\/>/g, '') + fontTag;
+              }
               let nextAttrs = oldAttrs;
-              if (style.bold) nextAttrs = nextAttrs.replace(/\bb="[^"]*"/g, '') + ' b="1"';
-              if (style.italic) nextAttrs = nextAttrs.replace(/\bi="[^"]*"/g, '') + ' i="1"';
-              if (style.underline) nextAttrs = nextAttrs.replace(/\bu="[^"]*"/g, '') + ' u="sng"';
+              if (style.bold === true) nextAttrs = nextAttrs.replace(/\bb="[^"]*"/g, '') + ' b="1"';
+              else if (style.bold === false) nextAttrs = nextAttrs.replace(/\bb="[^"]*"/g, '') + ' b="0"';
+              if (style.italic === true) nextAttrs = nextAttrs.replace(/\bi="[^"]*"/g, '') + ' i="1"';
+              else if (style.italic === false) nextAttrs = nextAttrs.replace(/\bi="[^"]*"/g, '') + ' i="0"';
+              if (style.underline === true) nextAttrs = nextAttrs.replace(/\bu="[^"]*"/g, '') + ' u="sng"';
+              else if (style.underline === false) nextAttrs = nextAttrs.replace(/\bu="[^"]*"/g, '') + ' u="none"';
               if (style.fontSizePt) {
                 nextAttrs =
                   nextAttrs.replace(/\bsz="[^"]*"/g, '') +
@@ -2033,8 +2469,9 @@ async function editPptxArchive(
               const nextRPr = oldInner ? `<a:rPr${nextAttrs}>${oldInner}</a:rPr>` : `<a:rPr${nextAttrs}/>`;
               return fullRun.replace(rPrMatch[0], nextRPr);
             }
-            const nextRPr = colorTag
-              ? `<a:rPr lang="ru-RU"${extraAttrs}>${colorTag}</a:rPr>`
+            const nextInner = `${colorTag}${fontTag}`;
+            const nextRPr = nextInner
+              ? `<a:rPr lang="ru-RU"${extraAttrs}>${nextInner}</a:rPr>`
               : `<a:rPr lang="ru-RU"${extraAttrs}/>`;
             return fullRun.replace(/^<a:r(?:\s[^>]*)?>/, (open) => `${open}${nextRPr}`);
           });

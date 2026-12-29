@@ -24,6 +24,8 @@ export interface ExtractDocumentOptions {
   maxChars?: number;
   /** Max rows per spreadsheet sheet (default 250). */
   maxRowsPerSheet?: number;
+  /** Include 1-based paragraph/table indices ([P1], [T1]) for precise in-place editing. */
+  includeStructure?: boolean;
 }
 
 export interface ExtractedDocumentResult {
@@ -330,15 +332,46 @@ function indexToColumnLetters(index: number): string {
 // Readers
 // ---------------------------------------------------------------------------
 
+function findBalancedXmlTagMatches(
+  xml: string,
+  tagName: string,
+): Array<{ start: number; end: number; content: string }> {
+  const openRe = new RegExp(`<${tagName}(?:\\s[^>]*)?>|<\\/${tagName}>`, 'g');
+  const results: Array<{ start: number; end: number; content: string }> = [];
+  let depth = 0;
+  let rootStart = -1;
+  let m: RegExpExecArray | null;
+  while ((m = openRe.exec(xml)) !== null) {
+    const tok = m[0];
+    if (tok.startsWith('</')) {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && rootStart >= 0) {
+          const end = m.index + tok.length;
+          results.push({ start: rootStart, end, content: xml.slice(rootStart, end) });
+          rootStart = -1;
+        }
+      }
+    } else if (!tok.endsWith('/>')) {
+      if (depth === 0) rootStart = m.index;
+      depth += 1;
+    }
+  }
+  return results;
+}
+
 function extractWordParagraphText(xmlParagraph: string): string {
   const parts: string[] = [];
-  const tokenRe = /<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>|<w:tab\s*\/>|<w:br(?:\s+[^>]*)?\/>|<w:cr\s*\/>/g;
+  const tokenRe =
+    /<w:t(?:\s+[^>]*)?>([\s\S]*?)<\/w:t>|<w:tab\s*\/>|<w:br(?:\s+[^>]*)?\/>|<w:cr\s*\/>|<w:noBreakHyphen\s*\/>/g;
   let match: RegExpExecArray | null;
   while ((match = tokenRe.exec(xmlParagraph)) !== null) {
     if (match[1] !== undefined) {
       parts.push(decodeXmlEntities(match[1]));
     } else if (match[0].startsWith('<w:tab')) {
       parts.push('\t');
+    } else if (match[0].startsWith('<w:noBreakHyphen')) {
+      parts.push('-');
     } else {
       parts.push('\n');
     }
@@ -346,30 +379,63 @@ function extractWordParagraphText(xmlParagraph: string): string {
   return parts.join('').replace(/[ \t]+\n/g, '\n').trim();
 }
 
-function extractWordXmlBlock(xml: string): string {
+function extractWordXmlBlock(
+  xml: string,
+  options?: { includeStructure?: boolean },
+): { text: string; paragraphCount: number; tableCount: number } {
   const bodyMatch = xml.match(/<w:body[^>]*>([\s\S]*?)<\/w:body>/);
   const scope = bodyMatch ? bodyMatch[1] : xml;
   const blocks: string[] = [];
+  const includeStructure = Boolean(options?.includeStructure);
 
-  // Walk top-level <w:tbl> and <w:p> in document order
-  const blockRe = /<w:tbl\b[^>]*>[\s\S]*?<\/w:tbl>|<w:p\b[^>]*>[\s\S]*?<\/w:p>/g;
-  let match: RegExpExecArray | null;
-  while ((match = blockRe.exec(scope)) !== null) {
-    const chunk = match[0];
-    if (chunk.startsWith('<w:tbl')) {
+  // Use balanced matching for tables and paragraphs so nested tables never truncate
+  const topTables = findBalancedXmlTagMatches(scope, 'w:tbl');
+  const allParas = findBalancedXmlTagMatches(scope, 'w:p');
+  const paraIndexByStart = new Map<number, number>();
+  allParas.forEach((p, idx) => paraIndexByStart.set(p.start, idx + 1));
+
+  const tableByStart = new Map<number, { end: number; content: string; tableIndex: number }>();
+  topTables.forEach((t, idx) =>
+    tableByStart.set(t.start, { end: t.end, content: t.content, tableIndex: idx + 1 }),
+  );
+
+  // Merge top-level blocks in document order
+  const items: Array<{ start: number; kind: 'table' | 'para' }> = [];
+  let tCursor = 0;
+  for (const t of topTables) {
+    items.push({ start: t.start, kind: 'table' });
+  }
+  for (const p of allParas) {
+    while (tCursor < topTables.length && topTables[tCursor].end <= p.start) {
+      tCursor += 1;
+    }
+    const insideTable =
+      tCursor < topTables.length &&
+      p.start >= topTables[tCursor].start &&
+      p.end <= topTables[tCursor].end;
+    if (!insideTable) {
+      items.push({ start: p.start, kind: 'para' });
+    }
+  }
+  items.sort((a, b) => a.start - b.start);
+
+  const paraMap = new Map<number, { content: string }>();
+  for (const p of allParas) paraMap.set(p.start, p);
+
+  for (const item of items) {
+    if (item.kind === 'table') {
+      const tbl = tableByStart.get(item.start);
+      if (!tbl) continue;
       const rows: string[][] = [];
-      const rowRe = /<w:tr\b[^>]*>([\s\S]*?)<\/w:tr>/g;
-      let rowM: RegExpExecArray | null;
-      while ((rowM = rowRe.exec(chunk)) !== null) {
+      const rowMatches = findBalancedXmlTagMatches(tbl.content, 'w:tr');
+      for (const rowM of rowMatches) {
         const rowCells: string[] = [];
-        const cellRe = /<w:tc\b[^>]*>([\s\S]*?)<\/w:tc>/g;
-        let cellM: RegExpExecArray | null;
-        while ((cellM = cellRe.exec(rowM[1])) !== null) {
+        const cellMatches = findBalancedXmlTagMatches(rowM.content, 'w:tc');
+        for (const cellM of cellMatches) {
           const paras: string[] = [];
-          const pRe = /<w:p\b[^>]*>[\s\S]*?<\/w:p>/g;
-          let pM: RegExpExecArray | null;
-          while ((pM = pRe.exec(cellM[1])) !== null) {
-            const t = extractWordParagraphText(pM[0]);
+          const cellParas = findBalancedXmlTagMatches(cellM.content, 'w:p');
+          for (const cp of cellParas) {
+            const t = extractWordParagraphText(cp.content);
             if (t) paras.push(t);
           }
           rowCells.push(paras.join(' '));
@@ -377,28 +443,43 @@ function extractWordXmlBlock(xml: string): string {
         if (rowCells.length > 0) rows.push(rowCells);
       }
       const mdTbl = renderMarkdownTable(rows);
-      if (mdTbl) blocks.push(mdTbl);
+      if (mdTbl) {
+        if (includeStructure) {
+          const colCount = Math.max(0, ...rows.map((r) => r.length));
+          blocks.push(`[Таблица T${tbl.tableIndex}: ${rows.length}×${colCount}]\n${mdTbl}`);
+        } else {
+          blocks.push(mdTbl);
+        }
+      }
       continue;
     }
 
-    const text = extractWordParagraphText(chunk);
+    const para = paraMap.get(item.start);
+    if (!para) continue;
+    const text = extractWordParagraphText(para.content);
     if (!text) continue;
-    const styleMatch = chunk.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/);
+    const pIdx = paraIndexByStart.get(item.start) ?? 0;
+    const prefix = includeStructure && pIdx > 0 ? `[P${pIdx}] ` : '';
+    const styleMatch = para.content.match(/<w:pStyle\b[^>]*w:val="([^"]+)"/);
     const styleVal = (styleMatch?.[1] ?? '').toLowerCase();
-    const isList = /<w:numPr\b/.test(chunk);
+    const isList = /<w:numPr\b/.test(para.content);
     if (/heading1|title|заголовок1/.test(styleVal)) {
-      blocks.push(`# ${text}`);
+      blocks.push(`${prefix}# ${text}`);
     } else if (/heading2|subtitle|заголовок2/.test(styleVal)) {
-      blocks.push(`## ${text}`);
+      blocks.push(`${prefix}## ${text}`);
     } else if (/heading[3-6]|заголовок[3-6]/.test(styleVal)) {
-      blocks.push(`### ${text}`);
+      blocks.push(`${prefix}### ${text}`);
     } else if (isList) {
-      blocks.push(`- ${text}`);
+      blocks.push(`${prefix}- ${text}`);
     } else {
-      blocks.push(text);
+      blocks.push(`${prefix}${text}`);
     }
   }
-  return blocks.join('\n\n');
+  return {
+    text: blocks.join('\n\n'),
+    paragraphCount: allParas.length,
+    tableCount: topTables.length,
+  };
 }
 
 async function extractDocx(bytes: Uint8Array, options: ExtractDocumentOptions): Promise<ExtractedDocumentResult> {
@@ -408,28 +489,47 @@ async function extractDocx(bytes: Uint8Array, options: ExtractDocumentOptions): 
     throw new Error('В архиве DOCX не найден word/document.xml');
   }
   const xml = await docFile.async('string');
-  const mainText = extractWordXmlBlock(xml);
+  const mainParsed = extractWordXmlBlock(xml, { includeStructure: options.includeStructure });
 
-  const extraParts: string[] = [];
+  const extraHeaders: string[] = [];
   const headerFiles = Object.keys(zip.files)
-    .filter((k) => /^word\/header\d+\.xml$/i.test(k))
-    .sort();
+    .filter((k) => /^word\/header\d*\.xml$/i.test(k))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   for (const hf of headerFiles) {
     const hXml = await zip.file(hf)?.async('string');
     if (hXml) {
-      const hTxt = extractWordXmlBlock(hXml);
-      if (hTxt) extraParts.push(`> Колонтитул: ${hTxt.replace(/\n+/g, ' ')}`);
+      const hTxt = extractWordXmlBlock(hXml).text;
+      if (hTxt) extraHeaders.push(`> Верхний колонтитул: ${hTxt.replace(/\n+/g, ' ')}`);
     }
   }
 
-  const combined = [...extraParts, mainText].filter(Boolean).join('\n\n');
+  const extraFooters: string[] = [];
+  const footerFiles = Object.keys(zip.files)
+    .filter((k) => /^word\/footer\d*\.xml$/i.test(k))
+    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  for (const ff of footerFiles) {
+    const fXml = await zip.file(ff)?.async('string');
+    if (fXml) {
+      const fTxt = extractWordXmlBlock(fXml).text;
+      if (fTxt) extraFooters.push(`> Нижний колонтитул: ${fTxt.replace(/\n+/g, ' ')}`);
+    }
+  }
+
+  const structureHint =
+    !options.includeStructure && (mainParsed.paragraphCount > 0 || mainParsed.tableCount > 0)
+      ? `\n\n_(Структура DOCX: ${mainParsed.paragraphCount} абз., ${mainParsed.tableCount} табл.; нумерация в edit_document с 1. Для индексов [P#]/[T#] вызовите read_document с include_structure: true.)_`
+      : '';
+
+  const combined = [...extraHeaders, mainParsed.text, ...extraFooters]
+    .filter(Boolean)
+    .join('\n\n')
+    .concat(structureHint);
   const clipped = clipText(combined || '(Документ Word пуст)', options.maxChars ?? DEFAULT_DOCUMENT_MAX_CHARS);
-  const paraCount = mainText ? mainText.split(/\n{2,}/).filter(Boolean).length : 0;
   return {
     format: 'docx',
     formatLabel: FORMAT_LABELS.docx,
     text: clipped.text,
-    summary: `Word (DOCX) · ${paraCount} блоков`,
+    summary: `Word (DOCX) · ${mainParsed.paragraphCount} абз., ${mainParsed.tableCount} табл.`,
     metadata: { truncated: clipped.truncated },
   };
 }
@@ -528,7 +628,7 @@ async function extractXlsx(bytes: Uint8Array, options: ExtractDocumentOptions): 
   const sheets: Array<{ name: string; path: string }> = [];
   const wbXml = await zip.file('xl/workbook.xml')?.async('string');
   if (wbXml) {
-    const sheetRe = /<sheet\b([^>]+)\/>/g;
+    const sheetRe = /<sheet\b([^>]*?)(?:\/>|>[\s\S]*?<\/sheet>)/g;
     let sm: RegExpExecArray | null;
     let idx = 1;
     while ((sm = sheetRe.exec(wbXml)) !== null) {
@@ -627,9 +727,34 @@ function extractDrawingTextBlocks(xml: string): string[] {
 
 async function extractPptx(bytes: Uint8Array, options: ExtractDocumentOptions): Promise<ExtractedDocumentResult> {
   const zip = await JSZip.loadAsync(bytes);
-  const slidePaths = Object.keys(zip.files)
-    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  let slidePaths: string[] = [];
+  const presXml = await zip.file('ppt/presentation.xml')?.async('string');
+  const presRelsXml = await zip.file('ppt/_rels/presentation.xml.rels')?.async('string');
+  if (presXml && presRelsXml) {
+    const relMap = new Map<string, string>();
+    const relRe =
+      /<Relationship\b[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"|<Relationship\b[^>]*Target="([^"]+)"[^>]*Id="([^"]+)"/g;
+    let rm: RegExpExecArray | null;
+    while ((rm = relRe.exec(presRelsXml)) !== null) {
+      const id = rm[1] || rm[4];
+      const target = rm[2] || rm[3];
+      if (id && target) {
+        const clean = target.replace(/^\/+/, '');
+        relMap.set(id, clean.startsWith('ppt/') ? clean : `ppt/${clean}`);
+      }
+    }
+    const sldRe = /<p:sldId\b[^>]*\br:id="([^"]+)"[^>]*\/?>/gi;
+    let sm: RegExpExecArray | null;
+    while ((sm = sldRe.exec(presXml)) !== null) {
+      const target = relMap.get(sm[1]);
+      if (target && zip.file(target)) slidePaths.push(target);
+    }
+  }
+  if (slidePaths.length === 0) {
+    slidePaths = Object.keys(zip.files)
+      .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  }
   if (slidePaths.length === 0) {
     throw new Error('В презентации PPTX не найдены слайды');
   }
@@ -1308,8 +1433,134 @@ export interface InlineRichTextStyle {
   color?: string;
   /** 6-char uppercase RGB hex without '#', e.g. "FEF08A". */
   background?: string;
+  /** Explicitly clear run background (<w:shd> and <w:highlight>). */
+  clearBackground?: boolean;
   /** Font size in points (e.g. 12). */
   fontSizePt?: number;
+  /** Font family name (e.g. "Roboto", "Calibri", "Arial"). */
+  fontFamily?: string;
+}
+
+export function sanitizeOfficeFontFamily(input?: string | null): string | undefined {
+  if (!input) return undefined;
+  const first = String(input)
+    .split(',')[0]
+    .replace(/['"`<>\\/\x00-\x1f]/g, '')
+    .trim();
+  if (!first || first.length > 80) return undefined;
+  return first;
+}
+
+const DOCX_HIGHLIGHT_PALETTE: Array<{ name: string; r: number; g: number; b: number }> = [
+  { name: 'red', r: 255, g: 0, b: 0 },
+  { name: 'yellow', r: 255, g: 255, b: 0 },
+  { name: 'green', r: 0, g: 255, b: 0 },
+  { name: 'cyan', r: 0, g: 255, b: 255 },
+  { name: 'magenta', r: 255, g: 0, b: 255 },
+  { name: 'blue', r: 0, g: 0, b: 255 },
+  { name: 'darkRed', r: 128, g: 0, b: 0 },
+  { name: 'darkGreen', r: 0, g: 128, b: 0 },
+  { name: 'darkBlue', r: 0, g: 0, b: 128 },
+  { name: 'darkCyan', r: 0, g: 128, b: 128 },
+  { name: 'darkMagenta', r: 128, g: 0, b: 128 },
+  { name: 'darkYellow', r: 128, g: 128, b: 0 },
+  { name: 'darkGray', r: 128, g: 128, b: 128 },
+  { name: 'lightGray', r: 192, g: 192, b: 192 },
+  { name: 'black', r: 0, g: 0, b: 0 },
+  { name: 'white', r: 255, g: 255, b: 255 },
+];
+
+/**
+ * Maps a 6-digit RGB hex color to the closest Word OOXML ST_HighlightColor value
+ * (so highlights render consistently in Word, LibreOffice, Google Docs, and viewers).
+ */
+export function resolveDocxHighlightName(hex?: string | null): string | undefined {
+  if (!hex) return undefined;
+  const clean = hex.replace(/^#/, '').toUpperCase();
+  if (!/^[0-9A-F]{6}$/.test(clean)) return undefined;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  // Keep very soft pastel tints (like #FEE2E2 or #FEF08A) mapped cleanly only when close
+  let best: { name: string; dist: number } | null = null;
+  for (const p of DOCX_HIGHLIGHT_PALETTE) {
+    const dr = r - p.r;
+    const dg = g - p.g;
+    const db = b - p.b;
+    const dist = Math.sqrt(dr * dr + dg * dg + db * db);
+    if (!best || dist < best.dist) {
+      best = { name: p.name, dist };
+    }
+  }
+  // Common Tailwind reds/yellows/greens fall well within distance 110
+  if (best && best.dist <= 110) return best.name;
+  // Soft yellow highlight fallback for #FEF08A / #FEF9C3
+  if (r >= 240 && g >= 225 && b >= 120 && b <= 210) return 'yellow';
+  return undefined;
+}
+
+const DOCX_RPR_ORDER: Record<string, number> = {
+  'w:rStyle': 1,
+  'w:rFonts': 2,
+  'w:b': 3,
+  'w:bCs': 4,
+  'w:i': 5,
+  'w:iCs': 6,
+  'w:caps': 7,
+  'w:smallCaps': 8,
+  'w:strike': 9,
+  'w:dstrike': 10,
+  'w:outline': 11,
+  'w:shadow': 12,
+  'w:emboss': 13,
+  'w:imprint': 14,
+  'w:noProof': 15,
+  'w:snapToGrid': 16,
+  'w:vanish': 17,
+  'w:webHidden': 18,
+  'w:color': 19,
+  'w:spacing': 20,
+  'w:w': 21,
+  'w:kern': 22,
+  'w:position': 23,
+  'w:sz': 24,
+  'w:szCs': 25,
+  'w:highlight': 26,
+  'w:u': 27,
+  'w:effect': 28,
+  'w:bdr': 29,
+  'w:shd': 30,
+  'w:fitText': 31,
+  'w:vertAlign': 32,
+  'w:rtl': 33,
+  'w:cs': 34,
+  'w:em': 35,
+  'w:lang': 36,
+  'w:eastAsianLayout': 37,
+  'w:specVanish': 38,
+  'w:oMath': 39,
+};
+
+/**
+ * Splits direct child XML elements of <w:rPr> and sorts them into valid
+ * ECMA-376 CT_RPr schema order so Word and LibreOffice never ignore out-of-order properties.
+ */
+export function orderDocxRPrInnerXml(innerXml: string): string {
+  const children: Array<{ tag: string; raw: string; idx: number }> = [];
+  const childRe = /<(w:[a-zA-Z]+)(?:\s[^>]*)?(?:\/>|>[\s\S]*?<\/\1>)/g;
+  let m: RegExpExecArray | null;
+  let idx = 0;
+  while ((m = childRe.exec(innerXml)) !== null) {
+    children.push({ tag: m[1], raw: m[0], idx });
+    idx += 1;
+  }
+  if (children.length === 0) return innerXml.trim();
+  children.sort((a, b) => {
+    const oa = DOCX_RPR_ORDER[a.tag] ?? 100;
+    const ob = DOCX_RPR_ORDER[b.tag] ?? 100;
+    return oa !== ob ? oa - ob : a.idx - b.idx;
+  });
+  return children.map((c) => c.raw).join('');
 }
 
 export interface InlineRichRun {
@@ -1400,11 +1651,20 @@ function parseCssStyleAttrToRichStyle(styleAttr: string): InlineRichTextStyle {
       if (hex) out.background = hex;
     } else if (prop === 'font-weight') {
       if (/bold|[6-9]00/i.test(val)) out.bold = true;
+      else if (/normal|[1-5]00/i.test(val)) out.bold = false;
     } else if (prop === 'font-style') {
       if (/italic|oblique/i.test(val)) out.italic = true;
+      else if (/normal/i.test(val)) out.italic = false;
     } else if (prop === 'text-decoration' || prop === 'text-decoration-line') {
+      if (/none/i.test(val)) {
+        out.underline = false;
+        out.strike = false;
+      }
       if (/underline/i.test(val)) out.underline = true;
       if (/line-through/i.test(val)) out.strike = true;
+    } else if (prop === 'font-family') {
+      const ff = sanitizeOfficeFontFamily(val);
+      if (ff) out.fontFamily = ff;
     } else if (prop === 'font-size') {
       const pt = val.match(/^(\d+(?:\.\d+)?)\s*pt$/i);
       const px = val.match(/^(\d+(?:\.\d+)?)\s*px$/i);
@@ -1488,6 +1748,9 @@ export function parseInlineRichRuns(
       const colAttr = attrs.match(/\bcolor\s*=\s*["']?([^"'\s>]+)["']?/i)?.[1];
       const hex = normalizeOfficeColorHex(colAttr);
       if (hex) nextStyle.color = hex;
+      const faceAttr = attrs.match(/\bface\s*=\s*["']([^"']+)["']/i)?.[1];
+      const ff = sanitizeOfficeFontFamily(faceAttr);
+      if (ff) nextStyle.fontFamily = ff;
     }
 
     const styleAttr = attrs.match(/\bstyle\s*=\s*["']([^"']*)["']/i)?.[1];
@@ -1510,22 +1773,36 @@ export function parseInlineRichRuns(
 
 export function buildDocxRPrXmlFromStyle(style: InlineRichTextStyle): string {
   const parts: string[] = [];
-  if (style.code) {
-    parts.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas" w:cs="Consolas"/>');
+  const safeFont = sanitizeOfficeFontFamily(style.fontFamily ?? (style.code ? 'Consolas' : undefined));
+  if (safeFont) {
+    const escapedFont = escapeXml(safeFont);
+    parts.push(
+      `<w:rFonts w:ascii="${escapedFont}" w:hAnsi="${escapedFont}" w:cs="${escapedFont}" w:eastAsia="${escapedFont}"/>`,
+    );
   }
-  if (style.bold) parts.push('<w:b/>');
-  if (style.italic) parts.push('<w:i/>');
-  if (style.underline) parts.push('<w:u w:val="single"/>');
-  if (style.strike) parts.push('<w:strike/>');
+  if (style.bold === true) parts.push('<w:b/><w:bCs/>');
+  else if (style.bold === false) parts.push('<w:b w:val="0"/><w:bCs w:val="0"/>');
+  if (style.italic === true) parts.push('<w:i/><w:iCs/>');
+  else if (style.italic === false) parts.push('<w:i w:val="0"/><w:iCs w:val="0"/>');
+  if (style.strike === true) parts.push('<w:strike/>');
+  else if (style.strike === false) parts.push('<w:strike w:val="0"/>');
   if (style.color) parts.push(`<w:color w:val="${style.color}"/>`);
   if (style.fontSizePt && Number.isFinite(style.fontSizePt) && style.fontSizePt > 0) {
     const halfPts = Math.round(style.fontSizePt * 2);
     parts.push(`<w:sz w:val="${halfPts}"/><w:szCs w:val="${halfPts}"/>`);
   }
-  if (style.background) {
+  if (style.background && !style.clearBackground) {
+    const hlName = resolveDocxHighlightName(style.background);
+    if (hlName) {
+      parts.push(`<w:highlight w:val="${hlName}"/>`);
+    }
+  }
+  if (style.underline === true) parts.push('<w:u w:val="single"/>');
+  else if (style.underline === false) parts.push('<w:u w:val="none"/>');
+  if (style.background && !style.clearBackground) {
     parts.push(`<w:shd w:val="clear" w:color="auto" w:fill="${style.background}"/>`);
   }
-  return parts.length > 0 ? `<w:rPr>${parts.join('')}</w:rPr>` : '';
+  return parts.length > 0 ? `<w:rPr>${orderDocxRPrInnerXml(parts.join(''))}</w:rPr>` : '';
 }
 
 export function renderDocxRunsXml(text: string, baseStyle: InlineRichTextStyle = {}): string {

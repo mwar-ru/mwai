@@ -367,3 +367,244 @@ test('shouldPreserveChatStepBeforeContinuing preserves real intermediate comment
   );
 });
 
+test('DOCX sequential style_text preserves sibling runs, spaces, OOXML rPr order, highlight+shd, occurrence, word_boundary, font_family, and explicit false resets', async () => {
+  // Build a realistic DOCX mimicking a Word template with multiple colored runs, <w:lang/>, center alignment, and tabs
+  const zip = new JSZip();
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`,
+  );
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`,
+  );
+  zip.file(
+    'word/document.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:jc w:val="center"/></w:pPr>
+      <w:r><w:rPr><w:b/><w:color w:val="1E4E79"/><w:lang w:val="ru-RU"/></w:rPr><w:t>IF и перенос строк:</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:rPr><w:color w:val="78350F"/><w:lang w:val="ru-RU"/></w:rPr><w:t xml:space="preserve">Ожидаемый результат - текст с переносом строки, либо значение переменной </w:t></w:r>
+      <w:r><w:rPr><w:i/><w:color w:val="1E3A8A"/></w:rPr><w:t>mwar0</w:t></w:r>
+      <w:r><w:rPr><w:color w:val="78350F"/></w:rPr><w:t xml:space="preserve"> и текст NOT CORRECT</w:t></w:r>
+    </w:p>
+    <w:p>
+      <w:r><w:t>Контекст: текст внутри строки</w:t></w:r><w:r><w:tab/></w:r><w:r><w:t>конец</w:t></w:r>
+    </w:p>
+    <w:sectPr/>
+  </w:body>
+</w:document>`,
+  );
+  zip.file(
+    'word/footer1.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:ftr xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:p><w:r><w:t>Нижний колонтитул шаблона</w:t></w:r></w:p>
+</w:ftr>`,
+  );
+  const templateBytes = await zip.generateAsync({ type: 'uint8array' });
+
+  // 1) Read with includeStructure: true — verify 1-based [P#] indices, tab preservation, and footer text
+  const readRes = await extractDocumentContent(templateBytes, 'template.docx', {
+    includeStructure: true,
+  });
+  assert.match(readRes.text, /\[P1\] IF и перенос строк:/);
+  assert.match(readRes.text, /\[P2\] Ожидаемый результат - текст с переносом строки/);
+  assert.match(readRes.text, /\[P3\] Контекст: текст внутри строки\tконец/);
+  assert.match(readRes.text, /Нижний колонтитул шаблона/);
+
+  // 2) Apply multiple sequential style_text operations on the same document & paragraph
+  const edited = await editOfficeDocument({
+    bytes: templateBytes,
+    fileName: 'template_final.docx',
+    operations: [
+      {
+        op: 'style_text',
+        find: 'IF и перенос строк:',
+        background: '#FF0000',
+      },
+      {
+        op: 'style_text',
+        match: 'Ожидаемый результат',
+        find: 'текст',
+        occurrence: 1,
+        word_boundary: true,
+        color: 'red',
+        bold: true,
+        italic: true,
+      },
+      {
+        op: 'style_text',
+        match: 'Ожидаемый результат',
+        find: 'с',
+        word_boundary: true,
+        font_family: 'Roboto',
+      },
+    ],
+  });
+
+  assert.equal(edited.warnings.length, 0);
+  const outZip = await JSZip.loadAsync(edited.bytes);
+  const outXml = await outZip.file('word/document.xml')!.async('string');
+
+  // Verify Paragraph 1 kept center alignment & blue text AND emitted highlight + shd BEFORE <w:lang>
+  const paras = outXml.match(/<w:p\b[\s\S]*?<\/w:p>/g) ?? [];
+  assert.equal(paras.length, 3);
+  assert.match(paras[0], /<w:jc w:val="center"\/>/);
+  assert.match(paras[0], /<w:color w:val="1E4E79"\/>/);
+  assert.match(paras[0], /<w:highlight w:val="red"\/>/);
+  assert.match(paras[0], /<w:shd w:val="clear" w:color="auto" w:fill="FF0000"\/>/);
+  assert.ok(
+    paras[0].indexOf('<w:highlight w:val="red"/>') < paras[0].indexOf('<w:shd ') &&
+      paras[0].indexOf('<w:shd ') < paras[0].indexOf('<w:lang '),
+    'OOXML <w:rPr> children must follow ECMA-376 order (<w:highlight> < <w:shd> < <w:lang>)',
+  );
+
+  // Verify Paragraph 2: ONLY 1st "текст" is red+bold+italic, 2nd "текст" is untouched brown,
+  // "mwar0" kept its italic blue style, standalone "с" got Roboto (NOT "строки"!), and ALL spaces are preserved
+  const p2Extracted = await extractDocumentContent(edited.bytes, 'template_final.docx');
+  assert.match(
+    p2Extracted.text,
+    /Ожидаемый результат - текст с переносом строки, либо значение переменной mwar0 и текст NOT CORRECT/,
+  );
+  assert.match(paras[1], /<w:rPr><w:b\/><w:bCs\/><w:i\/><w:iCs\/><w:color w:val="DC2626"\/><w:lang w:val="ru-RU"\/><\/w:rPr><w:t>текст<\/w:t>/);
+  assert.match(paras[1], /<w:rPr><w:rFonts w:ascii="Roboto" w:hAnsi="Roboto" w:cs="Roboto" w:eastAsia="Roboto"\/><w:color w:val="78350F"\/><w:lang w:val="ru-RU"\/><\/w:rPr><w:t>с<\/w:t>/);
+  assert.match(paras[1], /<w:rPr><w:i\/><w:color w:val="1E3A8A"\/><\/w:rPr><w:t>mwar0<\/w:t>/);
+  assert.match(paras[1], /<w:t xml:space="preserve"> и текст NOT CORRECT<\/w:t>/);
+  assert.match(paras[1], /<w:t xml:space="preserve"> переносом строки/);
+  // Ensure 2nd "текст" remained inside the untouched brown run
+  assert.doesNotMatch(paras[1], /<w:color w:val="DC2626"[^>]*\/>[^<]*<\/w:rPr><w:t[^>]*>[^<]*NOT CORRECT/);
+
+  // Verify tab in paragraph 3 survived
+  assert.match(paras[2], /<w:tab\/>/);
+
+  // 3) Verify explicit false resets (bold: false, italic: false, clear_background: true)
+  const resetEdited = await editOfficeDocument({
+    bytes: edited.bytes,
+    fileName: 'template_reset.docx',
+    operations: [
+      {
+        op: 'style_text',
+        find: 'IF и перенос строк:',
+        bold: false,
+        clear_background: true,
+      },
+      {
+        op: 'style_text',
+        match: 'Ожидаемый результат',
+        find: 'текст',
+        occurrence: -1,
+        bold: false,
+        color: 'black',
+      },
+    ],
+  });
+  assert.equal(resetEdited.warnings.length, 0);
+  const resetZip = await JSZip.loadAsync(resetEdited.bytes);
+  const resetXml = await resetZip.file('word/document.xml')!.async('string');
+  const resetParas = resetXml.match(/<w:p\b[\s\S]*?<\/w:p>/g) ?? [];
+  const resetPara0 = resetParas[0] ?? '';
+  const resetPara1 = resetParas[1] ?? '';
+  assert.ok(resetPara0);
+  assert.ok(resetPara1);
+  assert.doesNotMatch(resetPara0, /<w:highlight\b/);
+  assert.doesNotMatch(resetPara0, /<w:shd\b/);
+  assert.match(resetPara0, /<w:b w:val="0"\/>/);
+  assert.match(resetPara1, /<w:b w:val="0"\/><w:bCs w:val="0"\/><w:color w:val="0F172A"\/><\/w:rPr><w:t>текст<\/w:t>/);
+});
+
+test('XLSX and PPTX edit_document support font_family and explicit boolean style resets', async () => {
+  const xlsx = await generateOfficeDocument({
+    format: 'xlsx',
+    fileName: 'fonts.xlsx',
+    sheets: [{ name: 'Data', headers: ['Word'], rows: [['Привет']] }],
+  });
+  const xlsxEdited = await editOfficeDocument({
+    bytes: xlsx.bytes,
+    fileName: 'fonts.xlsx',
+    operations: [
+      { op: 'set_cell', sheet: 'Data', cell: 'A2', value: 'Привет', font_family: 'Roboto', font_size: 14, bold: true },
+    ],
+  });
+  const xlsxZip = await JSZip.loadAsync(xlsxEdited.bytes);
+  const stylesXml = await xlsxZip.file('xl/styles.xml')!.async('string');
+  assert.match(stylesXml, /<name val="Roboto"\/>/);
+  assert.match(stylesXml, /<sz val="14"\/>/);
+
+  const pptx = await generateOfficeDocument({
+    format: 'pptx',
+    fileName: 'fonts.pptx',
+    slides: [{ title: 'Заголовок', bullets: ['Пункт 1'] }],
+  });
+  const pptxEdited = await editOfficeDocument({
+    bytes: pptx.bytes,
+    fileName: 'fonts.pptx',
+    operations: [
+      { op: 'style_text', slide: 1, find: 'Заголовок', font_family: 'Roboto', bold: false, color: 'red' },
+    ],
+  });
+  const pptxZip = await JSZip.loadAsync(pptxEdited.bytes);
+  const slide1Xml = await pptxZip.file('ppt/slides/slide1.xml')!.async('string');
+  assert.match(slide1Xml, /<a:latin typeface="Roboto"\/>/);
+  assert.match(slide1Xml, /b="0"/);
+  assert.match(slide1Xml, /<a:srgbClr val="DC2626"\/>/);
+});
+
+test('findChatEditableAttachment matches filenames with unexpanded template variables', async () => {
+  const { findChatEditableAttachment } = await import('./officeToolRunner');
+  const found = findChatEditableAttachment(
+    [
+      {
+        attachments: [
+          {
+            id: 'tpl-1',
+            name: 'Миша Ник основной шаблон 29.12.2026 10_58_12.docx',
+            sizeBytes: 1234,
+            kind: 'document',
+            mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          },
+        ],
+      },
+    ],
+    {
+      fileName: 'Миша Ник основной шаблон {{date.now_df(d_.m_.Y H__i__s)}}.docx',
+    },
+  );
+  assert.equal(found?.id, 'tpl-1');
+});
+
+test('PPTX extractDocumentContent follows presentation.xml slide order', async () => {
+  const gen = await generateOfficeDocument({
+    format: 'pptx',
+    fileName: 'order.pptx',
+    slides: [
+      { title: 'Первый', bullets: ['A'] },
+      { title: 'Второй', bullets: ['B'] },
+    ],
+  });
+  // Reverse slide order inside ppt/presentation.xml without renaming slide files
+  const zip = await JSZip.loadAsync(gen.bytes);
+  let presXml = await zip.file('ppt/presentation.xml')!.async('string');
+  const sldIds = presXml.match(/<p:sldId\b[^>]*\/>/g) ?? [];
+  assert.equal(sldIds.length, 2);
+  presXml = presXml.replace(/<p:sldIdLst>[\s\S]*?<\/p:sldIdLst>/, `<p:sldIdLst>${sldIds[1]}${sldIds[0]}</p:sldIdLst>`);
+  zip.file('ppt/presentation.xml', presXml);
+  const reorderedBytes = await zip.generateAsync({ type: 'uint8array' });
+
+  const read = await extractDocumentContent(reorderedBytes, 'order.pptx');
+  assert.ok(read.text.indexOf('Второй') < read.text.indexOf('Первый'));
+});
+
+

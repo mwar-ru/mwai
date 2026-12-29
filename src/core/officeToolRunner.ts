@@ -22,8 +22,8 @@ export function buildChatOfficeToolPromptLine(hasLinkedProject = false): string 
     : '';
   return [
     `Доступны встроенные инструменты для офисных файлов (используй только когда пользователь просит создать, отредактировать или экспортировать документ/таблицу/презентацию/PDF):`,
-    `- Создание нового файла: <tool_call>{"name": "generate_document", "args": {"format": "docx|xlsx|pptx|pdf|csv", "file_name": "report.docx", "title": "Заголовок", "markdown": "текст/таблицы в Markdown (поддерживается цвет и выделение: <span style=\\"color:red\\">...</span>, **жирный**, *курсив*, <mark>...</mark>)", "sheets": [{"name": "Лист 1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]}}</tool_call>`,
-    `- Точечное редактирование существующего файла в чате (DOCX, XLSX, PPTX, ODT, ODS, ODP, CSV/TSV — сохраняет исходные стили, таблицы, формулы и макет, не переписывая с нуля): <tool_call>{"name": "edit_document", "args": {"file_name": "имя_файла.docx (опц., по умолчанию последний офисный файл в чате)", "output_file_name": "опц. новое имя", "operations": [{"op": "style_text", "find": "строка", "color": "red", "bold": true}, {"op": "replace_text", "find": "старый", "replace": "новый"}, {"op": "set_table_cell", "table_index": 0, "row": 1, "col": 0, "value": "..."}, {"op": "style_table_cell", "table_index": 0, "row": 1, "col": 0, "color": "red", "background": "#FEE2E2"}, {"op": "append_paragraph", "text": "..."}, {"op": "set_cell", "sheet": "Лист1", "cell": "B2", "value": 42, "color": "red", "bold": true}, {"op": "append_row", "sheet": "Лист1", "values": [...]}, {"op": "set_slide_title", "slide": 1, "title": "..."}]}}</tool_call> — для выделения цветом/жирным/фоном в существующем файле используй "style_text" / "format_paragraph" / "style_table_cell" или цвет в "set_cell"; при создании/добавлении текста HTML-теги <span style="color:..."> преобразуются в нативное форматирование Word/PDF (не вставляются сырым текстом).`,
+    `- Создание нового файла: <tool_call>{"name": "generate_document", "args": {"format": "docx|xlsx|pptx|pdf|csv", "file_name": "report.docx", "title": "Заголовок", "markdown": "текст/таблицы в Markdown (поддерживается цвет, шрифт и выделение: <span style=\\"color:red; font-family:Roboto\\">...</span>, **жирный**, *курсив*, <mark>...</mark>)", "sheets": [{"name": "Лист 1", "headers": [...], "rows": [...]}], "slides": [{"title": "...", "bullets": [...], "notes": "..."}]}}</tool_call>`,
+    `- Точечное редактирование существующего файла в чате (DOCX, XLSX, PPTX, ODT, ODS, ODP, CSV/TSV — сохраняет стили всех соседних фрагментов, переносы, табы, ссылки, таблицы, формулы и макет; нумерация paragraph_index, table_index, row, col, slide и occurrence начинается с 1): <tool_call>{"name": "edit_document", "args": {"file_name": "имя_файла.docx (опц., по умолчанию последний офисный файл в чате)", "output_file_name": "опц. новое имя", "operations": [{"op": "style_text", "find": "фрагмент", "match": "опц. фильтр абзаца", "paragraph_index": 1, "occurrence": 1, "word_boundary": true, "color": "red", "background": "#FF0000", "clear_background": false, "bold": true, "italic": false, "underline": false, "strike": false, "font_family": "Roboto", "font_size": 12}, {"op": "replace_text", "find": "старый", "replace": "новый", "occurrence": 1}, {"op": "set_table_cell", "table_index": 1, "row": 2, "col": 1, "value": "..."}, {"op": "style_table_cell", "table_index": 1, "row": 2, "col": 1, "color": "red", "background": "#FEE2E2"}, {"op": "append_paragraph", "text": "..."}, {"op": "set_cell", "sheet": "Лист1", "cell": "B2", "value": 42, "color": "red", "bold": true, "font_family": "Roboto"}, {"op": "append_row", "sheet": "Лист1", "values": [...]}, {"op": "set_slide_title", "slide": 1, "title": "..."}]}}</tool_call> — для выделения цветом/фоном/шрифтом/жирным в существующем файле используй "style_text" / "format_paragraph" / "style_table_cell" или цвет/шрифт в "set_cell"; чтобы снять стиль, передавай явные false (bold: false, italic: false, clear_background: true); при создании нескольких правок в одном абзаце лучше передавать все операции в одном вызове "edit_document". Для одного конкретного вхождения указывай "occurrence": 1 (или -1 для последнего) и/или "match": "уникальный кусок абзаца".`,
   ].join('\n') + projectHint;
 }
 
@@ -94,11 +94,14 @@ export async function executeOfficeReadDocumentTool(params: {
         ? params.args.max_rows
         : 250;
 
+    const includeStructure = Boolean(params.args?.include_structure ?? params.args?.includeStructure);
+
     const extracted = await extractDocumentContent(bytes, relPath, {
       pages,
       sheet,
       maxChars,
       maxRowsPerSheet: maxRows,
+      includeStructure,
     });
     const sizeNote = formatAttachmentSize(loaded.sizeBytes ?? bytes.byteLength);
     return {
@@ -261,6 +264,19 @@ export function findChatEditableAttachment(
         (a.diskPath && a.diskPath.toLowerCase().endsWith(baseTarget)),
     );
     if (partial) return partial;
+    // Handle filenames containing unexpanded template variables like "report {{date.now_df(...)}}.docx"
+    if (baseTarget.includes('{{')) {
+      const prefix = baseTarget.slice(0, baseTarget.indexOf('{{')).trim();
+      const extMatch = baseTarget.match(/(\.[a-z0-9]{2,5})$/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : '';
+      if (prefix.length >= 3) {
+        const byPrefix = all.find((a) => {
+          const lower = a.name.toLowerCase();
+          return lower.startsWith(prefix) && (!ext || lower.endsWith(ext));
+        });
+        if (byPrefix) return byPrefix;
+      }
+    }
   }
 
   return all.find((a) => EDITABLE_OFFICE_EXT_RE.test(a.name)) ?? null;

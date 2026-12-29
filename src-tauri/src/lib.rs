@@ -2055,6 +2055,30 @@ fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
     updater::open_external_url(&app, &url)
 }
 
+#[cfg(target_os = "windows")]
+fn normalize_windows_explorer_path(path: &std::path::Path) -> String {
+    let raw = path
+        .canonicalize()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string_lossy().to_string())
+        .replace('/', "\\");
+    let stripped = if let Some(rest) = raw.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        raw
+    };
+    let trimmed = stripped.trim_end_matches('\\');
+    if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{trimmed}\\")
+    } else if trimmed.is_empty() {
+        stripped
+    } else {
+        trimmed.to_string()
+    }
+}
+
 #[tauri::command]
 fn open_path_in_system(app: AppHandle, path: String) -> Result<(), String> {
     let trimmed = path.trim();
@@ -2072,10 +2096,10 @@ fn open_path_in_system(app: AppHandle, path: String) -> Result<(), String> {
         {
             use std::os::windows::process::CommandExt;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let win_path = trimmed.replace('/', "\\");
+            let win_path = normalize_windows_explorer_path(target);
             if target.is_dir() {
                 std::process::Command::new("explorer.exe")
-                    .arg(&win_path)
+                    .raw_arg(format!("\"{win_path}\""))
                     .stdin(std::process::Stdio::null())
                     .spawn()
                     .map_err(|e| format!("Не удалось открыть папку в проводнике: {e}"))?;
@@ -2130,13 +2154,16 @@ fn reveal_in_file_manager(path: String) -> Result<(), String> {
         }
         #[cfg(target_os = "windows")]
         {
-            let win_path = trimmed.replace('/', "\\");
+            use std::os::windows::process::CommandExt;
+            let win_path = normalize_windows_explorer_path(target);
             let mut cmd = std::process::Command::new("explorer.exe");
             cmd.stdin(std::process::Stdio::null());
+            // Pass /select,"<path>" via raw_arg so Rust does NOT wrap the entire /select,...
+            // argument in outer quotes (which causes explorer.exe to fall back to Documents).
             if target.is_file() {
-                cmd.arg(format!("/select,{win_path}"));
+                cmd.raw_arg(format!("/select,\"{win_path}\""));
             } else {
-                cmd.arg(&win_path);
+                cmd.raw_arg(format!("\"{win_path}\""));
             }
             cmd.spawn()
                 .map_err(|e| format!("Не удалось открыть проводник: {e}"))?;
