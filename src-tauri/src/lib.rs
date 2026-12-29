@@ -2444,7 +2444,7 @@ async fn materialize_attachment_file(
                 custom_history_dir.as_deref(),
             )
         } else {
-            (guard.data_dir().join("media_cache").join("files"), None)
+            (guard.data_dir.join("media_cache").join("files"), None)
         }
     };
     tokio::task::spawn_blocking(move || {
