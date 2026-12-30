@@ -17,7 +17,7 @@ import type {
   TriggerEventKind,
 } from '../types/mwai';
 import { resolveSlashCommandAgentAccess } from './mcpSlash';
-import { mergeMcpRulesThreeWay, normalizeMcpRules } from './mcpRules';
+import { normalizeMcpRules } from './mcpRules';
 import {
   formatGitConnectionDisplayName,
   mergePortableGitConnections,
@@ -25,6 +25,35 @@ import {
 } from './gitConnections';
 import { compareSemver } from './updater';
 import { normalizeWatchAiAnalysisConfig } from './watchKnowledge';
+import {
+  alignThreeWayEntities,
+  applyGranularConflictResolution,
+  describeChannelDiff,
+  describeCommandDiff,
+  describeMcpDiff,
+  describePortableProjectDiff,
+  describeProviderDiff,
+  getCanonicalChannelKey,
+  getCanonicalMcpKey,
+  getCanonicalProjectIdentityKey,
+  getCanonicalProviderKey,
+  getCanonicalRuleKey,
+  normalizeGitConnectionForCompare,
+  normalizeGitConnectionMatchKey,
+  normalizeMcpServerForCompare,
+  normalizeNotificationChannelForCompare,
+  normalizePortableProjectForCompare,
+  normalizeProviderBaseUrl,
+  normalizeProviderForCompare,
+  normalizeRepoMatchKey,
+  normalizeRuleForCompareWithoutId,
+  normalizeRuleTextForSync,
+  normalizeSlashCommandForCompare,
+  normalizeTelegramConfigForCompare,
+  smartThreeWayMergeSections,
+  stableJson,
+  type SmartMergeDeps,
+} from './settingsSyncSmartMerge';
 
 export const POLLINATIONS_PROVIDER_ID = 'pollinations';
 export const POLLINATIONS_DEFAULT_MODEL = 'openai-fast';
@@ -318,15 +347,6 @@ export function extractProjectPlatformPaths(
   return merged;
 }
 
-function normalizeRepoMatchKey(repo?: string): string {
-  return (repo ?? '')
-    .trim()
-    .toLowerCase()
-    .replace(/^https?:\/\/[^/]+\//, '')
-    .replace(/\.git$/, '')
-    .replace(/\/+$/, '');
-}
-
 function normalizeWatchDeviceKey(name?: string | null): string {
   return (name ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
 }
@@ -464,15 +484,6 @@ export function partitionRemoteWatchDevices(
   return { allActive, live, stale };
 }
 
-function normalizePortableProjectForCompare(p: PortableProjectSyncEntry): Record<string, unknown> {
-  return {
-    ...p,
-    platformPaths: undefined,
-    watchDevices: undefined,
-    watchConfig: p.watchConfig ? stripPortableWatchConfig(p.watchConfig) : undefined,
-  };
-}
-
 function projectWatchDevicesDifferForDevice(
   a: PortableProjectSyncEntry | undefined,
   b: PortableProjectSyncEntry | undefined,
@@ -501,8 +512,9 @@ export function hasWatchPresenceDifference(
   const ap = a?.projects ?? [];
   const bp = b?.projects ?? [];
   const bById = new Map(bp.map((p) => [p.id, p]));
+  const bByCanonical = new Map(bp.map((p) => [getCanonicalProjectIdentityKey(p), p]));
   for (const proj of ap) {
-    const other = bById.get(proj.id);
+    const other = bById.get(proj.id) ?? bByCanonical.get(getCanonicalProjectIdentityKey(proj));
     if (deviceName) {
       if (projectWatchDevicesDifferForDevice(proj, other, deviceName)) return true;
     } else if (
@@ -849,13 +861,7 @@ export function selectBackupsToKeep<
   return sorted.filter((item) => keptPaths.has(item.path));
 }
 
-function stableJson(val: unknown): string {
-  try {
-    return JSON.stringify(val ?? null);
-  } catch {
-    return '';
-  }
-}
+
 
 /**
  * Computes a short, human-readable list of changed settings between two portable snapshots
@@ -1243,9 +1249,7 @@ export function stripSecretsFromSettings(
   return copy;
 }
 
-function normalizeProviderBaseUrl(baseUrl: string): string {
-  return baseUrl.trim().replace(/\/+$/, '').toLowerCase();
-}
+
 
 /**
  * Strips secrets, runtime status, per-device model lists, favorites, and (for local
@@ -2081,12 +2085,29 @@ export type SyncConflictSectionId =
   | 'rules'
   | 'projects';
 
+export type SyncConflictChoiceSide = 'local' | 'incoming';
+
+export interface SyncAutoMergedEntry {
+  sectionId: SyncConflictSectionId;
+  sectionTitle: string;
+  key: string;
+  label: string;
+  source: 'local' | 'incoming' | 'merged';
+  detail: string;
+}
+
+export interface SyncConflictResolutionChoices {
+  sectionChoices?: Partial<Record<SyncConflictSectionId, SyncConflictChoiceSide>>;
+  itemChoices?: Record<string, SyncConflictChoiceSide>;
+}
+
 export interface SyncConflictDiffEntry {
   key: string;
   label: string;
   kind: 'changed' | 'added_local' | 'added_incoming' | 'removed_local' | 'removed_incoming';
   localValue: string;
   incomingValue: string;
+  defaultChoice?: SyncConflictChoiceSide;
 }
 
 export interface SyncConflictItem {
@@ -2095,7 +2116,7 @@ export interface SyncConflictItem {
   localSummary: string;
   incomingSummary: string;
   diffs?: SyncConflictDiffEntry[];
-  defaultChoice: 'local' | 'incoming';
+  defaultChoice: SyncConflictChoiceSide;
 }
 
 export interface SyncConflictAnalysis {
@@ -2105,10 +2126,7 @@ export interface SyncConflictAnalysis {
   incomingDevice: string;
   incomingPlatform?: PlatformKind;
   items: SyncConflictItem[];
-}
-
-function normalizeRuleTextForSync(raw: string | undefined): string {
-  return (raw ?? '').replace(/\s+/g, ' ').trim();
+  autoMerged?: SyncAutoMergedEntry[];
 }
 
 function normalizeRuleForSyncCompare(rule: SelfLearningRule): Omit<SelfLearningRule, 'hitCount' | 'updatedAt'> {
@@ -2153,6 +2171,16 @@ function deduplicateSelfLearningRulesForSync(rules: SelfLearningRule[]): SelfLea
   return out;
 }
 
+function sortNormalizedByKey<T>(
+  items: readonly T[],
+  getKey: (item: T) => string,
+  normalize: (item: T) => Record<string, unknown>,
+): Array<[string, Record<string, unknown>]> {
+  return items
+    .map((item) => [getKey(item), normalize(item)] as [string, Record<string, unknown>])
+    .sort((a, b) => a[0].localeCompare(b[0]) || stableJson(a[1]).localeCompare(stableJson(b[1])));
+}
+
 function extractSectionValue(
   payload: Partial<PortableSettingsPayload> | null | undefined,
   id: SyncConflictSectionId,
@@ -2191,7 +2219,7 @@ function extractSectionValue(
         saveChatMediaToHistoryFolder: s.saveChatMediaToHistoryFolder,
         saveProjectMediaToHistoryFolder: s.saveProjectMediaToHistoryFolder,
         showReleaseNotesInFeed: s.showReleaseNotesInFeed !== false,
-        watchDigestTemplate: s.watchDigestTemplate,
+        watchDigestTemplate: s.watchDigestTemplate ?? '',
         watchAiAnalysis: normalizeWatchAiAnalysisConfig(s.watchAiAnalysis),
       };
     case 'git':
@@ -2200,21 +2228,29 @@ function extractSectionValue(
         gitAuthorEmail: s.gitAuthorEmail ?? '',
         gitService: s.gitService ?? 'github',
         gitServiceUrl: s.gitServiceUrl ?? '',
-        gitConnections: stripGitConnectionTokens(s.gitConnections),
+        gitConnections: sortNormalizedByKey(
+          stripGitConnectionTokens(s.gitConnections),
+          (c) => normalizeGitConnectionMatchKey(c) || c.id,
+          normalizeGitConnectionForCompare,
+        ),
       };
     case 'prompts':
       return s.promptTemplates ?? null;
     case 'telegram':
       return {
-        telegramConfig: s.telegramConfig
-          ? { ...s.telegramConfig, botToken: undefined, relayAuthToken: undefined }
-          : null,
-        notificationChannels: Array.isArray(s.notificationChannels)
-          ? s.notificationChannels.map((ch) => ({ ...ch, webhookAuthHeaderValue: undefined }))
-          : [],
+        telegramConfig: normalizeTelegramConfigForCompare(s.telegramConfig),
+        notificationChannels: sortNormalizedByKey(
+          Array.isArray(s.notificationChannels) ? s.notificationChannels : [],
+          getCanonicalChannelKey,
+          normalizeNotificationChannelForCompare,
+        ),
       };
     case 'providers':
-      return stripProviderSyncMetadata(payload?.providers ?? []);
+      return sortNormalizedByKey(
+        payload?.providers ?? [],
+        getCanonicalProviderKey,
+        normalizeProviderForCompare,
+      );
     case 'overrides':
       return {
         modelContextOverrides: filterPortableModelOverrides(
@@ -2234,13 +2270,29 @@ function extractSectionValue(
         ),
       };
     case 'mcp':
-      return stripSecretsFromMcp(payload?.mcpServers ?? []);
+      return sortNormalizedByKey(
+        stripSecretsFromMcp(payload?.mcpServers ?? []),
+        getCanonicalMcpKey,
+        normalizeMcpServerForCompare,
+      );
     case 'commands':
-      return payload?.slashCommands ?? [];
+      return sortNormalizedByKey(
+        payload?.slashCommands ?? [],
+        (c) => c.command.trim().toLowerCase(),
+        normalizeSlashCommandForCompare,
+      );
     case 'rules':
-      return (payload?.selfLearningRules ?? []).map(normalizeRuleForSyncCompare);
+      return sortNormalizedByKey(
+        payload?.selfLearningRules ?? [],
+        getCanonicalRuleKey,
+        normalizeRuleForCompareWithoutId,
+      );
     case 'projects':
-      return (payload?.projects ?? []).map(normalizePortableProjectForCompare);
+      return sortNormalizedByKey(
+        payload?.projects ?? [],
+        getCanonicalProjectIdentityKey,
+        normalizePortableProjectForCompare,
+      );
   }
 }
 
@@ -2600,8 +2652,8 @@ export function buildConflictSectionDiffs(input: {
       break;
     }
     case 'telegram': {
-      const ltg = ls.telegramConfig ? { ...ls.telegramConfig, botToken: undefined, relayAuthToken: undefined } : null;
-      const itg = is.telegramConfig ? { ...is.telegramConfig, botToken: undefined, relayAuthToken: undefined } : null;
+      const ltg = normalizeTelegramConfigForCompare(ls.telegramConfig);
+      const itg = normalizeTelegramConfigForCompare(is.telegramConfig);
       if (stableJson(ltg) !== stableJson(itg)) {
         const lObj = (ltg ?? {}) as Record<string, unknown>;
         const iObj = (itg ?? {}) as Record<string, unknown>;
@@ -2610,52 +2662,64 @@ export function buildConflictSectionDiffs(input: {
           pushFieldDiff(`tg.${k}`, `Telegram: ${k}`, lObj[k], iObj[k]);
         }
       }
-      const lChs = (ls.notificationChannels ?? []).map((c) => ({ ...c, webhookAuthHeaderValue: undefined }));
-      const iChs = (is.notificationChannels ?? []).map((c) => ({ ...c, webhookAuthHeaderValue: undefined }));
-      const lMap = new Map(lChs.map((c) => [c.id, c]));
-      const iMap = new Map(iChs.map((c) => [c.id, c]));
-      for (const id of new Set([...lMap.keys(), ...iMap.keys()])) {
-        const lc = lMap.get(id);
-        const ic = iMap.get(id);
+      const alignedChannels = alignThreeWayEntities({
+        baseItems: null,
+        localItems: ls.notificationChannels ?? [],
+        incomingItems: is.notificationChannels ?? [],
+        matchKeys: [(c) => c.id || '', (c) => getCanonicalChannelKey(c)],
+        canonicalKey: getCanonicalChannelKey,
+      });
+      for (const { key, local: lc, incoming: ic } of alignedChannels) {
         if (lc && !ic) {
           diffs.push({
-            key: `ch:${id}`,
-            label: `Канал уведомлений «${lc.name || id}»`,
+            key: `ch:${key}`,
+            label: `Канал уведомлений «${lc.name || key}»`,
             kind: 'added_local',
             localValue: `${lc.type} (${lc.enabled ? 'вкл' : 'выкл'})`,
             incomingValue: 'отсутствует в файле',
           });
         } else if (!lc && ic) {
           diffs.push({
-            key: `ch:${id}`,
-            label: `Канал уведомлений «${ic.name || id}»`,
+            key: `ch:${key}`,
+            label: `Канал уведомлений «${ic.name || key}»`,
             kind: 'added_incoming',
             localValue: 'отсутствует на устройстве',
             incomingValue: `${ic.type} (${ic.enabled ? 'вкл' : 'выкл'})`,
           });
-        } else if (lc && ic && stableJson(lc) !== stableJson(ic)) {
+        } else if (
+          lc &&
+          ic &&
+          stableJson(normalizeNotificationChannelForCompare(lc)) !==
+            stableJson(normalizeNotificationChannelForCompare(ic))
+        ) {
+          const desc = describeChannelDiff(lc, ic);
           diffs.push({
-            key: `ch:${id}`,
-            label: `Канал «${ic.name || lc.name || id}»`,
+            key: `ch:${key}`,
+            label: `Канал «${ic.name || lc.name || key}»`,
             kind: 'changed',
-            localValue: `${lc.type}, ${lc.enabled ? 'вкл' : 'выкл'}`,
-            incomingValue: `${ic.type}, ${ic.enabled ? 'вкл' : 'выкл'}`,
+            localValue: desc.localValue,
+            incomingValue: desc.incomingValue,
           });
         }
       }
       break;
     }
     case 'providers': {
-      const normKey = (p: ProviderConfig) => normalizeProviderBaseUrl(p.baseUrl || '') || p.id;
-      const normVal = (p: ProviderConfig) => stripProviderSyncMetadata([p])[0];
-      const lMap = new Map((input.localPayload?.providers ?? []).map((p) => [normKey(p), p]));
-      const iMap = new Map((input.incomingPayload?.providers ?? []).map((p) => [normKey(p), p]));
-      for (const k of new Set([...lMap.keys(), ...iMap.keys()])) {
-        const lp = lMap.get(k);
-        const ip = iMap.get(k);
+      const alignedProviders = alignThreeWayEntities<ProviderConfig>({
+        baseItems: null,
+        localItems: input.localPayload?.providers ?? [],
+        incomingItems: input.incomingPayload?.providers ?? [],
+        matchKeys: [
+          (p) => p.id || '',
+          (p) => normalizeProviderBaseUrl(p.baseUrl || ''),
+          (p) => (p.name ?? '').trim().toLowerCase(),
+        ],
+        canonicalKey: getCanonicalProviderKey,
+      });
+      for (const { key, local: lp, incoming: ip } of alignedProviders) {
         if (lp && !ip) {
           diffs.push({
-            key: k,
+            key,
             label: `Провайдер «${lp.name}»`,
             kind: 'added_local',
             localValue: `${lp.baseUrl} (${lp.isOnline ? 'облако' : 'локальный'})`,
@@ -2663,21 +2727,25 @@ export function buildConflictSectionDiffs(input: {
           });
         } else if (!lp && ip) {
           diffs.push({
-            key: k,
+            key,
             label: `Провайдер «${ip.name}»`,
             kind: 'added_incoming',
             localValue: 'отсутствует на устройстве',
             incomingValue: `${ip.baseUrl} (${ip.isOnline ? 'облако' : 'локальный'})`,
           });
-        } else if (lp && ip && stableJson(normVal(lp)) !== stableJson(normVal(ip))) {
-          const describeProv = (p: ProviderConfig) =>
-            `${p.name}, паралл.: ${p.allowParallel ? `да (${p.maxConcurrent})` : 'нет'}, таймаут ${p.timeoutSec}с${p.isOnline ? `, n_ctx ${p.contextLength}` : ''}`;
+        } else if (
+          lp &&
+          ip &&
+          stableJson(normalizeProviderForCompare(lp)) !==
+            stableJson(normalizeProviderForCompare(ip))
+        ) {
+          const desc = describeProviderDiff(lp, ip);
           diffs.push({
-            key: k,
+            key,
             label: `Провайдер «${ip.name || lp.name}»`,
             kind: 'changed',
-            localValue: describeProv(lp),
-            incomingValue: describeProv(ip),
+            localValue: desc.localValue,
+            incomingValue: desc.incomingValue,
           });
         }
       }
@@ -2702,16 +2770,21 @@ export function buildConflictSectionDiffs(input: {
       break;
     }
     case 'mcp': {
-      const keyOf = (s: McpServerConfig) => s.id || `${s.transport}:${(s.target || '').trim().toLowerCase()}`;
-      const normMcp = (s: McpServerConfig) => ({ ...s, authToken: undefined });
-      const lMap = new Map((input.localPayload?.mcpServers ?? []).map((s) => [keyOf(s), s]));
-      const iMap = new Map((input.incomingPayload?.mcpServers ?? []).map((s) => [keyOf(s), s]));
-      for (const k of new Set([...lMap.keys(), ...iMap.keys()])) {
-        const lsrv = lMap.get(k);
-        const isrv = iMap.get(k);
+      const alignedMcp = alignThreeWayEntities<McpServerConfig>({
+        baseItems: null,
+        localItems: stripSecretsFromMcp(input.localPayload?.mcpServers ?? []),
+        incomingItems: stripSecretsFromMcp(input.incomingPayload?.mcpServers ?? []),
+        matchKeys: [
+          (s) => s.id || '',
+          (s) => `${s.transport}:${(s.target || '').trim().toLowerCase()}`,
+          (s) => (s.name ?? '').trim().toLowerCase(),
+        ],
+        canonicalKey: getCanonicalMcpKey,
+      });
+      for (const { key, local: lsrv, incoming: isrv } of alignedMcp) {
         if (lsrv && !isrv) {
           diffs.push({
-            key: k,
+            key,
             label: `MCP «${lsrv.name || lsrv.target}»`,
             kind: 'added_local',
             localValue: `${lsrv.transport}: ${lsrv.target}`,
@@ -2719,21 +2792,25 @@ export function buildConflictSectionDiffs(input: {
           });
         } else if (!lsrv && isrv) {
           diffs.push({
-            key: k,
+            key,
             label: `MCP «${isrv.name || isrv.target}»`,
             kind: 'added_incoming',
             localValue: 'отсутствует на устройстве',
             incomingValue: `${isrv.transport}: ${isrv.target}`,
           });
-        } else if (lsrv && isrv && stableJson(normMcp(lsrv)) !== stableJson(normMcp(isrv))) {
-          const lRulesCount = Array.isArray(lsrv.rules) ? lsrv.rules.length : 0;
-          const iRulesCount = Array.isArray(isrv.rules) ? isrv.rules.length : 0;
+        } else if (
+          lsrv &&
+          isrv &&
+          stableJson(normalizeMcpServerForCompare(lsrv)) !==
+            stableJson(normalizeMcpServerForCompare(isrv))
+        ) {
+          const desc = describeMcpDiff(lsrv, isrv);
           diffs.push({
-            key: k,
+            key,
             label: `MCP «${isrv.name || lsrv.name}»`,
             kind: 'changed',
-            localValue: `${lsrv.enabled ? 'вкл' : 'выкл'} · ${lsrv.target}${lRulesCount > 0 ? ` · правил: ${lRulesCount}` : ''}`,
-            incomingValue: `${isrv.enabled ? 'вкл' : 'выкл'} · ${isrv.target}${iRulesCount > 0 ? ` · правил: ${iRulesCount}` : ''}`,
+            localValue: desc.localValue,
+            incomingValue: desc.incomingValue,
           });
         }
       }
@@ -2762,23 +2839,19 @@ export function buildConflictSectionDiffs(input: {
             localValue: 'отсутствует на устройстве',
             incomingValue: `${ic.description || 'без описания'}${ic.script ? ` · ${ic.script}` : ''}`,
           });
-        } else if (lc && ic && stableJson(lc) !== stableJson(ic)) {
-          const describeCmd = (c: SlashCommandConfig) => {
-            const access = resolveSlashCommandAgentAccess(c);
-            const accessLabel =
-              access === 'always'
-                ? 'инструмент всегда'
-                : access === 'ask'
-                  ? 'с разрешения'
-                  : 'вручную';
-            return `${c.description || '—'}${c.script ? ` · ${c.script}` : ''} (${c.executionMode || 'background'}, агент: ${accessLabel})`;
-          };
+        } else if (
+          lc &&
+          ic &&
+          stableJson(normalizeSlashCommandForCompare(lc)) !==
+            stableJson(normalizeSlashCommandForCompare(ic))
+        ) {
+          const desc = describeCommandDiff(lc, ic);
           diffs.push({
             key: k,
             label: `Команда ${ic.command || lc.command}`,
             kind: 'changed',
-            localValue: describeCmd(lc),
-            incomingValue: describeCmd(ic),
+            localValue: desc.localValue,
+            incomingValue: desc.incomingValue,
           });
         }
       }
@@ -2856,17 +2929,27 @@ export function buildConflictSectionDiffs(input: {
       break;
     }
     case 'projects': {
-      const keyOf = (p: PortableProjectSyncEntry) =>
-        p.id || normalizeRepoMatchKey(p.remoteRepo) || p.name.trim().toLowerCase();
-      const normProj = normalizePortableProjectForCompare;
-      const lMap = new Map((input.localPayload?.projects ?? []).map((p) => [keyOf(p), p]));
-      const iMap = new Map((input.incomingPayload?.projects ?? []).map((p) => [keyOf(p), p]));
-      for (const k of new Set([...lMap.keys(), ...iMap.keys()])) {
-        const lp = lMap.get(k);
-        const ip = iMap.get(k);
+      const alignedProjects = alignThreeWayEntities<PortableProjectSyncEntry>({
+        baseItems: null,
+        localItems: input.localPayload?.projects ?? [],
+        incomingItems: input.incomingPayload?.projects ?? [],
+        matchKeys: [
+          (p) => p.id || '',
+          (p) => {
+            const r = normalizeRepoMatchKey(p.remoteRepo);
+            return r ? `repo:${r}` : '';
+          },
+          (p) => {
+            const n = (p.name ?? '').trim().toLowerCase();
+            return n ? `name:${n}` : '';
+          },
+        ],
+        canonicalKey: getCanonicalProjectIdentityKey,
+      });
+      for (const { key, local: lp, incoming: ip } of alignedProjects) {
         if (lp && !ip) {
           diffs.push({
-            key: k,
+            key,
             label: `Проект «${lp.name}»`,
             kind: 'added_local',
             localValue: `${lp.policy}${lp.remoteRepo ? ` · ${lp.remoteRepo}` : ''}`,
@@ -2874,21 +2957,25 @@ export function buildConflictSectionDiffs(input: {
           });
         } else if (!lp && ip) {
           diffs.push({
-            key: k,
+            key,
             label: `Проект «${ip.name}»`,
             kind: 'added_incoming',
             localValue: 'отсутствует на устройстве',
             incomingValue: `${ip.policy}${ip.remoteRepo ? ` · ${ip.remoteRepo}` : ''}`,
           });
-        } else if (lp && ip && stableJson(normProj(lp)) !== stableJson(normProj(ip))) {
-          const describeProj = (p: PortableProjectSyncEntry) =>
-            `политика: ${p.policy}${p.trustedAutoRelease ? ', авто-релиз' : ''}${p.crossAccess?.isManagerMode ? ', менеджер проектов' : ''}${p.remoteRepo ? `, ${p.remoteRepo}` : ''}${p.description ? `, ${p.description}` : ''}`;
+        } else if (
+          lp &&
+          ip &&
+          stableJson(normalizePortableProjectForCompare(lp)) !==
+            stableJson(normalizePortableProjectForCompare(ip))
+        ) {
+          const desc = describePortableProjectDiff(lp, ip);
           diffs.push({
-            key: k,
+            key,
             label: `Проект «${ip.name || lp.name}»`,
             kind: 'changed',
-            localValue: describeProj(lp),
-            incomingValue: describeProj(ip),
+            localValue: desc.localValue,
+            incomingValue: desc.incomingValue,
           });
         }
       }
@@ -3015,154 +3102,40 @@ export function analyzeSyncConflict(input: {
  * (sections not in `choices` automatically take the incoming update since local didn't diverge on them).
  * Always preserves union of per-OS `platformPaths` and merges change history chronologically.
  */
+function createSmartMergeDeps(): SmartMergeDeps {
+  return {
+    filterPortableModelOverrides,
+    stripSecretsFromMcp,
+    stripPortableWatchConfig,
+    mergeWatchDevicesLists,
+    isIgnoredSeedProject: (p) =>
+      p.id === 'proj-docs-tool' ||
+      (p.id === 'proj-mwai' && p.platformPaths?.windows?.rootPath === 'C:\\Projects\\mwai'),
+    deduplicateRules: deduplicateSelfLearningRulesForSync,
+    summarizeSection: summarizeConflictSection,
+    mergePlatformPathsUnion,
+    mergeHistories: mergeSyncHistoriesChronologically,
+    defaultLocalContextLength: DEFAULT_LOCAL_PROVIDER_CONTEXT_LENGTH,
+    defaultLocalReasoningEfforts: DEFAULT_LOCAL_PROVIDER_REASONING_EFFORTS,
+  };
+}
+
+/**
+ * Merges `localPayload` and `incomingPayload` according to user's granular per-item
+ * (`itemChoices` keyed by `${sectionId}::${diffKey}`) and/or per-section (`choices`)
+ * conflict selections. When `preMergedPayload` is provided, every auto-merged
+ * non-conflicting field and entity is preserved intact!
+ * Always preserves union of per-OS `platformPaths`, `watchDevices`, and chronological history.
+ */
 export function resolveSyncConflictSelections(input: {
   localPayload: PortableSettingsPayload;
   incomingPayload: PortableSettingsPayload;
-  choices: Partial<Record<SyncConflictSectionId, 'local' | 'incoming'>>;
+  choices: Partial<Record<SyncConflictSectionId, SyncConflictChoiceSide>>;
+  itemChoices?: Record<string, SyncConflictChoiceSide>;
+  preMergedPayload?: PortableSettingsPayload | null;
   targetPlatform: PlatformKind;
 }): PortableSettingsPayload {
-  const pick = (id: SyncConflictSectionId): 'local' | 'incoming' =>
-    input.choices[id] ?? 'incoming';
-
-  const ls = input.localPayload.settings ?? {};
-  const is = input.incomingPayload.settings ?? {};
-  const mergedSettings: Partial<SettingsState> = { ...is };
-
-  if (pick('appearance') === 'local') {
-    Object.assign(mergedSettings, {
-      theme: ls.theme,
-      wallpaper: ls.wallpaper,
-      wallpaperSeed: ls.wallpaperSeed,
-      accentColor: ls.accentColor,
-      accentIntensity: ls.accentIntensity,
-      wallpaperIntensity: ls.wallpaperIntensity,
-      bubbleSurfaceMode: ls.bubbleSurfaceMode,
-      bubbleOpacity: ls.bubbleOpacity,
-      gradientEnabled: ls.gradientEnabled,
-      uiScaleLandscape: ls.uiScaleLandscape,
-      uiScalePortrait: ls.uiScalePortrait,
-    });
-  }
-  if (pick('agent') === 'local') {
-    Object.assign(mergedSettings, {
-      maxAgentSteps: ls.maxAgentSteps,
-      unlimitedAgentSteps: ls.unlimitedAgentSteps,
-      autonomousPlanExecution: ls.autonomousPlanExecution,
-      autonomousPlanDelaySec: ls.autonomousPlanDelaySec,
-      allowLocalShellTool: ls.allowLocalShellTool,
-      localShellToolMode: ls.localShellToolMode,
-      officeDocumentToolsEnabled: ls.officeDocumentToolsEnabled,
-      autoSelfLearn: ls.autoSelfLearn,
-      autoCompactThresholdPct: ls.autoCompactThresholdPct,
-      generationParams: ls.generationParams,
-      webSearchEnabled: ls.webSearchEnabled,
-      syncPlansToKnowledgeFolder: ls.syncPlansToKnowledgeFolder,
-      saveChatMediaToHistoryFolder: ls.saveChatMediaToHistoryFolder,
-      saveProjectMediaToHistoryFolder: ls.saveProjectMediaToHistoryFolder,
-      watchDigestTemplate: ls.watchDigestTemplate,
-      watchAiAnalysis: ls.watchAiAnalysis,
-    });
-  }
-  if (pick('git') === 'local') {
-    Object.assign(mergedSettings, {
-      gitAuthorName: ls.gitAuthorName,
-      gitAuthorEmail: ls.gitAuthorEmail,
-      gitService: ls.gitService,
-      gitServiceUrl: ls.gitServiceUrl,
-      gitConnections: ls.gitConnections,
-    });
-  }
-  if (pick('prompts') === 'local') {
-    mergedSettings.promptTemplates = ls.promptTemplates;
-  }
-  if (pick('telegram') === 'local') {
-    mergedSettings.telegramConfig = ls.telegramConfig;
-    mergedSettings.notificationChannels = ls.notificationChannels;
-  }
-  const chosenOverrideSource = pick('overrides') === 'local' ? ls : is;
-  mergedSettings.modelContextOverrides = filterPortableModelOverrides(
-    chosenOverrideSource.modelContextOverrides,
-    input.localPayload.providers,
-    input.incomingPayload.providers,
-  );
-  mergedSettings.modelReasoningOverrides = filterPortableModelOverrides(
-    chosenOverrideSource.modelReasoningOverrides,
-    input.localPayload.providers,
-    input.incomingPayload.providers,
-  );
-  mergedSettings.modelModalityOverrides = filterPortableModelOverrides(
-    chosenOverrideSource.modelModalityOverrides,
-    input.localPayload.providers,
-    input.incomingPayload.providers,
-  );
-
-  // Merge platformPaths without dropping any OS
-  const mergedPlatformPaths: Partial<Record<PlatformKind, PlatformPathsConfig>> = {
-    ...(input.incomingPayload.platformPaths ?? {}),
-    ...(input.localPayload.platformPaths ?? {}),
-  };
-  if (input.incomingPayload.platformPaths?.[input.targetPlatform] && !mergedPlatformPaths[input.targetPlatform]) {
-    mergedPlatformPaths[input.targetPlatform] = input.incomingPayload.platformPaths[input.targetPlatform];
-  }
-  mergedSettings.platformPaths = mergedPlatformPaths;
-
-  // Merge projects keeping per-OS platformPaths union from both sides
-  const chooseLocalProjects = pick('projects') === 'local';
-  const baseProjList = chooseLocalProjects
-    ? (input.localPayload.projects ?? input.incomingPayload.projects)
-    : (input.incomingPayload.projects ?? input.localPayload.projects);
-  const otherProjList = chooseLocalProjects
-    ? (input.incomingPayload.projects ?? [])
-    : (input.localPayload.projects ?? []);
-  const otherById = new Map(otherProjList.map((p) => [p.id, p]));
-  const mergedProjects = baseProjList?.map((p) => {
-    const other = otherById.get(p.id);
-    if (!other) return p;
-    const mergedDevices = mergeWatchDevicesLists(other.watchDevices, p.watchDevices);
-    return {
-      ...p,
-      platformPaths: {
-        ...(other.platformPaths ?? {}),
-        ...(p.platformPaths ?? {}),
-      },
-      ...(mergedDevices.length > 0 ? { watchDevices: mergedDevices } : {}),
-    };
-  });
-
-  // Merge changeHistory chronologically (deduped by id)
-  const historyMap = new Map<string, SettingsSyncHistoryEntry>();
-  for (const h of [
-    ...(input.localPayload.changeHistory ?? []),
-    ...(input.incomingPayload.changeHistory ?? []),
-  ]) {
-    if (h?.id && !historyMap.has(h.id)) historyMap.set(h.id, h);
-  }
-  const mergedHistory = Array.from(historyMap.values())
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
-    .slice(0, MAX_SETTINGS_SYNC_HISTORY);
-
-  return {
-    format: 'mwai-settings-v2',
-    exportedAt: input.incomingPayload.exportedAt || new Date().toISOString(),
-    appVersion: input.incomingPayload.appVersion || input.localPayload.appVersion,
-    sourcePlatform: input.incomingPayload.sourcePlatform,
-    exportedByDevice: input.incomingPayload.exportedByDevice,
-    platformPaths: mergedPlatformPaths,
-    changeHistory: mergedHistory,
-    settings: mergedSettings,
-    providers:
-      pick('providers') === 'local'
-        ? input.localPayload.providers
-        : mergeSyncedProviders(input.incomingPayload.providers, input.localPayload.providers),
-    mcpServers: pick('mcp') === 'local' ? input.localPayload.mcpServers : input.incomingPayload.mcpServers,
-    slashCommands:
-      pick('commands') === 'local' ? input.localPayload.slashCommands : input.incomingPayload.slashCommands,
-    selfLearningRules:
-      pick('rules') === 'local'
-        ? input.localPayload.selfLearningRules
-        : input.incomingPayload.selfLearningRules,
-    ...(mergedProjects ? { projects: mergedProjects } : {}),
-  };
+  return applyGranularConflictResolution(input, createSmartMergeDeps());
 }
 
 export interface SyncBaseSnapshot {
@@ -3471,6 +3444,7 @@ export interface ThreeWayMergeResult {
   needsWriteBackToDisk: boolean;
   incomingIsNewerAppVersion?: boolean;
   analysis: SyncConflictAnalysis;
+  autoMerged?: SyncAutoMergedEntry[];
   baseUsed: PortableSettingsPayload | null;
 }
 
@@ -3681,268 +3655,25 @@ export function threeWayMergePortablePayloads(input: {
     }
   }
 
-  // Concurrent edits on both sides (or offline edits before first sync): 3-way merge per scalar section & per collection item
-  const localMs = localUpdatedAt ? Date.parse(localUpdatedAt) : 0;
-  const incomingMs = Date.parse(incomingUpdatedAt) || 0;
-  const defaultNewerChoice: 'local' | 'incoming' = incomingMs >= localMs ? 'incoming' : 'local';
-
-  const conflictItems: SyncConflictItem[] = [];
-  const scalarSections: SyncConflictSectionId[] = [
-    'appearance',
-    'agent',
-    'git',
-    'prompts',
-    'telegram',
-    'overrides',
-  ];
-  const scalarChoices: Partial<Record<SyncConflictSectionId, 'local' | 'incoming'>> = {};
-
-  const allKnownProviders: ProviderConfig[] = [
-    ...(basePayload?.providers ?? []),
-    ...(input.localPayload.providers ?? []),
-    ...(input.incomingPayload.providers ?? []),
-  ];
-
-  const pushConflictItem = (id: SyncConflictSectionId) => {
-    const diffs = buildConflictSectionDiffs({
-      id,
+  // Concurrent edits on both sides (or offline edits before first sync):
+  // Smart field-level & entity-level 3-way merge across all 11 sections.
+  const smartRes = smartThreeWayMergeSections(
+    {
+      basePayload: hasBase ? basePayload : null,
       localPayload: input.localPayload,
       incomingPayload: input.incomingPayload,
-      basePayload,
-      allKnownProviders,
-    });
-    conflictItems.push({
-      id,
-      title: CONFLICT_SECTION_TITLES[id],
-      localSummary: summarizeConflictSection(input.localPayload, id),
-      incomingSummary: summarizeConflictSection(input.incomingPayload, id),
-      ...(diffs.length > 0 ? { diffs } : {}),
-      defaultChoice: defaultNewerChoice,
-    });
-  };
-
-  for (const id of scalarSections) {
-    const lVal = stableJson(extractSectionValue(input.localPayload, id, allKnownProviders));
-    const rVal = stableJson(extractSectionValue(input.incomingPayload, id, allKnownProviders));
-    if (lVal === rVal) {
-      scalarChoices[id] = 'incoming';
-      continue;
-    }
-    if (hasBase) {
-      const bVal = stableJson(extractSectionValue(basePayload, id, allKnownProviders));
-      const localChanged = lVal !== bVal;
-      const incomingChanged = rVal !== bVal;
-      if (localChanged && !incomingChanged) {
-        scalarChoices[id] = 'local';
-        continue;
-      }
-      if (!localChanged && incomingChanged) {
-        scalarChoices[id] = 'incoming';
-        continue;
-      }
-    }
-    // Both changed differently (or diverged with no common base and explicit localUpdatedAt)
-    scalarChoices[id] = defaultNewerChoice;
-    pushConflictItem(id);
-  }
-
-  // Item-level 3-way merge for collections
-  const mergedCommands = threeWayMergeKeyedItems<SlashCommandConfig>({
-    baseItems: hasBase ? (basePayload?.slashCommands ?? []) : null,
-    localItems: input.localPayload.slashCommands ?? [],
-    incomingItems: input.incomingPayload.slashCommands ?? [],
-    getKey: (c) => c.command.trim().toLowerCase(),
-  });
-  if (mergedCommands.hasConflict) {
-    pushConflictItem('commands');
-  }
-
-  const mergedMcp = threeWayMergeKeyedItems<McpServerConfig>({
-    baseItems: hasBase ? stripSecretsFromMcp(basePayload?.mcpServers ?? []) : null,
-    localItems: stripSecretsFromMcp(input.localPayload.mcpServers ?? []),
-    incomingItems: stripSecretsFromMcp(input.incomingPayload.mcpServers ?? []),
-    getKey: (s) => s.id || `${s.transport}:${(s.target || '').trim().toLowerCase()}`,
-    autoResolveConflict: ({ base, local, incoming }) => {
-      if (!local || !incoming) return { handled: false };
-      const stripMeta = (s: McpServerConfig) => ({ ...s, authToken: undefined, rules: undefined });
-      const lMeta = stableJson(stripMeta(local));
-      const iMeta = stableJson(stripMeta(incoming));
-      const bMeta = base ? stableJson(stripMeta(base)) : null;
-
-      let chosenMeta: McpServerConfig | null = null;
-      if (lMeta === iMeta) {
-        chosenMeta = defaultNewerChoice === 'incoming' ? incoming : local;
-      } else if (bMeta !== null && lMeta === bMeta) {
-        chosenMeta = incoming;
-      } else if (bMeta !== null && iMeta === bMeta) {
-        chosenMeta = local;
-      }
-      if (!chosenMeta) return { handled: false };
-
-      const mergedRules = mergeMcpRulesThreeWay({
-        baseRules: base ? normalizeMcpRules(base.rules) : null,
-        localRules: normalizeMcpRules(local.rules),
-        incomingRules: normalizeMcpRules(incoming.rules),
-        defaultNewerChoice,
-      });
-      if (mergedRules.hasConflict) return { handled: false };
-
-      return {
-        handled: true,
-        resolved: {
-          ...chosenMeta,
-          ...(mergedRules.rules.length > 0 ? { rules: mergedRules.rules } : { rules: undefined }),
-        },
-      };
+      localUpdatedAt,
+      incomingUpdatedAt,
+      targetPlatform: input.targetPlatform,
     },
-  });
-  if (mergedMcp.hasConflict) {
-    pushConflictItem('mcp');
-  }
+    createSmartMergeDeps(),
+  );
 
-  const mergedRulesRaw = threeWayMergeKeyedItems<SelfLearningRule>({
-    baseItems: hasBase ? (basePayload?.selfLearningRules ?? []) : null,
-    localItems: input.localPayload.selfLearningRules ?? [],
-    incomingItems: input.incomingPayload.selfLearningRules ?? [],
-    getKey: (r) => r.id,
-    normalizeForCompare: normalizeRuleForSyncCompare,
-    mergeTwo: (preferred, secondary) => {
-      const prefTs = Date.parse(preferred.updatedAt || '') || 0;
-      const secTs = Date.parse(secondary.updatedAt || '') || 0;
-      return {
-        ...preferred,
-        hitCount: Math.max(preferred.hitCount ?? 1, secondary.hitCount ?? 1),
-        updatedAt: prefTs >= secTs ? preferred.updatedAt : secondary.updatedAt,
-      };
-    },
-    autoResolveConflict: ({ local, incoming }) => {
-      const lAuto = local ? local.source === 'auto' && !local.pinned : true;
-      const rAuto = incoming ? incoming.source === 'auto' && !incoming.pinned : true;
-      if (!lAuto || !rAuto) return { handled: false };
-      if (local && incoming) {
-        const lTs = Date.parse(local.updatedAt || '') || localMs;
-        const rTs = Date.parse(incoming.updatedAt || '') || incomingMs;
-        const preferIncoming = rTs !== lTs ? rTs > lTs : defaultNewerChoice === 'incoming';
-        const chosen = preferIncoming ? incoming : local;
-        return {
-          handled: true,
-          resolved: {
-            ...chosen,
-            hitCount: Math.max(local.hitCount ?? 1, incoming.hitCount ?? 1),
-          },
-        };
-      }
-      if (local && !incoming) {
-        // Evicted/removed on incoming (e.g. auto-rule 30-item cap); prefer fresher side
-        return {
-          handled: true,
-          resolved: defaultNewerChoice === 'incoming' ? undefined : local,
-        };
-      }
-      if (incoming && !local) {
-        return {
-          handled: true,
-          resolved: defaultNewerChoice === 'incoming' ? incoming : undefined,
-        };
-      }
-      return { handled: false };
-    },
-  });
-  const mergedRulesItems = deduplicateSelfLearningRulesForSync(mergedRulesRaw.items);
-  if (mergedRulesRaw.hasConflict) {
-    pushConflictItem('rules');
-  }
-
-  const getProjKey = (p: PortableProjectSyncEntry): string =>
-    p.id || normalizeRepoMatchKey(p.remoteRepo) || p.name.trim().toLowerCase();
-  const mergedProjectsRes = threeWayMergeKeyedItems<PortableProjectSyncEntry>({
-    baseItems: hasBase ? (basePayload?.projects ?? []) : null,
-    localItems: input.localPayload.projects ?? [],
-    incomingItems: input.incomingPayload.projects ?? [],
-    getKey: getProjKey,
-    normalizeForCompare: normalizePortableProjectForCompare,
-    mergeTwo: mergeTwoProjectsPreservingPaths,
-    isIgnoredSeed: (p) =>
-      p.id === 'proj-docs-tool' ||
-      (p.id === 'proj-mwai' && p.platformPaths?.windows?.rootPath === 'C:\\Projects\\mwai'),
-  });
-  if (mergedProjectsRes.hasConflict) {
-    pushConflictItem('projects');
-  }
-
-  const getProvKey = (p: ProviderConfig): string =>
-    normalizeProviderBaseUrl(p.baseUrl || '') || p.id;
-  const localProvidersByKey = new Map<string, ProviderConfig>();
-  for (const lp of input.localPayload.providers ?? []) {
-    const k = getProvKey(lp);
-    if (k) localProvidersByKey.set(k, lp);
-  }
-  const mergedProvidersRes = threeWayMergeKeyedItems<ProviderConfig>({
-    baseItems: hasBase ? (basePayload?.providers ?? []) : null,
-    localItems: input.localPayload.providers ?? [],
-    incomingItems: input.incomingPayload.providers ?? [],
-    getKey: getProvKey,
-    normalizeForCompare: (p) => ({
-      ...p,
-      id: undefined,
-      apiKeyMasked: undefined,
-      models: undefined,
-      favoriteModels: undefined,
-      status: undefined,
-      contextLength: p.isOnline ? p.contextLength : undefined,
-      reasoningEfforts: p.isOnline ? p.reasoningEfforts : undefined,
-    }),
-    mergeTwo: (preferred, secondary) => {
-      const localMatch =
-        localProvidersByKey.get(getProvKey(preferred)) ??
-        localProvidersByKey.get(getProvKey(secondary));
-      const isLocalProv = !(localMatch?.isOnline ?? preferred.isOnline);
-      return {
-        ...preferred,
-        id: localMatch?.id || secondary.id || preferred.id,
-        apiKeyMasked: localMatch?.apiKeyMasked,
-        models: localMatch
-          ? localMatch.models
-          : preferred.isOnline
-            ? preferred.models
-            : [],
-        favoriteModels: localMatch?.favoriteModels ?? [],
-        status: localMatch?.status ?? preferred.status,
-        ...(isLocalProv
-          ? {
-              contextLength:
-                localMatch?.contextLength ?? DEFAULT_LOCAL_PROVIDER_CONTEXT_LENGTH,
-              reasoningEfforts:
-                localMatch?.reasoningEfforts ?? [...DEFAULT_LOCAL_PROVIDER_REASONING_EFFORTS],
-            }
-          : {}),
-      };
-    },
-  });
-  if (mergedProvidersRes.hasConflict) {
-    pushConflictItem('providers');
-  }
-
-  // Build base merged payload using scalar choices + item-merged collections
-  const resolvedBase = resolveSyncConflictSelections({
-    localPayload: input.localPayload,
-    incomingPayload: input.incomingPayload,
-    choices: scalarChoices,
-    targetPlatform: input.targetPlatform,
-  });
-  const mergedPayload: PortableSettingsPayload = {
-    ...resolvedBase,
-    providers: mergedProvidersRes.items,
-    mcpServers: mergedMcp.items,
-    slashCommands: mergedCommands.items,
-    selfLearningRules: mergedRulesItems,
-    projects: mergedProjectsRes.items,
-  };
-
+  const mergedPayload = smartRes.mergedPayload;
   const needsApplyLocally = !haveSamePortableContent(mergedPayload, input.localPayload);
   const needsWriteBackToDisk = !haveSamePortableContent(mergedPayload, input.incomingPayload);
 
-  if (conflictItems.length > 0) {
+  if (smartRes.conflictItems.length > 0) {
     return {
       status: 'conflict',
       mergedPayload,
@@ -3954,8 +3685,10 @@ export function threeWayMergePortablePayloads(input: {
         incomingUpdatedAt,
         incomingDevice,
         incomingPlatform: input.incomingPayload.sourcePlatform,
-        items: conflictItems,
+        items: smartRes.conflictItems,
+        ...(smartRes.autoMerged.length > 0 ? { autoMerged: smartRes.autoMerged } : {}),
       },
+      ...(smartRes.autoMerged.length > 0 ? { autoMerged: smartRes.autoMerged } : {}),
       baseUsed: basePayload,
     };
   }
@@ -3965,7 +3698,11 @@ export function threeWayMergePortablePayloads(input: {
     mergedPayload,
     needsApplyLocally,
     needsWriteBackToDisk,
-    analysis: emptyAnalysis,
+    analysis: {
+      ...emptyAnalysis,
+      ...(smartRes.autoMerged.length > 0 ? { autoMerged: smartRes.autoMerged } : {}),
+    },
+    ...(smartRes.autoMerged.length > 0 ? { autoMerged: smartRes.autoMerged } : {}),
     baseUsed: basePayload,
   };
 }
@@ -3974,8 +3711,19 @@ export type SyncWriteGuardAction =
   | { action: 'write'; reason: string }
   | { action: 'noop'; reason: string }
   | { action: 'pull_only'; reason: string; blockedByNewerAppVersion?: boolean }
-  | { action: 'merge_and_write'; mergedJson: string; reason: string; isPureWatchPresenceUpdate?: boolean }
-  | { action: 'conflict'; analysis: SyncConflictAnalysis; reason: string };
+  | {
+      action: 'merge_and_write';
+      mergedJson: string;
+      reason: string;
+      isPureWatchPresenceUpdate?: boolean;
+      autoMerged?: SyncAutoMergedEntry[];
+    }
+  | {
+      action: 'conflict';
+      analysis: SyncConflictAnalysis;
+      preMergedPayload?: PortableSettingsPayload;
+      reason: string;
+    };
 
 /**
  * Decides whether a pending write to the shared sync file (`mwai-settings.json`) is safe:
@@ -4010,8 +3758,11 @@ export function analyzeSyncWriteGuard(input: {
   if (haveSamePortableContent(input.localPayload, input.diskPayload)) {
     if (hasWatchPresenceDifference(input.localPayload, input.diskPayload, input.currentDeviceName)) {
       const diskById = new Map((input.diskPayload.projects ?? []).map((p) => [p.id, p]));
+      const diskByCanonical = new Map(
+        (input.diskPayload.projects ?? []).map((p) => [getCanonicalProjectIdentityKey(p), p]),
+      );
       const mergedProjects = (input.localPayload.projects ?? []).map((lp) => {
-        const dp = diskById.get(lp.id);
+        const dp = diskById.get(lp.id) ?? diskByCanonical.get(getCanonicalProjectIdentityKey(lp));
         if (!dp) return lp;
         const mergedDevices = mergeWatchDevicesLists(dp.watchDevices, lp.watchDevices);
         return {
@@ -4059,6 +3810,7 @@ export function analyzeSyncWriteGuard(input: {
     return {
       action: 'conflict',
       analysis: mergeRes.analysis,
+      preMergedPayload: mergeRes.mergedPayload,
       reason: 'Файл на диске и локальные настройки изменились по одним и тем же полям — требуется выбор в окне сверки.',
     };
   }
@@ -4073,7 +3825,8 @@ export function analyzeSyncWriteGuard(input: {
   return {
     action: 'merge_and_write',
     mergedJson: JSON.stringify(mergeRes.mergedPayload),
-    reason: 'Выполнено 3-стороннее объединение изменений с диска и локальных правок без потери данных.',
+    reason: 'Выполнено умное 3-стороннее объединение изменений с диска и локальных правок без потери данных.',
+    ...(mergeRes.autoMerged?.length ? { autoMerged: mergeRes.autoMerged } : {}),
   };
 }
 

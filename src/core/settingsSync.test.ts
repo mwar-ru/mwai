@@ -20,6 +20,7 @@ import {
   parseAndMergePortableSettings,
   resolveSyncConflictSelections,
   threeWayMergePortablePayloads,
+  type PortableSettingsPayload,
   type SyncBaseSnapshot,
 } from './settingsSync';
 import { SEED_PROJECTS, SEED_SETTINGS } from '../data/seedData';
@@ -2212,4 +2213,455 @@ test('watchAiAnalysis and officeDocumentToolsEnabled normalize defaults in sync 
   assert.ok(realDiffs.some((d) => d.key === 'watchAiAnalysis.recentLocalModelWindowSec' && d.localValue === '300' && d.incomingValue === '600'));
   assert.ok(realDiffs.some((d) => d.key === 'watchAiAnalysis.events.ci_passed' && d.label.includes('Успех CI')));
 });
+
+test('v0.8.17: eliminates phantom diffs from JSON key order, omitted project defaults, git verifiedAt, and array ordering', () => {
+  const projA_Device1 = {
+    id: 'proj-mwtasky',
+    name: 'mwTasky',
+    policy: 'auto' as const,
+    remoteRepo: 'mwar-ru/mwTasky',
+    description: '',
+    trustedAutoRelease: false,
+    referenceFolders: [],
+    watchConfig: {
+      intervalSec: 300,
+      watchCi: true,
+      watchGit: true,
+      watchFiles: false,
+      autoUpdateDigest: true,
+      // legacy omitted booleans that default to true/false in createDefaultWatchConfig()
+    },
+    permissions: {
+      githubRead: 'allow' as const,
+      githubWrite: 'ask' as const,
+      gitLocalWrite: 'ask' as const,
+      localBuildAndTest: 'ask' as const,
+      shellCommands: 'ask' as const,
+      installDependencies: 'ask' as const,
+    },
+    platformPaths: { windows: { rootPath: 'C:\\Code\\mwTasky' } },
+  };
+  const projA_Device2 = {
+    // Reordered keys + explicit defaults + different id on another PC!
+    remoteRepo: 'https://github.com/mwar-ru/mwTasky.git',
+    name: 'mwTasky',
+    id: 'proj-device2-mwtasky',
+    policy: 'auto' as const,
+    watchConfig: {
+      autoUpdateDigest: true,
+      watchFiles: false,
+      watchGit: true,
+      watchCi: true,
+      intervalSec: 300,
+      watchReleases: true,
+      showReleaseNotesInFeed: true,
+      mergeReleaseWithCi: true,
+      autoRerunTransientCiFailures: false,
+    },
+    crossAccess: {
+      isManagerMode: false,
+      projectsScope: 'all' as const,
+      projectsMode: 'read' as const,
+      remoteReposEnabled: true,
+      remoteReposScope: 'all' as const,
+      remoteReposMode: 'read' as const,
+    },
+    sandboxConfig: {
+      runtime: 'auto' as const,
+      image: 'node:22-bookworm-slim',
+      mountMode: 'overlay_ephemeral' as const,
+      ephemeralDirs: ['node_modules', '.venv', 'target', '__pycache__', '.pytest_cache', 'dist', 'build'],
+      setupCommand: '',
+      networkDisabled: false,
+    },
+    platformPaths: { linux: { rootPath: '/home/user/mwTasky' } },
+  };
+  const projB = {
+    id: 'proj-mwai',
+    name: 'mwai',
+    policy: 'auto' as const,
+    remoteRepo: 'mwar-ru/mwai',
+  };
+
+  const payload1 = {
+    format: 'mwai-settings-v2' as const,
+    exportedAt: '2026-12-29T20:39:00.000Z',
+    appVersion: '0.8.17',
+    sourcePlatform: 'windows' as const,
+    exportedByDevice: 'PC-A',
+    settings: {
+      ...SEED_SETTINGS,
+      gitConnections: [
+        {
+          id: 'gh-1',
+          service: 'github' as const,
+          label: 'GitHub',
+          url: 'https://github.com',
+          owner: 'mwar-ru',
+          isDefault: true,
+          verifiedAt: '2026-12-29T10:00:00.000Z',
+        },
+      ],
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [projA_Device1, projB],
+  };
+
+  const payload2 = {
+    format: 'mwai-settings-v2' as const,
+    exportedAt: '2026-12-30T11:41:00.000Z',
+    appVersion: '0.8.17',
+    sourcePlatform: 'windows' as const,
+    exportedByDevice: 'PC-B',
+    settings: {
+      ...SEED_SETTINGS,
+      gitConnections: [
+        {
+          id: 'gh-different-id',
+          service: 'github' as const,
+          label: 'GitHub',
+          url: 'https://github.com/',
+          owner: 'mwar-ru',
+          isDefault: true,
+          verifiedAt: '2026-12-30T11:40:00.000Z',
+        },
+      ],
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    // Reversed array order + different project IDs
+    projects: [{ ...projB, id: 'proj-mwai-other-pc' }, projA_Device2],
+  };
+
+  assert.equal(haveSamePortableContent(payload1, payload2), true);
+  assert.equal(
+    buildConflictSectionDiffs({
+      id: 'projects',
+      localPayload: payload1,
+      incomingPayload: payload2,
+    }).length,
+    0,
+  );
+  const mergeRes = threeWayMergePortablePayloads({
+    basePayload: payload1,
+    localPayload: payload1,
+    incomingPayload: payload2,
+    localUpdatedAt: payload1.exportedAt,
+    targetPlatform: 'windows',
+  });
+  assert.equal(mergeRes.status, 'identical');
+  assert.equal(mergeRes.analysis.hasConflict, false);
+});
+
+test('v0.8.17: matches same project across PCs with different IDs (no duplicate mwai) and never shows identical summaries on changed diffs', () => {
+  const localPayload = {
+    format: 'mwai-settings-v2' as const,
+    exportedAt: '2026-12-29T20:39:00.000Z',
+    appVersion: '0.8.17',
+    sourcePlatform: 'windows' as const,
+    settings: { ...SEED_SETTINGS },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [
+      {
+        id: 'proj-mwai-local',
+        name: 'mwai',
+        policy: 'auto' as const,
+        remoteRepo: 'mwar-ru/mwai',
+        watchConfig: {
+          intervalSec: 300,
+          watchCi: true,
+          watchGit: true,
+          watchFiles: false,
+          autoUpdateDigest: true,
+        },
+      },
+    ],
+  };
+  const incomingPayload = {
+    ...localPayload,
+    exportedAt: '2026-12-30T11:41:00.000Z',
+    projects: [
+      {
+        id: 'proj-mwai-remote-999',
+        name: 'mwai',
+        policy: 'auto' as const,
+        remoteRepo: 'mwar-ru/mwai',
+        watchConfig: {
+          intervalSec: 600,
+          watchCi: true,
+          watchGit: true,
+          watchFiles: false,
+          autoUpdateDigest: true,
+        },
+      },
+    ],
+  };
+
+  // Must match as ONE single changed project (never duplicate added_local + added_incoming)
+  const diffs = buildConflictSectionDiffs({
+    id: 'projects',
+    localPayload,
+    incomingPayload,
+  });
+  assert.equal(diffs.length, 1);
+  assert.equal(diffs[0].kind, 'changed');
+  assert.notEqual(diffs[0].localValue, diffs[0].incomingValue);
+  assert.ok(diffs[0].localValue.includes('300') && diffs[0].incomingValue.includes('600'));
+});
+
+test('v0.8.17: smart field-level 3-way auto-merge combines disjoint edits inside the SAME section and SAME project silently', () => {
+  const basePayload = {
+    format: 'mwai-settings-v2' as const,
+    exportedAt: '2026-12-29T10:00:00.000Z',
+    appVersion: '0.8.17',
+    sourcePlatform: 'windows' as const,
+    settings: {
+      ...SEED_SETTINGS,
+      theme: 'dark' as const,
+      accentColor: '#7c3aed',
+      maxAgentSteps: 40,
+      webSearchEnabled: false,
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [],
+    selfLearningRules: [],
+    projects: [
+      {
+        id: 'proj-mwtasky',
+        name: 'mwTasky',
+        policy: 'plan' as const,
+        remoteRepo: 'mwar-ru/mwTasky',
+        trustedAutoRelease: false,
+        watchConfig: {
+          intervalSec: 300,
+          watchCi: true,
+          watchGit: true,
+          watchFiles: false,
+          autoUpdateDigest: true,
+        },
+        permissions: {
+          githubRead: 'allow' as const,
+          githubWrite: 'ask' as const,
+          gitLocalWrite: 'ask' as const,
+          localBuildAndTest: 'ask' as const,
+          shellCommands: 'ask' as const,
+          installDependencies: 'ask' as const,
+        },
+      },
+    ],
+  };
+
+  // Device A edits theme, maxAgentSteps, and mwTasky.policy
+  const localPayload = {
+    ...basePayload,
+    exportedAt: '2026-12-30T10:00:00.000Z',
+    settings: {
+      ...basePayload.settings,
+      theme: 'light' as const,
+      maxAgentSteps: 80,
+    },
+    projects: [
+      {
+        ...basePayload.projects[0],
+        policy: 'auto' as const,
+      },
+    ],
+  };
+
+  // Device B edits accentColor, webSearchEnabled, mwTasky.watchConfig.intervalSec, and mwTasky.permissions.localBuildAndTest
+  const incomingPayload = {
+    ...basePayload,
+    exportedAt: '2026-12-30T11:00:00.000Z',
+    settings: {
+      ...basePayload.settings,
+      accentColor: '#10b981',
+      webSearchEnabled: true,
+    },
+    projects: [
+      {
+        ...basePayload.projects[0],
+        id: 'proj-mwtasky-other-pc', // different ID, same remoteRepo!
+        watchConfig: {
+          ...basePayload.projects[0].watchConfig,
+          intervalSec: 900,
+        },
+        permissions: {
+          ...basePayload.projects[0].permissions,
+          localBuildAndTest: 'allow' as const,
+        },
+      },
+    ],
+  };
+
+  const mergeRes = threeWayMergePortablePayloads({
+    basePayload,
+    localPayload,
+    incomingPayload,
+    localUpdatedAt: localPayload.exportedAt,
+    targetPlatform: 'windows',
+  });
+
+  assert.equal(mergeRes.status, 'merged');
+  assert.equal(mergeRes.analysis.hasConflict, false);
+  assert.equal(mergeRes.mergedPayload.settings.theme, 'light');
+  assert.equal(mergeRes.mergedPayload.settings.accentColor, '#10b981');
+  assert.equal(mergeRes.mergedPayload.settings.maxAgentSteps, 80);
+  assert.equal(mergeRes.mergedPayload.settings.webSearchEnabled, true);
+  assert.equal(mergeRes.mergedPayload.projects?.length, 1);
+  assert.equal(mergeRes.mergedPayload.projects?.[0].policy, 'auto');
+  assert.equal(mergeRes.mergedPayload.projects?.[0].watchConfig?.intervalSec, 900);
+  assert.equal(mergeRes.mergedPayload.projects?.[0].permissions?.localBuildAndTest, 'allow');
+  assert.ok((mergeRes.autoMerged?.length ?? 0) >= 6);
+});
+
+test('v0.8.17: granular per-item conflict resolution allows mixed local/incoming choices within the same section while preserving all auto-merged fields & entities', () => {
+  const basePayload: PortableSettingsPayload = {
+    format: 'mwai-settings-v2',
+    exportedAt: '2026-12-29T10:00:00.000Z',
+    appVersion: '0.8.17',
+    sourcePlatform: 'windows',
+    settings: {
+      ...SEED_SETTINGS,
+      theme: 'dark',
+      accentColor: '#7c3aed',
+      wallpaper: 'doodles',
+    },
+    providers: [],
+    mcpServers: [],
+    slashCommands: [
+      { command: '/test', description: 'Run tests', category: 'custom', script: 'npm test', executionMode: 'background' },
+    ],
+    selfLearningRules: [],
+    projects: [
+      {
+        id: 'proj-mwtasky',
+        name: 'mwTasky',
+        policy: 'plan',
+        remoteRepo: 'mwar-ru/mwTasky',
+        description: 'Base desc',
+        trustedAutoRelease: false,
+      },
+      {
+        id: 'proj-mwttt',
+        name: 'mwttt',
+        policy: 'build',
+        remoteRepo: 'mwar-ru/mwTTT',
+        trustedAutoRelease: false,
+      },
+    ],
+  };
+
+  const localPayload: PortableSettingsPayload = {
+    ...basePayload,
+    exportedAt: '2026-12-30T10:00:00.000Z',
+    settings: {
+      ...basePayload.settings,
+      theme: 'light',
+      accentColor: '#f59e0b',
+      wallpaper: 'aurora',
+    },
+    projects: [
+      { ...basePayload.projects![0], policy: 'auto', description: 'Local notes' },
+      { ...basePayload.projects![1], policy: 'auto', trustedAutoRelease: true },
+      { id: 'proj-mwnotes', name: 'mwNotes', policy: 'auto', remoteRepo: 'mwar-ru/mwNotes' },
+    ],
+  };
+
+  const incomingPayload: PortableSettingsPayload = {
+    ...basePayload,
+    exportedAt: '2026-12-30T11:00:00.000Z',
+    settings: {
+      ...basePayload.settings,
+      theme: 'system',
+      accentColor: '#10b981',
+    },
+    slashCommands: [
+      ...basePayload.slashCommands,
+      { command: '/deploy', description: 'Deploy prod', category: 'custom', script: 'npm run deploy', executionMode: 'background' },
+    ],
+    projects: [
+      { ...basePayload.projects![0], policy: 'build' },
+      { ...basePayload.projects![1], policy: 'plan' },
+    ],
+  };
+
+  const mergeRes = threeWayMergePortablePayloads({
+    basePayload,
+    localPayload,
+    incomingPayload,
+    localUpdatedAt: localPayload.exportedAt,
+    targetPlatform: 'windows',
+  });
+
+  assert.equal(mergeRes.status, 'conflict');
+  assert.equal(mergeRes.analysis.hasConflict, true);
+
+  // Only appearance & projects should conflict; commands (/deploy) and wallpaper/description/mwNotes are auto-merged!
+  const sectionIds = mergeRes.analysis.items.map((i) => i.id).sort();
+  assert.deepEqual(sectionIds, ['appearance', 'projects']);
+
+  const appItem = mergeRes.analysis.items.find((i) => i.id === 'appearance')!;
+  assert.deepEqual(
+    (appItem.diffs ?? []).map((d) => d.key).sort(),
+    ['accentColor', 'theme'],
+  );
+
+  const projItem = mergeRes.analysis.items.find((i) => i.id === 'projects')!;
+  const projDiffKeys = (projItem.diffs ?? []).map((d) => d.key).sort();
+  assert.deepEqual(projDiffKeys, ['repo:mwar-ru/mwtasky::policy', 'repo:mwar-ru/mwttt::policy']);
+
+  // Verify no changed diff has identical local/incoming values
+  for (const item of mergeRes.analysis.items) {
+    for (const d of item.diffs ?? []) {
+      if (d.kind === 'changed') {
+        assert.notEqual(d.localValue, d.incomingValue);
+      }
+    }
+  }
+
+  // Verify autoMerged list recorded the non-conflicting changes
+  assert.ok((mergeRes.analysis.autoMerged?.length ?? 0) >= 4);
+
+  // Now apply MIXED granular choices inside the SAME sections!
+  const resolved = resolveSyncConflictSelections({
+    localPayload,
+    incomingPayload,
+    choices: {},
+    itemChoices: {
+      'appearance::theme': 'local',
+      'appearance::accentColor': 'incoming',
+      'projects::repo:mwar-ru/mwtasky::policy': 'local',
+      'projects::repo:mwar-ru/mwttt::policy': 'incoming',
+    },
+    preMergedPayload: mergeRes.mergedPayload,
+    targetPlatform: 'windows',
+  });
+
+  // Exact mixed choices applied:
+  assert.equal(resolved.settings.theme, 'light');
+  assert.equal(resolved.settings.accentColor, '#10b981');
+  // Auto-merged field inside the conflicted appearance section preserved:
+  assert.equal(resolved.settings.wallpaper, 'aurora');
+  // Auto-merged command preserved:
+  assert.ok(resolved.slashCommands.some((c) => c.command === '/deploy'));
+  // Projects: mixed policies + auto-merged description, trustedAutoRelease, and mwNotes all preserved!
+  const resTasky = resolved.projects?.find((p) => p.name === 'mwTasky');
+  const resTtt = resolved.projects?.find((p) => p.name === 'mwttt');
+  const resNotes = resolved.projects?.find((p) => p.name === 'mwNotes');
+  assert.equal(resTasky?.policy, 'auto');
+  assert.equal(resTasky?.description, 'Local notes');
+  assert.equal(resTtt?.policy, 'plan');
+  assert.equal(resTtt?.trustedAutoRelease, true);
+  assert.ok(resNotes, 'auto-merged local project mwNotes must survive granular resolution');
+});
+
 

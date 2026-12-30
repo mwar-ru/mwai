@@ -400,7 +400,7 @@ import {
   type PortableSettingsPayload,
   type SyncBaseSnapshot,
   type SyncConflictAnalysis,
-  type SyncConflictSectionId,
+  type SyncConflictResolutionChoices,
 } from './core/settingsSync';
 import {
   listSyncSettingsBackups,
@@ -3651,14 +3651,23 @@ export default function App() {
           saveSyncBaseSnapshot(diskBase);
           localPortableModifiedAtRef.current = new Date().toISOString();
         }
+        const autoMergedCount = mergeRes.autoMerged?.length ?? 0;
         const applied = applyPortablePayload(JSON.stringify(mergeRes.mergedPayload), {
           markAsBaseSync: !mergeRes.needsWriteBackToDisk,
           skipPathAliasPrompt: opts.silentIfUnchanged,
-          suppressToast: opts.silentIfUnchanged && !mergeRes.needsApplyLocally,
+          suppressToast:
+            autoMergedCount > 0 || (opts.silentIfUnchanged && !mergeRes.needsApplyLocally),
         });
+        if (
+          applied.ok &&
+          autoMergedCount > 0 &&
+          !(opts.silentIfUnchanged && !mergeRes.needsApplyLocally)
+        ) {
+          showToast(`Умное слияние: объединено изменений (${autoMergedCount}) без конфликтов`);
+        }
         if (applied.ok && mergeRes.needsWriteBackToDisk && opts.source === 'sync' && opts.filePath) {
           window.setTimeout(() => {
-            void handleSyncSettingsWrite(opts.filePath, ['3-стороннее объединение изменений']);
+            void handleSyncSettingsWrite(opts.filePath, ['Умное 3-стороннее объединение изменений']);
           }, 150);
         }
         return applied;
@@ -3813,6 +3822,7 @@ export default function App() {
               analysis: guard.analysis,
               localPayload,
               incomingPayload: diskPayload,
+              preMergedPayload: guard.preMergedPayload,
               filePath: target,
               source: 'sync',
             });
@@ -23800,26 +23810,17 @@ export default function App() {
       <SyncConflictModal
         conflict={syncConflictState?.analysis ?? null}
         onClose={() => setSyncConflictState(null)}
-        onResolve={async (choices: Partial<Record<SyncConflictSectionId, 'local' | 'incoming'>>) => {
+        onResolve={async (resolution: SyncConflictResolutionChoices) => {
           const cur = syncConflictState;
           if (!cur) return;
           const resolvedPayload = resolveSyncConflictSelections({
             localPayload: cur.localPayload,
             incomingPayload: cur.incomingPayload,
-            choices,
+            choices: resolution.sectionChoices ?? {},
+            itemChoices: resolution.itemChoices,
+            preMergedPayload: cur.preMergedPayload,
             targetPlatform: settingsRef.current.platform,
           });
-          // Preserve auto-merged non-conflicting collection additions computed during 3-way merge
-          const conflictIds = new Set(cur.analysis.items.map((item) => item.id));
-          if (cur.preMergedPayload) {
-            if (!conflictIds.has('providers')) resolvedPayload.providers = cur.preMergedPayload.providers;
-            if (!conflictIds.has('mcp')) resolvedPayload.mcpServers = cur.preMergedPayload.mcpServers;
-            if (!conflictIds.has('commands')) resolvedPayload.slashCommands = cur.preMergedPayload.slashCommands;
-            if (!conflictIds.has('rules')) resolvedPayload.selfLearningRules = cur.preMergedPayload.selfLearningRules;
-            if (!conflictIds.has('projects') && cur.preMergedPayload.projects) {
-              resolvedPayload.projects = cur.preMergedPayload.projects;
-            }
-          }
           const resolvedJson = JSON.stringify(resolvedPayload);
           const applied = applyPortablePayload(resolvedJson, { markAsBaseSync: true });
           setSyncConflictState(null);
