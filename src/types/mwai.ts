@@ -474,6 +474,7 @@ export interface ProjectWatchState {
   lastReleaseTag?: string;
   lastReleaseFingerprint?: string;
   lastReleasePublishedAt?: string;
+  lastReleaseHadRichNotes?: boolean;
 }
 
 export interface ProjectPlatformPathsConfig {

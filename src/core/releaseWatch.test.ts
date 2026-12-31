@@ -247,3 +247,130 @@ test('feed, Telegram HTML, and Webhook envelope honor includeReleaseNotes toggle
   assert.equal(envNoNotes.release?.tagName, 'v0.7.11');
   assert.equal(envNoNotes.release?.notes, undefined);
 });
+
+test('stub bare-tag releases are detected, deferred while CI is active, and upgraded when real notes arrive', async () => {
+  const {
+    isStubReleaseBody,
+    hasRichReleaseNotes,
+    shouldDeferStubReleaseWhileCiActive,
+  } = await import('./releaseWatch');
+  const { normalizeGitWebUrl, parseCiToolOutcome, resolveProjectRepoWebUrl } = await import('./ciWatcher');
+  const { buildCiSuccessDigestMarkdown } = await import('./triggersTelegram');
+
+  assert.equal(isStubReleaseBody('v0.8.18', 'Release v0.8.18'), true);
+  assert.equal(isStubReleaseBody('v0.8.18', ''), true);
+  assert.equal(isStubReleaseBody('v0.8.18', 'v0.8.18'), true);
+  assert.equal(isStubReleaseBody('v0.8.18', '## Улучшено\n- Реальное описание обновления'), false);
+  assert.equal(hasRichReleaseNotes({ tagName: 'v0.8.18', body: 'Release v0.8.18' }), false);
+  assert.equal(hasRichReleaseNotes(SAMPLE_RELEASE), true);
+
+  const stubAtomRelease: ProjectReleaseInfo = {
+    service: 'github',
+    repoSlug: 'mwar-ru/mwai',
+    tagName: 'v0.8.18',
+    name: 'v0.8.18',
+    body: 'Release v0.8.18',
+    htmlUrl: 'https://github.com/mwar-ru/mwai/releases/tag/v0.8.18',
+    assetsCount: 0,
+  };
+
+  // While CI is pending or errored (rate-limited), do not prematurely emit a bare-tag stub
+  assert.equal(
+    shouldDeferStubReleaseWhileCiActive({
+      release: stubAtomRelease,
+      ciPhase: 'pending',
+      mergeReleaseWithCi: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldDeferStubReleaseWhileCiActive({
+      release: stubAtomRelease,
+      ciPhase: 'error',
+      mergeReleaseWithCi: true,
+    }),
+    true,
+  );
+  // Real release with rich notes is never deferred
+  assert.equal(
+    shouldDeferStubReleaseWhileCiActive({
+      release: SAMPLE_RELEASE,
+      ciPhase: 'pending',
+      mergeReleaseWithCi: true,
+    }),
+    false,
+  );
+
+  // Even if v0.8.18 was previously recorded as a stub, arriving real release notes MUST be treated as unseen!
+  const richReleaseV0818: ProjectReleaseInfo = {
+    ...stubAtomRelease,
+    body: '## Улучшено\n- Компактная группировка Watch и CI.\n- Семантические цвета статусов.',
+    assetsCount: 5,
+  };
+  assert.equal(
+    isNewUnseenRelease(richReleaseV0818, {
+      lastReleaseTag: 'v0.8.18',
+      lastReleaseFingerprint: buildReleaseFingerprint(stubAtomRelease),
+      lastReleaseHadRichNotes: false,
+    }),
+    true,
+  );
+  assert.equal(
+    isNewUnseenRelease(richReleaseV0818, {
+      lastReleaseTag: 'v0.8.18',
+      lastReleaseFingerprint: buildReleaseFingerprint(richReleaseV0818),
+      lastReleaseHadRichNotes: true,
+    }),
+    false,
+  );
+
+  // API URLs from GitHub error messages must normalize cleanly to github.com/owner/repo
+  assert.equal(
+    normalizeGitWebUrl('https://api.github.com/repos/mwar-ru/mwai/actions/runs?per_page=5'),
+    'https://github.com/mwar-ru/mwai/actions/runs',
+  );
+  assert.equal(
+    resolveProjectRepoWebUrl({
+      ciRunUrl: 'https://api.github.com/repos/mwar-ru/mwai/actions/runs?per_page=5',
+      remoteRepo: 'mwar-ru/mwai',
+      gitService: 'github',
+    }),
+    'https://github.com/mwar-ru/mwai',
+  );
+  const parsedErr = parseCiToolOutcome(
+    'GitHub API rate limit',
+    'Не удалось получить список запусков для mwar-ru/mwai (https://api.github.com/repos/mwar-ru/mwai/actions/runs?per_page=5). Вручную: https://github.com/mwar-ru/mwai/actions',
+    'error',
+  );
+  assert.equal(parsedErr.webUrl, 'https://github.com/mwar-ru/mwai/actions');
+
+  const tgHtmlFixedLink = formatTelegramTriggerMessageHtml(
+    buildReleasePublishedTriggerPayload({
+      projectId: 'proj-mwai',
+      projectName: 'mwai',
+      release: richReleaseV0818,
+      repoUrl: 'https://api.github.com/repos/mwar-ru/mwai',
+      sourceLabel: 'Watch',
+    }),
+  );
+  assert.equal(tgHtmlFixedLink.includes('api.github.com'), false);
+  assert.equal(tgHtmlFixedLink.includes('repos/mwar-ru/mwai'), false);
+  assert.match(tgHtmlFixedLink, /https:\/\/github\.com\/mwar-ru\/mwai/);
+  assert.match(tgHtmlFixedLink, />mwar-ru\/mwai</);
+
+  const ciOkMd = buildCiSuccessDigestMarkdown({
+    projectName: 'mwai',
+    title: 'Watch: сборка успешно завершена',
+    summary: 'Успешно — CI (mwar-ru/mwai): #52975723653 · v0.8.18 — success',
+    runId: 52975723653,
+    branch: 'v0.8.18',
+    webUrl: 'https://github.com/mwar-ru/mwai/actions/runs/52975723653',
+    repoUrl: 'https://api.github.com/repos/mwar-ru/mwai',
+    rawOutput: '[CI_STATE:success]\n- [completed/success] #52975723653 Release (v0.8.18)',
+  });
+  assert.match(ciOkMd, /# Watch: сборка успешно завершена — mwai/);
+  assert.match(ciOkMd, /52975723653/);
+  assert.match(ciOkMd, /https:\/\/github\.com\/mwar-ru\/mwai/);
+  assert.equal(ciOkMd.includes('api.github.com'), false);
+});
+

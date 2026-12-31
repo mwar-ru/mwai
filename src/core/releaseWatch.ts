@@ -1,4 +1,6 @@
 import type { ProjectWatchConfig, ProjectWatchState } from '../types/mwai';
+import type { CiRunPhase } from './ciWatcher';
+import { normalizeGitWebUrl } from './ciWatcher';
 import type { TriggerEventPayload, TriggerReleaseAttachment } from './triggersTelegram';
 
 export interface ProjectReleaseInfo {
@@ -59,6 +61,76 @@ export function cleanReleaseNotesMarkdown(rawBody?: string | null, maxChars = 40
   return `${cut}\n…`;
 }
 
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Returns true when a release body is empty or just a 1-line placeholder / annotated Git tag
+ * message (e.g. "Release v0.8.18", "v0.8.18", "Tag v0.8.18", "mwai v0.8.18") rather than
+ * real changelog / release notes.
+ */
+export function isStubReleaseBody(tagName?: string | null, rawBody?: string | null): boolean {
+  const cleaned = cleanReleaseNotesMarkdown(rawBody, 4000);
+  if (!cleaned) return true;
+  const nonEmptyLines = cleaned
+    .split('\n')
+    .map((line) => line.replace(/^#{1,6}\s*/, '').trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length > 1) return false;
+  const single = nonEmptyLines[0] ?? '';
+  if (!single) return true;
+
+  const tag = normalizeTag(tagName);
+  const cleanVer = stripLeadingV(tag);
+  const normalizedLine = single.replace(/[.!…\s]+$/g, '').trim();
+  if (
+    /^(?:release|релиз|tag|тег|version|версия)?\s*v?\d+\.\d+\.\d+(?:[-+][0-9a-zA-Z.-]+)?$/i.test(
+      normalizedLine,
+    )
+  ) {
+    return true;
+  }
+  if (tag) {
+    const tagRe = new RegExp(
+      `^(?:[a-z0-9._-]+\\s+)?(?:release|релиз|tag|тег|version|версия)?\\s*v?${escapeRegExp(cleanVer || tag)}$`,
+      'i',
+    );
+    if (tagRe.test(normalizedLine)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function hasRichReleaseNotes(
+  release: Pick<ProjectReleaseInfo, 'tagName' | 'body'> | null | undefined,
+): boolean {
+  if (!release) return false;
+  return !isStubReleaseBody(release.tagName, release.body);
+}
+
+/**
+ * Prevents premature "Новый релиз vX.Y.Z" announcements caused by bare/annotated Git tags
+ * (e.g. `git tag -a v0.8.18 -m "Release v0.8.18"`) appearing in GitHub's releases.atom before
+ * the CI workflow finishes building assets and publishing real CHANGELOG release notes.
+ */
+export function shouldDeferStubReleaseWhileCiActive(params: {
+  release: ProjectReleaseInfo | null | undefined;
+  ciPhase: CiRunPhase;
+  mergeReleaseWithCi: boolean;
+  manual?: boolean;
+}): boolean {
+  const { release, ciPhase, mergeReleaseWithCi, manual } = params;
+  if (!release || release.draft || manual) return false;
+  if (!isStubReleaseBody(release.tagName, release.body)) return false;
+  const hasAssets = typeof release.assetsCount === 'number' && release.assetsCount > 0;
+  if (hasAssets) return false;
+  if (ciPhase === 'pending') return true;
+  if (mergeReleaseWithCi && (ciPhase === 'error' || ciPhase === 'unknown')) return true;
+  return false;
+}
+
 export function buildReleaseFingerprint(release: Pick<ProjectReleaseInfo, 'tagName' | 'publishedAt'>): string {
   const tag = normalizeTag(release.tagName).toLowerCase();
   if (!tag) return '';
@@ -68,7 +140,7 @@ export function buildReleaseFingerprint(release: Pick<ProjectReleaseInfo, 'tagNa
 
 export function isNewUnseenRelease(
   release: ProjectReleaseInfo | null | undefined,
-  state?: Pick<ProjectWatchState, 'lastReleaseTag' | 'lastReleaseFingerprint'> | null,
+  state?: Pick<ProjectWatchState, 'lastReleaseTag' | 'lastReleaseFingerprint' | 'lastReleaseHadRichNotes'> | null,
 ): boolean {
   if (!release || release.draft) return false;
   const tag = normalizeTag(release.tagName);
@@ -76,8 +148,17 @@ export function isNewUnseenRelease(
   const fp = buildReleaseFingerprint(release);
   const prevFp = (state?.lastReleaseFingerprint ?? '').trim();
   const prevTag = normalizeTag(state?.lastReleaseTag).toLowerCase();
-  if (prevFp && fp === prevFp) return false;
-  if (prevTag && tag.toLowerCase() === prevTag) return false;
+  const sameTag = Boolean(prevTag && tag.toLowerCase() === prevTag);
+  const sameFp = Boolean(prevFp && fp === prevFp);
+
+  // If the same tag was previously recorded only with a stub/empty body (e.g. from a bare Git tag
+  // before publish-release populated CHANGELOG notes), allow the enriched real release to be reported!
+  if ((sameTag || sameFp) && state?.lastReleaseHadRichNotes === false && hasRichReleaseNotes(release)) {
+    return true;
+  }
+
+  if (sameFp) return false;
+  if (sameTag) return false;
   return true;
 }
 
@@ -185,11 +266,11 @@ export function toTriggerReleaseAttachment(
   release: ProjectReleaseInfo,
   options?: { mergedWithCi?: boolean },
 ): TriggerReleaseAttachment {
-  const cleanNotes = cleanReleaseNotesMarkdown(release.body, 3200);
+  const cleanNotes = cleanReleaseNotesMarkdown(release.body, 6000);
   return {
     tagName: normalizeTag(release.tagName),
     name: release.name?.trim() || undefined,
-    url: release.htmlUrl?.trim() || undefined,
+    url: normalizeGitWebUrl(release.htmlUrl) || release.htmlUrl?.trim() || undefined,
     publishedAt: release.publishedAt?.trim() || undefined,
     ...(cleanNotes ? { notes: cleanNotes } : {}),
     ...(typeof release.assetsCount === 'number' ? { assetsCount: release.assetsCount } : {}),
@@ -209,6 +290,9 @@ export function buildReleaseDigestMarkdown(params: {
 }): string {
   const { release } = params;
   const tag = normalizeTag(release.tagName);
+  const safeRepoUrl = normalizeGitWebUrl(params.repoUrl) || (params.repoUrl ?? '').trim();
+  const safeRunUrl = normalizeGitWebUrl(params.ciRunUrl) || (params.ciRunUrl ?? '').trim();
+  const safeRelUrl = normalizeGitWebUrl(release.htmlUrl) || (release.htmlUrl ?? '').trim();
   const titleText =
     release.name?.trim() && release.name.trim() !== tag
       ? `${tag} — ${release.name.trim()}`
@@ -229,9 +313,9 @@ export function buildReleaseDigestMarkdown(params: {
       : []),
     ...(params.ciBranch ? [`- **Ветка:** \`${params.ciBranch}\``] : []),
     ...(params.ciRunId ? [`- **CI Run ID:** \`${params.ciRunId}\``] : []),
-    ...(release.htmlUrl ? [`- **Страница релиза:** ${release.htmlUrl}`] : []),
-    ...(params.ciRunUrl ? [`- **Запуск CI:** ${params.ciRunUrl}`] : []),
-    ...(params.repoUrl ? [`- **Репозиторий:** ${params.repoUrl}`] : []),
+    ...(safeRelUrl ? [`- **Страница релиза:** ${safeRelUrl}`] : []),
+    ...(safeRunUrl ? [`- **Запуск CI:** ${safeRunUrl}`] : []),
+    ...(safeRepoUrl ? [`- **Репозиторий:** ${safeRepoUrl}`] : []),
     '',
     '## Описание обновления',
     '',
@@ -251,8 +335,8 @@ export function buildReleaseFeedMarkdown(params: {
   const { release } = params;
   const tag = normalizeTag(release.tagName);
   const cleanProject = params.projectName.trim() || 'Проект';
-  const repoUrl = (params.repoUrl ?? '').trim();
-  const relUrl = (release.htmlUrl ?? '').trim();
+  const repoUrl = normalizeGitWebUrl(params.repoUrl) || (params.repoUrl ?? '').trim();
+  const relUrl = normalizeGitWebUrl(release.htmlUrl) || (release.htmlUrl ?? '').trim();
   const projectHead = repoUrl ? `[${cleanProject}](${repoUrl})` : cleanProject;
   const relTitle =
     release.name?.trim() && release.name.trim() !== tag
@@ -276,7 +360,7 @@ export function buildReleaseFeedMarkdown(params: {
     lines.push('', links.join(' · '));
   }
   if (params.showReleaseNotes) {
-    const excerpt = cleanReleaseNotesMarkdown(release.body, 3200);
+    const excerpt = cleanReleaseNotesMarkdown(release.body, 6000);
     if (excerpt) {
       lines.push('', '**Описание обновления:**', '', excerpt);
     }
@@ -297,9 +381,9 @@ export function buildMergedCiReleaseFeedMarkdown(params: {
   const { release } = params;
   const tag = normalizeTag(release.tagName);
   const cleanProject = params.projectName.trim() || 'Проект';
-  const runUrl = (params.runUrl ?? '').trim();
-  const repoUrl = (params.repoUrl ?? '').trim();
-  const relUrl = (release.htmlUrl ?? '').trim();
+  const runUrl = normalizeGitWebUrl(params.runUrl) || (params.runUrl ?? '').trim();
+  const repoUrl = normalizeGitWebUrl(params.repoUrl) || (params.repoUrl ?? '').trim();
+  const relUrl = normalizeGitWebUrl(release.htmlUrl) || (release.htmlUrl ?? '').trim();
   const headerProject = repoUrl ? `[${cleanProject}](${repoUrl})` : cleanProject;
   const relLink = relUrl ? `[${tag}](${relUrl})` : tag;
 
@@ -322,7 +406,7 @@ export function buildMergedCiReleaseFeedMarkdown(params: {
     parts.push('', links.join(' · '));
   }
   if (params.showReleaseNotes) {
-    const excerpt = cleanReleaseNotesMarkdown(release.body, 3200);
+    const excerpt = cleanReleaseNotesMarkdown(release.body, 6000);
     if (excerpt) {
       parts.push('', `**Описание обновления (${tag}):**`, '', excerpt);
     }
@@ -345,6 +429,9 @@ export function buildMergedCiReleaseTriggerPayload(params: {
   release: ProjectReleaseInfo;
 }): TriggerEventPayload {
   const tag = normalizeTag(params.release.tagName);
+  const safeRepoUrl = normalizeGitWebUrl(params.repoUrl) || params.repoUrl;
+  const safeCiUrl = normalizeGitWebUrl(params.ciWebUrl) || params.ciWebUrl;
+  const safeRelUrl = normalizeGitWebUrl(params.release.htmlUrl) || params.release.htmlUrl;
   const relTitle =
     params.release.name?.trim() && params.release.name.trim() !== tag
       ? `${tag} (${params.release.name.trim()})`
@@ -355,13 +442,13 @@ export function buildMergedCiReleaseTriggerPayload(params: {
     projectName: params.projectName,
     title: `${params.ciTitle} + Релиз ${relTitle}`,
     summary: params.ciSummary,
-    url: params.release.htmlUrl || params.ciWebUrl,
-    ...(params.repoUrl ? { repoUrl: params.repoUrl } : {}),
+    url: safeRelUrl || safeCiUrl,
+    ...(safeRepoUrl ? { repoUrl: safeRepoUrl } : {}),
     detailsMarkdown: buildReleaseDigestMarkdown({
       projectName: params.projectName,
       release: params.release,
-      repoUrl: params.repoUrl,
-      ciRunUrl: params.ciWebUrl,
+      repoUrl: safeRepoUrl,
+      ciRunUrl: safeCiUrl,
       ciRunId: params.ciRunId,
       ciBranch: params.ciBranch,
       ciSummary: params.ciSummary,
@@ -379,6 +466,8 @@ export function buildReleasePublishedTriggerPayload(params: {
   sourceLabel?: string;
 }): TriggerEventPayload {
   const tag = normalizeTag(params.release.tagName);
+  const safeRepoUrl = normalizeGitWebUrl(params.repoUrl) || params.repoUrl;
+  const safeRelUrl = normalizeGitWebUrl(params.release.htmlUrl) || params.release.htmlUrl;
   const relTitle =
     params.release.name?.trim() && params.release.name.trim() !== tag
       ? `${tag} — ${params.release.name.trim()}`
@@ -394,12 +483,12 @@ export function buildReleasePublishedTriggerPayload(params: {
     projectName: params.projectName,
     title: `${prefix}Новый релиз ${relTitle}`,
     summary: `Опубликован релиз ${tag}${assetsHint}.`,
-    url: params.release.htmlUrl || params.repoUrl,
-    ...(params.repoUrl ? { repoUrl: params.repoUrl } : {}),
+    url: safeRelUrl || safeRepoUrl,
+    ...(safeRepoUrl ? { repoUrl: safeRepoUrl } : {}),
     detailsMarkdown: buildReleaseDigestMarkdown({
       projectName: params.projectName,
       release: params.release,
-      repoUrl: params.repoUrl,
+      repoUrl: safeRepoUrl,
       mergedWithCi: false,
     }),
     release: toTriggerReleaseAttachment(params.release, { mergedWithCi: false }),

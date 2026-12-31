@@ -2831,7 +2831,7 @@ pub async fn execute_project_tool_async_full(
                         tool_name: normalized.to_string(),
                         summary,
                         output: format!(
-                            "Не удалось получить список запусков для {slug} ({api_url}). Если репозиторий приватный, проверьте GitHub-токен (Actions: Read / repo). Вручную: https://github.com/{slug}/actions"
+                            "Не удалось получить список запусков для {slug} (HTTP {code}). Если репозиторий приватный, проверьте GitHub-токен (Actions: Read / repo). Вручную: https://github.com/{slug}/actions"
                         ),
                     };
                 }
@@ -3481,11 +3481,83 @@ pub async fn fetch_project_latest_release_api(
     if let Ok(resp) = client.get(&atom_url).send().await {
         if resp.status().is_success() {
             if let Ok(xml) = resp.text().await {
-                return Ok(parse_latest_github_atom_entry(&xml, web_base, &slug));
+                if let Some(atom_release) = parse_latest_github_atom_entry(&xml, web_base, &slug) {
+                    // GitHub's releases.atom includes bare/annotated Git tags (e.g. `git tag -a v0.8.18 -m "Release v0.8.18"`)
+                    // BEFORE `publish-release` actually publishes the GitHub Release with CHANGELOG notes & assets.
+                    // When the Atom entry looks like a tag-only stub and we did not already hit a rate-limit with a token,
+                    // verify whether a real GitHub Release exists for that tag.
+                    if token.is_none() && is_stub_release_body(&atom_release.tag_name, &atom_release.body) {
+                        let encoded_tag = percent_encode_component(&atom_release.tag_name);
+                        let tag_release_url = format!("{api_base}/repos/{slug}/releases/tags/{encoded_tag}");
+                        if let Ok(tag_resp) = client
+                            .get(&tag_release_url)
+                            .header("Accept", "application/vnd.github+json")
+                            .send()
+                            .await
+                        {
+                            if tag_resp.status().is_success() {
+                                let v: Value = tag_resp.json().await.unwrap_or_default();
+                                if let Some(parsed) = parse_github_release_json(&v, "github", &slug) {
+                                    if !parsed.draft {
+                                        return Ok(Some(parsed));
+                                    }
+                                }
+                            } else if tag_resp.status() == reqwest::StatusCode::NOT_FOUND {
+                                // Confirmed: this tag is ONLY a bare Git tag, NOT a published GitHub Release yet.
+                                // Fall back to the actual latest published release (if any) instead of announcing a premature stub.
+                                if let Ok(latest_pub) = client
+                                    .get(format!("{api_base}/repos/{slug}/releases/latest"))
+                                    .header("Accept", "application/vnd.github+json")
+                                    .send()
+                                    .await
+                                {
+                                    if latest_pub.status().is_success() {
+                                        let v: Value = latest_pub.json().await.unwrap_or_default();
+                                        return Ok(parse_github_release_json(&v, "github", &slug));
+                                    }
+                                }
+                                return Ok(None);
+                            }
+                        }
+                    }
+                    return Ok(Some(atom_release));
+                }
             }
         }
     }
     Ok(None)
+}
+
+fn is_stub_release_body(tag_name: &str, raw_body: &str) -> bool {
+    let non_empty: Vec<&str> = raw_body
+        .lines()
+        .map(|l| l.trim().trim_start_matches('#').trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return true;
+    }
+    if non_empty.len() > 1 {
+        return false;
+    }
+    let single = non_empty[0]
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '…' | ' '))
+        .to_lowercase();
+    let tag_lower = tag_name
+        .trim()
+        .trim_start_matches("refs/tags/")
+        .to_lowercase();
+    let ver_lower = tag_lower.trim_start_matches('v').to_string();
+    if single == tag_lower
+        || (!ver_lower.is_empty() && single == ver_lower)
+        || single == format!("release {tag_lower}")
+        || (!ver_lower.is_empty() && single == format!("release {ver_lower}"))
+        || single == format!("tag {tag_lower}")
+        || single == format!("релиз {tag_lower}")
+    {
+        return true;
+    }
+    false
 }
 
 fn percent_encode_component(raw: &str) -> String {

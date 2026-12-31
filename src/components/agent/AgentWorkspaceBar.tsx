@@ -95,6 +95,8 @@ import { AgentPlanPanel, type PlanHeaderState } from './AgentPlanPanel';
 import { AssetImageViewport } from './AssetImageViewport';
 import { GitHistoryPanel } from './GitHistoryPanel';
 import { FileGitPreviewPane } from './FileGitPreviewPane';
+import { WatchProgressFillBg } from '../WatchProgressFillBg';
+import { computeWatchCountdown } from '../../core/watchKnowledge';
 import {
   filterSearchableListItems,
   stepDropdownActiveIndex,
@@ -257,13 +259,16 @@ export function AgentWorkspaceBar({
     () => (project.remoteWatchDevices ?? []).some((d) => d.active),
     [project.remoteWatchDevices],
   );
+  const watchBannerRunning =
+    project.policy === 'watch' && !hideWatchBannerWhenInTopBar && Boolean(project.watchState?.running);
   const [watchNowMs, setWatchNowMs] = useState(() => Date.now());
   useEffect(() => {
     setWatchNowMs(Date.now());
-    if (!hasRemoteWatch) return;
-    const timer = window.setInterval(() => setWatchNowMs(Date.now()), 30_000);
+    if (!hasRemoteWatch && !watchBannerRunning) return;
+    const tickMs = watchBannerRunning ? 1000 : 30_000;
+    const timer = window.setInterval(() => setWatchNowMs(Date.now()), tickMs);
     return () => window.clearInterval(timer);
-  }, [hasRemoteWatch]);
+  }, [hasRemoteWatch, watchBannerRunning, project.watchState?.lastCheckAt]);
 
   useEffect(() => {
     const el = barRef.current;
@@ -650,32 +655,69 @@ export function AgentWorkspaceBar({
 
       {/* Watch / Слежение persistent read-only monitoring banner (hidden when already rendered inline in wide TopBar) */}
       {project.policy === 'watch' && !hideWatchBannerWhenInTopBar && (() => {
-        const partitionedRemote = partitionRemoteWatchDevices(project.remoteWatchDevices, {
-          projectIntervalSec: project.watchConfig?.intervalSec,
+        const watchRunning = Boolean(project.watchState?.running);
+        const intervalSec = project.watchConfig?.intervalSec;
+        const countdown = computeWatchCountdown({
+          intervalSec,
+          lastCheckAt: project.watchState?.lastCheckAt,
+          running: watchRunning,
           nowMs: watchNowMs,
         });
+        const partitionedRemote = partitionRemoteWatchDevices(project.remoteWatchDevices, {
+          projectIntervalSec: intervalSec,
+          nowMs: watchNowMs,
+        });
+        const bannerTimingBadge = (
+          <span
+            data-testid="agent-watch-banner-timing"
+            title={
+              watchRunning
+                ? countdown.isDueNow
+                  ? `Интервал: ${countdown.intervalLabel} · проверка сейчас`
+                  : `Интервал: ${countdown.intervalLabel} · следующая проверка в ${countdown.nextCheckTimeLabel} (через ${countdown.remainingLabel})`
+                : `Интервал: ${countdown.intervalLabel}`
+            }
+            className="inline-flex shrink-0 items-center gap-1 rounded bg-cyan-500/12 px-1.5 py-0.5 font-mono tabular-nums text-[0.65625rem] font-medium text-cyan-900 dark:bg-cyan-400/15 dark:text-cyan-200"
+          >
+            <span>{countdown.intervalLabel}</span>
+            {watchRunning && countdown.remainingLabel && (
+              <>
+                <span className="opacity-55">·</span>
+                <span className="font-semibold">
+                  {countdown.isDueNow ? 'сейчас' : `через ${countdown.remainingLabel}`}
+                </span>
+              </>
+            )}
+          </span>
+        );
         return (
         <div
           data-testid="agent-watch-banner"
-          className="flex flex-wrap items-center justify-between gap-1.5 border-t border-teal-300/80 bg-teal-50/90 px-2.5 py-1 text-[0.71875rem] text-teal-950 dark:border-teal-500/35 dark:bg-teal-950/35 dark:text-teal-100"
+          className="relative overflow-hidden flex flex-wrap items-center justify-between gap-1.5 border-t border-teal-300/80 bg-teal-50/90 px-2.5 py-1 text-[0.71875rem] text-teal-950 dark:border-teal-500/35 dark:bg-teal-950/35 dark:text-teal-100"
         >
+          <WatchProgressFillBg
+            intervalSec={intervalSec}
+            lastCheckAt={project.watchState?.lastCheckAt}
+            running={watchRunning}
+            testId="agent-watch-progress-bg"
+          />
           {onOpenWatchSettings || onOpenProjectSettings ? (
             <button
               type="button"
               data-testid="agent-watch-settings-trigger"
               onClick={onOpenWatchSettings ?? onOpenProjectSettings}
               title="Нажмите, чтобы открыть настройки Watch (интервал, фильтры, фокус)"
-              className="flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-teal-500/15 transition-colors"
+              className="relative z-10 flex min-w-0 flex-1 items-center gap-1.5 rounded px-1 py-0.5 text-left hover:bg-teal-500/15 transition-colors"
             >
               <Eye
                 className={`h-3.5 w-3.5 shrink-0 ${
-                  project.watchState?.running
+                  watchRunning
                     ? 'text-teal-600 dark:text-teal-400 animate-pulse'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               />
               <span className="truncate font-semibold">
-                Watch ({project.watchState?.running ? 'активен' : 'пауза'})
+                Watch ({watchRunning ? 'активен' : 'пауза'})
                 {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
                 {partitionedRemote.live.length > 0
                   ? ` · также на ${partitionedRemote.live.map((d) => d.deviceName).join(', ')}`
@@ -683,6 +725,7 @@ export function AgentWorkspaceBar({
                     ? ` · нет пинга от ${partitionedRemote.stale.map((d) => d.deviceName).join(', ')}`
                     : ''}
               </span>
+              {bannerTimingBadge}
               <span className="hidden md:inline truncate opacity-80">
                 {project.watchState?.lastSummary
                   ? `· ${project.watchState.lastSummary} · проверок: ${project.watchState.checkCount}`
@@ -690,16 +733,16 @@ export function AgentWorkspaceBar({
               </span>
             </button>
           ) : (
-            <div className="flex items-center gap-1.5 min-w-0 flex-1">
+            <div className="relative z-10 flex items-center gap-1.5 min-w-0 flex-1">
               <Eye
                 className={`h-3.5 w-3.5 shrink-0 ${
-                  project.watchState?.running
+                  watchRunning
                     ? 'text-teal-600 dark:text-teal-400 animate-pulse'
                     : 'text-slate-500 dark:text-slate-400'
                 }`}
               />
               <span className="truncate font-semibold">
-                Watch ({project.watchState?.running ? 'активен' : 'пауза'})
+                Watch ({watchRunning ? 'активен' : 'пауза'})
                 {project.remoteRepo ? ` · ${project.remoteRepo}` : ''}
                 {partitionedRemote.live.length > 0
                   ? ` · также на ${partitionedRemote.live.map((d) => d.deviceName).join(', ')}`
@@ -707,6 +750,7 @@ export function AgentWorkspaceBar({
                     ? ` · нет пинга от ${partitionedRemote.stale.map((d) => d.deviceName).join(', ')}`
                     : ''}
               </span>
+              {bannerTimingBadge}
               <span className="hidden md:inline truncate opacity-80">
                 {project.watchState?.lastSummary
                   ? `· ${project.watchState.lastSummary} · проверок: ${project.watchState.checkCount}`
@@ -715,7 +759,7 @@ export function AgentWorkspaceBar({
             </div>
           )}
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="relative z-10 flex shrink-0 items-center gap-1">
             {onUpdateWatchInterval && (
               <AnimatedSelect
                 size="xs"

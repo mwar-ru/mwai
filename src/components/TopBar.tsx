@@ -42,6 +42,12 @@ import {
   evaluateHeaderSwipeMove,
   type HeaderSwipeSource,
 } from '../core/headerSwipe';
+import { computeWatchCountdown } from '../core/watchKnowledge';
+import { WatchProgressFillBg } from './WatchProgressFillBg';
+import {
+  isNewYearSeason,
+  NEW_YEAR_BRAND_SNOWFLAKES,
+} from '../core/seasonalTheme';
 import { useContextMenuBinder, type ContextMenuItem } from './ui/ContextMenu';
 
 export interface TopBarAgentControls {
@@ -168,6 +174,7 @@ export function TopBar({
   const dragBtnRefs = useRef<Partial<Record<AgentPanelKey, HTMLButtonElement | null>>>({});
   const justDraggedRef = useRef(false);
   const bindContextMenu = useContextMenuBinder();
+  const isNewYearBrandActive = useMemo(() => isNewYearSeason(), []);
 
   const isDrawerOpen = drawerOpen !== undefined ? drawerOpen : internalDrawerOpen;
   const setDrawerOpenSafe = (next: boolean) => {
@@ -281,15 +288,17 @@ export function TopBar({
   const hasRemoteWatchDevices = Boolean(
     agentControls?.project.remoteWatchDevices?.some((d) => d.active),
   );
+  const watchRunningInline = showWatchInline && Boolean(agentControls?.project.watchState?.running);
   const [watchNowMs, setWatchNowMs] = useState<number>(() => Date.now());
   useEffect(() => {
     setWatchNowMs(Date.now());
-    if (!hasRemoteWatchDevices) return;
+    if (!hasRemoteWatchDevices && !watchRunningInline) return;
+    const tickMs = watchRunningInline ? 1000 : 30_000;
     const timer = window.setInterval(() => {
       setWatchNowMs(Date.now());
-    }, 30_000);
+    }, tickMs);
     return () => window.clearInterval(timer);
-  }, [hasRemoteWatchDevices]);
+  }, [hasRemoteWatchDevices, watchRunningInline, agentControls?.project.watchState?.lastCheckAt]);
 
   // Expand topbar drawer ONLY when there are genuinely collapsed controls/info not shown inline
   const hasVersionInDrawer = Boolean(appVersion?.trim()) && !showVersionInline;
@@ -853,9 +862,86 @@ export function TopBar({
             </button>
 
             {showWordmarkInline && (
-              <div className="flex items-center gap-1.5 shrink-0">
-                <span className="font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0">
-                  mwai
+              <div
+                data-testid={isNewYearBrandActive ? 'new-year-brand-zone' : undefined}
+                className={`relative flex items-center gap-1.5 shrink-0 ${
+                  isNewYearBrandActive ? 'h-10 px-1.5 -mx-1' : ''
+                }`}
+              >
+                {isNewYearBrandActive && (
+                  <span
+                    aria-hidden="true"
+                    data-testid="new-year-brand-snowfall"
+                    className="pointer-events-none absolute -inset-x-2 inset-y-0 overflow-hidden"
+                  >
+                    {NEW_YEAR_BRAND_SNOWFLAKES.map((flake) => (
+                      <span
+                        key={flake.id}
+                        className={`mwai-ny-flake mwai-ny-flake-${flake.id}`}
+                      />
+                    ))}
+                  </span>
+                )}
+                <span
+                  title={isNewYearBrandActive ? 'mwai · С Новым годом!' : undefined}
+                  className="relative z-10 font-display text-[0.9375rem] font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0"
+                >
+                  {isNewYearBrandActive ? (
+                    <>
+                      <span className="relative inline-block">
+                        m
+                        <svg
+                          aria-hidden="true"
+                          data-testid="new-year-santa-hat"
+                          viewBox="0 0 28 22"
+                          className="pointer-events-none absolute -top-[4.5px] -left-[3px] h-[13px] w-[17px] -rotate-[10deg] drop-shadow-[0_1px_1.5px_rgba(15,23,42,0.35)]"
+                        >
+                          <defs>
+                            <linearGradient id="mwai-santa-red" x1="4" y1="3" x2="21" y2="16" gradientUnits="userSpaceOnUse">
+                              <stop offset="0%" stopColor="#ef4444" />
+                              <stop offset="55%" stopColor="#dc2626" />
+                              <stop offset="100%" stopColor="#991b1b" />
+                            </linearGradient>
+                          </defs>
+                          <path
+                            d="M4 15.5 C6 6.2, 14 2.2, 22.8 5.2 C19.5 7.5, 18.8 10.8, 19.2 15.5 Z"
+                            fill="url(#mwai-santa-red)"
+                            stroke="#991b1b"
+                            strokeWidth="0.7"
+                            strokeLinejoin="round"
+                          />
+                          <path
+                            d="M7.6 14.1 C9.1 8.5, 14 5.5, 19 6"
+                            fill="none"
+                            stroke="rgba(255,255,255,0.3)"
+                            strokeWidth="1.15"
+                            strokeLinecap="round"
+                          />
+                          <rect
+                            x="2.2"
+                            y="14"
+                            width="18.2"
+                            height="4.4"
+                            rx="2.2"
+                            fill="#ffffff"
+                            stroke="#cbd5e1"
+                            strokeWidth="0.75"
+                          />
+                          <circle
+                            cx="23.6"
+                            cy="6.4"
+                            r="2.8"
+                            fill="#ffffff"
+                            stroke="#cbd5e1"
+                            strokeWidth="0.75"
+                          />
+                        </svg>
+                      </span>
+                      wai
+                    </>
+                  ) : (
+                    'mwai'
+                  )}
                 </span>
                 {showVersionInline && appVersion && (
                   onOpenVersionHistory ? (
@@ -1015,11 +1101,23 @@ export function TopBar({
                 const ws = agentControls.project.watchState;
                 const running = Boolean(ws?.running);
                 const checks = ws?.checkCount ?? 0;
+                const intervalSec = agentControls.project.watchConfig?.intervalSec;
+                const countdown = computeWatchCountdown({
+                  intervalSec,
+                  lastCheckAt: ws?.lastCheckAt,
+                  running,
+                  nowMs: watchNowMs,
+                });
                 const partitionedRemote = partitionRemoteWatchDevices(
                   agentControls.project.remoteWatchDevices,
-                  { projectIntervalSec: agentControls.project.watchConfig?.intervalSec, nowMs: watchNowMs },
+                  { projectIntervalSec: intervalSec, nowMs: watchNowMs },
                 );
-                const summaryTitle = `Watch (${running ? 'активен' : 'пауза'})${
+                const nextCheckTooltip = running
+                  ? countdown.isDueNow
+                    ? ' · проверка сейчас'
+                    : ` · следующая проверка в ${countdown.nextCheckTimeLabel} (через ${countdown.remainingLabel})`
+                  : '';
+                const summaryTitle = `Watch (${running ? 'активен' : 'пауза'}) · интервал: ${countdown.intervalLabel}${nextCheckTooltip}${
                   ws?.lastSummary ? ` · ${ws.lastSummary}` : ''
                 } · проверок: ${checks}${
                   partitionedRemote.live.length > 0
@@ -1030,12 +1128,63 @@ export function TopBar({
                     ? ` · нет пинга: ${partitionedRemote.stale.map((d) => d.deviceName).join(', ')}`
                     : ''
                 }`;
+                const watchLabelInner = (
+                  <>
+                    <Eye
+                      className={`h-3 w-3 shrink-0 ${
+                        running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    />
+                    {showWatchFull ? (
+                      <span className="inline-flex items-center gap-1 font-semibold">
+                        <span>
+                          Watch {running ? '●' : '⏸'}{' '}
+                          <span className="font-mono tabular-nums opacity-80">{checks}</span>
+                        </span>
+                        <span
+                          data-testid="topbar-watch-timing"
+                          className="inline-flex items-center gap-1 font-mono tabular-nums text-[0.65625rem] font-medium text-teal-800/85 dark:text-cyan-100/90"
+                        >
+                          <span className="opacity-55">·</span>
+                          <span className="opacity-80">{countdown.intervalLabel}</span>
+                          {running && countdown.remainingLabel && (
+                            <>
+                              <span className="opacity-55">·</span>
+                              <span className="font-semibold text-cyan-800 dark:text-cyan-200">
+                                {countdown.remainingLabel}
+                              </span>
+                            </>
+                          )}
+                        </span>
+                      </span>
+                    ) : (
+                      <span
+                        data-testid="topbar-watch-timing"
+                        className="inline-flex items-center gap-1 font-mono tabular-nums font-semibold"
+                      >
+                        <span>{checks}</span>
+                        <span className="opacity-55">·</span>
+                        <span className="text-[0.65625rem] text-cyan-800 dark:text-cyan-200">
+                          {running && countdown.remainingLabel
+                            ? countdown.remainingLabel
+                            : countdown.intervalLabel}
+                        </span>
+                      </span>
+                    )}
+                  </>
+                );
                 return (
                   <div
                     data-testid="topbar-watch-inline"
                     title={summaryTitle}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-400/50 bg-teal-500/10 px-1.5 py-0.5 text-[0.6875rem] text-teal-900 dark:border-teal-500/40 dark:bg-teal-950/50 dark:text-teal-100 whitespace-nowrap"
+                    className="relative overflow-hidden inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-400/50 bg-teal-500/10 px-1.5 py-0.5 text-[0.6875rem] text-teal-900 dark:border-teal-500/40 dark:bg-teal-950/50 dark:text-teal-100 whitespace-nowrap"
                   >
+                    <WatchProgressFillBg
+                      intervalSec={intervalSec}
+                      lastCheckAt={ws?.lastCheckAt}
+                      running={running}
+                      testId="topbar-watch-progress-bg"
+                    />
                     {agentControls.onOpenWatchSettings ? (
                       <button
                         type="button"
@@ -1043,36 +1192,14 @@ export function TopBar({
                         onClick={agentControls.onOpenWatchSettings}
                         title={`${summaryTitle} — нажмите, чтобы открыть настройки Watch`}
                         aria-label="Открыть настройки Watch для текущего проекта"
-                        className="inline-flex items-center gap-1 rounded px-0.5 hover:bg-teal-500/20 transition-colors"
+                        className="relative z-10 inline-flex items-center gap-1 rounded px-0.5 hover:bg-teal-500/20 transition-colors"
                       >
-                        <Eye
-                          className={`h-3 w-3 shrink-0 ${
-                            running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        />
-                        {showWatchFull ? (
-                          <span className="font-semibold">
-                            Watch {running ? '●' : '⏸'} <span className="font-mono tabular-nums opacity-80">{checks}</span>
-                          </span>
-                        ) : (
-                          <span className="font-mono tabular-nums font-semibold">{checks}</span>
-                        )}
+                        {watchLabelInner}
                       </button>
                     ) : (
-                      <>
-                        <Eye
-                          className={`h-3 w-3 shrink-0 ${
-                            running ? 'text-teal-600 dark:text-teal-400 animate-pulse' : 'text-slate-500 dark:text-slate-400'
-                          }`}
-                        />
-                        {showWatchFull ? (
-                          <span className="font-semibold">
-                            Watch {running ? '●' : '⏸'} <span className="font-mono tabular-nums opacity-80">{checks}</span>
-                          </span>
-                        ) : (
-                          <span className="font-mono tabular-nums font-semibold">{checks}</span>
-                        )}
-                      </>
+                      <span className="relative z-10 inline-flex items-center gap-1">
+                        {watchLabelInner}
+                      </span>
                     )}
                     {agentControls.onOpenWatchDigest && (
                       <button
@@ -1083,8 +1210,8 @@ export function TopBar({
                         aria-label="Открыть сводку Watch"
                         className={
                           showWatchFull
-                            ? 'rounded px-1 py-0.5 text-[0.65625rem] font-medium hover:bg-teal-500/20'
-                            : 'rounded p-0.5 hover:bg-teal-500/20'
+                            ? 'relative z-10 rounded px-1 py-0.5 text-[0.65625rem] font-medium hover:bg-teal-500/20'
+                            : 'relative z-10 rounded p-0.5 hover:bg-teal-500/20'
                         }
                       >
                         {showWatchFull ? 'Сводка' : <FileText className="h-3 w-3" />}
@@ -1096,7 +1223,7 @@ export function TopBar({
                         onClick={agentControls.onRunWatchCheckNow}
                         title="Проверить Watch сейчас"
                         aria-label="Проверить Watch сейчас"
-                        className="rounded p-0.5 hover:bg-teal-500/20"
+                        className="relative z-10 rounded p-0.5 hover:bg-teal-500/20"
                       >
                         <RefreshCw className="h-3 w-3" />
                       </button>
@@ -1107,7 +1234,7 @@ export function TopBar({
                         onClick={() => agentControls.onToggleWatchRunning?.(!running)}
                         title={running ? 'Поставить Watch на паузу' : 'Запустить Watch'}
                         aria-label={running ? 'Поставить Watch на паузу' : 'Запустить Watch'}
-                        className={`rounded p-0.5 ${
+                        className={`relative z-10 rounded p-0.5 ${
                           running
                             ? 'text-rose-600 hover:bg-rose-500/15 dark:text-rose-400'
                             : 'text-teal-700 hover:bg-teal-500/20 dark:text-teal-300'

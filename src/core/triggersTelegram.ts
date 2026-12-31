@@ -7,6 +7,7 @@ import {
   DEFAULT_TELEGRAM_NOTIFICATION_TEMPLATE,
   renderTemplateString,
 } from './templateVariables';
+import { normalizeGitWebUrl } from './ciWatcher';
 
 export interface TriggerReleaseAttachment {
   tagName: string;
@@ -1232,8 +1233,9 @@ function escapeTelegramHtml(text: string): string {
 function sanitizeHttpLink(raw?: string | null): string {
   const trimmed = (raw ?? '').trim();
   if (!/^https?:\/\//i.test(trimmed)) return '';
+  const normalized = normalizeGitWebUrl(trimmed) ?? trimmed;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(normalized);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : '';
   } catch {
     return '';
@@ -1242,15 +1244,16 @@ function sanitizeHttpLink(raw?: string | null): string {
 
 function extractRepoDisplayLabel(repoUrl: string): string {
   try {
-    const parsed = new URL(repoUrl);
+    const normalized = normalizeGitWebUrl(repoUrl) ?? repoUrl;
+    const parsed = new URL(normalized);
     const cleaned = parsed.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
-    return cleaned || repoUrl;
+    return cleaned || normalized;
   } catch {
     return repoUrl;
   }
 }
 
-function summarizeReleaseNotesForTelegram(raw?: string | null, maxChars = 950): string {
+function summarizeReleaseNotesForTelegram(raw?: string | null, maxChars = 1600): string {
   const cleanedLines = (raw ?? '')
     .replace(/\r\n/g, '\n')
     .replace(/```[\s\S]*?```/g, '')
@@ -1268,12 +1271,14 @@ function summarizeReleaseNotesForTelegram(raw?: string | null, maxChars = 950): 
   if (cleanedLines.length === 0) return '';
   const out: string[] = [];
   let len = 0;
+  let truncated = false;
   for (const line of cleanedLines) {
     const trimmed = line.trim();
     const nextLen = len + (out.length > 0 ? 1 : 0) + trimmed.length;
     if (nextLen > maxChars) {
+      truncated = true;
       const rem = maxChars - len - (out.length > 0 ? 1 : 0);
-      if (rem > 24) {
+      if (rem > 28) {
         out.push(`${trimmed.slice(0, rem - 1).trimEnd()}…`);
       } else if (out.length === 0) {
         out.push(`${trimmed.slice(0, Math.max(20, maxChars - 1)).trimEnd()}…`);
@@ -1283,7 +1288,11 @@ function summarizeReleaseNotesForTelegram(raw?: string | null, maxChars = 950): 
     out.push(trimmed);
     len = nextLen;
   }
-  return out.join('\n').trim();
+  const joined = out.join('\n').trim();
+  if (truncated && joined) {
+    return `${joined}\n… (полный список изменений — в .md и на странице релиза)`;
+  }
+  return joined;
 }
 
 export function formatTelegramTriggerMessage(
@@ -1299,19 +1308,19 @@ export function formatTelegramTriggerMessage(
 
   const deviceName = (payload.deviceName || '').trim();
   const deviceLine = formatTelegramDeviceLine(payload.deviceName);
-  const url = (payload.url || '').trim();
-  const repoUrl = (payload.repoUrl || '').trim();
+  const url = sanitizeHttpLink(payload.url);
+  const repoUrl = sanitizeHttpLink(payload.repoUrl);
   const effectiveRepoLine =
     repoUrl && repoUrl !== url ? `📦 Репозиторий: ${repoUrl}` : '';
   const rel = payload.release;
-  const relUrl = (rel?.url || '').trim();
+  const relUrl = sanitizeHttpLink(rel?.url);
   const relTag = (rel?.tagName || '').trim();
   const relTitlePart = rel?.name?.trim() && rel.name.trim() !== relTag ? ` — ${rel.name.trim()}` : '';
   const releaseLine = relTag
     ? `🚀 Релиз: ${relTag}${relTitlePart}${relUrl && relUrl !== url ? ` (${relUrl})` : ''}`
     : '';
   const wantsNotes = payload.includeReleaseNotes !== false;
-  const releaseNotes = rel && wantsNotes ? summarizeReleaseNotesForTelegram(rel.notes, 750) : '';
+  const releaseNotes = rel && wantsNotes ? summarizeReleaseNotesForTelegram(rel.notes, 1100) : '';
   const title = payload.title.trim();
   const nowTime = new Date().toLocaleTimeString('ru-RU', {
     hour: '2-digit',
@@ -1422,7 +1431,7 @@ export function formatTelegramTriggerMessageHtml(
       : `🚀 Релиз: <b>${escapeTelegramHtml(relLabel)}</b>`
     : '';
   const wantsNotes = payload.includeReleaseNotes !== false;
-  const cleanReleaseNotes = rel && wantsNotes ? summarizeReleaseNotesForTelegram(rel.notes, 1100) : '';
+  const cleanReleaseNotes = rel && wantsNotes ? summarizeReleaseNotesForTelegram(rel.notes, 2000) : '';
   const releaseNotesHtml = cleanReleaseNotes
     ? `<b>Описание обновления (${escapeTelegramHtml(relTag)}):</b>\n<blockquote expandable>${escapeTelegramHtml(cleanReleaseNotes)}</blockquote>`
     : '';
@@ -1513,6 +1522,37 @@ export function buildCiFailureDigestMarkdown(params: {
     '```text',
     (failedSection || params.rawOutput.trim() || params.summary).slice(0, 15000),
     '```',
+    '',
+  ];
+  return headerLines.join('\n');
+}
+
+export function buildCiSuccessDigestMarkdown(params: {
+  projectName: string;
+  title?: string | null;
+  summary: string;
+  rawOutput?: string | null;
+  gitSummary?: string | null;
+  runId?: number | string | null;
+  branch?: string | null;
+  webUrl?: string | null;
+  repoUrl?: string | null;
+}): string {
+  const safeWebUrl = sanitizeHttpLink(params.webUrl);
+  const safeRepoUrl = sanitizeHttpLink(params.repoUrl);
+  const cleanOutput = (params.rawOutput ?? '')
+    .replace(/\[CI_STATE:(pending|success|failure)\]\s*/gi, '')
+    .trim();
+  const headerLines = [
+    `# ${params.title?.trim() || 'CI Passed'} — ${params.projectName}`,
+    '',
+    `- **Итог:** ${params.summary}`,
+    ...(params.branch ? [`- **Ветка / тег:** \`${params.branch}\``] : []),
+    ...(params.runId ? [`- **Run ID:** \`${params.runId}\``] : []),
+    ...(safeWebUrl ? [`- **Запуск CI:** ${safeWebUrl}`] : []),
+    ...(safeRepoUrl ? [`- **Репозиторий:** ${safeRepoUrl}`] : []),
+    ...(params.gitSummary?.trim() ? ['', '## Git', '', params.gitSummary.trim().slice(0, 2000)] : []),
+    ...(cleanOutput ? ['', '## Детали запуска CI', '', '```text', cleanOutput.slice(0, 12000), '```'] : []),
     '',
   ];
   return headerLines.join('\n');

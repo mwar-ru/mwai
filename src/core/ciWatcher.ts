@@ -140,8 +140,14 @@ export function parseCiToolOutcome(summary: string, output: string, toolStatus?:
   const combined = `${summary}\n${output}`;
   const runIdMatch = combined.match(/#(\d{3,})/) ?? combined.match(/run_id["'\s:=]+(\d{3,})/i);
   const runId = runIdMatch ? Number(runIdMatch[1]) : undefined;
-  const urlMatch = combined.match(/https?:\/\/[^\s)]+/);
-  const webUrl = urlMatch ? urlMatch[0] : undefined;
+  const urlMatches = combined.match(/https?:\/\/[^\s)]+/g) ?? [];
+  const cleanUrlToken = (raw: string) => raw.replace(/[.,;:!?]+$/, '');
+  const isApiEndpointUrl = (raw: string) =>
+    /^https?:\/\/api\.github\.com\//i.test(raw) || /\/api\/v[134]\//i.test(raw);
+  const pickedUrl =
+    urlMatches.map(cleanUrlToken).find((u) => !isApiEndpointUrl(u)) ??
+    (urlMatches[0] ? normalizeGitWebUrl(cleanUrlToken(urlMatches[0])) : undefined);
+  const webUrl = pickedUrl || undefined;
   const branchMatch = combined.match(/\(([^)\s]+)\)/);
   const branch = branchMatch && !/^\d/.test(branchMatch[1]) && !branchMatch[1].includes('/') ? branchMatch[1] : undefined;
   const runLineMatch = output.match(
@@ -370,9 +376,57 @@ function normalizeHttpOrigin(raw?: string | null): string {
   try {
     const parsed = new URL(trimmed);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    if (parsed.hostname.toLowerCase() === 'api.github.com') {
+      return 'https://github.com';
+    }
     return parsed.origin;
   } catch {
     return '';
+  }
+}
+
+/**
+ * Converts Git REST API repository URLs (e.g. `https://api.github.com/repos/owner/repo/...`,
+ * GHE `/api/v3/repos/owner/repo`, Gitea `/api/v1/repos/owner/repo`) into clean human web URLs.
+ */
+export function normalizeGitWebUrl(raw?: string | null): string | undefined {
+  const candidate = (raw ?? '').trim().replace(/[.,;:!?]+$/, '');
+  if (!/^https?:\/\//i.test(candidate)) return undefined;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+    const hostLower = parsed.hostname.toLowerCase();
+    const rawPath = parsed.pathname.replace(/\/+$/, '').replace(/\.git$/i, '');
+
+    if (hostLower === 'api.github.com') {
+      const m = /^\/repos\/([^/]+)\/([^/]+)(?:\/(.*))?$/i.exec(rawPath);
+      if (m) {
+        const tail = m[3] ? `/${m[3]}` : '';
+        return `https://github.com/${m[1]}/${m[2]}${tail}`;
+      }
+      return 'https://github.com';
+    }
+
+    const gheOrGitea = /^\/api\/v[13]\/repos\/([^/]+)\/([^/]+)(?:\/(.*))?$/i.exec(rawPath);
+    if (gheOrGitea) {
+      const tail = gheOrGitea[3] ? `/${gheOrGitea[3]}` : '';
+      return `${parsed.origin}/${gheOrGitea[1]}/${gheOrGitea[2]}${tail}`;
+    }
+
+    const gitlabApi = /^\/api\/v4\/projects\/([^/]+)(?:\/(.*))?$/i.exec(rawPath);
+    if (gitlabApi) {
+      let decodedSlug = gitlabApi[1];
+      try {
+        decodedSlug = decodeURIComponent(gitlabApi[1]);
+      } catch {
+        // keep raw slug if invalid percent-encoding
+      }
+      return `${parsed.origin}/${decodedSlug.replace(/^\/+|\/+$/g, '')}`;
+    }
+
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return undefined;
   }
 }
 
@@ -384,10 +438,10 @@ export function resolveProjectRepoWebUrl(params: {
   ciSummaryText?: string | null;
 }): string | undefined {
   const extractFromHttpUrl = (raw?: string | null): string | undefined => {
-    const candidate = (raw ?? '').trim();
-    if (!/^https?:\/\//i.test(candidate)) return undefined;
+    const normalized = normalizeGitWebUrl(raw);
+    if (!normalized) return undefined;
     try {
-      const parsed = new URL(candidate);
+      const parsed = new URL(normalized);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
       let pathPart = parsed.pathname
         .replace(/\/+$/, '')

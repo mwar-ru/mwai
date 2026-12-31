@@ -4,10 +4,13 @@ import {
   DEFAULT_WATCH_DIGEST_TEMPLATE,
   buildWatchAiAnalysisPrompt,
   composeWatchAiReportMarkdown,
+  computeWatchCountdown,
   createDefaultWatchAiAnalysisConfig,
   extractRelevantCiLogExcerpt,
   extractShortAiSummaryForChat,
   formatPlanMarkdown,
+  formatWatchIntervalShort,
+  formatWatchRemainingShort,
   isReadOnlyAgentPolicy,
   normalizeRemoteRepoInput,
   renderWatchDigestMarkdown,
@@ -615,5 +618,84 @@ test('updateWatchMessageInPlace updates latest Watch card without duplicating me
   });
   assert.equal(missing.updated, false);
 });
+
+test('formatWatchIntervalShort and formatWatchRemainingShort format compact Russian durations', () => {
+  assert.equal(formatWatchIntervalShort(undefined), '1м');
+  assert.equal(formatWatchIntervalShort(10), '15с');
+  assert.equal(formatWatchIntervalShort(30), '30с');
+  assert.equal(formatWatchIntervalShort(60), '1м');
+  assert.equal(formatWatchIntervalShort(90), '1м 30с');
+  assert.equal(formatWatchIntervalShort(180), '3м');
+  assert.equal(formatWatchIntervalShort(300), '5м');
+  assert.equal(formatWatchIntervalShort(3600), '1ч');
+
+  assert.equal(formatWatchRemainingShort(0), 'сейчас');
+  assert.equal(formatWatchRemainingShort(12), '12с');
+  assert.equal(formatWatchRemainingShort(60), '1:00');
+  assert.equal(formatWatchRemainingShort(102), '1:42');
+  assert.equal(formatWatchRemainingShort(3660), '1ч 01м');
+});
+
+test('computeWatchCountdown calculates progress, remaining time, paused and due states', () => {
+  const paused = computeWatchCountdown({
+    intervalSec: 180,
+    lastCheckAt: '2026-12-31T12:00:00.000Z',
+    running: false,
+    nowMs: Date.parse('2026-12-31T12:01:30.000Z'),
+  });
+  assert.equal(paused.running, false);
+  assert.equal(paused.intervalLabel, '3м');
+  assert.equal(paused.remainingSec, null);
+  assert.equal(paused.remainingLabel, null);
+  assert.equal(paused.progressRatio, 0);
+  assert.equal(paused.progressPct, 0);
+
+  const half = computeWatchCountdown({
+    intervalSec: 60,
+    lastCheckAt: '2026-12-31T12:00:00.000Z',
+    running: true,
+    nowMs: Date.parse('2026-12-31T12:00:30.000Z'),
+  });
+  assert.equal(half.running, true);
+  assert.equal(half.intervalLabel, '1м');
+  assert.equal(half.remainingSec, 30);
+  assert.equal(half.remainingLabel, '30с');
+  assert.equal(half.progressRatio, 0.5);
+  assert.equal(half.progressPct, 50);
+  assert.equal(half.isDueNow, false);
+  assert.ok(half.nextCheckTimeLabel && /^\d{2}:\d{2}:\d{2}$/.test(half.nextCheckTimeLabel));
+
+  const freshlyChecked = computeWatchCountdown({
+    intervalSec: 180,
+    lastCheckAt: '2026-12-31T12:00:00.000Z',
+    running: true,
+    nowMs: Date.parse('2026-12-31T12:00:00.000Z'),
+  });
+  assert.equal(freshlyChecked.progressPct, 0);
+  assert.equal(freshlyChecked.remainingSec, 180);
+  assert.equal(freshlyChecked.remainingLabel, '3:00');
+
+  const overdue = computeWatchCountdown({
+    intervalSec: 60,
+    lastCheckAt: '2026-12-31T12:00:00.000Z',
+    running: true,
+    nowMs: Date.parse('2026-12-31T12:01:05.000Z'),
+  });
+  assert.equal(overdue.progressPct, 100);
+  assert.equal(overdue.remainingSec, 0);
+  assert.equal(overdue.remainingLabel, 'сейчас');
+  assert.equal(overdue.isDueNow, true);
+
+  const neverChecked = computeWatchCountdown({
+    intervalSec: 60,
+    lastCheckAt: undefined,
+    running: true,
+    nowMs: Date.parse('2026-12-31T12:00:00.000Z'),
+  });
+  assert.equal(neverChecked.progressPct, 100);
+  assert.equal(neverChecked.remainingLabel, 'сейчас');
+  assert.equal(neverChecked.isDueNow, true);
+});
+
 
 

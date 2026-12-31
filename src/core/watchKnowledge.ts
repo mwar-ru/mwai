@@ -1202,3 +1202,124 @@ export function updateWatchMessageInPlace(params: {
     messages: nextMessages,
   };
 }
+
+export interface WatchCountdownInfo {
+  intervalSec: number;
+  intervalLabel: string;
+  running: boolean;
+  remainingSec: number | null;
+  remainingLabel: string | null;
+  progressRatio: number;
+  progressPct: number;
+  nextCheckAtMs: number | null;
+  nextCheckTimeLabel: string | null;
+  isDueNow: boolean;
+}
+
+export function normalizeWatchIntervalSec(intervalSec?: number | null): number {
+  if (typeof intervalSec !== 'number' || !Number.isFinite(intervalSec) || intervalSec <= 0) {
+    return 60;
+  }
+  return Math.min(3600, Math.max(15, Math.round(intervalSec)));
+}
+
+export function formatWatchIntervalShort(intervalSec?: number | null): string {
+  const sec = normalizeWatchIntervalSec(intervalSec);
+  if (sec < 60) {
+    return `${sec}с`;
+  }
+  if (sec >= 3600) {
+    const hours = Math.floor(sec / 3600);
+    const remMin = Math.floor((sec % 3600) / 60);
+    return remMin > 0 ? `${hours}ч ${remMin}м` : `${hours}ч`;
+  }
+  const mins = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  return remSec > 0 ? `${mins}м ${remSec}с` : `${mins}м`;
+}
+
+export function formatWatchRemainingShort(remainingSec: number): string {
+  const clamped = Math.max(0, Math.ceil(remainingSec));
+  if (clamped <= 0) return 'сейчас';
+  if (clamped < 60) return `${clamped}с`;
+  if (clamped < 3600) {
+    const mins = Math.floor(clamped / 60);
+    const secs = clamped % 60;
+    return `${mins}:${String(secs).padStart(2, '0')}`;
+  }
+  const hours = Math.floor(clamped / 3600);
+  const mins = Math.floor((clamped % 3600) / 60);
+  return `${hours}ч ${String(mins).padStart(2, '0')}м`;
+}
+
+function formatClockHms(ms: number): string {
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+export function computeWatchCountdown(params: {
+  intervalSec?: number | null;
+  lastCheckAt?: string | null;
+  running: boolean;
+  nowMs?: number;
+}): WatchCountdownInfo {
+  const intervalSec = normalizeWatchIntervalSec(params.intervalSec);
+  const intervalLabel = formatWatchIntervalShort(intervalSec);
+  const nowMs = typeof params.nowMs === 'number' && Number.isFinite(params.nowMs) ? params.nowMs : Date.now();
+
+  if (!params.running) {
+    return {
+      intervalSec,
+      intervalLabel,
+      running: false,
+      remainingSec: null,
+      remainingLabel: null,
+      progressRatio: 0,
+      progressPct: 0,
+      nextCheckAtMs: null,
+      nextCheckTimeLabel: null,
+      isDueNow: false,
+    };
+  }
+
+  const lastMs = params.lastCheckAt ? Date.parse(params.lastCheckAt) : NaN;
+  if (!Number.isFinite(lastMs) || lastMs <= 0) {
+    return {
+      intervalSec,
+      intervalLabel,
+      running: true,
+      remainingSec: 0,
+      remainingLabel: 'сейчас',
+      progressRatio: 1,
+      progressPct: 100,
+      nextCheckAtMs: nowMs,
+      nextCheckTimeLabel: formatClockHms(nowMs),
+      isDueNow: true,
+    };
+  }
+
+  const intervalMs = intervalSec * 1000;
+  const elapsedMs = Math.max(0, nowMs - lastMs);
+  const remainingMs = Math.max(0, intervalMs - elapsedMs);
+  const remainingSec = Math.ceil(remainingMs / 1000);
+  const progressRatio = Math.min(1, Math.max(0, elapsedMs / intervalMs));
+  const progressPct = Math.round(progressRatio * 1000) / 10;
+  const nextCheckAtMs = lastMs + intervalMs;
+
+  return {
+    intervalSec,
+    intervalLabel,
+    running: true,
+    remainingSec,
+    remainingLabel: formatWatchRemainingShort(remainingSec),
+    progressRatio,
+    progressPct,
+    nextCheckAtMs,
+    nextCheckTimeLabel: formatClockHms(nextCheckAtMs),
+    isDueNow: remainingMs <= 0,
+  };
+}
+

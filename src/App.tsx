@@ -209,6 +209,7 @@ import {
   detectTransientCiRunnerFailure,
   isNoFreshRunCiOutput,
   isPushShellCommand,
+  normalizeGitWebUrl,
   parseCiToolOutcome,
   resolveCiMinCreatedAtMs,
   resolveCiWaitPreDelayMs,
@@ -222,7 +223,10 @@ import {
   buildReleaseFingerprint,
   buildReleasePublishedTriggerPayload,
   doesCiRunCorrelateWithRelease,
+  hasRichReleaseNotes,
   isNewUnseenRelease,
+  isStubReleaseBody,
+  shouldDeferStubReleaseWhileCiActive,
   shouldMergeReleaseWithCi,
   shouldShowReleaseNotesInFeed,
   shouldWatchReleases,
@@ -622,6 +626,7 @@ import {
   appendTelegramHookLog,
   buildCiFailureDigestMarkdown,
   buildTelegramDeviceCard,
+  buildCiSuccessDigestMarkdown,
   buildTelegramDeviceTag,
   buildTelegramInteractiveMenu,
   buildTelegramManual,
@@ -14560,6 +14565,7 @@ export default function App() {
 
   const markProjectReleaseSeen = (projectId: string, release: ProjectReleaseInfo) => {
     const fp = buildReleaseFingerprint(release);
+    const richNotes = hasRichReleaseNotes(release);
     const nowIso = new Date().toISOString();
     setProjects((prev) =>
       prev.map((p) => {
@@ -14572,6 +14578,7 @@ export default function App() {
             lastReleaseTag: release.tagName,
             lastReleaseFingerprint: fp || prevState.lastReleaseFingerprint,
             lastReleasePublishedAt: release.publishedAt || nowIso,
+            lastReleaseHadRichNotes: richNotes,
           },
         };
       }),
@@ -14585,17 +14592,26 @@ export default function App() {
       ? projectsRef.current.find((p) => p.id === payload.projectId) ?? null
       : null;
     const targetGitConn = resolveProjectGitConnection(targetProj, settingsRef.current);
+    const normalizedPayloadUrl = normalizeGitWebUrl(payload.url) || payload.url;
+    const normalizedPayloadRepoUrl = payload.repoUrl?.trim()
+      ? resolveProjectRepoWebUrl({
+          remoteRepo: payload.repoUrl,
+          gitService: targetGitConn.service,
+          gitServiceUrl: targetGitConn.url,
+        }) || normalizeGitWebUrl(payload.repoUrl)
+      : undefined;
     const resolvedRepoUrl =
-      payload.repoUrl?.trim() ||
+      normalizedPayloadRepoUrl ||
       resolveProjectRepoWebUrl({
         remoteRepo: targetProj?.remoteRepo,
         gitService: targetGitConn.service,
         gitServiceUrl: targetGitConn.url,
-        ciRunUrl: payload.url,
+        ciRunUrl: normalizedPayloadUrl,
         ciSummaryText: `${payload.title} ${payload.summary}`,
       });
     let effectivePayload: TriggerEventPayload = {
       ...payload,
+      ...(normalizedPayloadUrl ? { url: normalizedPayloadUrl } : {}),
       deviceName,
       ...(resolvedRepoUrl ? { repoUrl: resolvedRepoUrl } : {}),
     };
@@ -14747,6 +14763,7 @@ export default function App() {
             Boolean(ch.attachMarkdownDigest) &&
             (Boolean(effectivePayload.detailsMarkdown) ||
               effectivePayload.kind === 'ci_failed' ||
+              effectivePayload.kind === 'ci_passed' ||
               effectivePayload.kind === 'watch_alert' ||
               effectivePayload.kind === 'release_published' ||
               effectivePayload.kind === 'agent_finished');
@@ -15431,7 +15448,7 @@ export default function App() {
       const hadReleaseBaseline = Boolean(
         proj.watchState?.lastReleaseFingerprint || proj.watchState?.lastReleaseTag,
       );
-      const hasUnseenRelease = Boolean(
+      let hasUnseenRelease = Boolean(
         latestRelease && isNewUnseenRelease(latestRelease, proj.watchState),
       );
       let releaseHandledByCiMerge = false;
@@ -15859,6 +15876,26 @@ export default function App() {
           const title = recoveredFromFailure
             ? 'Watch: сборка восстановлена'
             : 'Watch: сборка успешно завершена';
+          // Right after a release workflow finishes, GitHub's releases/latest endpoint can lag 1-2s
+          // behind `publish-release` completing. If this run looks like a tag/release build and we
+          // haven't seen a rich new release yet, do one brief retry before correlating.
+          const looksLikeTagOrReleaseRun =
+            /^v?\d+\.\d+\.\d+/i.test((parsedCiBranch ?? '').trim()) ||
+            /\b(release|publish|tag)\b|релиз|\bv\d+\.\d+\.\d+/i.test(
+              `${parsedCiWorkflowName ?? ''} ${parsedCiRunTitle ?? ''} ${ciSummary}`,
+            );
+          if (
+            shouldWatchReleases(proj.watchConfig) &&
+            looksLikeTagOrReleaseRun &&
+            (!latestRelease || !hasUnseenRelease || isStubReleaseBody(latestRelease.tagName, latestRelease.body))
+          ) {
+            await new Promise((resolve) => window.setTimeout(resolve, 1500));
+            const refreshedRelease = await fetchLatestReleaseForProject(proj);
+            if (refreshedRelease) {
+              latestRelease = refreshedRelease;
+              hasUnseenRelease = isNewUnseenRelease(latestRelease, proj.watchState);
+            }
+          }
           const canCorrelateRelease = Boolean(
             latestRelease &&
               shouldWatchReleases(proj.watchConfig) &&
@@ -16006,6 +16043,17 @@ export default function App() {
               aiAnalyzed: true,
             });
           } else {
+            const ciSuccessDigestMd = buildCiSuccessDigestMarkdown({
+              projectName: proj.name,
+              title,
+              summary: ciSummary,
+              rawOutput: ciRawOutput,
+              gitSummary,
+              runId: ciRunId,
+              branch: parsedCiBranch ?? proj.gitBranch,
+              webUrl: ciAlertUrl,
+              repoUrl: ciRepoUrl,
+            });
             void dispatchTriggerEvent({
               kind: 'ci_passed',
               projectId: proj.id,
@@ -16016,9 +16064,10 @@ export default function App() {
                 : deferredSuccessProvider
                   ? `${ciSummary}\n\n⏳ Провайдер «${deferredSuccessProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса.`
                   : ciSummary,
-              detailsMarkdown: aiSuccessReport?.reportMarkdown,
+              detailsMarkdown: aiSuccessReport?.reportMarkdown || ciSuccessDigestMd,
               attachmentFilename: aiSuccessReport?.filename,
-              rawDetailsMarkdown: aiSuccessReport?.rawMarkdown || undefined,
+              rawDetailsMarkdown:
+                aiSuccessReport?.rawMarkdown || (aiSuccessReport ? ciSuccessDigestMd : undefined),
               rawAttachmentFilename: aiSuccessReport?.rawFilename,
               url: ciAlertUrl,
               repoUrl: ciRepoUrl,
@@ -16037,7 +16086,19 @@ export default function App() {
         showToast(summaryLine);
       }
 
-      if (shouldWatchReleases(proj.watchConfig) && latestRelease && !releaseHandledByCiMerge) {
+      const deferStubRelease = shouldDeferStubReleaseWhileCiActive({
+        release: latestRelease,
+        ciPhase,
+        mergeReleaseWithCi: shouldMergeReleaseWithCi(proj.watchConfig),
+        manual,
+      });
+
+      if (
+        shouldWatchReleases(proj.watchConfig) &&
+        latestRelease &&
+        !releaseHandledByCiMerge &&
+        !deferStubRelease
+      ) {
         if (!hadReleaseBaseline && !manual) {
           // Silently capture initial baseline release when starting Watch
           markProjectReleaseSeen(proj.id, latestRelease);
@@ -16228,7 +16289,7 @@ export default function App() {
           void runWatchCheckForProject(proj.id, false);
         }
       }
-    }, 5000);
+    }, 1000);
 
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
