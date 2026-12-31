@@ -1131,9 +1131,23 @@ export function updateWatchMessageInPlace(params: {
 }): { updated: boolean; updatedMessageId?: string; messages: MessageItem[] } {
   const { messages, kindPrefix, ciSummary, checkedTimeLabel, updatedAtIso } = params;
   let targetIdx = -1;
+  let targetSubIdx = -1;
+
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const m = messages[i];
-    if (m.isSystemTrigger && m.id.startsWith(kindPrefix) && !m.id.includes('-ai-')) {
+    if (!m.isSystemTrigger) continue;
+    if (Array.isArray(m.systemEvents) && m.systemEvents.length > 0) {
+      for (let j = m.systemEvents.length - 1; j >= 0; j -= 1) {
+        const sub = m.systemEvents[j];
+        if (sub.id.startsWith(kindPrefix) && !sub.id.includes('-ai-')) {
+          targetIdx = i;
+          targetSubIdx = j;
+          break;
+        }
+      }
+      if (targetIdx >= 0) break;
+    }
+    if (m.id.startsWith(kindPrefix) && !m.id.includes('-ai-')) {
       targetIdx = i;
       break;
     }
@@ -1153,11 +1167,31 @@ export function updateWatchMessageInPlace(params: {
   const cleanContent = WATCH_UNCHANGED_NOTE_RE.test(existing.content)
     ? existing.content.replace(WATCH_UNCHANGED_NOTE_RE, noteLine)
     : `${existing.content}${noteLine}`;
+
+  let nextSystemEvents = existing.systemEvents;
+  if (Array.isArray(existing.systemEvents) && targetSubIdx >= 0) {
+    const copy = existing.systemEvents.slice();
+    const curSub = copy[targetSubIdx];
+    const cleanSubContent = WATCH_UNCHANGED_NOTE_RE.test(curSub.content)
+      ? curSub.content.replace(WATCH_UNCHANGED_NOTE_RE, noteLine)
+      : `${curSub.content}${noteLine}`;
+    copy[targetSubIdx] = {
+      ...curSub,
+      summary: nextSummary,
+      content: cleanSubContent,
+      checkedCount: (curSub.checkedCount ?? 0) + 1,
+      lastCheckedAt: checkedTimeLabel,
+    };
+    nextSystemEvents = copy;
+  }
+
   const updatedMsg: MessageItem = {
     ...existing,
-    createdAt: updatedAtIso,
+    // Keep original `createdAt` so the block timestamp always reflects when this cycle started!
+    createdAt: existing.createdAt,
     updatedPulseAt: updatedAtIso,
     systemTriggerSummary: nextSummary,
+    ...(nextSystemEvents ? { systemEvents: nextSystemEvents } : {}),
     content: cleanContent,
   };
   const nextMessages = messages.slice();

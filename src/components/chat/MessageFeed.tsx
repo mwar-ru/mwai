@@ -11,7 +11,6 @@ import {
   ChevronUp,
   ClipboardList,
   Clock,
-  Cog,
   Copy,
   ExternalLink,
   FileDiff,
@@ -76,6 +75,8 @@ import {
 } from '../../core/persistence';
 import { formatElapsedCompact } from '../../core/telemetryAnalytics';
 import { MarkdownRenderer, renderHighlightedPlainText } from './MarkdownRenderer';
+import { SystemEventGroupCard } from './SystemEventGroupCard';
+import { buildFeedDisplayItems } from '../../core/feedEvents';
 import { useContextMenuBinder, type ContextMenuItem } from '../ui/ContextMenu';
 
 interface MessageFeedProps {
@@ -251,9 +252,9 @@ export function MessageFeed({
     [...messages].reverse().find((m) => m.role === 'user')?.id ?? null,
   );
   const [expandedThink, setExpandedThink] = useState<Record<string, boolean>>({});
-  const [expandedTriggers, setExpandedTriggers] = useState<Record<string, boolean>>({});
   const [expandedUsage, setExpandedUsage] = useState<Record<string, boolean>>({});
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({});
+  const [expandedToolGroups, setExpandedToolGroups] = useState<Record<string, boolean>>({});
   const [copiedState, setCopiedState] = useState<{ id: string; raw: boolean } | null>(null);
   const [copiedToolPart, setCopiedToolPart] = useState<string | null>(null);
   const [internalFindOpen, setInternalFindOpen] = useState(false);
@@ -381,6 +382,22 @@ export function MessageFeed({
     [searchMatches.length],
   );
 
+  const displayItems = useMemo(() => buildFeedDisplayItems(messages), [messages]);
+
+  const messageIdToDisplayId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const item of displayItems) {
+      if (item.kind === 'system_group') {
+        for (const id of item.messageIds) {
+          map.set(id, item.id);
+        }
+      } else {
+        map.set(item.message.id, item.message.id);
+      }
+    }
+    return map;
+  }, [displayItems]);
+
   // Auto-expand <think> block and scroll smoothly to the active highlighted match.
   useEffect(() => {
     if (!activeMatch) return;
@@ -389,13 +406,14 @@ export function MessageFeed({
         prev[activeMatch.messageId] ? prev : { ...prev, [activeMatch.messageId]: true },
       );
     }
+    const resolvedDomId = messageIdToDisplayId.get(activeMatch.messageId) ?? activeMatch.messageId;
     const timer = window.setTimeout(() => {
       const container = scrollRef.current;
       if (!container) return;
       const targetMark =
         container.querySelector<HTMLElement>('[data-search-match-active="true"]') ??
         container.querySelector<HTMLElement>(
-          `[data-feed-msg-id="${CSS.escape(activeMatch.messageId)}"]`,
+          `[data-feed-msg-id="${CSS.escape(resolvedDomId)}"]`,
         );
       if (!targetMark) return;
       isPinnedToBottomRef.current = false;
@@ -409,7 +427,7 @@ export function MessageFeed({
       container.scrollTo({ top: targetTop, behavior: 'smooth' });
     }, activeMatch.field === 'thinking' ? 65 : 15);
     return () => window.clearTimeout(timer);
-  }, [activeMatch]);
+  }, [activeMatch, messageIdToDisplayId]);
 
   const bindContextMenu = useContextMenuBinder();
   const [navState, setNavState] = useState<FeedNavState>({
@@ -961,7 +979,7 @@ export function MessageFeed({
               </button>
             </div>
           )}
-          {messages.length === 0 ? (
+          {displayItems.length === 0 ? (
             <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-400/50 mwai-glass-card px-5 py-10 text-center dark:border-slate-700/80">
               <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                 {emptyTitle}
@@ -971,12 +989,84 @@ export function MessageFeed({
               </p>
             </div>
           ) : (
-            messages.map((msg, idx) => {
+            displayItems.map((displayItem, displayIdx) => {
+              if (displayItem.kind === 'system_group') {
+                const group = displayItem;
+                const isActiveMatchGroup = Boolean(
+                  activeMatch && group.messageIds.includes(activeMatch.messageId),
+                );
+                const groupPulseKey = group.messageIds
+                  .map((id) => pulsingMsgIds[id])
+                  .filter(Boolean)
+                  .join('|');
+                return (
+                  <SystemEventGroupCard
+                    key={groupPulseKey ? `${group.id}::${groupPulseKey}` : group.id}
+                    group={group}
+                    displayIndex={displayIdx}
+                    isActiveSearchMatch={isActiveMatchGroup}
+                    activeSearchOccurrence={
+                      isActiveMatchGroup && activeMatch?.field === 'content'
+                        ? activeMatch.occurrenceInField
+                        : null
+                    }
+                    highlightQuery={findQuery.trim() || undefined}
+                    isPulsing={Boolean(groupPulseKey)}
+                    copied={copiedState?.id === group.id}
+                    onCopy={() => {
+                      const text =
+                        group.events.length === 1
+                          ? group.events[0].content || group.events[0].compactSummary
+                          : group.events
+                              .map((ev) => {
+                                const time = formatMessageTimestampLabel(ev.timestamp);
+                                return `[${time}] ${ev.compactSummary}\n${ev.content}`;
+                              })
+                              .join('\n\n---\n\n');
+                      navigator.clipboard?.writeText(text).catch(() => {});
+                      setCopiedState({ id: group.id, raw: false });
+                      setTimeout(() => {
+                        setCopiedState((prev) => (prev?.id === group.id ? null : prev));
+                      }, 1700);
+                    }}
+                    onToggleContext={(kind) => {
+                      const targetState =
+                        kind === 'permanent' ? !group.inContext : !group.temporaryContext;
+                      for (const msgId of group.messageIds) {
+                        const found = messages.find((m) => m.id === msgId);
+                        if (!found) continue;
+                        const current =
+                          kind === 'permanent'
+                            ? Boolean(found.inContext)
+                            : Boolean(found.temporaryContext);
+                        if (current !== targetState) {
+                          onToggleContext(msgId, kind);
+                        }
+                      }
+                    }}
+                    onDelete={() => {
+                      for (const msgId of group.messageIds) {
+                        onDeleteMessage(msgId);
+                      }
+                    }}
+                    onOpenExternalUrl={onOpenExternalUrl}
+                    bindContextMenu={bindContextMenu}
+                  />
+                );
+              }
+
+              const msg = displayItem.message;
+              const idx = displayItem.messageIndex;
               const isUser = msg.role === 'user';
               const hasIssue = Boolean(msg.stepIssueLabel);
+              const isHardErrorIssue = Boolean(
+                msg.stepIssueLabel &&
+                  /(ошибк|сбой|failed|error|отклон|rejected|exception|превышен)/i.test(
+                    msg.stepIssueLabel,
+                  ),
+              );
               const isTrigger = Boolean(msg.isSystemTrigger);
               const isThinkOpen = Boolean(expandedThink[msg.id]);
-              const isTriggerOpen = Boolean(expandedTriggers[msg.id]);
               const isUsageOpen = Boolean(expandedUsage[msg.id]);
               const usageItems = !isUser && !isTrigger ? buildUsageGridItems(msg) : [];
               const hasUsageStats = usageItems.length > 0;
@@ -986,9 +1076,9 @@ export function MessageFeed({
 
               let cardClasses =
                 'rounded-xl border transition-colors px-3 py-2.5 sm:px-3.5 sm:py-3 min-w-0 mwai-anim-msg-enter';
-              if (isTrigger) {
+              if (hasIssue && isHardErrorIssue) {
                 cardClasses +=
-                  ' border-amber-400/60 bg-amber-100/65 backdrop-blur-sm dark:border-amber-500/35 dark:bg-amber-950/30';
+                  ' border-rose-500/45 bg-rose-500/[0.06] backdrop-blur-sm dark:border-rose-500/40 dark:bg-rose-950/20';
               } else if (hasIssue) {
                 cardClasses +=
                   ' border-amber-400/70 bg-amber-100/50 backdrop-blur-sm dark:border-amber-500/45 dark:bg-slate-900/70';
@@ -1008,9 +1098,9 @@ export function MessageFeed({
               return (
                 <article
                   key={pulseKey ? `${msg.id}::${pulseKey}` : msg.id}
-                  data-feed-msg-index={idx}
+                  data-feed-msg-index={displayIdx}
                   data-feed-msg-id={msg.id}
-                  data-role={isTrigger ? 'trigger' : isUser ? 'user' : 'assistant'}
+                  data-role={isUser ? 'user' : 'assistant'}
                   data-updated-pulse={pulseKey ? 'true' : undefined}
                   className={cardClasses}
                   {...bindContextMenu(() => {
@@ -1300,9 +1390,15 @@ export function MessageFeed({
                     </div>
                   )}
 
-                  {/* Warning label for preserved failed attempts */}
+                  {/* Semantic status label for preserved failed/interrupted attempts */}
                   {hasIssue && (
-                    <div className="mb-2.5 flex items-center gap-2 text-xs font-medium text-amber-700 dark:text-amber-300">
+                    <div
+                      className={`mb-2 flex items-center gap-2 text-xs font-medium ${
+                        isHardErrorIssue
+                          ? 'text-rose-700 dark:text-rose-400'
+                          : 'text-amber-700 dark:text-amber-300'
+                      }`}
+                    >
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                       <span>{msg.stepIssueLabel}</span>
                       <span className="text-slate-400">·</span>
@@ -1312,46 +1408,7 @@ export function MessageFeed({
                     </div>
                   )}
 
-                  {/* Collapsible system trigger card */}
-                  {isTrigger ? (
-                    <div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedTriggers((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
-                        }
-                        aria-expanded={isTriggerOpen}
-                        className="flex w-full items-center gap-2 text-left text-xs font-medium text-amber-800 dark:text-amber-200"
-                      >
-                        <Cog className="h-3.5 w-3.5 shrink-0" />
-                        <span className="flex-1 truncate">
-                          {msg.systemTriggerSummary || '⚙️ Система: системный промпт-триггер'}
-                        </span>
-                        <ChevronRight
-                          className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
-                            isTriggerOpen ? 'rotate-90' : ''
-                          }`}
-                        />
-                      </button>
-                      <div className="mwai-collapse" data-open={isTriggerOpen ? 'true' : 'false'}>
-                        <div>
-                          <div className="mt-2.5 border-t border-amber-300/50 pt-2.5 text-xs leading-relaxed text-slate-700 dark:border-amber-500/30 dark:text-slate-300">
-                            <MarkdownRenderer
-                              content={msg.content}
-                              onOpenExternalUrl={onOpenExternalUrl}
-                              highlightQuery={findQuery.trim() || undefined}
-                              activeHighlightOccurrence={
-                                activeMatch?.messageId === msg.id && activeMatch.field === 'content'
-                                  ? activeMatch.occurrenceInField
-                                  : null
-                              }
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    <>
+                  <>
                       {/* Collapsible <think> block */}
                       {msg.thinking && (
                         <div className="mb-2 rounded-lg border border-slate-300/60 bg-slate-100/45 backdrop-blur-xs dark:border-slate-700/70 dark:bg-slate-950/45">
@@ -1390,141 +1447,246 @@ export function MessageFeed({
                         </div>
                       )}
 
-                      {/* Expandable tool call traces with full arguments & output inspector */}
-                      {msg.toolCalls && msg.toolCalls.length > 0 && (
-                        <div className="mb-3 space-y-1.5">
-                          {msg.toolCalls.map((tc) => {
-                            const isToolOpen = Boolean(expandedTools[tc.id]);
-                            const isLiveStep = isStreaming && idx === messages.length - 1;
-                            const statusDisplay = resolveToolCallStatusDisplay(
-                              tc.status,
-                              tc.summary,
-                              isLiveStep,
-                            );
-                            const displaySummary =
-                              tc.status === 'running' && !isLiveStep
-                                ? 'Не завершено: шаг прерван'
-                                : tc.summary;
-                            const argsDisplay = tc.argsText?.trim() || tc.argsPreview || '{}';
-                            const outputDisplay = tc.outputText?.trim() || displaySummary;
-                            return (
+                      {/* Compact unified hairline-divided tool call traces */}
+                      {msg.toolCalls && msg.toolCalls.length > 0 && (() => {
+                        const isLiveStep = isStreaming && idx === messages.length - 1;
+                        const totalCalls = msg.toolCalls.length;
+                        let okCount = 0;
+                        let errCount = 0;
+                        let warnCount = 0;
+                        let runCount = 0;
+                        let totalDurationMs = 0;
+                        const resolvedCalls = msg.toolCalls.map((tc) => {
+                          const statusDisplay = resolveToolCallStatusDisplay(
+                            tc.status,
+                            tc.summary,
+                            isLiveStep,
+                          );
+                          if (statusDisplay.tone === 'ok') okCount += 1;
+                          else if (statusDisplay.tone === 'error') errCount += 1;
+                          else if (
+                            statusDisplay.tone === 'blocked' ||
+                            statusDisplay.tone === 'interrupted'
+                          ) {
+                            warnCount += 1;
+                          } else {
+                            runCount += 1;
+                          }
+                          if (typeof tc.durationMs === 'number' && Number.isFinite(tc.durationMs)) {
+                            totalDurationMs += tc.durationMs;
+                          }
+                          return { tc, statusDisplay };
+                        });
+                        const defaultCollapsed = totalCalls >= 5 && !isLiveStep;
+                        const isGroupExpanded =
+                          expandedToolGroups[msg.id] ?? !defaultCollapsed;
+                        const visibleCalls =
+                          !isGroupExpanded && totalCalls >= 3
+                            ? resolvedCalls.slice(-2)
+                            : resolvedCalls;
+                        const hiddenCount = resolvedCalls.length - visibleCalls.length;
+
+                        return (
+                          <div
+                            data-testid={`tool-call-group-${msg.id}`}
+                            className="mb-2.5 overflow-hidden rounded-lg border border-slate-300/60 bg-slate-100/50 text-xs dark:border-slate-800 dark:bg-slate-950/65 divide-y divide-slate-200/75 dark:divide-slate-800/80"
+                          >
+                            {totalCalls >= 2 && (
                               <div
-                                key={tc.id}
-                                data-testid={`tool-call-${tc.id}`}
-                                className="rounded-lg border border-slate-300/60 bg-slate-100/55 text-xs dark:border-slate-800 dark:bg-slate-950/70 overflow-hidden"
+                                data-testid={`tool-group-header-${msg.id}`}
+                                className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 bg-slate-200/35 px-2.5 py-1 text-[0.6875rem] text-slate-600 dark:bg-slate-900/55 dark:text-slate-400"
                               >
-                                <button
-                                  type="button"
-                                  data-testid={`tool-call-toggle-${tc.id}`}
-                                  aria-expanded={isToolOpen}
-                                  onClick={() =>
-                                    setExpandedTools((prev) => ({
-                                      ...prev,
-                                      [tc.id]: !prev[tc.id],
-                                    }))
-                                  }
-                                  className="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-1 px-3 py-2 text-left transition-colors hover:bg-slate-200/55 dark:hover:bg-slate-900/60"
-                                >
-                                  <div className="flex min-w-0 flex-1 basis-[140px] items-center gap-2 overflow-hidden">
-                                    <Wrench className="h-3.5 w-3.5 text-slate-400 shrink-0" />
-                                    <span className="font-mono text-slate-500 tabular-nums shrink-0">
-                                      {tc.timestamp}
-                                    </span>
-                                    <span className="font-mono font-medium text-slate-800 dark:text-slate-100 shrink-0">
-                                      {tc.toolName}
-                                    </span>
-                                    <span className="text-slate-500 dark:text-slate-400 truncate">
-                                      {displaySummary}
-                                    </span>
-                                  </div>
-                                  <div className="ml-auto flex items-center gap-2 shrink-0">
-                                    {typeof tc.durationMs === 'number' && (
-                                      <span className="font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400 tabular-nums">
-                                        {formatDurationMs(tc.durationMs)}
+                                <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 tabular-nums">
+                                  <Wrench className="h-3 w-3 text-slate-400 shrink-0" />
+                                  <span className="font-medium text-slate-700 dark:text-slate-200">
+                                    Инструменты ({totalCalls})
+                                  </span>
+                                  {okCount > 0 && (
+                                    <>
+                                      <span aria-hidden="true" className="opacity-50">·</span>
+                                      <span className="font-medium text-emerald-700 dark:text-emerald-400">
+                                        {okCount} ок
                                       </span>
-                                    )}
-                                    <span
-                                      className={`text-[0.6875rem] font-medium ${
-                                        statusDisplay.tone === 'ok'
-                                          ? 'text-emerald-600 dark:text-emerald-400'
-                                          : statusDisplay.tone === 'blocked' ||
-                                              statusDisplay.tone === 'interrupted'
-                                            ? 'text-amber-600 dark:text-amber-400'
-                                            : statusDisplay.tone === 'error'
-                                              ? 'text-rose-600 dark:text-rose-400'
-                                              : 'text-sky-600 dark:text-sky-400'
-                                      }`}
-                                    >
-                                      {statusDisplay.label}
-                                    </span>
-                                    <ChevronRight
-                                      className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 ${
-                                        isToolOpen ? 'rotate-90' : ''
-                                      }`}
-                                    />
-                                  </div>
-                                </button>
+                                    </>
+                                  )}
+                                  {errCount > 0 && (
+                                    <>
+                                      <span aria-hidden="true" className="opacity-50">·</span>
+                                      <span className="font-semibold text-rose-700 dark:text-rose-400">
+                                        {errCount} ошиб.
+                                      </span>
+                                    </>
+                                  )}
+                                  {warnCount > 0 && (
+                                    <>
+                                      <span aria-hidden="true" className="opacity-50">·</span>
+                                      <span className="font-medium text-amber-700 dark:text-amber-300">
+                                        {warnCount} прерв.
+                                      </span>
+                                    </>
+                                  )}
+                                  {runCount > 0 && (
+                                    <>
+                                      <span aria-hidden="true" className="opacity-50">·</span>
+                                      <span className="font-medium text-sky-700 dark:text-sky-400">
+                                        {runCount} в работе
+                                      </span>
+                                    </>
+                                  )}
+                                  {totalDurationMs > 0 && (
+                                    <>
+                                      <span aria-hidden="true" className="opacity-50">·</span>
+                                      <span className="font-mono text-[0.65625rem]">
+                                        {formatDurationMs(totalDurationMs)}
+                                      </span>
+                                    </>
+                                  )}
+                                </div>
+                                {totalCalls >= 3 && (
+                                  <button
+                                    type="button"
+                                    data-testid={`tool-group-toggle-${msg.id}`}
+                                    onClick={() =>
+                                      setExpandedToolGroups((prev) => ({
+                                        ...prev,
+                                        [msg.id]: !isGroupExpanded,
+                                      }))
+                                    }
+                                    className="font-medium text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100 transition-colors"
+                                  >
+                                    {isGroupExpanded
+                                      ? 'Свернуть'
+                                      : `Показать все (+${hiddenCount})`}
+                                  </button>
+                                )}
+                              </div>
+                            )}
 
-                                <div
-                                  className="mwai-collapse"
-                                  data-open={isToolOpen ? 'true' : 'false'}
-                                  data-testid={`tool-call-panel-${tc.id}`}
-                                >
-                                  <div>
-                                    <div className="space-y-2 border-t border-slate-200/80 px-3 py-2.5 dark:border-slate-800/80">
-                                      <div>
-                                        <div className="mb-1 flex items-center justify-between text-[0.65625rem] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                                          <span>Параметры вызова</span>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              handleCopyToolText(`${tc.id}-args`, argsDisplay)
-                                            }
-                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.625rem] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                                          >
-                                            {copiedToolPart === `${tc.id}-args` ? (
-                                              <Check className="h-3 w-3 text-emerald-500" />
-                                            ) : (
-                                              <Copy className="h-3 w-3" />
-                                            )}
-                                            Копировать
-                                          </button>
-                                        </div>
-                                        <pre className="max-h-40 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[0.6875rem] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
-                                          {argsDisplay}
-                                        </pre>
-                                      </div>
+                            {visibleCalls.map(({ tc, statusDisplay }) => {
+                              const isToolOpen = Boolean(expandedTools[tc.id]);
+                              const displaySummary =
+                                tc.status === 'running' && !isLiveStep
+                                  ? 'Не завершено: шаг прерван'
+                                  : tc.summary;
+                              const argsDisplay = tc.argsText?.trim() || tc.argsPreview || '{}';
+                              const outputDisplay = tc.outputText?.trim() || displaySummary;
+                              return (
+                                <div key={tc.id} data-testid={`tool-call-${tc.id}`}>
+                                  <button
+                                    type="button"
+                                    data-testid={`tool-call-toggle-${tc.id}`}
+                                    aria-expanded={isToolOpen}
+                                    onClick={() =>
+                                      setExpandedTools((prev) => ({
+                                        ...prev,
+                                        [tc.id]: !prev[tc.id],
+                                      }))
+                                    }
+                                    className="flex w-full flex-wrap items-center justify-between gap-x-2 gap-y-0.5 px-2.5 py-1.5 text-left transition-colors hover:bg-slate-200/50 dark:hover:bg-slate-900/55"
+                                  >
+                                    <div className="flex min-w-0 flex-1 basis-[140px] items-center gap-2 overflow-hidden">
+                                      {totalCalls === 1 && (
+                                        <Wrench className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                                      )}
+                                      <span className="font-mono text-[0.6875rem] text-slate-500 tabular-nums shrink-0">
+                                        {tc.timestamp}
+                                      </span>
+                                      <span className="font-mono font-medium text-slate-800 dark:text-slate-100 shrink-0">
+                                        {tc.toolName}
+                                      </span>
+                                      <span className="text-slate-500 dark:text-slate-400 truncate">
+                                        {displaySummary}
+                                      </span>
+                                    </div>
+                                    <div className="ml-auto flex items-center gap-2 shrink-0">
+                                      {typeof tc.durationMs === 'number' && (
+                                        <span className="font-mono text-[0.65625rem] text-slate-500 dark:text-slate-400 tabular-nums">
+                                          {formatDurationMs(tc.durationMs)}
+                                        </span>
+                                      )}
+                                      <span
+                                        className={`text-[0.6875rem] font-semibold ${
+                                          statusDisplay.tone === 'ok'
+                                            ? 'text-emerald-700 dark:text-emerald-400'
+                                            : statusDisplay.tone === 'blocked' ||
+                                                statusDisplay.tone === 'interrupted'
+                                              ? 'text-amber-700 dark:text-amber-300'
+                                              : statusDisplay.tone === 'error'
+                                                ? 'text-rose-700 dark:text-rose-400'
+                                                : 'text-sky-700 dark:text-sky-400'
+                                        }`}
+                                      >
+                                        {statusDisplay.label}
+                                      </span>
+                                      <ChevronRight
+                                        className={`h-3.5 w-3.5 text-slate-400 transition-transform duration-150 ${
+                                          isToolOpen ? 'rotate-90' : ''
+                                        }`}
+                                      />
+                                    </div>
+                                  </button>
 
-                                      <div>
-                                        <div className="mb-1 flex items-center justify-between text-[0.65625rem] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                                          <span>Вывод / результат</span>
-                                          <button
-                                            type="button"
-                                            onClick={() =>
-                                              handleCopyToolText(`${tc.id}-out`, outputDisplay)
-                                            }
-                                            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.625rem] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-                                          >
-                                            {copiedToolPart === `${tc.id}-out` ? (
-                                              <Check className="h-3 w-3 text-emerald-500" />
-                                            ) : (
-                                              <Copy className="h-3 w-3" />
-                                            )}
-                                            Копировать
-                                          </button>
+                                  <div
+                                    className="mwai-collapse"
+                                    data-open={isToolOpen ? 'true' : 'false'}
+                                    data-testid={`tool-call-panel-${tc.id}`}
+                                  >
+                                    <div>
+                                      <div className="space-y-2 border-t border-slate-200/80 px-2.5 py-2 dark:border-slate-800/80">
+                                        <div>
+                                          <div className="mb-1 flex items-center justify-between text-[0.65625rem] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                            <span>Параметры вызова</span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleCopyToolText(`${tc.id}-args`, argsDisplay)
+                                              }
+                                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.625rem] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                            >
+                                              {copiedToolPart === `${tc.id}-args` ? (
+                                                <Check className="h-3 w-3 text-emerald-500" />
+                                              ) : (
+                                                <Copy className="h-3 w-3" />
+                                              )}
+                                              Копировать
+                                            </button>
+                                          </div>
+                                          <pre className="max-h-40 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[0.6875rem] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
+                                            {argsDisplay}
+                                          </pre>
                                         </div>
-                                        <pre className="max-h-64 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[0.6875rem] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
-                                          {outputDisplay}
-                                        </pre>
+
+                                        <div>
+                                          <div className="mb-1 flex items-center justify-between text-[0.65625rem] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                                            <span>Вывод / результат</span>
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                handleCopyToolText(`${tc.id}-out`, outputDisplay)
+                                              }
+                                              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[0.625rem] font-medium normal-case text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+                                            >
+                                              {copiedToolPart === `${tc.id}-out` ? (
+                                                <Check className="h-3 w-3 text-emerald-500" />
+                                              ) : (
+                                                <Copy className="h-3 w-3" />
+                                              )}
+                                              Копировать
+                                            </button>
+                                          </div>
+                                          <pre className="max-h-64 overflow-auto rounded-md border border-slate-300/60 bg-white/75 p-2 font-mono text-[0.6875rem] leading-relaxed text-slate-800 whitespace-pre-wrap break-words dark:border-slate-800 dark:bg-slate-900/90 dark:text-slate-200">
+                                            {outputDisplay}
+                                          </pre>
+                                        </div>
                                       </div>
                                     </div>
                                   </div>
                                 </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
+                              );
+                            })}
+                          </div>
+                        );
+                      })()}
 
                       {/* Message attachments */}
                       {msg.attachments && msg.attachments.length > 0 && (
@@ -2130,7 +2292,6 @@ export function MessageFeed({
                         </div>
                       )}
                     </>
-                  )}
                 </article>
               );
             })

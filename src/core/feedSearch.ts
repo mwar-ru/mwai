@@ -35,7 +35,11 @@ export function findFeedSearchMatches(
     const searchableContent =
       msg.role === 'assistant' && !msg.isSystemTrigger
         ? stripToolCallMarkup(msg.content)
-        : msg.content;
+        : msg.isSystemTrigger && Array.isArray(msg.systemEvents) && msg.systemEvents.length > 0
+          ? msg.systemEvents.map((ev) => `${ev.summary}\n${ev.content}`).join('\n')
+          : msg.isSystemTrigger && msg.systemTriggerSummary
+            ? `${msg.systemTriggerSummary}\n${msg.content}`
+            : msg.content;
 
     if (searchableContent) {
       const lower = searchableContent.toLowerCase();

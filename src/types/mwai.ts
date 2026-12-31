@@ -122,6 +122,32 @@ export interface ShellCommandMessageResult {
   exitCode?: number;
 }
 
+export type SystemEventTone = 'success' | 'error' | 'running' | 'warning' | 'info';
+
+export type SystemEventKind =
+  | 'watch_ci'
+  | 'watch_release'
+  | 'watch_ai'
+  | 'ci_build'
+  | 'agent_system'
+  | 'plan_inject'
+  | 'file_ops'
+  | 'approval'
+  | 'info';
+
+export interface SystemEventEntry {
+  id: string;
+  timestamp: string;
+  summary: string;
+  content: string;
+  tone?: SystemEventTone;
+  kind?: SystemEventKind;
+  runId?: string;
+  versionTag?: string;
+  checkedCount?: number;
+  lastCheckedAt?: string;
+}
+
 export interface MessageItem {
   id: string;
   role: 'user' | 'assistant';
@@ -138,6 +164,9 @@ export interface MessageItem {
   temporaryContext: boolean;
   isSystemTrigger?: boolean;
   systemTriggerSummary?: string;
+  systemEvents?: SystemEventEntry[];
+  systemEventGroupKey?: string;
+  systemEventTone?: SystemEventTone;
   stepNumber?: number;
   stepIssueLabel?: string;
   toolCalls?: ToolCallTrace[];

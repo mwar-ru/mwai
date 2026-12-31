@@ -4,6 +4,8 @@ import type {
   MessageItem,
   ProjectFileNode,
   ProjectSession,
+  SystemEventKind,
+  SystemEventTone,
   ToolCallTrace,
 } from '../types/mwai';
 import { reconcileOrphanedRunningToolCalls } from './scopeRunControl';
@@ -40,6 +42,19 @@ export interface RustAttachmentItem {
   skip_binary_for_llm?: boolean;
 }
 
+export interface RustSystemEventEntry {
+  id: string;
+  timestamp: string;
+  summary: string;
+  content: string;
+  tone?: string | null;
+  kind?: string | null;
+  run_id?: string | null;
+  version_tag?: string | null;
+  checked_count?: number | null;
+  last_checked_at?: string | null;
+}
+
 export interface RustChatMessage {
   id: string;
   role: string;
@@ -57,6 +72,9 @@ export interface RustChatMessage {
   tokens_used?: number | null;
   tok_per_sec?: number | null;
   system_trigger_summary?: string | null;
+  system_events?: RustSystemEventEntry[] | null;
+  system_event_group_key?: string | null;
+  system_event_tone?: string | null;
   source_device?: string | null;
   tool_calls?: RustToolCallTrace[] | null;
   attachments?: RustAttachmentItem[] | null;
@@ -245,6 +263,23 @@ export function mapRustMessagesToUi(messages?: RustChatMessage[] | null): Messag
     temporaryContext: Boolean(m.temporary_context),
     isSystemTrigger: m.is_system_trigger || undefined,
     systemTriggerSummary: m.system_trigger_summary ?? undefined,
+    systemEventGroupKey: m.system_event_group_key ?? undefined,
+    systemEventTone: (m.system_event_tone as SystemEventTone | null | undefined) ?? undefined,
+    systemEvents:
+      Array.isArray(m.system_events) && m.system_events.length > 0
+        ? m.system_events.map((ev) => ({
+            id: ev.id,
+            timestamp: ev.timestamp,
+            summary: ev.summary,
+            content: ev.content,
+            tone: (ev.tone as SystemEventTone | null | undefined) ?? undefined,
+            kind: (ev.kind as SystemEventKind | null | undefined) ?? undefined,
+            runId: ev.run_id ?? undefined,
+            versionTag: ev.version_tag ?? undefined,
+            checkedCount: typeof ev.checked_count === 'number' ? ev.checked_count : undefined,
+            lastCheckedAt: ev.last_checked_at ?? undefined,
+          }))
+        : undefined,
     stepNumber: m.step_number ?? undefined,
     stepIssueLabel: m.step_issue_label ?? undefined,
     sourceDevice: m.source_device ?? undefined,
@@ -309,6 +344,23 @@ export function mapUiMessagesToRust(messages: MessageItem[]): RustChatMessage[] 
     tokens_used: typeof m.tokensUsed === 'number' ? Math.round(m.tokensUsed) : null,
     tok_per_sec: typeof m.tokPerSec === 'number' ? m.tokPerSec : null,
     system_trigger_summary: m.systemTriggerSummary ?? null,
+    system_events:
+      m.systemEvents && m.systemEvents.length > 0
+        ? m.systemEvents.map((ev) => ({
+            id: ev.id,
+            timestamp: ev.timestamp,
+            summary: ev.summary,
+            content: ev.content,
+            tone: ev.tone ?? null,
+            kind: ev.kind ?? null,
+            run_id: ev.runId ?? null,
+            version_tag: ev.versionTag ?? null,
+            checked_count: typeof ev.checkedCount === 'number' ? ev.checkedCount : null,
+            last_checked_at: ev.lastCheckedAt ?? null,
+          }))
+        : null,
+    system_event_group_key: m.systemEventGroupKey ?? null,
+    system_event_tone: m.systemEventTone ?? null,
     source_device: m.sourceDevice ?? null,
     tool_calls: m.toolCalls
       ? m.toolCalls.map((tc) => ({

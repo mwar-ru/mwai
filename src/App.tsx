@@ -13,6 +13,7 @@ import {
   resolveHydratedKeepAwakeMode,
 } from './core/concurrency';
 import { resolveBackAction, type BackNavigationSource } from './core/backStack';
+import { appendOrCoalesceSystemEvent } from './core/feedEvents';
 import { getVisualViewportBounds, isSoftKeyboardLikelyOpen } from './core/viewport';
 import {
   clearScopeUnread,
@@ -10315,19 +10316,18 @@ export default function App() {
         setProjects((prev) =>
           prev.map((p) => (p.id === scopeId ? { ...p, plan: ackedPlan } : p)),
         );
-        updateMessagesForScope(scopeType, scopeId, (prev) => [
-          ...prev,
-          {
+        updateMessagesForScope(scopeType, scopeId, (prev) =>
+          appendOrCoalesceSystemEvent(prev, {
             id: `sys-plan-inj-${Date.now()}-${stepIdx}`,
             role: 'user',
-            isSystemTrigger: true,
-            systemTriggerSummary: `💬 Вклинена правка пользователя из панели «План» (${unreadPlanComments.length})`,
+            summary: `💬 Вклинена правка пользователя из панели «План» (${unreadPlanComments.length})`,
             content: directive,
-            createdAt: nowIsoTimestamp(),
+            timestamp: nowIsoTimestamp(),
+            kind: 'plan_inject',
             inContext: true,
             temporaryContext: false,
-          },
-        ]);
+          }),
+        );
         conversation.push({ role: 'user', content: directive });
       }
 
@@ -10336,19 +10336,18 @@ export default function App() {
       if (pendingManualOps.length > 0) {
         const manualOpsDirective = formatManualFileOpsContext(pendingManualOps);
         if (manualOpsDirective) {
-          updateMessagesForScope(scopeType, scopeId, (prev) => [
-            ...prev,
-            {
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            appendOrCoalesceSystemEvent(prev, {
               id: `sys-mfo-${Date.now()}-${stepIdx}`,
               role: 'user',
-              isSystemTrigger: true,
-              systemTriggerSummary: `📁 Ручные изменения в дереве файлов (${pendingManualOps.length})`,
+              summary: `📁 Ручные изменения в дереве файлов (${pendingManualOps.length})`,
               content: manualOpsDirective,
-              createdAt: nowIsoTimestamp(),
+              timestamp: nowIsoTimestamp(),
+              kind: 'file_ops',
               inContext: true,
               temporaryContext: false,
-            },
-          ]);
+            }),
+          );
           conversation.push({ role: 'user', content: manualOpsDirective });
         }
       }
@@ -10896,19 +10895,19 @@ export default function App() {
             resolvePromptTemplate(settingsRef.current.promptTemplates, 'truncatedToolRetryPrompt'),
             { attempt: String(truncatedRetries) },
           );
-          updateMessagesForScope(scopeType, scopeId, (prev) => [
-            ...prev,
-            {
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            appendOrCoalesceSystemEvent(prev, {
               id: `sys-tr-${Date.now()}-${stepIdx}`,
               role: 'user',
-              isSystemTrigger: true,
-              systemTriggerSummary: '⚙️ Система: Обнаружен оборванный вызов инструмента — запрошен повторный валидный вызов',
+              summary: '⚙️ Система: Обнаружен оборванный вызов инструмента — запрошен повторный валидный вызов',
               content: triggerText,
-              createdAt: nowIsoTimestamp(),
+              timestamp: nowIsoTimestamp(),
+              kind: 'agent_system',
+              tone: 'warning',
               inContext: false,
               temporaryContext: false,
-            },
-          ]);
+            }),
+          );
           conversation.push({ role: 'user', content: triggerText });
           continue;
         }
@@ -10947,20 +10946,20 @@ export default function App() {
             'agent::stream_resume',
             `Обрыв вывода (${completeness.reason}) на шаге ${stepNumber} — запрашиваю продолжение #${streamContinuationRetries}`,
           );
-          updateMessagesForScope(scopeType, scopeId, (prev) => [
-            ...prev,
-            {
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            appendOrCoalesceSystemEvent(prev, {
               id: `sys-stream-cont-${Date.now()}-${stepIdx}`,
               role: 'user',
-              isSystemTrigger: true,
-              systemTriggerSummary:
+              summary:
                 completeness.summary || '⚙️ Система: Обрыв вывода — запрошено продолжение',
               content: completeness.nudgePrompt!,
-              createdAt: nowIsoTimestamp(),
+              timestamp: nowIsoTimestamp(),
+              kind: 'agent_system',
+              tone: 'warning',
               inContext: false,
               temporaryContext: false,
-            },
-          ]);
+            }),
+          );
           const projAfterEof = projectsRef.current.find((p) => p.id === scopeId) || freshProj;
           const compactedOnEof = await maybeRunAutoCompact(
             projAfterEof,
@@ -11030,20 +11029,20 @@ export default function App() {
             'agent::supervisor',
             `Супервизор (${nudge.guardrail}) подтолкнул агента на шаге ${stepNumber}`,
           );
-          updateMessagesForScope(scopeType, scopeId, (prev) => [
-            ...prev,
-            {
+          updateMessagesForScope(scopeType, scopeId, (prev) =>
+            appendOrCoalesceSystemEvent(prev, {
               id: `sys-nudge-${Date.now()}-${stepIdx}`,
               role: 'user',
-              isSystemTrigger: true,
-              systemTriggerSummary:
+              summary:
                 nudge.summary || '⚙️ Супервизор: продолжение задачи до полного завершения',
               content: nudge.nudgePrompt!,
-              createdAt: nowIsoTimestamp(),
+              timestamp: nowIsoTimestamp(),
+              kind: 'agent_system',
+              tone: 'warning',
               inContext: false,
               temporaryContext: false,
-            },
-          ]);
+            }),
+          );
           conversation.push({
             role: 'assistant',
             content:
@@ -13407,19 +13406,21 @@ export default function App() {
                       repoUrl: ciRepoUrl,
                       showReleaseNotes: showFeedNotes,
                     });
-                    updateMessagesForScope('agent', projSnap.id, (prev) => [
-                      ...prev,
-                      {
+                    updateMessagesForScope('agent', projSnap.id, (prev) =>
+                      appendOrCoalesceSystemEvent(prev, {
                         id: `ci-release-${Date.now()}`,
                         role: 'assistant',
-                        isSystemTrigger: true,
-                        systemTriggerSummary: `CI + Релиз ${latestRelease!.tagName} (${projSnap.name})`,
+                        summary: `CI + Релиз ${latestRelease!.tagName} (${projSnap.name})`,
                         content: feedMd,
-                        createdAt: nowIsoTimestamp(),
+                        timestamp: nowIsoTimestamp(),
+                        kind: 'watch_release',
+                        tone: 'success',
+                        runId: parsedCi.runId != null ? String(parsedCi.runId) : undefined,
+                        versionTag: latestRelease!.tagName,
                         inContext: false,
                         temporaryContext: false,
-                      },
-                    ]);
+                      }),
+                    );
                   }
                   void dispatchTriggerEvent(
                     buildMergedCiReleaseTriggerPayload({
@@ -13468,13 +13469,11 @@ export default function App() {
                 ) {
                   markProjectReleaseSeen(projSnap.id, latestRelease);
                   if (showFeedNotes) {
-                    updateMessagesForScope('agent', projSnap.id, (prev) => [
-                      ...prev,
-                      {
+                    updateMessagesForScope('agent', projSnap.id, (prev) =>
+                      appendOrCoalesceSystemEvent(prev, {
                         id: `build-release-${Date.now()}`,
                         role: 'assistant',
-                        isSystemTrigger: true,
-                        systemTriggerSummary: `Build: опубликован релиз ${latestRelease!.tagName}`,
+                        summary: `Build: опубликован релиз ${latestRelease!.tagName}`,
                         content: buildReleaseFeedMarkdown({
                           projectName: projSnap.name,
                           release: latestRelease!,
@@ -13482,11 +13481,14 @@ export default function App() {
                           showReleaseNotes: showFeedNotes,
                           sourceModeLabel: 'Build',
                         }),
-                        createdAt: nowIsoTimestamp(),
+                        timestamp: nowIsoTimestamp(),
+                        kind: 'watch_release',
+                        tone: 'success',
+                        versionTag: latestRelease!.tagName,
                         inContext: false,
                         temporaryContext: false,
-                      },
-                    ]);
+                      }),
+                    );
                   }
                   void dispatchTriggerEvent(
                     buildReleasePublishedTriggerPayload({
@@ -13557,19 +13559,20 @@ export default function App() {
             setProjects((prev) =>
               prev.map((p) => (p.id === scopeId ? { ...p, ciWatch: watch } : p)),
             );
-            updateMessagesForScope(scopeType, scopeId, (prev) => [
-              ...prev,
-              {
+            updateMessagesForScope(scopeType, scopeId, (prev) =>
+              appendOrCoalesceSystemEvent(prev, {
                 id: `ci-watch-${Date.now()}`,
                 role: 'user',
-                isSystemTrigger: true,
-                systemTriggerSummary: `⏳ Фоновое ожидание CI${watch.runId ? ` #${watch.runId}` : ''} (каждые ${watch.pollIntervalSec}с) — слот ИИ освобождён, продолжит автоматически`,
+                summary: `⏳ Фоновое ожидание CI${watch.runId ? ` #${watch.runId}` : ''} (каждые ${watch.pollIntervalSec}с) — слот ИИ освобождён, продолжит автоматически`,
                 content: `Сборка CI ещё выполняется (${watch.statusText}). Агент приостановлен и не занимает слот модели; фоновая задача проверяет статус каждые ${watch.pollIntervalSec} сек и автоматически возобновит работу сразу после завершения сборки.`,
-                createdAt: nowIsoTimestamp(),
+                timestamp: nowIsoTimestamp(),
+                kind: 'ci_build',
+                tone: 'running',
+                runId: watch.runId != null ? String(watch.runId) : undefined,
                 inContext: false,
                 temporaryContext: false,
-              },
-            ]);
+              }),
+            );
             void dispatchTriggerEvent({
               kind: 'watch_alert',
               projectId: curProj.id,
@@ -13845,19 +13848,19 @@ export default function App() {
         { noContext: false, tempContext: false, attachments: [] },
       );
 
-      updateMessagesForScope('agent', targetProject.id, (prev) => [
-        ...prev,
-        {
+      updateMessagesForScope('agent', targetProject.id, (prev) =>
+        appendOrCoalesceSystemEvent(prev, {
           id: `sys-cont-${Date.now()}`,
           role: 'user',
-          isSystemTrigger: true,
-          systemTriggerSummary: '▶ Продолжение выполнения задачи (новый пакет шагов агента)',
+          summary: '▶ Продолжение выполнения задачи (новый пакет шагов агента)',
           content: continuePrompt,
-          createdAt: nowIsoTimestamp(),
+          timestamp: nowIsoTimestamp(),
+          kind: 'agent_system',
+          tone: 'running',
           inContext: true,
           temporaryContext: false,
-        },
-      ]);
+        }),
+      );
 
       void runNativeAgentLoop({
         targetProject,
@@ -13978,19 +13981,20 @@ export default function App() {
           `[${params.project.name}] ${infoSummary} (${reason})`,
         );
         if (settingsRef.current.watchPostToChat ?? true) {
-          updateMessagesForScope('agent', params.project.id, (prevMsgs) => [
-            ...prevMsgs,
-            {
+          updateMessagesForScope('agent', params.project.id, (prevMsgs) =>
+            appendOrCoalesceSystemEvent(prevMsgs, {
               id: `ci-auto-rerun-${Date.now()}`,
               role: 'assistant',
-              isSystemTrigger: true,
-              systemTriggerSummary: `🔄 ${infoSummary}`,
+              summary: `🔄 ${infoSummary}`,
               content: `**Авто-перезапуск CI [${params.project.name}]**: ${reason}${jobsHint}.\n\n${rerunRes.output}\n\n_Продолжаю отслеживать запуск (${nextAttempt}/${CI_AUTO_RERUN_MAX_ATTEMPTS}) до зелёной сборки или реальной ошибки._`,
-              createdAt: nowIsoTimestamp(),
+              timestamp: nowIsoTimestamp(),
+              kind: 'watch_ci',
+              tone: 'running',
+              runId: params.runId != null ? String(params.runId) : undefined,
               inContext: false,
               temporaryContext: false,
-            },
-          ]);
+            }),
+          );
         }
         return {
           restarted: true,
@@ -14084,20 +14088,20 @@ export default function App() {
           setProjects((prev) =>
             prev.map((p) => (p.id === projectId ? { ...p, ciWatch: null } : p)),
           );
-          updateMessagesForScope('agent', projectId, (prev) => [
-            ...prev,
-            {
+          updateMessagesForScope('agent', projectId, (prev) =>
+            appendOrCoalesceSystemEvent(prev, {
               id: `ci-none-${Date.now()}`,
               role: 'user',
-              isSystemTrigger: true,
-              systemTriggerSummary: 'ℹ️ Новый запуск CI после push не появился — фоновое ожидание завершено',
+              summary: 'ℹ️ Новый запуск CI после push не появился — фоновое ожидание завершено',
               content:
                 'В течение 90 секунд после push новый запуск CI не зарегистрировался (возможно, коммит содержит директиву skip-ci или сработал фильтр путей). Предыдущие старые запуски проигнорированы, фоновое ожидание остановлено.',
-              createdAt: nowIsoTimestamp(),
+              timestamp: nowIsoTimestamp(),
+              kind: 'ci_build',
+              tone: 'warning',
               inContext: false,
               temporaryContext: false,
-            },
-          ]);
+            }),
+          );
           appendLog('info', 'agent::ci_watch', `Новый запуск CI после push для ${targetProject.name} не появился за 90 с — ожидание снято`);
           if (manual) showToast('Новый запуск CI после push не появился — ожидание снято');
           return;
@@ -14328,53 +14332,55 @@ export default function App() {
         { noContext: false, tempContext: false, attachments: [] },
       );
 
-      updateMessagesForScope('agent', projectId, (prev) => [
-        ...prev,
-        {
+      updateMessagesForScope('agent', projectId, (prev) => {
+        let next = appendOrCoalesceSystemEvent(prev, {
           id: `ci-done-${Date.now()}`,
           role: 'user',
-          isSystemTrigger: true,
-          systemTriggerSummary: isSuccess
+          summary: isSuccess
             ? `✓ Фоновый CI: сборка${watch.runId ? ` #${watch.runId}` : ''} успешна — агент продолжает работу`
             : `✗ Фоновый CI: сборка${watch.runId ? ` #${watch.runId}` : ''} упала — агент анализирует и чинит ошибку`,
           content: resumePrompt,
-          createdAt: nowIsoTimestamp(),
+          timestamp: nowIsoTimestamp(),
+          kind: 'ci_build',
+          tone: isSuccess ? 'success' : 'error',
+          runId: (parsed.runId ?? watch.runId) != null ? String(parsed.runId ?? watch.runId) : undefined,
           inContext: true,
           temporaryContext: false,
-        },
-        ...(isSuccess && latestRelease && isUnseenRelease && showFeedReleaseNotes
-          ? [
-              {
-                id: `ci-done-release-${Date.now()}`,
-                role: 'assistant' as const,
-                isSystemTrigger: true,
-                systemTriggerSummary: mergedCiRelease
-                  ? `CI + Релиз ${latestRelease.tagName}`
-                  : `Новый релиз ${latestRelease.tagName}`,
-                content: mergedCiRelease
-                  ? buildMergedCiReleaseFeedMarkdown({
-                      prefixLabel: 'CI + Релиз',
-                      projectName: targetProject.name,
-                      ciSummary: res.summary,
-                      release: latestRelease,
-                      runUrl: ciWebUrl,
-                      repoUrl: ciRepoUrl,
-                      showReleaseNotes: showFeedReleaseNotes,
-                    })
-                  : buildReleaseFeedMarkdown({
-                      projectName: targetProject.name,
-                      release: latestRelease,
-                      repoUrl: ciRepoUrl,
-                      showReleaseNotes: showFeedReleaseNotes,
-                      sourceModeLabel: 'Build',
-                    }),
-                createdAt: nowIsoTimestamp(),
-                inContext: false,
-                temporaryContext: false,
-              },
-            ]
-          : []),
-      ]);
+        });
+        if (isSuccess && latestRelease && isUnseenRelease && showFeedReleaseNotes) {
+          next = appendOrCoalesceSystemEvent(next, {
+            id: `ci-done-release-${Date.now()}`,
+            role: 'assistant',
+            summary: mergedCiRelease
+              ? `CI + Релиз ${latestRelease.tagName}`
+              : `Новый релиз ${latestRelease.tagName}`,
+            content: mergedCiRelease
+              ? buildMergedCiReleaseFeedMarkdown({
+                  prefixLabel: 'CI + Релиз',
+                  projectName: targetProject.name,
+                  ciSummary: res.summary,
+                  release: latestRelease,
+                  runUrl: ciWebUrl,
+                  repoUrl: ciRepoUrl,
+                  showReleaseNotes: showFeedReleaseNotes,
+                })
+              : buildReleaseFeedMarkdown({
+                  projectName: targetProject.name,
+                  release: latestRelease,
+                  repoUrl: ciRepoUrl,
+                  showReleaseNotes: showFeedReleaseNotes,
+                  sourceModeLabel: 'Build',
+                }),
+            timestamp: nowIsoTimestamp(),
+            kind: 'watch_release',
+            tone: 'success',
+            versionTag: latestRelease.tagName,
+            inContext: false,
+            temporaryContext: false,
+          });
+        }
+        return next;
+      });
 
       const modelToUse =
         watch.model ||
@@ -15462,26 +15468,24 @@ export default function App() {
               });
               wasUpdated = res.updated;
               if (res.updated) return res.messages;
-              return [
-                ...prev,
-                {
-                  id: `watch-alert-${Date.now()}`,
-                  role: 'assistant',
-                  isSystemTrigger: true,
-                  systemTriggerSummary: `Watch: сбой CI всё ещё актуален (${checkedLabel}) — ${ciSummary}`,
-                  content: buildWatchCiNotificationMarkdown({
-                    prefixLabel: 'Watch',
-                    projectName: proj.name,
-                    summary: ciSummary,
-                    runUrl: ciAlertUrl,
-                    repoUrl: ciRepoUrl,
-                  }),
-                  createdAt: nowIsoTimestamp(),
-                  updatedPulseAt: nowIsoTimestamp(),
-                  inContext: false,
-                  temporaryContext: false,
-                },
-              ];
+              return appendOrCoalesceSystemEvent(prev, {
+                id: `watch-alert-${Date.now()}`,
+                role: 'assistant',
+                summary: `Watch: сбой CI всё ещё актуален (${checkedLabel}) — ${ciSummary}`,
+                content: buildWatchCiNotificationMarkdown({
+                  prefixLabel: 'Watch',
+                  projectName: proj.name,
+                  summary: ciSummary,
+                  runUrl: ciAlertUrl,
+                  repoUrl: ciRepoUrl,
+                }),
+                timestamp: nowIsoTimestamp(),
+                kind: 'watch_ci',
+                tone: 'error',
+                runId: ciRunId != null ? String(ciRunId) : undefined,
+                inContext: false,
+                temporaryContext: false,
+              });
             });
             showToast(
               wasUpdated
@@ -15548,19 +15552,20 @@ export default function App() {
                 ]
                   .filter(Boolean)
                   .join(' · ');
-                updateMessagesForScope('agent', proj.id, (prev) => [
-                  ...prev,
-                  {
+                updateMessagesForScope('agent', proj.id, (prev) =>
+                  appendOrCoalesceSystemEvent(prev, {
                     id: `watch-alert-ai-${Date.now()}`,
                     role: 'assistant',
-                    isSystemTrigger: true,
-                    systemTriggerSummary: `Watch: отложенная ИИ-выжимка по сбою CI (${deferredReport.modelLabel})`,
+                    summary: `Watch: отложенная ИИ-выжимка по сбою CI (${deferredReport.modelLabel})`,
                     content: `**ИИ-выжимка Watch [${linkedProj}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}${aiLinks ? `\n\n${aiLinks}` : ''}\n\n_Отчёты .md сохранены: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
-                    createdAt: nowIsoTimestamp(),
+                    timestamp: nowIsoTimestamp(),
+                    kind: 'watch_ai',
+                    tone: 'error',
+                    runId: ciRunId != null ? String(ciRunId) : undefined,
                     inContext: false,
                     temporaryContext: false,
-                  },
-                ]);
+                  }),
+                );
               }
               void dispatchTriggerEvent({
                 kind: 'ci_failed',
@@ -15591,13 +15596,11 @@ export default function App() {
                 : failAiReason
                   ? `\n\n_⚠️ Первичный ИИ-разбор не выполнен: ${failAiReason}._`
                   : '';
-            updateMessagesForScope('agent', proj.id, (prev) => [
-              ...prev,
-              {
+            updateMessagesForScope('agent', proj.id, (prev) =>
+              appendOrCoalesceSystemEvent(prev, {
                 id: `watch-alert-${Date.now()}`,
                 role: 'assistant',
-                isSystemTrigger: true,
-                systemTriggerSummary: `Watch: обнаружен сбой CI — ${ciSummary}`,
+                summary: `Watch: обнаружен сбой CI — ${ciSummary}`,
                 content: buildWatchCiNotificationMarkdown({
                   prefixLabel: 'Watch',
                   projectName: proj.name,
@@ -15606,11 +15609,14 @@ export default function App() {
                   repoUrl: ciRepoUrl,
                   aiChatBlock,
                 }),
-                createdAt: nowIsoTimestamp(),
+                timestamp: nowIsoTimestamp(),
+                kind: 'watch_ci',
+                tone: 'error',
+                runId: ciRunId != null ? String(ciRunId) : undefined,
                 inContext: false,
                 temporaryContext: false,
-              },
-            ]);
+              }),
+            );
           }
           void dispatchTriggerEvent({
             kind: 'ci_failed',
@@ -15656,26 +15662,24 @@ export default function App() {
               });
               wasUpdated = res.updated;
               if (res.updated) return res.messages;
-              return [
-                ...prev,
-                {
-                  id: `watch-pending-${Date.now()}`,
-                  role: 'assistant',
-                  isSystemTrigger: true,
-                  systemTriggerSummary: `Watch: CI всё ещё выполняется (${checkedLabel}) — ${ciSummary}`,
-                  content: buildWatchCiNotificationMarkdown({
-                    prefixLabel: 'Watch',
-                    projectName: proj.name,
-                    summary: `запущен новый Actions/CI — ${ciSummary}`,
-                    runUrl: ciAlertUrl,
-                    repoUrl: ciRepoUrl,
-                  }),
-                  createdAt: nowIsoTimestamp(),
-                  updatedPulseAt: nowIsoTimestamp(),
-                  inContext: false,
-                  temporaryContext: false,
-                },
-              ];
+              return appendOrCoalesceSystemEvent(prev, {
+                id: `watch-pending-${Date.now()}`,
+                role: 'assistant',
+                summary: `Watch: CI всё ещё выполняется (${checkedLabel}) — ${ciSummary}`,
+                content: buildWatchCiNotificationMarkdown({
+                  prefixLabel: 'Watch',
+                  projectName: proj.name,
+                  summary: `запущен новый Actions/CI — ${ciSummary}`,
+                  runUrl: ciAlertUrl,
+                  repoUrl: ciRepoUrl,
+                }),
+                timestamp: nowIsoTimestamp(),
+                kind: 'watch_ci',
+                tone: 'running',
+                runId: ciRunId != null ? String(ciRunId) : undefined,
+                inContext: false,
+                temporaryContext: false,
+              });
             });
             showToast(
               wasUpdated
@@ -15709,19 +15713,20 @@ export default function App() {
                 ]
                   .filter(Boolean)
                   .join(' · ');
-                updateMessagesForScope('agent', proj.id, (prev) => [
-                  ...prev,
-                  {
+                updateMessagesForScope('agent', proj.id, (prev) =>
+                  appendOrCoalesceSystemEvent(prev, {
                     id: `watch-pending-ai-${Date.now()}`,
                     role: 'assistant',
-                    isSystemTrigger: true,
-                    systemTriggerSummary: `Watch: отложенные замечания наблюдателя (${deferredReport.modelLabel})`,
+                    summary: `Watch: отложенные замечания наблюдателя (${deferredReport.modelLabel})`,
                     content: `**Замечания наблюдателя [${linkedProj}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}${aiLinks ? `\n\n${aiLinks}` : ''}\n\n_Отчёты .md: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
-                    createdAt: nowIsoTimestamp(),
+                    timestamp: nowIsoTimestamp(),
+                    kind: 'watch_ai',
+                    tone: 'info',
+                    runId: ciRunId != null ? String(ciRunId) : undefined,
                     inContext: false,
                     temporaryContext: false,
-                  },
-                ]);
+                  }),
+                );
               }
               void dispatchTriggerEvent({
                 kind: 'watch_alert',
@@ -15745,13 +15750,11 @@ export default function App() {
               : deferredPendingProvider
                 ? `\n\n_⏳ Провайдер «${deferredPendingProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса._`
                 : '';
-            updateMessagesForScope('agent', proj.id, (prev) => [
-              ...prev,
-              {
+            updateMessagesForScope('agent', proj.id, (prev) =>
+              appendOrCoalesceSystemEvent(prev, {
                 id: `watch-pending-${Date.now()}`,
                 role: 'assistant',
-                isSystemTrigger: true,
-                systemTriggerSummary: `Watch: выполняется CI — ${ciSummary}`,
+                summary: `Watch: выполняется CI — ${ciSummary}`,
                 content: buildWatchCiNotificationMarkdown({
                   prefixLabel: 'Watch',
                   projectName: proj.name,
@@ -15760,11 +15763,14 @@ export default function App() {
                   repoUrl: ciRepoUrl,
                   aiChatBlock,
                 }),
-                createdAt: nowIsoTimestamp(),
+                timestamp: nowIsoTimestamp(),
+                kind: 'watch_ci',
+                tone: 'running',
+                runId: ciRunId != null ? String(ciRunId) : undefined,
                 inContext: false,
                 temporaryContext: false,
-              },
-            ]);
+              }),
+            );
           }
           void dispatchTriggerEvent({
             kind: 'watch_alert',
@@ -15822,26 +15828,24 @@ export default function App() {
               });
               wasUpdated = res.updated;
               if (res.updated) return res.messages;
-              return [
-                ...prev,
-                {
-                  id: `watch-ok-${Date.now()}`,
-                  role: 'assistant',
-                  isSystemTrigger: true,
-                  systemTriggerSummary: `Watch: сборка всё ещё успешна (${checkedLabel}) — ${ciSummary}`,
-                  content: buildWatchCiNotificationMarkdown({
-                    prefixLabel: 'Watch: сборка успешно завершена',
-                    projectName: proj.name,
-                    summary: ciSummary,
-                    runUrl: ciAlertUrl,
-                    repoUrl: ciRepoUrl,
-                  }),
-                  createdAt: nowIsoTimestamp(),
-                  updatedPulseAt: nowIsoTimestamp(),
-                  inContext: false,
-                  temporaryContext: false,
-                },
-              ];
+              return appendOrCoalesceSystemEvent(prev, {
+                id: `watch-ok-${Date.now()}`,
+                role: 'assistant',
+                summary: `Watch: сборка всё ещё успешна (${checkedLabel}) — ${ciSummary}`,
+                content: buildWatchCiNotificationMarkdown({
+                  prefixLabel: 'Watch: сборка успешно завершена',
+                  projectName: proj.name,
+                  summary: ciSummary,
+                  runUrl: ciAlertUrl,
+                  repoUrl: ciRepoUrl,
+                }),
+                timestamp: nowIsoTimestamp(),
+                kind: 'watch_ci',
+                tone: 'success',
+                runId: ciRunId != null ? String(ciRunId) : undefined,
+                inContext: false,
+                temporaryContext: false,
+              });
             });
             showToast(
               wasUpdated
@@ -15902,19 +15906,20 @@ export default function App() {
                 ]
                   .filter(Boolean)
                   .join(' · ');
-                updateMessagesForScope('agent', proj.id, (prev) => [
-                  ...prev,
-                  {
+                updateMessagesForScope('agent', proj.id, (prev) =>
+                  appendOrCoalesceSystemEvent(prev, {
                     id: `watch-ok-ai-${Date.now()}`,
                     role: 'assistant',
-                    isSystemTrigger: true,
-                    systemTriggerSummary: `Watch: отложенный ИИ-отчёт по сборке (${deferredReport.modelLabel})`,
+                    summary: `Watch: отложенный ИИ-отчёт по сборке (${deferredReport.modelLabel})`,
                     content: `**Отчёт наблюдателя [${linkedProj}]** (\`${deferredReport.modelLabel}\`):\n\n${deferredReport.chatSummary}${aiLinks ? `\n\n${aiLinks}` : ''}\n\n_Отчёты .md: ИИ \`${deferredReport.savedPath}\`${deferredReport.rawMarkdown ? ` · сырой \`${deferredReport.rawSavedPath}\`` : ''}_`,
-                    createdAt: nowIsoTimestamp(),
+                    timestamp: nowIsoTimestamp(),
+                    kind: 'watch_ai',
+                    tone: 'success',
+                    runId: ciRunId != null ? String(ciRunId) : undefined,
                     inContext: false,
                     temporaryContext: false,
-                  },
-                ]);
+                  }),
+                );
               }
               void dispatchTriggerEvent({
                 kind: 'ci_passed',
@@ -15938,13 +15943,11 @@ export default function App() {
               : deferredSuccessProvider
                 ? `\n\n_⏳ Провайдер «${deferredSuccessProvider}» сейчас занят — ИИ-выжимка придёт отдельным сообщением после завершения текущего запроса._`
                 : '';
-            updateMessagesForScope('agent', proj.id, (prev) => [
-              ...prev,
-              {
+            updateMessagesForScope('agent', proj.id, (prev) =>
+              appendOrCoalesceSystemEvent(prev, {
                 id: `watch-ok-${Date.now()}`,
                 role: 'assistant',
-                isSystemTrigger: true,
-                systemTriggerSummary: mergedReleaseForSuccess
+                summary: mergedReleaseForSuccess
                   ? `${title} + Релиз ${mergedReleaseForSuccess.tagName} — ${ciSummary}`
                   : `${title} — ${ciSummary}`,
                 content: mergedReleaseForSuccess
@@ -15966,11 +15969,15 @@ export default function App() {
                       repoUrl: ciRepoUrl,
                       aiChatBlock,
                     }),
-                createdAt: nowIsoTimestamp(),
+                timestamp: nowIsoTimestamp(),
+                kind: mergedReleaseForSuccess ? 'watch_release' : 'watch_ci',
+                tone: 'success',
+                runId: ciRunId != null ? String(ciRunId) : undefined,
+                versionTag: mergedReleaseForSuccess?.tagName,
                 inContext: false,
                 temporaryContext: false,
-              },
-            ]);
+              }),
+            );
           }
           if (mergedReleaseForSuccess) {
             const baseMerged = buildMergedCiReleaseTriggerPayload({
@@ -16040,13 +16047,11 @@ export default function App() {
             notifyModelOutcome('result', { scopeType: 'agent', scopeId: proj.id });
           }
           if (shouldPostToChat) {
-            updateMessagesForScope('agent', proj.id, (prev) => [
-              ...prev,
-              {
+            updateMessagesForScope('agent', proj.id, (prev) =>
+              appendOrCoalesceSystemEvent(prev, {
                 id: `watch-release-${Date.now()}`,
                 role: 'assistant',
-                isSystemTrigger: true,
-                systemTriggerSummary: `Watch: новый релиз ${latestRelease!.tagName}`,
+                summary: `Watch: новый релиз ${latestRelease!.tagName}`,
                 content: buildReleaseFeedMarkdown({
                   projectName: proj.name,
                   release: latestRelease!,
@@ -16054,11 +16059,14 @@ export default function App() {
                   showReleaseNotes: showFeedReleaseNotes,
                   sourceModeLabel: 'Watch',
                 }),
-                createdAt: nowIsoTimestamp(),
+                timestamp: nowIsoTimestamp(),
+                kind: 'watch_release',
+                tone: 'success',
+                versionTag: latestRelease!.tagName,
                 inContext: false,
                 temporaryContext: false,
-              },
-            ]);
+              }),
+            );
           }
           void dispatchTriggerEvent(
             buildReleasePublishedTriggerPayload({
@@ -20591,19 +20599,17 @@ export default function App() {
                 decision === 'rejected' && target?.command
                   ? [...p.ptyLines, stampPtyLine(`⚠ Отклонено пользователем: ${target.command}`, rejStamp)]
                   : p.ptyLines,
-              messages: [
-                ...p.messages,
-                {
-                  id: `appr-log-${Date.now()}`,
-                  role: 'user',
-                  isSystemTrigger: true,
-                  systemTriggerSummary: `⚙️ Система: Решение пользователя по «${target?.command || 'Git'}» — ${decision === 'approved' ? 'Одобрено' : 'Отклонено'}`,
-                  content: `RepoBoundaryLock: команда \`${target?.command}\` ${decision === 'approved' ? 'разрешена пользователем' : 'отклонена пользователем'}.`,
-                  createdAt: nowIsoTimestamp(),
-                  inContext: false,
-                  temporaryContext: false,
-                },
-              ],
+              messages: appendOrCoalesceSystemEvent(p.messages, {
+                id: `appr-log-${Date.now()}`,
+                role: 'user',
+                summary: `⚙️ Система: Решение пользователя по «${target?.command || 'Git'}» — ${decision === 'approved' ? 'Одобрено' : 'Отклонено'}`,
+                content: `RepoBoundaryLock: команда \`${target?.command}\` ${decision === 'approved' ? 'разрешена пользователем' : 'отклонена пользователем'}.`,
+                timestamp: nowIsoTimestamp(),
+                kind: 'approval',
+                tone: decision === 'approved' ? 'success' : 'error',
+                inContext: false,
+                temporaryContext: false,
+              }),
             }
           : p,
       ),
@@ -20705,19 +20711,17 @@ export default function App() {
                 ? {
                     ...p,
                     ...(linkedSlug ? { remoteRepo: linkedSlug } : {}),
-                    messages: [
-                      ...p.messages,
-                      {
-                        id: `appr-tool-res-${Date.now()}`,
-                        role: 'user',
-                        isSystemTrigger: true,
-                        systemTriggerSummary: `⚙️ Результат одобренного действия (${approvedTool.name}): ${summary}`,
-                        content: output ? `${summary}\n\n\`\`\`\n${output.slice(0, 4000)}\n\`\`\`` : summary,
-                        createdAt: nowIsoTimestamp(),
-                        inContext: true,
-                        temporaryContext: false,
-                      },
-                    ],
+                    messages: appendOrCoalesceSystemEvent(p.messages, {
+                      id: `appr-tool-res-${Date.now()}`,
+                      role: 'user',
+                      summary: `⚙️ Результат одобренного действия (${approvedTool.name}): ${summary}`,
+                      content: output ? `${summary}\n\n\`\`\`\n${output.slice(0, 4000)}\n\`\`\`` : summary,
+                      timestamp: nowIsoTimestamp(),
+                      kind: 'approval',
+                      tone: res?.status === 'ok' ? 'success' : 'error',
+                      inContext: true,
+                      temporaryContext: false,
+                    }),
                   }
                 : p,
             ),

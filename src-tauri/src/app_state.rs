@@ -104,6 +104,26 @@ pub struct PersistedAttachment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedSystemEvent {
+    pub id: String,
+    pub timestamp: String,
+    pub summary: String,
+    pub content: String,
+    #[serde(default)]
+    pub tone: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub version_tag: Option<String>,
+    #[serde(default)]
+    pub checked_count: Option<u32>,
+    #[serde(default)]
+    pub last_checked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub id: String,
     pub role: String,
@@ -127,6 +147,12 @@ pub struct ChatMessage {
     pub tok_per_sec: Option<f64>,
     #[serde(default)]
     pub system_trigger_summary: Option<String>,
+    #[serde(default)]
+    pub system_events: Option<Vec<PersistedSystemEvent>>,
+    #[serde(default)]
+    pub system_event_group_key: Option<String>,
+    #[serde(default)]
+    pub system_event_tone: Option<String>,
     #[serde(default)]
     pub source_device: Option<String>,
     #[serde(default)]
